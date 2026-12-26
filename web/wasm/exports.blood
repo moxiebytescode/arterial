@@ -1,0 +1,138 @@
+/// The browser half of the ABI: what host.js calls, and what it must provide.
+/// Every export runs to completion before the next: host.js never calls back in from an import.
+namespace arterial.wasm
+
+extern service Host {
+    /// The size of a stored value, or -1.
+    fn size(key: [u8]) -> i64 = "host_store_size";
+    fn read(key: [u8], mut out: [u8]) = "host_store_read";
+    fn put(key: [u8], value: [u8]) = "host_store_put";
+    fn remove(key: [u8]) = "host_store_remove";
+    /// Newline-separated keys under `prefix`: returns the total size and writes what fits.
+    fn keys(prefix: [u8], mut out: [u8]) -> u64 = "host_store_keys";
+    fn now() -> u64 = "host_now_ms";
+    fn random(mut out: [u8]) = "host_random";
+    fn send(tag: u64, bulk: u32, frame: [u8]) = "host_send";
+    fn paint(pane: u32, html: [u8]) = "host_paint";
+    fn save(name: [u8], bytes: [u8]) = "host_save";
+}
+
+layer arterial.port.Store.Browser: arterial.port.Store needs { Host } {
+    fn get(key: str) -> Option<Vec<u8>> {
+        let size = Host.size(key)
+        if size < 0 { return .None }
+        let out = Vec.filled<u8>(size.to_u64(), 0)
+        Host.read(key, mut out)
+        .Some(out)
+    }
+    fn put(key: str, value: [u8]) { Host.put(key, value) }
+    fn remove(key: str) { Host.remove(key) }
+    fn keys(prefix: str) -> Vec<str> {
+        let none: Vec<u8> = []
+        let out = Vec.filled<u8>(Host.keys(prefix, mut none), 0)
+        let _ = Host.keys(prefix, mut out)
+        std.text.from_utf8_lossy(out).lines()
+    }
+}
+
+layer arterial.port.Clock.Browser: arterial.port.Clock needs { Host } { fn now_ms() -> u64 { Host.now() } }
+
+layer arterial.port.Entropy.Browser: arterial.port.Entropy needs { Host } {
+    fn key() -> arterial.Key {
+        let key = arterial.Key { raw: [0; 32] }
+        Host.random(mut key.raw)
+        key
+    }
+}
+
+layer arterial.port.Transport.Browser: arterial.port.Transport needs { Host } {
+    fn send(tag: u64, lane: arterial.port.Lane, route: arterial.Route, move frame: Vec<u8>) {
+        // A tab has only the gateway. Trapping here stops the app instead of leaking Tor traffic.
+        assert route is .Gateway
+        Host.send(tag, if lane is .Bulk { 1 } else { 0 }, frame)
+    }
+}
+
+/// One open tab: the workspace and what each pane last showed.
+priv struct Tab { shell: arterial.web.Shell, painted: Vec<str> }
+
+/// Repaints the panes whose markup changed.
+priv fn Tab.paint(mut t: Tab) needs { Host } {
+    for i in 0..arterial.web.PANES.len() {
+        let html = t.shell.render(arterial.web.PANES[i])
+        if html != t.painted[i] {
+            Host.paint(i.to_u32(), html)
+            t.painted[i] = html
+        }
+    }
+}
+
+
+/// Opens this profile's workspace, accepting `invite` first if it is not empty.
+/// Returns a handle for every other export, or 0 if the saved data cannot be read.
+@export("app_open")
+pub fn app_open(invite: [u8]) -> u64 needs { Host } {
+    provide { arterial.port.Store.Browser } {
+        let shell = try { arterial.web.Shell.start(std.text.from_utf8_lossy(invite))? } catch {
+            std.Malformed { .. } => return 0
+            arterial.port.Unavailable { .. } => return 0
+        }
+        let tab = Tab { shell, painted: Vec.filled<str>(arterial.web.PANES.len(), "") }
+        tab.paint()
+        std.hot.box_new<Tab>(tab)
+    }
+}
+
+/// Whether the invite just opened is now saved, so host.js can drop it from the address bar.
+@export("app_invite_saved")
+pub fn app_invite_saved(tab: u64) -> bool {
+    std.hot.with_box<Tab, bool>(tab, { t => t.shell.arrival is .Saved })
+}
+
+@export("app_tick")
+pub fn app_tick(tab: u64) -> bool needs { Host } { run(tab, .Tick) }
+
+@export("app_act")
+pub fn app_act(tab: u64, name: [u8], arg: [u8]) -> bool needs { Host } {
+    run(tab, .Act { name: std.text.from_utf8_lossy(name), arg: std.text.from_utf8_lossy(arg) })
+}
+
+/// Returns whether the message was saved. A notice says why not.
+@export("app_compose")
+pub fn app_compose(tab: u64, text: [u8], has_file: bool, file_name: [u8], file: [u8]) -> bool needs { Host } {
+    let attached: Option<(str, Vec<u8>)> =
+        if has_file { .Some((std.text.from_utf8_lossy(file_name), std.slice.to_vec(file))) } else { .None }
+    run(tab, .Compose { text: std.text.from_utf8_lossy(text), file: attached })
+}
+
+@export("app_reply")
+pub fn app_reply(tab: u64, tag: u64, bytes: [u8]) -> bool needs { Host } {
+    run(tab, .Reply { tag, bytes: std.slice.to_vec(bytes) })
+}
+
+@export("app_lost")
+pub fn app_lost(tab: u64, tag: u64) -> bool needs { Host } { run(tab, .Lost(tag)) }
+
+/// Handles one event and repaints. True only when a message was composed.
+priv fn run(handle: u64, event: arterial.web.Event) -> bool needs { Host } {
+    provide {
+        arterial.port.Store.Browser, arterial.port.Clock.Browser, arterial.port.Entropy.Browser,
+        arterial.port.Transport.Browser, arterial.port.Sealer.Experimental,
+    } {
+        let tab = std.hot.box_take<Tab>(handle)
+        let outcome = try { tab.shell.handle(event)? } catch {
+            // Unreachable: a failed browser store stops the page in host.js.
+            arterial.port.Unavailable { .. } => { assert false; arterial.web.Outcome.Nothing }
+        }
+        tab.paint()
+        std.hot.box_put<Tab>(handle, move tab)
+        match outcome {
+            .Composed => true
+            .Download { name, bytes } => {
+                Host.save(name, bytes)
+                false
+            }
+            .Nothing => false
+        }
+    }
+}
