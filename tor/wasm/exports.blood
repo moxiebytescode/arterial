@@ -1,0 +1,77 @@
+/// What a page calls, and the two things it must provide. No import can open a network connection to
+/// a place this module names: the page only moves sealed bytes to the pipe it already chose.
+namespace tor.wasm
+
+extern service Host {
+    /// Bytes for the entry relay.
+    fn relay(bytes: [u8]) = "host_relay";
+    /// 0 ready, 1 connected, 2 data, 3 closed, 4 failed (bytes say why; connection 0 is the link).
+    fn event(kind: u32, conn: u64, bytes: [u8]) = "host_event";
+}
+
+/// Returns a handle for every other export, or 0 if `config` cannot be read.
+@export("tor_start")
+pub fn tor_start(config: [u8], seed: [u8], now_ms: u64) -> u64 needs { Host } {
+    if seed.len != 32 { return 0 }
+    let fixed: [u8; 32] = [0; 32]
+    for i in 0..32u64 { fixed[i] = seed[i] }
+    let .Ok(read) = try tor.Config.parse(std.text.from_utf8_lossy(config)) else { return 0 }
+    let client = tor.Client.start(read, fixed, now_ms)
+    Host.relay(client.output())
+    std.hot.box_new<tor.Client>(client)
+}
+
+/// Takes bytes from the entry relay. An empty call only passes the time: make one about once a second.
+@export("tor_receive")
+pub fn tor_receive(handle: u64, bytes: [u8], now_ms: u64) -> bool needs { Host } {
+    let client = std.hot.box_take<tor.Client>(handle)
+    let outcome: Result<(), tor.Bad> = if bytes.len == 0 { try client.tick(now_ms) } else { try client.receive(bytes, now_ms) }
+    let ok = outcome.is_ok()
+    if outcome is .Err(e) { Host.event(4, 0, e.why) }
+    settle(handle, move client)
+    ok
+}
+
+/// Returns the connection's number, or 0 if `address` is not an onion address or nothing is ready.
+@export("tor_connect")
+pub fn tor_connect(handle: u64, address: [u8], port: u32, now_ms: u64) -> u64 needs { Host } {
+    let client = std.hot.box_take<tor.Client>(handle)
+    let conn = 0u64
+    if client.is_ready() && port > 0 && port < 65536 {
+        if (try tor.Onion.parse(std.text.from_utf8_lossy(address))) is .Ok(onion) { conn = client.connect(onion, port.to_u16(), now_ms) }
+    }
+    settle(handle, move client)
+    conn
+}
+
+@export("tor_send")
+pub fn tor_send(handle: u64, conn: u64, bytes: [u8]) -> bool needs { Host } {
+    let client = std.hot.box_take<tor.Client>(handle)
+    let ok = client.send(conn, bytes)
+    settle(handle, move client)
+    ok
+}
+
+@export("tor_close")
+pub fn tor_close(handle: u64, conn: u64) needs { Host } {
+    let client = std.hot.box_take<tor.Client>(handle)
+    client.close(conn)
+    settle(handle, move client)
+}
+
+/// Hands over what the call produced, once the client is back in its box.
+fn settle(handle: u64, move client: tor.Client) needs { Host } {
+    let output = client.output()
+    let events = client.take_events()
+    std.hot.box_put<tor.Client>(handle, move client)
+    if output.len() > 0 { Host.relay(output) }
+    for event in events {
+        match event {
+            .Ready => Host.event(0, 0, "")
+            .Connected(conn) => Host.event(1, conn, "")
+            .Data { conn, bytes } => Host.event(2, conn, bytes)
+            .Closed(conn) => Host.event(3, conn, "")
+            .Failed { conn, why } => Host.event(4, conn, why)
+        }
+    }
+}

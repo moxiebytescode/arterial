@@ -35,7 +35,7 @@ The replay found one bug in the mailbox. After a lost answer and a revoked recip
 
 ## Measurements
 
-`e2e/measure.blood` produced these numbers with release builds over loopback. They describe Standard transport only. Tor does not exist yet.
+`e2e/measure.blood` produced these numbers with release builds over loopback. They describe Standard transport only. The Tor client is tested separately. See [tor.md](tor.md).
 
 | Measurement | Result |
 | --- | --- |

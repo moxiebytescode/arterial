@@ -3,15 +3,6 @@
 /// relay and reads `events`. It never offers another route: without the link, nothing is sent.
 namespace tor
 
-/// What a client must know before it trusts anything from the network.
-pub struct Config {
-    /// SHA-1 of each directory authority's identity key.
-    pub authorities: Vec<[u8; 20]>
-    /// The Ed25519 identity and address of the first relay.
-    pub entry: [u8; 32]
-    pub entry_addr: [u8; 4]
-}
-
 @derive(Eq, Show)
 pub enum Event {
     /// The directory is loaded, so connections can start.
@@ -24,7 +15,9 @@ pub enum Event {
 }
 
 const MAX_TRIES: u64 = 3
-const ATTEMPT_MS: u64 = 30_000
+/// New paths tried for one unfinished step before it counts as failed.
+const MAX_REBUILDS: u64 = 4
+const ATTEMPT_MS: u64 = 15_000
 const START_MS: u64 = 60_000
 const MAX_DOCUMENT: u64 = 16 * 1024 * 1024
 /// Microdescriptors asked for in one request.
@@ -70,6 +63,8 @@ struct Circuit {
     sent: u64
     proofs: Vec<[u8; 20]>
     received: u64
+    /// How many circuits for the same step failed before this one.
+    again: u64
     dead: bool
 }
 
@@ -94,6 +89,8 @@ struct Conn {
 
 pub struct Client {
     priv config: Config
+    /// The link failed a check, so this client does nothing more.
+    priv broken: bool
     priv random: Random
     priv now_ms: u64
     priv start_deadline_ms: u64
@@ -122,7 +119,7 @@ pub fn Client.start(move config: Config, seed: [u8; 32], now_ms: u64) -> Client 
     let tx = std.bytes.Bytes.new()
     let link = Tls.start(random.next(), random.next(), random.next(), mut tx)
     Client {
-        config, random, now_ms, start_deadline_ms: now_ms + START_MS, tls: link, tx, cells: [], link: .Tls,
+        config, broken: false, random, now_ms, start_deadline_ms: now_ms + START_MS, tls: link, tx, cells: [], link: .Tls,
         link_checked: false, circuits: [], next_circuit: 0x80000001, conns: [], next_conn: 1, events: [],
         authorities: [], consensus: .None, loading: .None, known: Map.new(), relays: [],
     }
@@ -136,11 +133,19 @@ pub fn Client.output(mut c: Client) -> Vec<u8> {
 
 pub fn Client.take_events(mut c: Client) -> Vec<Event> { std.mem.take(mut c.events) }
 
-pub fn Client.is_ready(c: Client) -> bool { c.consensus.is_some() }
+pub fn Client.is_ready(c: Client) -> bool { c.consensus.is_some() && !c.broken }
 
 /// Takes bytes from the entry relay. A failure ends this client: the link cannot be trusted.
 pub fn Client.receive(mut c: Client, bytes: [u8], now_ms: u64) fails { Bad } {
+    if c.broken { fail Bad { why: "this link already failed" } }
     c.now_ms = now_ms
+    // Set until every byte has passed its checks, so a failure below leaves the client stopped.
+    c.broken = true
+    c.read(bytes)?
+    c.broken = false
+}
+
+fn Client.read(mut c: Client, bytes: [u8]) fails { Bad } {
     let was_open = c.tls.is_open()
     c.tls.receive(bytes, mut c.cells, mut c.tx)?
     if !was_open && c.tls.is_open() {
@@ -162,6 +167,7 @@ pub fn Client.receive(mut c: Client, bytes: [u8], now_ms: u64) fails { Bad } {
 
 /// Call it about once a second: it ends attempts that take too long and keeps the directory current.
 pub fn Client.tick(mut c: Client, now_ms: u64) fails { Bad } {
+    if c.broken { fail Bad { why: "this link already failed" } }
     c.now_ms = now_ms
     let due = false
     match c.consensus {
@@ -190,6 +196,7 @@ pub fn Client.connect(mut c: Client, onion: Onion, port: u16, now_ms: u64) -> u6
 
 /// Sends on an open connection. Returns false when it is not open.
 pub fn Client.send(mut c: Client, conn: u64, bytes: [u8]) -> bool {
+    if c.broken { return false }
     for i in 0..c.circuits.len() {
         if c.circuits[i].dead || c.circuits[i].goal != .Meeting(conn) { continue }
         for s in 0..c.circuits[i].streams.len() {
@@ -210,7 +217,7 @@ pub fn Client.waiting(c: Client, conn: u64) -> u64 {
 }
 
 pub fn Client.close(mut c: Client, conn: u64) {
-    c.drop_circuits(conn)
+    if !c.broken { c.drop_circuits(conn) }
     c.conns.retain({ x => x.id != conn })
 }
 
@@ -356,7 +363,7 @@ fn Client.open_circuit(mut c: Client, goal: Goal, move path: Vec<Relay>) {
     }
     c.circuits.push(Circuit {
         id, goal, path, hops: [], secret, streams: [], next_stream: 1, credit: 1000, sent: 0, proofs: [],
-        received: 0, dead: false,
+        received: 0, again: 0, dead: false,
     })
 }
 
@@ -377,10 +384,7 @@ fn Client.extend(mut c: Client, i: u64) fails { Bad } {
 /// The circuit has all its hops.
 fn Client.built(mut c: Client, i: u64) fails { Bad } {
     match c.circuits[i].goal {
-        .Directory => {
-            c.get(i, .Authorities, "/tor/keys/all")
-            c.get(i, .Consensus, "/tor/status-vote/current/consensus-microdesc")
-        }
+        .Directory => c.get(i, .Authorities, "/tor/keys/all")
         .Descriptor(conn) => {
             let .Some(x) = c.conns.find_index({ x => x.id == conn }) else { return }
             c.get(i, .Descriptor(conn), "/tor/hs/3/${std.enc.base64_str(c.conns[x].blinded, .StandardNoPad)}")
@@ -417,9 +421,18 @@ fn Client.drop_circuits(mut c: Client, conn: u64) {
 /// A circuit broke: do the same work another way.
 fn Client.lost(mut c: Client, i: u64, why: str) fails { Bad } {
     let goal = c.circuits[i].goal
+    let again = c.circuits[i].again
+    let path = c.circuits[i].path.clone()
+    let unbuilt = c.circuits[i].hops.len() < path.len()
     c.destroy(i)
+    // Any relay on an unfinished path may be the broken one, so take another path to the same step.
+    if unbuilt && again < MAX_REBUILDS && c.rebuild(goal, path[path.len() - 1]) {
+        let last = c.circuits.len() - 1
+        c.circuits[last].again = again + 1
+        return
+    }
     match goal {
-        .Directory => { c.loading = .None; if !c.is_ready() { fail Bad { why: why.clone() } } }
+        .Directory => { c.loading = .None; if c.consensus.is_none() { fail Bad { why: why.clone() } } }
         .Descriptor(conn) => c.find_descriptor(conn, why)
         .Introduction(conn) => c.introduce_next(conn)
         .Meeting(conn) => {
@@ -427,6 +440,20 @@ fn Client.lost(mut c: Client, i: u64, why: str) fails { Bad } {
             else { c.retry(conn, why) }
         }
     }
+}
+
+/// Opens a new circuit for `goal`. Only a meeting point may move to another relay.
+fn Client.rebuild(mut c: Client, goal: Goal, old: Relay) -> bool {
+    let target = old
+    if goal is .Meeting(conn) {
+        let .Some(x) = c.conns.find_index({ x => x.id == conn }) else { return false }
+        let .Some(entry) = c.relays.find({ r => r.ed == c.config.entry }) else { return false }
+        target = c.pick([entry.rsa, old.rsa]) ?? return false
+        c.conns[x].meeting = .Some(target)
+    }
+    let path = c.route(target) ?? return false
+    c.open_circuit(goal, path)
+    true
 }
 
 /// A relay chosen by bandwidth, other than those in `not`.
@@ -553,10 +580,11 @@ fn Client.load_directory(mut c: Client) { c.open_circuit(.Directory, []) }
 fn Client.document(mut c: Client, i: u64, job: Job, body: [u8]) fails { Bad } {
     let now = c.now_ms / 1000
     match job {
-        .Authorities => c.authorities = read_authorities(body, c.config.authorities, now)?
+        .Authorities => {
+            c.authorities = read_authorities(body, c.config.authorities, now)?
+            c.get(i, .Consensus, "/tor/status-vote/current/consensus-microdesc")
+        }
         .Consensus => {
-            // The keys were asked for first. A relay may still answer out of order.
-            if c.authorities.is_empty() { fail Bad { why: "no directory authority keys" } }
             c.loading = .Some(read_consensus(body, c.authorities, c.config.authorities, now)?)
             c.load_relays(i)
         }
@@ -600,7 +628,7 @@ fn Client.use_directory(mut c: Client, i: u64) fails { Bad } {
         if c.known.lookup(digest_name(l.digest)) is .Some(k) { relays.push(Relay { ed: k.ed, ntor: k.ntor, ..l.relay }) }
     }
     if !relays.any({ r => r.ed == c.config.entry }) || relays.len() < 4 { fail Bad { why: "the directory lists too few relays" } }
-    let first = !c.is_ready()
+    let first = c.consensus.is_none()
     c.relays = move relays
     c.consensus = .Some(d)
     c.destroy(i)

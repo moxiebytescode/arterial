@@ -62,6 +62,7 @@ This command runs the type checker, the linter, all Blood tests, and then the tw
 | `node/` | The native node, its file store, and the demo provisioner |
 | `web/` | The interface in Blood, the Wasm exports, and one small JavaScript host |
 | `replay/` | An independent model of delivery, replayed against the real core and mailbox |
-| `e2e/` | The Chrome test and the measurements |
+| `tor/` | An experimental Tor client that runs in the tab, and its private test network. Chat does not use it yet. |
+| `e2e/` | The Chrome tests and the measurements |
 
-[docs/protocol.md](docs/protocol.md) explains how an invite binds to membership, how a sender gets the recipient's key, and what the node can see. [docs/decisions.md](docs/decisions.md) lists the open decisions.
+[docs/protocol.md](docs/protocol.md) explains how an invite binds to membership, how a sender gets the recipient's key, and what the node can see. [docs/decisions.md](docs/decisions.md) lists the open decisions. [docs/tor.md](docs/tor.md) covers the Tor client and its limits.

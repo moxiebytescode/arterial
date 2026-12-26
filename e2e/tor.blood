@@ -1,0 +1,105 @@
+/// `arterial.e2e.tor CHROME BUILD_DIR PAGE.html CLIENT_CONF PIPE_PORT WORK_DIR`: opens the page from disk, reaches the onion
+/// service through the forwarder, and looks at what the forwarder saw. The network must be running.
+namespace arterial.e2e.tor
+
+const ANSWER: str = "SYNTHETIC-ONION-ANSWER-5519"
+
+struct Setup { chrome: str, bin: str, page: str, config: str, port: str, work: str }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let a = std.os.args()
+            if a.len() != 6 { fail arterial.e2e.Problem { what: "usage: arterial.e2e.tor CHROME BUILD_DIR PAGE.html CLIENT_CONF PIPE_PORT WORK_DIR" } }
+            std.sys.Fs.make_dir_all(a[5])?
+            run(Setup { chrome: a[0].clone(), bin: a[1].clone(), page: a[2].clone(), config: a[3].clone(), port: a[4].clone(), work: a[5].clone() })?
+            say("PASS")
+            0
+        } catch {
+            arterial.e2e.Problem { what } => { say("FAIL $what"); 1 }
+            std.sys.IoError { path, kind } => { say("FAIL $kind at $path"); 1 }
+        }
+    }
+}
+
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+fn check(what: str, ok: bool) needs { std.sys.Stdio } fails { arterial.e2e.Problem } {
+    if !ok { fail arterial.e2e.Problem { what: what.clone() } }
+    say("ok   $what")
+}
+
+linear struct Pipe { child: std.sys.IoChild }
+
+fn Pipe.start(s: Setup, tap: str, flip: bool) -> Pipe needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = std.sys.command("env")
+    cmd.args = ["TAP=$tap", if flip { "FLIP=1" } else { "HONEST=1" }, "${s.bin}/tor-pipe", s.config.clone(), s.port.clone()]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+    std.sys.Clock.sleep(std.time.millis(300))
+    Pipe { child }
+}
+fn Pipe.stop(move p: Pipe) needs { std.sys.Process } { let Pipe { child } = move p; child.abort() }
+
+fn run(s: Setup) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let url = "file://${s.page}"
+    let tap = "${s.work}/forwarded.bin"
+    first_visit(s, url, tap)?
+    later_visits(s, url)?
+    hostile_forwarder(s, url)?
+}
+
+fn first_visit(s: Setup, url: str, tap: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let pipe = Pipe.start(s, tap, false)?
+    defer pipe.stop()
+    let b = arterial.e2e.Browser.start(s.chrome, "${s.work}/profile", "tor")?
+    defer b.quit()
+    b.visit(url)?
+    b.wait_for("the directory", "document.querySelector('#open') && !document.querySelector('#open').disabled")?
+    check("a page opened from a local file loaded the Tor directory", b.text("location.protocol")? == "file:")?
+    b.click("#open")?
+    b.wait_for("the answer", "document.body.dataset.saved === 'yes'")?
+    check("the onion service answered in the tab", b.text("document.querySelector('#answer').textContent")?.contains(ANSWER))?
+    say("     ${b.text("document.querySelector('#status').textContent")?}")
+    b.screenshot("${s.work}/answer.png")?
+    let onion = b.text("document.querySelector('#address').value")?
+    check("the page asked Chrome for no other address", b.requested.all({ u => u.starts_with("file://") }))?
+    check("the page reported no errors", b.errors.is_empty())?
+    let _ = b.eval("socket.close()")?
+    b.idle(500)?
+    let seen = std.sys.Fs.read(tap)?
+    check("the forwarder saw ${seen.len()} bytes, starting with a TLS handshake", seen.len() > 20_000 && seen[0] == 22 && seen[1] == 3)?
+    let text = std.text.from_utf8_lossy(seen)
+    for secret in [ANSWER.clone(), onion[0..56].clone(), "GET /".clone(), "network-status".clone()] {
+        check("the forwarder never saw \"$secret\"", !text.contains(secret))?
+    }
+}
+
+fn later_visits(s: Setup, url: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let b = arterial.e2e.Browser.start(s.chrome, "${s.work}/profile", "tor")?
+    defer b.quit()
+    b.visit(url)?
+    b.wait_for("the lost forwarder", "document.querySelector('#status')?.textContent.includes('not reachable')")?
+    check("without the forwarder the page stops and offers no other way", b.eval("document.querySelector('#open').disabled")?.as_bool() ?? false)?
+    check("it asked Chrome for no other address", b.requested.all({ u => u.starts_with("file://") }))?
+    check("what the page saved is still there after Chrome restarts", b.text("document.querySelector('#last').textContent")?.contains(ANSWER))?
+
+    // Not a pass or fail of this page: it records how Chrome separates local files.
+    let other = "${s.work}/other.html"
+    std.sys.Fs.write(other, std.bytes.of_str("<!doctype html><title>another file</title>"))?
+    b.visit("file://$other")?
+    b.wait_for("the other file", "document.title === 'another file'")?
+    let read = b.text("new Promise((done) => { const o = indexedDB.open('arterial-tor-test'); o.onerror = () => done(''); o.onsuccess = () => { try { const r = o.result.transaction('kv').objectStore('kv').get('last'); r.onsuccess = () => done(r.result ?? ''); r.onerror = () => done(''); } catch { done(''); } }; })")?
+    say(if read.contains(ANSWER) { "NOTE another local file CAN read what this page saved" } else { "NOTE another local file cannot read what this page saved" })
+}
+
+fn hostile_forwarder(s: Setup, url: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let pipe = Pipe.start(s, "${s.work}/flipped.bin", true)?
+    defer pipe.stop()
+    let b = arterial.e2e.Browser.start(s.chrome, "${s.work}/profile", "tor")?
+    defer b.quit()
+    b.visit(url)?
+    b.wait_for("the altered record", "document.querySelector('#status')?.textContent.includes('altered')")?
+    check("a forwarder that changes one bit is caught", b.eval("document.querySelector('#open').disabled")?.as_bool() ?? false)?
+}

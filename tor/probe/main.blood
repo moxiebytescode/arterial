@@ -1,88 +1,165 @@
-/// `tor.probe CLIENT_CONF`: opens the onion service named there, sends one HTTP request, and prints
-/// the answer.
+/// `tor.probe CLIENT_CONF`: checks the Tor client over TCP against a network from tor/testnet whose
+/// onion service is tor.site. `tor.probe CLIENT_CONF stay` instead keeps one client for a minute and
+/// connects every five seconds, while the caller may stop relays.
 namespace tor.probe
 
-@derive(Show)
 struct Problem { what: str }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         try {
             let args = std.os.args()
-            if args.len() != 1 { fail Problem { what: "usage: tor.probe CLIENT_CONF" } }
-            run(Setup.read(args[0])?)?
+            let stay = args.len() == 2 && args[1] == "stay"
+            if args.len() != 1 && !stay { fail Problem { what: "usage: tor.probe CLIENT_CONF [stay]" } }
+            let text = (try std.text.from_utf8(std.sys.Fs.read(args[0])?)).ok() ?? fail Problem { what: "${args[0]} is not text" }
+            if stay { outlast(text)? } else { run(text)? }
+            say("PASS")
             0
         } catch {
-            Problem { what } => { std.sys.Stdio.eprintln("FAIL $what"); 1 }
-            tor.Bad { why } => { std.sys.Stdio.eprintln("FAIL $why"); 1 }
-            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("FAIL $kind at $path"); 1 }
+            Problem { what } => { say("FAIL $what"); 1 }
+            tor.Bad { why } => { say("FAIL $why"); 1 }
+            std.sys.IoError { path, kind } => { say("FAIL $kind at $path"); 1 }
         }
     }
 }
 
-/// The file tor/testnet writes.
-struct Setup { config: tor.Config, port: u16, onion: tor.Onion }
-
-fn Setup.read(path: str) -> Setup needs { std.sys.Fs } fails { Problem, tor.Bad, std.sys.IoError } {
-    let text = (try std.text.from_utf8(std.sys.Fs.read(path)?)).ok() ?? fail Problem { what: "$path is not text" }
-    let config = tor.Config { authorities: [], entry: [0; 32], entry_addr: [0; 4] }
-    let port = 0u16
-    let onion: Option<tor.Onion> = .None
-    for line in text.lines() {
-        let words = line.split(" ")
-        match words[0] {
-            "authority" => {
-                let id: [u8; 20] = [0; 20]
-                if (try std.enc.hex_decode(words[1], mut id)).is_err() { fail Problem { what: "bad authority" } }
-                config.authorities.push(id)
-            }
-            "entry" => {
-                let at = words[1].split(":")
-                config.entry_addr = tor.ipv4(at[0])?
-                let n: Option<u64> = try std.num.parse_u64(at[1])
-                port = (n ?? 0).to_u16()
-                if (try std.enc.base64_decode_into(words[2], .StandardNoPad, mut config.entry)).is_err() { fail Problem { what: "bad entry" } }
-            }
-            "onion" => onion = .Some(tor.Onion.parse(words[1])?)
-            _ => {}
-        }
-    }
-    Setup { config, port, onion: onion ?? fail Problem { what: "no onion address" } }
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+fn check(what: str, ok: bool) needs { std.sys.Stdio } fails { Problem } {
+    if !ok { fail Problem { what: what.clone() } }
+    say("ok   $what")
 }
 
 fn now_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000 }
 
-fn run(move s: Setup)
-    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem, tor.Bad, std.sys.IoError } {
-    let seed: [u8; 32] = [0; 32]
+/// How one request ended.
+struct Outcome { conn: u64, request: Vec<u8>, answer: Vec<u8>, end: Option<str> }
+
+/// Loads the directory, then starts the requests, `every_ms` apart. `.Err` is a link that was not trusted.
+fn exchange(config: str, requests: Vec<(str, u16, Vec<u8>)>, every_ms: u64 = 0) -> Result<Vec<Outcome>, tor.Bad>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem, tor.Bad, std.sys.IoError } {
+    let read = tor.Config.parse(config)?
     let raw = (try std.sys.Random.bytes(32)).ok() ?? fail Problem { what: "no randomness" }
+    let seed: [u8; 32] = [0; 32]
     for i in 0..32u64 { seed[i] = raw[i] }
-    let Setup { config, port, onion } = s
     let start = now_ms()
-    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(config.entry_addr), port), .None)?
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(read.entry_addr), read.entry_port), .None)?
     defer std.sys.Net.close_quiet(move fd)
-    let client = tor.Client.start(config, seed, start)
-    let conn = 0u64
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let client = tor.Client.start(read, seed, start)
+    let out: Vec<Outcome> = []
     let into = std.bytes.Bytes.new()
+    let polled: Vec<std.sys.PollEvent> = []
     loop {
         std.sys.Net.send(fd, client.output())?
-        into.clear()
-        let n = std.sys.Net.recv_upto(fd, mut into, 65536)?
-        if n == 0 { fail Problem { what: "the relay closed the link" } }
-        client.receive(into, now_ms())?
+        polled.clear()
+        if std.sys.Poll.wait(mut poller, mut polled, .Some(500_000_000))? > 0 {
+            into.clear()
+            if std.sys.Net.recv_upto(fd, mut into, 65536)? == 0 { fail Problem { what: "the relay closed the link" } }
+            if (try client.receive(into, now_ms())) is .Err(e) { return .Err(tor.Bad { why: e.why.clone() }) }
+        }
         client.tick(now_ms())?
         for event in client.take_events() {
-            let ms = now_ms() - start
             match event {
-                .Ready => { std.sys.Stdio.eprintln("ready after $ms ms"); conn = client.connect(onion, 80, now_ms()) }
-                .Connected(_) => {
-                    std.sys.Stdio.eprintln("connected after $ms ms")
-                    let _ = client.send(conn, "GET / HTTP/1.0\r\n\r\n")
-                }
-                .Data { bytes, .. } => std.sys.Stdio.write_out(bytes)?
-                .Closed(_) => { std.sys.Stdio.eprintln("closed after $ms ms"); return }
-                .Failed { why, .. } => fail Problem { what: why.clone() }
+                .Ready => say("     directory loaded after ${now_ms() - start} ms")
+                .Connected(conn) => for o in out { if o.conn == conn { let _ = client.send(conn, o.request) } }
+                .Data { conn, bytes } => for o in mut out { if o.conn == conn { o.answer.push_bytes(bytes) } }
+                .Closed(conn) => for o in mut out { if o.conn == conn { o.end = .Some("closed") } }
+                .Failed { conn, why } => for o in mut out { if o.conn == conn { o.end = .Some(why.clone()) } }
             }
         }
+        while client.is_ready() && out.len() < requests.len() && now_ms() - start >= every_ms * out.len() {
+            let (address, port, request) = requests[out.len()].clone()
+            let conn = client.connect(tor.Onion.parse(address)?, port, now_ms())
+            out.push(Outcome { conn, request, answer: [], end: .None })
+        }
+        if out.len() == requests.len() && client.is_ready() && out.all({ o => o.end.is_some() }) {
+            say("     finished after ${now_ms() - start} ms")
+            for o in out { if o.end != .Some("closed") { say("     connection ${o.conn}: ${o.end ?? "open"}") } }
+            return .Ok(out)
+        }
+        if now_ms() - start > 100_000 { fail Problem { what: "the requests did not finish" } }
     }
+}
+
+fn body(answer: [u8]) -> [u8] {
+    let at = 0u64
+    while at + 4 <= answer.len { if answer[at..at + 4] == b"\r\n\r\n" { return answer[at + 4..] }; at += 1 }
+    answer[0..0]
+}
+
+fn get(path: str) -> Vec<u8> { std.bytes.of_str("GET $path HTTP/1.0\r\nHost: onion\r\n\r\n") }
+
+fn run(config: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem, tor.Bad, std.sys.IoError } {
+    let onion = ""
+    for line in config.lines() { if line.starts_with("onion ") { onion = line[6..].clone() } }
+    let upload = std.rand.stream_bytes(77, 1_500_000)
+    let post = std.bytes.Bytes.new()
+    post.push_str("POST /sum HTTP/1.0\r\nHost: onion\r\nContent-Length: ${upload.len()}\r\n\r\n")
+    post.push_bytes(upload)
+    let .Ok(done) = exchange(config, [(onion.clone(), 80u16, get("/")), (onion.clone(), 80, get("/large")), (onion.clone(), 80, post.into_vec())])?
+        else { fail Problem { what: "the client refused its own network" } }
+    check("the onion service answered", body(done[0].answer) == std.bytes.of_str(tor.site.GREETING))?
+    check("3 MB arrived intact on a second connection", body(done[1].answer) == tor.site.large())?
+    check("1.5 MB was delivered intact on a third", body(done[2].answer) == std.bytes.of_str(std.enc.hex_32(std.crypto.sha256(upload))))?
+
+    // A well-formed address that nobody serves, and a port the service does not offer.
+    let nobody = address_of(std.crypto.ed25519_public([9; 32]))
+    let .Ok(failed) = exchange(config, [(nobody, 80u16, get("/")), (onion, 81, get("/"))])?
+        else { fail Problem { what: "the client refused its own network" } }
+    check("an address nobody serves fails with a reason", failed[0].answer.is_empty() && failed[0].end != .Some("closed"))?
+    check("a port the service does not offer gives no data", failed[1].answer.is_empty())?
+
+    // Each change breaks one thing the client must check.
+    let lines = config.lines()
+    let other_entry: Vec<str> = []
+    let one_authority: Vec<str> = []
+    let authorities = 0u64
+    for line in lines {
+        if line.starts_with("entry ") {
+            let words = line.split(" ")
+            other_entry.push("entry ${words[1]} ${std.enc.base64_str(std.crypto.ed25519_public([9; 32]), .StandardNoPad)}")
+        } else { other_entry.push(line.clone()) }
+        if line.starts_with("authority ") {
+            authorities += 1
+            one_authority.push(if authorities == 1 { line.clone() } else { "authority ${std.enc.hex_str(std.crypto.sha1("stranger $authorities"))}" })
+        } else { one_authority.push(line.clone()) }
+    }
+    refused("a relay with another key is refused", exchange(std.text.join(other_entry, "\n"), [])?)?
+    refused("a directory signed by one trusted authority of three is refused", exchange(std.text.join(one_authority, "\n"), [])?)?
+}
+
+/// One client across several directories and lost relays.
+fn outlast(config: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem, tor.Bad, std.sys.IoError } {
+    let requests: Vec<(str, u16, Vec<u8>)> = []
+    let onion = ""
+    for line in config.lines() { if line.starts_with("onion ") { onion = line[6..].clone() } }
+    for _ in 0..12u64 { requests.push((onion.clone(), 80, get("/"))) }
+    let .Ok(done) = exchange(config, requests, 5000)? else { fail Problem { what: "the client stopped trusting its link" } }
+    let answered = 0u64
+    for o in done {
+        if body(o.answer) == std.bytes.of_str(tor.site.GREETING) { answered += 1 }
+    }
+    check("$answered of ${done.len()} connections over a minute were answered", answered == done.len())?
+}
+
+fn refused(what: str, outcome: Result<Vec<Outcome>, tor.Bad>) needs { std.sys.Stdio } fails { Problem } {
+    match outcome {
+        .Ok(_) => fail Problem { what: "$what: it was accepted" }
+        .Err(e) => { say("     ${e.why}"); check(what, true)? }
+    }
+}
+
+fn address_of(key: [u8; 32]) -> str {
+    let sum = std.crypto.Sha3_256.new()
+    sum.update(".onion checksum")
+    sum.update(key)
+    sum.update([3u8])
+    let check = sum.finish()
+    let raw = std.slice.to_vec(key)
+    raw.push_bytes([check[0], check[1], 3])
+    "${std.enc.base32_str(raw, .StandardNoPad).lower()}.onion"
 }
