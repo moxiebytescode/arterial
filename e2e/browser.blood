@@ -8,6 +8,8 @@ pub linear struct Browser {
     child: std.sys.IoChild
     pub name: str
     rx: std.bytes.Bytes
+    /// How much of `rx` is known to hold no message end.
+    scanned: u64
     next_id: u64
     session: str
     /// While set, answers from the node are thrown away before the page sees them.
@@ -38,7 +40,7 @@ pub fn Browser.start(chrome: str, profile: str, name: str) -> Browser
         stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
     })?
     Browser {
-        child, name: name.clone(), rx: std.bytes.Bytes.new(), next_id: 1, session: "", drop_answers: false,
+        child, name: name.clone(), rx: std.bytes.Bytes.new(), scanned: 0, next_id: 1, session: "", drop_answers: false,
         dropped: 0, requested: [], errors: [],
     }
 }
@@ -50,7 +52,10 @@ pub fn Browser.visit(mut b: Browser, url: str) needs { std.sys.Clock } fails { P
         let page = page_target(targets)?
         let attached = b.call("Target.attachToTarget", "{\"targetId\":${quote(page)},\"flatten\":true}")?
         b.session = text_at(attached, "sessionId")?
-        for domain in ["Page", "Runtime", "Network"] { let _ = b.call("$domain.enable", "{}")? }
+        let _ = b.call("Page.enable", "{}")?
+        let _ = b.call("Runtime.enable", "{}")?
+        // Without the limit, Chrome copies every uploaded file into this pipe.
+        let _ = b.call("Network.enable", "{\"maxPostDataSize\":0,\"maxTotalBufferSize\":0,\"maxResourceBufferSize\":0}")?
     }
     let _ = b.call("Page.navigate", "{\"url\":${quote(url)}}")?
 }
@@ -108,8 +113,9 @@ priv fn Browser.post(mut b: Browser, method: str, params: str) -> u64 fails { Pr
 
 /// The next message, after acting on it if it is an event. `.None` if none came in time.
 priv fn Browser.next_message(mut b: Browser, wait_ms: u64) -> Option<std.json.Value> fails { Problem } {
-    let end = b.rx.view_of().find_byte(0, b.rx.len(), 0)
+    let end = b.rx.view_of().find_byte(b.scanned, b.rx.len(), 0)
     if end == b.rx.len() {
+        b.scanned = end
         let got = try { b.child.read_stdout_within(mut b.rx, wait_ms * 1_000_000)? } catch {
             std.sys.IoError { kind: .TimedOut, .. } => return .None
             std.sys.IoError { .. } => fail Problem { what: "${b.name}: lost Chrome" }
@@ -121,6 +127,7 @@ priv fn Browser.next_message(mut b: Browser, wait_ms: u64) -> Option<std.json.Va
         _ => fail Problem { what: "${b.name}: Chrome sent bad JSON" }
     }
     b.rx.consume(end + 1)
+    b.scanned = 0
     b.on_event(parsed)?
     .Some(parsed)
 }
