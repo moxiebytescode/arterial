@@ -1,0 +1,71 @@
+namespace arterial
+
+fn who(n: u8) -> Identity { Identity.from_seed(Key { raw: [n; 32] }) }
+
+fn sample_call() -> Call {
+    Call {
+        workspace: Key { raw: [9; 32] }, from_id: who(1).id, at_ms: 1_800_000_000_000
+        op: .Put { to: who(2).id, id: Id { raw: [3; 16] }, kind: .Blob, sealed: [0, 255, 7] },
+    }
+}
+
+test "a signed call reads back unchanged and names its signer" {
+    let frame = sample_call().sign(who(1))
+    assert Call.read_unverified(frame)? == sample_call()
+    assert is_signed_by(frame, who(1).sign)
+    assert !is_signed_by(frame, who(2).sign)
+}
+
+test "changing any byte of a frame breaks its signature" {
+    let frame = sample_call().sign(who(1))
+    for i in 0..frame.len() {
+        let bad = frame.clone()
+        bad[i] = bad[i] ^ 1
+        assert !is_signed_by(bad, who(1).sign)
+    }
+}
+
+test "a shortened or lengthened frame is malformed" {
+    let frame = sample_call().sign(who(1))
+    for n in 0..frame.len() { assert (try Call.read_unverified(frame[..n])).is_err() }
+    frame.push(0)
+    assert (try Call.read_unverified(frame)).is_err()
+}
+
+test "random bytes are refused or read back exactly, never a trap" {
+    let changed: u64 = 0
+    for seed in 0..400u64 {
+        let junk = std.rand.stream_bytes(seed, 1 + seed % 120)
+        if (try unpack<Call>(junk)).ok() is .Some(call) { if pack(call) != junk { changed += 1 } }
+        if (try unpack<Answer>(junk)).ok() is .Some(answer) { if pack(answer) != junk { changed += 1 } }
+    }
+    assert changed == 0
+}
+
+test "an invite survives its link, and a damaged link is refused" {
+    let invite = Invite {
+        workspace: Key { raw: [9; 32] }, workspace_name: "Test & co", policy: .TorOnly, name: "Åsa", seed: Key { raw: [1; 32] },
+    }
+    let text = invite.to_text()
+    assert Invite.from_text(text)? == invite
+    assert (try Invite.from_text(text[1..])).is_err()
+    assert (try Invite.from_text("not an invite!")).is_err()
+}
+
+test "a TorOnly workspace has a Tor route or none" {
+    assert Policy.Standard.route(Routes { tor: false }) == .Some(.Gateway)
+    assert Policy.TorOnly.route(Routes { tor: true }) == .Some(.Tor)
+    assert Policy.TorOnly.route(Routes { tor: false }) == .None
+}
+
+test "a member card holds only for its own workspace, name and keys" {
+    let owner = Key { raw: [50; 32] }
+    let workspace = Key { raw: std.crypto.ed25519_public(owner.raw) }
+    let card = Entry.certify(who(1), "Ada", owner)
+    assert card.is_certified_by(workspace)
+    assert !card.is_certified_by(who(3).sign)
+    assert !(Entry { name: "Eve", ..card.clone() }).is_certified_by(workspace)
+    assert !(Entry { box: who(2).box, ..card.clone() }).is_certified_by(workspace)
+    assert !(Entry { sign: who(2).sign, ..card.clone() }).is_certified_by(workspace)
+    assert !(Entry { id: who(2).id, ..card.clone() }).is_certified_by(workspace)
+}
