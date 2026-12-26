@@ -1,0 +1,72 @@
+namespace arterial.web
+
+/// Everything the page can tell the workspace.
+pub enum Event {
+    Tick
+    Act { name: str, arg: str }
+    Compose { text: str, file: Option<(str, Vec<u8>)> }
+    Reply { tag: u64, bytes: Vec<u8> }
+    Lost(u64)
+}
+
+/// What the page must do beyond repainting.
+pub enum Outcome {
+    Nothing
+    /// The message was saved, so the composer can be cleared.
+    Composed
+    Download { name: str, bytes: Vec<u8> }
+}
+
+/// `client` and `s` are separate so an event can change both. `s.client` is empty meanwhile.
+pub fn Shell.handle(mut s: Shell, event: Event) -> Outcome
+    needs { arterial.port.Store, arterial.port.Clock, arterial.port.Entropy, arterial.port.Sealer, arterial.port.Transport }
+    fails { arterial.port.Unavailable } {
+    let taken = std.mem.replace(mut s.client, .None)
+    let .Some(c) = taken else { return .Nothing }
+    let outcome: Outcome = match event {
+        .Tick => { c.tick(); .Nothing }
+        .Lost(tag) => { c.lost(tag); .Nothing }
+        .Reply { tag, bytes } => { c.reply(tag, bytes)?; .Nothing }
+        .Compose { text, file } => s.compose(mut c, text, file)
+        .Act { name, arg } => s.act(mut c, name, arg)?
+    }
+    s.client = .Some(c)
+    s.mark_seen()
+    outcome
+}
+
+priv fn Shell.compose(mut s: Shell, mut c: arterial.Client, text: str, file: Option<(str, Vec<u8>)>) -> Outcome
+    needs { arterial.port.Store, arterial.port.Clock, arterial.port.Entropy, arterial.port.Sealer, arterial.port.Transport } {
+    let .Some(peer) = s.peer else { return .Nothing }
+    try {
+        c.compose(peer, text, file)?
+        s.notice = ""
+        .Composed
+    } catch { why => {
+        s.notice = explain(why)
+        .Nothing
+    } }
+}
+
+/// A click. `name` and `arg` come from `data-act` and `data-arg` in render.blood.
+priv fn Shell.act(mut s: Shell, mut c: arterial.Client, name: str, arg: str) -> Outcome
+    needs { arterial.port.Store, arterial.port.Clock, arterial.port.Transport } fails { arterial.port.Unavailable } {
+    match name {
+        "show" => match arg {
+            "directory" => s.show(.Directory)
+            "contacts" => s.talk_to(.None)
+            _ => s.show(.Chat)
+        }
+        "talk" => if (try arterial.Id.from_hex(arg)).ok() is .Some(peer) { s.talk_to(.Some(peer)) }
+        "publish" => c.publish(arg == "true")
+        "too-large" => s.notice = explain(.FileTooLarge)
+        "unreadable-file" => s.notice = "Chrome could not read that file. Choose it again."
+        "dismiss" => s.notice = ""
+        "save" => if c.items.find({ i => i.key.path() == arg }) is .Some(item) && item.file is .Some(f) {
+            if c.file_bytes(f.id)? is .Some(bytes) { return .Download { name: f.name.clone(), bytes } }
+            s.notice = "That file is not on this device."
+        }
+        _ => {}
+    }
+    .Nothing
+}

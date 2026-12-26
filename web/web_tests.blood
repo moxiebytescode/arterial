@@ -1,0 +1,157 @@
+namespace arterial.web
+
+layer arterial.port.Store.InMemory(handle: u64): arterial.port.Store {
+    fn get(key: str) -> Option<Vec<u8>> { std.hot.with_box<Map<str, Vec<u8>>, Option<Vec<u8>>>(handle, { m => m.lookup(key) }) }
+    fn put(key: str, value: [u8]) { std.hot.with_box_mut<Map<str, Vec<u8>>, ()>(handle, { mut m => m.insert(key.clone(), std.slice.to_vec(value)) }) }
+    fn remove(key: str) { std.hot.with_box_mut<Map<str, Vec<u8>>, ()>(handle, { mut m => { let _ = m.shift_remove(key) } }) }
+    fn keys(prefix: str) -> Vec<str> {
+        std.hot.with_box<Map<str, Vec<u8>>, Vec<str>>(handle, { m => m.keys().filter({ k => k.starts_with(prefix) }) })
+    }
+}
+layer arterial.port.Clock.At(ms: u64): arterial.port.Clock { fn now_ms() -> u64 { ms } }
+layer arterial.port.Entropy.Counting(handle: u64): arterial.port.Entropy {
+    fn key() -> arterial.Key {
+        let n = std.hot.with_box_mut<u64, u64>(handle, { mut n => { n += 1; n } })
+        arterial.Key { raw: std.crypto.sha256("$n") }
+    }
+}
+layer arterial.port.Transport.Discard: arterial.port.Transport {
+    fn send(_tag: u64, _lane: arterial.port.Lane, _route: arterial.Route, move _frame: Vec<u8>) {}
+}
+
+priv const HOSTILE: str = "<img src=x onerror='alert(1)'>\"&"
+priv const ESCAPED: str = "&lt;img src=x onerror=&#39;alert(1)&#39;&gt;&quot;&amp;"
+
+priv fn secret(n: str) -> arterial.Key { arterial.Key { raw: std.crypto.sha256(n) } }
+priv fn invite(name: str) -> arterial.Invite {
+    arterial.Invite {
+        workspace: arterial.Key { raw: std.crypto.ed25519_public(secret("workspace").raw) },
+        workspace_name: "Test workspace", policy: .Standard, name: name.clone(), seed: secret(name),
+    }
+}
+priv fn card(name: str) -> arterial.Entry {
+    arterial.Entry.certify(arterial.Identity.from_seed(secret(name)), name, secret("workspace"))
+}
+
+@derive(Copy)
+priv struct Bench { store: u64, entropy: u64 }
+priv fn Bench.new() -> Bench { Bench { store: std.hot.box_new<Map<str, Vec<u8>>>(Map.new()), entropy: std.hot.box_new<u64>(0) } }
+priv fn Bench.start(b: Bench, invite: str) -> Shell fails { arterial.port.Unavailable, std.Malformed } {
+    provide { arterial.port.Store.InMemory(b.store) } { Shell.start(invite)? }
+}
+priv fn Bench.send(b: Bench, mut s: Shell, event: Event) -> Outcome fails { arterial.port.Unavailable } {
+    provide {
+        arterial.port.Store.InMemory(b.store), arterial.port.Clock.At(1_800_000_000_000), arterial.port.Entropy.Counting(b.entropy),
+        arterial.port.Transport.Discard, arterial.port.Sealer.Experimental,
+    } { s.handle(event)? }
+}
+priv fn Bench.reply(b: Bench, mut s: Shell, tag: u64, answer: arterial.Answer) fails { arterial.port.Unavailable } {
+    let _ = b.send(mut s, .Reply { tag, bytes: arterial.pack(answer) })?
+}
+/// Ada, joined, with one person in her directory.
+priv fn Bench.joined(b: Bench, other: str) -> Shell fails { arterial.port.Unavailable, std.Malformed } {
+    let s = b.start(invite("Ada").to_text())?
+    let _ = b.send(mut s, .Tick)?
+    b.reply(mut s, 1, .Joined { listed: false })?
+    b.reply(mut s, 2, .People([card(other)]))?
+    s
+}
+priv fn act(name: str, arg: str) -> Event { .Act { name: name.clone(), arg: arg.clone() } }
+
+test "markup escapes text and leaves markup alone" {
+    let m = Markup.new()
+    m.raw("<b>")
+    m.text(HOSTILE)
+    m.text("é漢")
+    m.raw("</b>")
+    assert m.finish() == "<b>${ESCAPED}é漢</b>"
+}
+
+test "a profile without an invite asks for one" {
+    let s = Bench.new().start("")?
+    assert s.render(.People).contains("You need an invite")
+    assert s.render(.Nav) == ""
+    assert s.render(.Composer) == ""
+}
+
+test "a broken invite is explained" {
+    assert Bench.new().start("not-an-invite")?.render(.People).contains("This invite did not work")
+}
+
+test "another member's invite changes nothing" {
+    let b = Bench.new()
+    let _ = b.start(invite("Ada").to_text())?
+    let s = b.start(invite("Grace").to_text())?
+    assert s.arrival is .OtherMember
+    assert s.render(.Notice).contains("already belongs to Ada")
+    assert s.render(.Status).contains("<bdi>Ada</bdi>")
+}
+
+test "joining turns into the directory once the node agrees" {
+    let b = Bench.new()
+    let s = b.start(invite("Ada").to_text())?
+    assert s.arrival is .Saved
+    assert s.render(.People).contains("Joining")
+    let _ = b.send(mut s, .Tick)?
+    b.reply(mut s, 1, .Joined { listed: false })?
+    assert s.render(.Status).contains("data-joined='true'")
+    assert s.render(.People).contains("You are not listed")
+    b.reply(mut s, 2, .People([card("Ada"), card("Grace")]))?
+    let page = s.render(.People)
+    assert page.contains("You are listed")
+    assert page.contains("data-name='Grace'")
+    assert !page.contains("data-name='Ada'")
+}
+
+test "a hostile name and message are shown as text everywhere" {
+    let b = Bench.new()
+    let s = b.joined(HOSTILE)?
+    let peer = card(HOSTILE).id
+    assert s.render(.People).contains("data-name='$ESCAPED'")
+    let _ = b.send(mut s, act("talk", peer.hex()))?
+    let file: Option<(str, Vec<u8>)> = .Some((HOSTILE, b"hello"))
+    assert b.send(mut s, .Compose { text: HOSTILE, file })? is .Composed
+    for pane in PANES { assert !s.render(pane).contains("<img") }
+    let shown = s.render(.Thread)
+    assert shown.contains("<p class='text' dir='auto'>$ESCAPED</p>")
+    assert shown.contains("data-state='queued'")
+    assert s.render(.Composer).contains("<bdi>$ESCAPED</bdi>")
+}
+
+test "a queued message is counted while offline and survives reopening" {
+    let b = Bench.new()
+    let s = b.joined("Grace")?
+    let _ = b.send(mut s, act("talk", card("Grace").id.hex()))?
+    let _ = b.send(mut s, .Compose { text: "hi", file: .None })?
+    let _ = b.send(mut s, .Lost(3))?
+    assert s.render(.Status).contains("Offline, 1 queued")
+    let again = b.start("")?
+    assert again.app is .Chat
+    let _ = b.send(mut again, act("talk", card("Grace").id.hex()))?
+    assert again.render(.Thread).contains(">hi</p>")
+}
+
+test "an attachment can be saved with its bytes" {
+    let b = Bench.new()
+    let s = b.joined("Grace")?
+    let _ = b.send(mut s, act("talk", card("Grace").id.hex()))?
+    let _ = b.send(mut s, .Compose { text: "", file: .Some(("a.txt", b"hello")) })?
+    let .Some(c) = s.client else { return }
+    let path = c.items[0].key.path()
+    let got = b.send(mut s, act("save", path))?
+    assert got is .Download { name: "a.txt", bytes: b } && b.len() == 5
+}
+
+test "an empty message is refused with a reason" {
+    let b = Bench.new()
+    let s = b.joined("Grace")?
+    let _ = b.send(mut s, act("talk", card("Grace").id.hex()))?
+    assert b.send(mut s, .Compose { text: "  ", file: .None })? is .Nothing
+    assert s.render(.Notice).contains("Write something")
+}
+
+test "file sizes read naturally" {
+    assert size_text(12) == "12 B"
+    assert size_text(2048) == "2 KB"
+    assert size_text(max_file()) == "4.0 MB"
+}

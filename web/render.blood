@@ -1,0 +1,258 @@
+/// Every screen, as HTML text. Pure over `Shell`.
+namespace arterial.web
+
+/// The parts of the page that repaint on their own, so a repaint never touches a half-typed
+/// message. The number is the index into `PANES` in host.js.
+@derive(Copy, Eq, Show)
+pub enum Pane { Status, Nav, People, Thread, Composer, Notice, Announce }
+
+pub const PANES: [Pane; 7] = [.Status, .Nav, .People, .Thread, .Composer, .Notice, .Announce]
+
+pub fn Shell.render(s: Shell, pane: Pane) -> str {
+    let m = Markup.new()
+    match pane {
+        .Status => status(s, mut m)
+        .Nav => nav(s, mut m)
+        .People => people(s, mut m)
+        .Thread => thread(s, mut m)
+        .Composer => composer(s, mut m)
+        .Notice => notice(s, mut m)
+        .Announce => announce(s, mut m)
+    }
+    m.finish()
+}
+
+priv fn status(s: Shell, mut m: Markup) {
+    let .Some(c) = s.client else { return }
+    m.raw("<div class='workspace'><strong>")
+    m.name(c.invite.workspace_name)
+    m.raw("</strong><span data-testid='join-status' data-joined='${c.joined}'>")
+    m.raw(if c.joined { "You are " } else { "Joining as " })
+    m.name(c.invite.name)
+    m.raw("</span></div>")
+    let waiting = c.items.count { i => i.state is .Queued }
+    let queued = if waiting == 0 { "" } else { ", $waiting queued" }
+    let (link, words): (str, str) = match c.link {
+        .Connecting => ("connecting", "Connecting")
+        .Online => ("online", "Online")
+        .Offline => ("offline", "Offline$queued")
+        .NoRoute => ("no-route", "No Tor route$queued")
+        .Removed => ("removed", "Removed")
+    }
+    m.raw("<p class='link' data-testid='connection' data-link='$link' data-queued='$waiting'><i></i>$words</p>")
+}
+
+priv fn nav(s: Shell, mut m: Markup) {
+    if !s.is_joined() { return }
+    let unread: u64 = 0
+    for c in s.contacts() { unread += c.unread }
+    nav_item(mut m, "chat", "Chat", s.app is .Chat, unread)
+    nav_item(mut m, "directory", "Directory", s.app is .Directory, 0)
+}
+
+priv fn nav_item(mut m: Markup, app: str, label: str, here: bool, unread: u64) {
+    let current = if here { " aria-current='page'" } else { "" }
+    m.raw("<button id='nav-$app' data-act='show' data-arg='$app' data-testid='nav-$app'$current>$label")
+    badge(mut m, unread)
+    m.raw("</button>")
+}
+
+priv fn badge(mut m: Markup, unread: u64) {
+    if unread > 0 { m.raw("<span class='badge'>$unread<span class='sr'> new</span></span>") }
+}
+
+pub fn Shell.is_joined(s: Shell) -> bool { if s.client is .Some(c) { c.joined } else { false } }
+
+priv fn people(s: Shell, mut m: Markup) {
+    let .Some(c) = s.client else {
+        if s.arrival is .Unreadable {
+            gate(mut m, "This invite did not work", "The link is incomplete or was changed on the way. Copy the whole link and open it again.")
+        } else {
+            gate(mut m, "You need an invite", "Open the invite link you were given in this Chrome profile. It carries your identity for one workspace.")
+        }
+        return
+    }
+    if c.link is .Removed {
+        gate(mut m, "You no longer have access", "This workspace stopped accepting your identity. Messages you already have stay on this device.")
+        if !c.joined { return }
+    }
+    if !c.joined {
+        if c.link is .NoRoute {
+            gate(mut m, "This workspace needs Tor", "It only allows Tor connections, and this browser tab cannot make one. Nothing was sent.")
+        } else if c.link is .Offline {
+            gate(mut m, "Cannot reach the workspace", "Your invite is saved. This page keeps trying.")
+        } else if c.link is .Connecting || c.link is .Online {
+            gate(mut m, "Joining", "Proving to the node that this invite is yours.")
+        }
+        return
+    }
+    match s.app {
+        .Chat => contacts(s, mut m)
+        .Directory => directory(c, mut m)
+    }
+}
+
+priv fn gate(mut m: Markup, title: str, words: str) {
+    m.raw("<div class='gate'><h1>$title</h1><p>$words</p></div>")
+}
+
+priv fn directory(c: arterial.Client, mut m: Markup) {
+    m.raw("<div class='directory'><h1>Directory</h1><div class='listing'><div><h2>")
+    m.raw(if c.listed { "You are listed" } else { "You are not listed" })
+    m.raw("</h2><p>")
+    m.raw(if c.listed { "Members of this workspace can see your name and public keys." }
+        else { "Listing yourself shows your name and public keys to members of this workspace." })
+    m.raw("</p></div><button id='publish' data-act='publish' data-arg='${!c.listed}' data-testid='publish' data-listed='${c.listed}'")
+    m.raw(if c.listed { ">Remove my listing" } else { " class='primary'>List me" })
+    m.raw("</button></div><h2>People</h2>")
+    if c.people.len() == 0 {
+        m.raw("<p class='empty'>Nobody else is listed yet. People appear here once they list themselves.</p></div>")
+        return
+    }
+    m.raw("<ul class='cards'>")
+    for p in c.people {
+        let id = p.id.hex()
+        m.raw("<li><span class='who'><span class='name'>")
+        m.name(p.name)
+        m.raw("</span><code>${short_id(p.id)}</code></span><button id='message-$id' data-act='talk' data-arg='$id' data-testid='message' data-name='")
+        m.text(p.name)
+        m.raw("'>Message<span class='sr'> ")
+        m.name(p.name)
+        m.raw("</span></button></li>")
+    }
+    m.raw("</ul></div>")
+}
+
+/// Enough of an id to tell two people with one name apart.
+priv fn short_id(id: arterial.Id) -> str {
+    let hex = id.hex()
+    "${hex[..4]} ${hex[4..8]} ${hex[8..12]}"
+}
+
+priv fn contacts(s: Shell, mut m: Markup) {
+    let picked = if s.peer.is_some() { " picked" } else { "" }
+    m.raw("<div class='contacts$picked'><h1>Chat</h1>")
+    let all = s.contacts()
+    if all.len() == 0 {
+        m.raw("<p class='empty'>Nobody to write to yet. Find people in the Directory.</p></div>")
+        return
+    }
+    m.raw("<ul>")
+    for c in all {
+        let id = c.card.id.hex()
+        let current = if s.peer == Option.Some(c.card.id) { " aria-current='true'" } else { "" }
+        m.raw("<li><button id='contact-$id' data-act='talk' data-arg='$id' data-testid='contact'$current data-name='")
+        m.text(c.card.name)
+        m.raw("'><span class='name'>")
+        m.name(c.card.name)
+        m.raw("</span>")
+        badge(mut m, c.unread)
+        m.raw("</button></li>")
+    }
+    m.raw("</ul></div>")
+}
+
+/// The card of the person whose conversation is on screen.
+priv fn open_peer(s: Shell) -> Option<arterial.Entry> {
+    if !s.is_joined() || s.app != .Chat { return .None }
+    if s.client is .Some(c) && s.peer is .Some(peer) { c.person(peer) } else { .None }
+}
+
+priv fn thread(s: Shell, mut m: Markup) {
+    let .Some(c) = s.client else { return }
+    let .Some(peer) = open_peer(s) else {
+        if s.is_joined() && s.app is .Chat { m.raw("<p class='empty'>Choose someone to see your messages.</p>") }
+        return
+    }
+    m.raw("<header><button id='back' class='back' data-act='show' data-arg='contacts' aria-label='All conversations'>&larr;</button><h2>")
+    m.name(peer.name)
+    m.raw("</h2><code>${short_id(peer.id)}</code></header><ol data-peer='${peer.id.hex()}'>")
+    let any = false
+    for item in c.items {
+        if item.peer == peer.id {
+            message(c, item, mut m)
+            any = true
+        }
+    }
+    m.raw("</ol>")
+    if !any { m.raw("<p class='empty'>No messages yet. Yours will wait on the node if they are away.</p>") }
+}
+
+priv fn message(c: arterial.Client, item: arterial.Item, mut m: Markup) {
+    let mine = item.key.from_id == c.me.id
+    let side = if mine { "mine" } else { "theirs" }
+    let (state, words) = state_text(item.state)
+    m.raw("<li class='$side' data-testid='message-item' data-id='${item.key.id.hex()}' data-state='$state'>")
+    m.raw(if mine { "<span class='sr'>You: </span>" } else { "" })
+    if item.text.len() > 0 {
+        m.raw("<p class='text' dir='auto'>")
+        m.text(item.text)
+        m.raw("</p>")
+    }
+    if item.file is .Some(f) {
+        m.raw("<div class='file'><span class='name'>")
+        m.name(f.name)
+        m.raw("</span><span class='size'>${size_text(f.size)}</span>")
+        if !(item.state is .Fetching | .Broken) {
+            let id = f.id.hex()
+            m.raw("<button id='save-$id' data-act='save' data-arg='${item.key.path()}' data-testid='save' data-name='")
+            m.text(f.name)
+            m.raw("'>Save<span class='sr'> ")
+            m.name(f.name)
+            m.raw("</span></button>")
+        }
+        m.raw("</div>")
+    }
+    m.raw("<p class='meta'><time data-ms='${item.at_ms}'></time>")
+    if words.len() > 0 { m.raw("<span class='state'>$words</span>") }
+    m.raw("</p></li>")
+}
+
+priv fn state_text(state: arterial.ItemState) -> (str, str) {
+    match state {
+        .Queued => ("queued", "Queued")
+        .Sent => ("sent", "Sent")
+        .Refused(why) => ("refused", "Not delivered. ${refusal_text(why)}")
+        .Fetching => ("fetching", "Downloading")
+        .Received => ("received", "")
+        .Broken => ("broken", "This could not be opened.")
+    }
+}
+
+priv fn refusal_text(why: arterial.Refusal) -> str {
+    match why {
+        .NoRecipient => "They are no longer in this workspace."
+        .TooLarge => "It is larger than the node accepts."
+        .Conflict => "The node already has a different message with this id."
+        .Denied => "The node does not accept your identity."
+        .Missing | .Malformed | .Stale | .Full | .Unavailable => "The node could not accept it."
+    }
+}
+
+priv fn composer(s: Shell, mut m: Markup) {
+    let .Some(peer) = open_peer(s) else { return }
+    if s.client is .Some(c) && c.link is .Removed { return }
+    let id = peer.id.hex()
+    m.raw("<form data-peer='$id'><label class='sr' for='text'>Message to ")
+    m.name(peer.name)
+    m.raw("</label><textarea id='text' data-testid='composer' rows='1' placeholder='Write a message'></textarea>")
+    m.raw("<div class='tools'><label class='attach'><input id='file' type='file' data-testid='file' data-max='${max_file()}'><span>Attach a file</span></label><output id='picked' for='file'></output><button id='send' class='primary' data-testid='send'>Send</button></div></form>")
+}
+
+priv fn notice(s: Shell, mut m: Markup) {
+    if s.notice.len() == 0 { return }
+    m.raw("<p data-testid='notice'>")
+    m.text(s.notice)
+    m.raw("</p><button id='dismiss' data-act='dismiss' data-arg=''>Dismiss</button>")
+}
+
+/// The newest unseen or just-shown incoming message, for screen readers.
+priv fn announce(s: Shell, mut m: Markup) {
+    let .Some(c) = s.client else { return }
+    if c.items.len() == 0 { return }
+    let last = c.items[c.items.len() - 1]
+    if last.key.from_id == c.me.id || last.order < s.opened_at { return }
+    m.raw("<span data-order='${last.order}'>New message from ")
+    m.name(if c.person(last.peer) is .Some(p) { p.name } else { "someone" })
+    m.raw("</span>")
+}

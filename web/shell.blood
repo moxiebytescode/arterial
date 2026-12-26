@@ -1,0 +1,109 @@
+/// What the person is looking at, over the client that does the work.
+namespace arterial.web
+
+@derive(Copy, Eq, Show)
+pub enum App { Chat, Directory }
+
+/// How the invite in the address bar went.
+@derive(Copy, Eq, Show)
+pub enum Arrival { NoInvite, Saved, OtherMember, Unreadable }
+
+pub struct Shell {
+    pub client: Option<arterial.Client>
+    pub arrival: Arrival
+    pub app: App
+    pub peer: Option<arterial.Id>
+    pub notice: str
+    /// For each peer, the first timeline position not yet seen. Others start at `opened_at`.
+    priv seen: Map<arterial.Id, u64>
+    priv opened_at: u64
+}
+
+/// Accepts `invite` if there is one, then opens whichever identity this profile holds.
+pub fn Shell.start(invite: str) -> Shell needs { arterial.port.Store } fails { arterial.port.Unavailable, std.Malformed } {
+    let arrival: Arrival = if invite.len() == 0 { .NoInvite } else {
+        match (try arterial.Invite.from_text(invite)).ok() {
+            .Some(i) => if arterial.accept_invite(i)? { .Saved } else { .OtherMember }
+            .None => .Unreadable
+        }
+    }
+    let client = arterial.Client.open(arterial.Routes { tor: false })?
+    let opened_at: u64 = 0
+    let app: App = .Directory
+    let notice: str = ""
+    if client is .Some(c) {
+        opened_at = next_order(c)
+        if c.items.len() > 0 { app = .Chat }
+        if arrival is .OtherMember {
+            notice = "This Chrome profile already belongs to ${c.invite.name}. Open the new invite in a different Chrome profile. Nothing here was changed."
+        }
+        if arrival is .Unreadable { notice = "That invite link is incomplete. You are still signed in as ${c.invite.name}." }
+    }
+    Shell { client, arrival, app, peer: .None, notice, seen: Map.new(), opened_at }
+}
+
+priv fn next_order(c: arterial.Client) -> u64 {
+    if c.items.len() == 0 { 0 } else { c.items[c.items.len() - 1].order + 1 }
+}
+
+pub fn Shell.show(mut s: Shell, app: App) {
+    s.app = app
+    s.notice = ""
+    s.mark_seen()
+}
+
+pub fn Shell.talk_to(mut s: Shell, peer: Option<arterial.Id>) {
+    s.app = .Chat
+    s.peer = peer
+    s.notice = ""
+    s.mark_seen()
+}
+
+/// Everything in the open conversation counts as seen.
+pub fn Shell.mark_seen(mut s: Shell) {
+    if s.app is .Chat && s.peer is .Some(peer) && s.client is .Some(c) { s.seen.insert(peer, next_order(c)) }
+}
+
+pub fn Shell.unread(s: Shell, peer: arterial.Id) -> u64 {
+    let .Some(c) = s.client else { return 0 }
+    let from = s.seen.lookup(peer) ?? s.opened_at
+    c.items.count { i => i.peer == peer && i.key.from_id == peer && i.order >= from }
+}
+
+/// One line of the conversation list.
+pub struct Contact { pub card: arterial.Entry, pub unread: u64, priv last: u64 }
+
+/// Everyone this member can write to: people in the directory and people already written with,
+/// newest conversation first.
+pub fn Shell.contacts(s: Shell) -> Vec<Contact> {
+    let found: Vec<Contact> = []
+    let .Some(c) = s.client else { return found }
+    for p in c.people { found.push(Contact { card: p.clone(), unread: s.unread(p.id), last: 0 }) }
+    for item in c.items {
+        if !found.any({ f => f.card.id == item.peer }) && c.person(item.peer) is .Some(card) {
+            found.push(Contact { card, unread: s.unread(item.peer), last: 0 })
+        }
+        for f in mut found { if f.card.id == item.peer { f.last = item.order + 1 } }
+    }
+    found.sort_by { a, b => if a.last == b.last { a.card.name.cmp(b.card.name) } else { b.last.cmp(a.last) } }
+    found
+}
+
+pub fn explain(e: arterial.ComposeError) -> str {
+    match e {
+        .Empty => "Write something or choose a file first."
+        .TextTooLong => "That message is too long. The limit is about 65,000 characters."
+        .FileTooLarge => "That file is too large. The limit is ${size_text(max_file())}."
+        .NoSuchPerson => "Choose someone to write to first."
+        .Storage => "This browser could not save the message, so it was not sent."
+    }
+}
+
+pub fn max_file() -> u64 { arterial.MAX_BLOB - arterial.port.SEAL_OVERHEAD }
+
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    if bytes < 1024 * 1024 { return "${(bytes + 512) / 1024} KB" }
+    let tenths = (bytes * 10 + 512 * 1024) / (1024 * 1024)
+    "${tenths / 10}.${tenths % 10} MB"
+}
