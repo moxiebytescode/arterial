@@ -41,6 +41,7 @@ The network takes about a minute to agree on its first relay list. It uses ports
 
 - **Native client.** It loads the directory, gets a page from an onion service, and moves 3 MB down and 1.5 MB up at the same time without damage. It gives a reason when an address is not served.
 - **Refusals.** It refuses an entry relay with the wrong key, and a relay list that one of three authorities signed.
+- **A network that is not ready.** The client keeps asking for up to a minute when the entry relay is busy or lists too few relays. A forged list still ends the connection at once.
 - **Lost relays.** Two of the eight relays are killed while a client keeps connecting. The client builds new paths. A connection that meets a dead relay can take 15 seconds longer.
 - **One local file in Chrome.** The whole client is one HTML file opened from disk. It reaches the onion service. The forwarder's record of the traffic contains no onion address, request, or answer. The page contacts nothing else.
 - **Failures in Chrome.** Without the forwarder, the page stops. When the forwarder changes one bit, the page notices and stops.
