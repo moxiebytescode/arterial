@@ -51,11 +51,12 @@ To repeat the measurements, run:
 
 ```sh
 .toolchain/blood-0.0.24/blood build arterial.e2e.measure.main -o build/arterial-measure
-build/arterial-measure "$CHROME" build /tmp/arterial-measure 8801
+build/arterial-measure "$CHROME" build /tmp/arterial-measure 8801 127.0.0.1
 ```
 
 ## Not covered
 
+- A second physical computer. The Chrome test also passed on this machine's Tailscale address, which Chrome treats as insecure HTTP, but both browsers ran on the same machine.
 - Chrome with a visible window, and any browser other than Chrome.
 - macOS and Linux arm64. The launcher pins their compilers, but nobody has run them.
 - A single 100 MB file, sustained load for hours, many members, and slow or lossy real networks.

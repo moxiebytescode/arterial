@@ -39,13 +39,15 @@ The node listens only on that address and refuses `0.0.0.0`. The page itself tra
 7. Open Grace's profile again and go to `http://127.0.0.1:8787/`. The message is in **Chat**, once.
 8. Save the file and compare it with the original, for example with `sha256sum`.
 
-To see a retry, stop the node with Ctrl-C before step 5. The message shows **Queued**. Run `./demo` again, and it changes to **Sent**.
+To see a retry, stop the node with Ctrl-C just before you send the message in step 5. It shows **Queued**. Run `./demo` again, and it changes to **Sent**.
 
 ## Run the tests
 
 ```sh
 CHROME=/path/to/chrome ./check
 ```
+
+To test the address that another computer would use, add `ADDRESS="$(tailscale ip -4)"`.
 
 This command runs the type checker, the linter, all Blood tests, and then the two-profile scenario in real Chrome. The Chrome test throws away the node's answers to force retries. It also restarts the node, compares the file bytes, and searches everything the node saved for the test plaintext.
 
