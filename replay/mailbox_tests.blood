@@ -1,0 +1,80 @@
+/// The real mailbox, asked directly.
+namespace arterial.replay
+
+fn who(w: World, i: u64) -> arterial.Identity { w.people[i].me }
+
+fn ask_as(mut w: World, claimed: arterial.Id, signer: arterial.Identity, at_ms: u64, move op: arterial.Op) -> arterial.Answer {
+    let frame = arterial.Call { workspace: w.roster.workspace, from_id: claimed, at_ms, op }.sign(signer)
+    (try arterial.unpack<arterial.Answer>(w.serve(frame))).ok() ?? .Refused(.Malformed)
+}
+
+fn ask(mut w: World, i: u64, move op: arterial.Op) -> arterial.Answer {
+    let me = who(w, i)
+    ask_as(mut w, me.id, me, w.node_now_ms, move op)
+}
+
+fn letter(w: World, n: u8, body: Vec<u8>, kind: arterial.Kind = .Message) -> arterial.Op {
+    .Put { to: who(w, 1).id, id: arterial.Id { raw: [n; 16] }, kind, sealed: body.clone() }
+}
+
+test "only current members with their own signature and a fair clock are served" {
+    let w = World.start(.Standard, .Nothing)
+    let (ada, grace) = (who(w, 0), who(w, 1))
+    let stranger = arterial.Identity.from_seed(seed(55))
+    let now = w.node_now_ms
+    assert ask_as(mut w, ada.id, ada, now, .List) is .Mail(_)
+    assert ask_as(mut w, ada.id, grace, now, .List) == .Refused(.Denied)
+    assert ask_as(mut w, stranger.id, stranger, now, .List) == .Refused(.Denied)
+    assert ask_as(mut w, ada.id, ada, now - arterial.MAX_SKEW_MS, .List) is .Mail(_)
+    assert ask_as(mut w, ada.id, ada, now - arterial.MAX_SKEW_MS - 1, .List) == .Refused(.Stale)
+    assert ask_as(mut w, ada.id, ada, now + arterial.MAX_SKEW_MS + 1, .List) == .Refused(.Stale)
+    let elsewhere = arterial.Call { workspace: seed(8), from_id: ada.id, at_ms: now, op: .List }.sign(ada)
+    assert arterial.unpack<arterial.Answer>(w.serve(elsewhere))? == .Refused(.Denied)
+    assert arterial.unpack<arterial.Answer>(w.serve("junk"))? == .Refused(.Malformed)
+}
+
+test "a revoked member is refused, unlisted, and gets no new mail" {
+    let w = World.start(.Standard, .Nothing)
+    assert ask(mut w, 0, .Directory) is .People(all) && all.len() == 2
+    w.node.files.insert("revoked/${who(w, 1).id.hex()}", b"1")
+    for op in [arterial.Op.Join, .List, .Directory, .Publish(true)] { assert ask(mut w, 1, op.clone()) == .Refused(.Denied) }
+    assert ask(mut w, 0, .Directory) is .People(left) && left.len() == 1
+    assert ask(mut w, 0, letter(w, 1, [1])) == .Refused(.NoRecipient)
+}
+
+test "an item the node took stays taken after its recipient is revoked" {
+    let w = World.start(.Standard, .Nothing)
+    assert ask(mut w, 0, letter(w, 1, [1])) == .Done
+    assert ask(mut w, 0, letter(w, 2, [2])) == .Done
+    assert ask(mut w, 1, .Ack(arterial.Receipt { from_id: who(w, 0).id, id: arterial.Id { raw: [2; 16] }, blob: .None })) == .Done
+    w.node.files.insert("revoked/${who(w, 1).id.hex()}", b"1")
+    assert ask(mut w, 0, letter(w, 1, [1])) == .Done
+    assert ask(mut w, 0, letter(w, 2, [2])) == .Done
+}
+
+test "a repeat is accepted once and a reused id is a conflict" {
+    let w = World.start(.Standard, .Nothing)
+    assert ask(mut w, 0, letter(w, 1, [1, 2])) == .Done
+    assert ask(mut w, 0, letter(w, 1, [1, 2])) == .Done
+    assert ask(mut w, 0, letter(w, 1, [1, 3])) == .Refused(.Conflict)
+    assert ask(mut w, 1, .List) is .Mail(letters) && letters.len() == 1
+}
+
+test "mailboxes are bounded in items and bytes" {
+    let w = World.start(.Standard, .Nothing)
+    for n in 0..arterial.mailbox.MAX_WAITING_BLOBS { assert ask(mut w, 0, letter(w, n.to_u8(), [1], .Blob)) == .Done }
+    assert ask(mut w, 0, letter(w, 200, [1], .Blob)) == .Refused(.Full)
+    assert ask(mut w, 0, letter(w, 200, [1])) == .Done
+    assert ask(mut w, 0, letter(w, 201, Vec.filled(arterial.MAX_MESSAGE + 1, 0))) == .Refused(.TooLarge)
+    assert ask(mut w, 0, letter(w, 201, Vec.filled(arterial.MAX_BLOB + 1, 0), .Blob)) == .Refused(.TooLarge)
+}
+
+test "members only reach their own mailbox" {
+    let w = World.start(.Standard, .Nothing)
+    assert ask(mut w, 0, letter(w, 1, [1], .Blob)) == .Done
+    let id = arterial.Id { raw: [1; 16] }
+    let from = who(w, 0).id
+    assert ask(mut w, 0, .Fetch { from_id: from, id }) == .Refused(.Missing)
+    assert ask(mut w, 0, .Ack(arterial.Receipt { from_id: from, id, blob: .Some(id) })) == .Done
+    assert ask(mut w, 1, .Fetch { from_id: from, id }) == .Blob([1])
+}

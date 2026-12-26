@@ -1,0 +1,260 @@
+/// The real client on two devices and the real mailbox, joined by a network, a clock and stores
+/// that a test controls. A `World` is plain data, so a test can copy it and try every next step.
+namespace arterial.replay
+
+pub struct Disk { pub files: Map<str, Vec<u8>> }
+
+pub fn Disk.empty() -> Disk { Disk { files: Map.new() } }
+
+/// Layers cannot borrow, so each call into the real code lends its state through a box.
+pub layer DiskStore(disk: u64, fault: Fault): arterial.port.Store {
+    fn get(key: str) -> Option<Vec<u8>> {
+        if fault is .Forgetful && (key.starts_with("item/") || key.starts_with("done/")) { return .None }
+        std.hot.with_box<Disk, Option<Vec<u8>>>(disk, { d => d.files.lookup(key) })
+    }
+    fn put(key: str, value: [u8]) {
+        std.hot.with_box_mut<Disk, ()>(disk, { mut d => d.files.insert(key.clone(), std.slice.to_vec(value)) })
+    }
+    fn remove(key: str) {
+        std.hot.with_box_mut<Disk, ()>(disk, { mut d =>
+            let _ = d.files.shift_remove(key)
+        })
+    }
+    fn keys(prefix: str) -> Vec<str> {
+        std.hot.with_box<Disk, Vec<str>>(disk, { d => d.files.keys().filter({ k => k.starts_with(prefix) }) })
+    }
+}
+
+pub layer SetClock(at_ms: u64): arterial.port.Clock {
+    fn now_ms() -> u64 { at_ms }
+}
+
+/// Repeatable keys, never two the same.
+pub layer CountingEntropy(counter: u64): arterial.port.Entropy {
+    fn key() -> arterial.Key {
+        let n = std.hot.with_box_mut<u64, u64>(counter, { mut c =>
+            c += 1
+            c
+        })
+        arterial.Key { raw: std.crypto.sha256("replay entropy $n") }
+    }
+}
+
+/// Collects what the client sends. The faulty host ignores the route the core chose.
+pub layer CapturingTransport(sent: u64, fault: Fault): arterial.port.Transport {
+    fn send(tag: u64, _lane: arterial.port.Lane, route: arterial.Route, move frame: Vec<u8>) {
+        let used: arterial.Route = if fault is .Fallback { .Gateway } else { route }
+        std.hot.with_box_mut<Vec<Packet>, ()>(sent, { mut s => s.push(Packet { tag, route: used, frame: frame.clone() }) })
+    }
+}
+
+/// What a test breaks in the host around the unchanged core and mailbox.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    Nothing
+    /// Stores lose the record of items shown and deliveries finished.
+    Forgetful
+    /// The transport uses the gateway whatever route it was given.
+    Fallback
+    /// Every upload that leaves gets a new id, as if the sender minted one per retry.
+    FreshId
+}
+
+pub struct Packet { pub tag: u64, pub route: arterial.Route, pub frame: Vec<u8>, pub answer: Option<Vec<u8>> = .None }
+
+pub fn Packet.call(p: Packet) -> arterial.Call {
+    (try arterial.Call.read_unverified(p.frame)).ok() ?? unreadable()
+}
+
+fn unreadable() -> arterial.Call {
+    assert false
+    arterial.Call { workspace: arterial.Key { raw: [0; 32] }, from_id: arterial.Id { raw: [0; 16] }, at_ms: 0, op: .Join }
+}
+
+pub struct Device {
+    pub invite: arterial.Invite
+    pub me: arterial.Identity
+    pub disk: Disk
+    /// `.None` while the app is closed.
+    pub app: Option<arterial.Client>
+    pub now_ms: u64
+    pub tor: bool
+    /// Requests that left this device and have not been answered or lost.
+    pub flying: Vec<Packet> = []
+}
+
+pub struct World {
+    pub roster: arterial.mailbox.Roster
+    pub node: Disk
+    pub node_now_ms: u64
+    pub people: Vec<Device>
+    pub fault: Fault
+    pub drawn: u64 = 0
+    /// A TorOnly workspace's request left by another route.
+    pub leaked: bool = false
+}
+
+pub const START_MS: u64 = 1_800_000_000_000
+
+pub fn seed(n: u64) -> arterial.Key { arterial.Key { raw: std.crypto.sha256("replay seed $n") } }
+
+/// One call into the real client.
+pub enum Input {
+    Tick
+    Publish(bool)
+    Compose { to: arterial.Id, text: str, file: Option<(str, Vec<u8>)> }
+    Reply { tag: u64, answer: Vec<u8> }
+    Lost(u64)
+}
+
+/// Two members who joined, are listed, and know each other's cards. Both apps are open.
+pub fn World.start(policy: arterial.Policy, fault: Fault) -> World {
+    let owner = seed(100)
+    let workspace = arterial.Key { raw: std.crypto.ed25519_public(owner.raw) }
+    let members: Vec<arterial.Entry> = []
+    let people: Vec<Device> = []
+    for i in 0..2u64 {
+        let name = if i == 0 { "Ada" } else { "Grace" }
+        let me = arterial.Identity.from_seed(seed(i))
+        members.push(arterial.Entry.certify(me, name, owner))
+        people.push(Device {
+            invite: arterial.Invite { workspace, workspace_name: "Replay", policy, name, seed: seed(i) }
+            me, disk: Disk.empty(), app: .None, now_ms: START_MS, tor: policy is .TorOnly,
+        })
+    }
+    let w = World {
+        roster: arterial.mailbox.Roster { workspace, name: "Replay", members }
+        node: Disk.empty(), node_now_ms: START_MS, people, fault: .Nothing,
+    }
+    for i in 0..2u64 {
+        w.accept(i)
+        w.open(i)
+        w.run(i, .Tick)
+        w.serve_all(i)
+        w.run(i, .Publish(true))
+        w.serve_all(i)
+    }
+    for i in 0..2u64 {
+        w.pass(i, 6_000)
+        w.run(i, .Tick)
+        w.serve_all(i)
+    }
+    w.fault = fault
+    w
+}
+
+priv fn World.accept(mut w: World, i: u64) {
+    let disk = std.hot.box_new<Disk>(std.mem.replace(mut w.people[i].disk, Disk.empty()))
+    provide { DiskStore(disk, .Nothing) } { assert (try arterial.accept_invite(w.people[i].invite)).ok() == .Some(true) }
+    w.people[i].disk = std.hot.box_into_inner<Disk>(disk)
+}
+
+/// Opens the app from nothing but its disk.
+pub fn World.open(mut w: World, i: u64) {
+    let disk = std.hot.box_new<Disk>(std.mem.replace(mut w.people[i].disk, Disk.empty()))
+    provide { DiskStore(disk, .Nothing) } {
+        w.people[i].app = try { arterial.Client.open(arterial.Routes { tor: w.people[i].tor })? } catch {
+            arterial.port.Unavailable { .. } | std.Malformed { .. } => .None
+        }
+    }
+    assert w.people[i].app.is_some()
+    w.people[i].disk = std.hot.box_into_inner<Disk>(disk)
+}
+
+/// Closes the app: answers still on their way are lost with it.
+pub fn World.close(mut w: World, i: u64) {
+    w.people[i].app = .None
+    w.people[i].flying.clear()
+}
+
+pub fn World.pass(mut w: World, i: u64, ms: u64) {
+    w.people[i].now_ms += ms
+    w.node_now_ms = std.num.max(w.node_now_ms, w.people[i].now_ms)
+}
+
+/// Makes one call into the real client and collects what it sent.
+pub fn World.run(mut w: World, i: u64, move input: Input) {
+    let app = std.mem.replace(mut w.people[i].app, .None)
+    let .Some(client) = move app else { return }
+    let disk = std.hot.box_new<Disk>(std.mem.replace(mut w.people[i].disk, Disk.empty()))
+    let sent = std.hot.box_new<Vec<Packet>>([])
+    let counter = std.hot.box_new<u64>(w.drawn)
+    provide {
+        DiskStore(disk, w.fault), SetClock(w.people[i].now_ms), CountingEntropy(counter)
+        CapturingTransport(sent, w.fault), arterial.port.Sealer.Experimental
+    } { feed(mut client, input) }
+    w.people[i].disk = std.hot.box_into_inner<Disk>(disk)
+    w.drawn = std.hot.box_into_inner<u64>(counter)
+    for p in std.hot.box_into_inner<Vec<Packet>>(sent) {
+        let packet = p.clone()
+        if w.fault is .FreshId { w.rename(mut packet, w.people[i].me) }
+        if w.people[i].invite.policy is .TorOnly && !(packet.route is .Tor) { w.leaked = true }
+        w.people[i].flying.push(move packet)
+    }
+    w.people[i].app = .Some(move client)
+}
+
+priv fn feed(mut client: arterial.Client, input: Input) needs {
+    arterial.port.Store, arterial.port.Clock, arterial.port.Entropy, arterial.port.Transport, arterial.port.Sealer
+} {
+    match input {
+        .Tick => client.tick()
+        .Publish(listed) => client.publish(listed)
+        .Compose { to, text, file } => assert (try client.compose(to, text, file)).is_ok()
+        .Reply { tag, answer } => assert (try client.reply(tag, answer)).is_ok()
+        .Lost(tag) => client.lost(tag)
+    }
+}
+
+/// Gives a message a new id and seals it again for that id. Only a test can: it holds both
+/// people's keys.
+priv fn World.rename(mut w: World, mut packet: Packet, me: arterial.Identity) {
+    let call = packet.call()
+    if call.op is .Put { to, id, kind, sealed } && kind is .Message {
+        let .Some(reader) = w.people.find({ p => p.me.id == to }) else { return }
+        let counter = std.hot.box_new<u64>(w.drawn)
+        provide { CountingEntropy(counter), arterial.port.Sealer.Experimental } {
+            let fresh = arterial.port.Entropy.key().to_id()
+            let old = arterial.seal_context(call.workspace, me.id, to, id, kind)
+            let new = arterial.seal_context(call.workspace, me.id, to, fresh, kind)
+            let plain = arterial.port.Sealer.open(reader.me, me.box, old, sealed)
+            assert plain.is_some()
+            if arterial.port.Sealer.seal(me, reader.me.box, new, plain ?? []) is .Some(again) {
+                let op = arterial.Op.Put { to, id: fresh, kind, sealed: again }
+                packet.frame = arterial.Call { workspace: call.workspace, from_id: me.id, at_ms: call.at_ms, op }.sign(me)
+            }
+        }
+        w.drawn = std.hot.box_into_inner<u64>(counter)
+    }
+}
+
+/// Lets the real mailbox answer `frame`.
+pub fn World.serve(mut w: World, frame: [u8]) -> Vec<u8> {
+    let disk = std.hot.box_new<Disk>(std.mem.replace(mut w.node, Disk.empty()))
+    let answer = provide { DiskStore(disk, w.fault), SetClock(w.node_now_ms) } { arterial.mailbox.handle(w.roster, frame) }
+    w.node = std.hot.box_into_inner<Disk>(disk)
+    answer
+}
+
+/// Answers everything `i` has in flight, and whatever those answers lead it to send.
+pub fn World.serve_all(mut w: World, i: u64) {
+    while w.people[i].flying.len() > 0 { w.serve_first(i) }
+}
+
+pub fn World.serve_first(mut w: World, i: u64) {
+    let packet = w.people[i].flying.remove(0) ?? return
+    let answer = w.serve(packet.frame)
+    w.run(i, .Reply { tag: packet.tag, answer })
+}
+
+/// The items on `i`'s screen, or the ones it would show if it opened now.
+pub fn World.items(w: World, i: u64) -> Vec<arterial.Item> {
+    if w.people[i].app is .Some(app) { return app.items.clone() }
+    let copy = w.clone()
+    copy.open(i)
+    let .Some(app) = copy.people[i].app else { return [] }
+    app.items.clone()
+}
+
+/// How many keys in `disk` start with `prefix`.
+pub fn Disk.count(disk: Disk, prefix: str) -> u64 { disk.files.keys().filter({ k => k.starts_with(prefix) }).len() }
