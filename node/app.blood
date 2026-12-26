@@ -1,0 +1,53 @@
+/// The node over HTTP: five static files and one endpoint for signed frames.
+namespace arterial.node
+
+/// A largest blob, its signature and the rest of its frame.
+pub const MAX_BODY: u64 = arterial.MAX_BLOB + 1024
+priv const API: u32 = 100
+
+priv const PAGE_POLICY: str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+/// One file the node serves, read once at start.
+pub struct Asset { pub path: str, pub file: str, pub content_type: str, pub bytes: Vec<u8> }
+
+/// The browser app's files under `dir`.
+pub fn load_assets(dir: str) -> Vec<Asset> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<(str, str, str)> = [
+        ("/", "index.html", "text/html; charset=utf-8"),
+        ("/host.js", "host.js", "text/javascript; charset=utf-8"),
+        ("/style.css", "style.css", "text/css; charset=utf-8"),
+        ("/icon.svg", "icon.svg", "image/svg+xml"),
+        ("/app.wasm", "app.wasm", "application/wasm"),
+    ]
+    let assets: Vec<Asset> = []
+    for (path, file, content_type) in names {
+        let bytes = std.sys.Fs.read(std.path.join(dir, file))?
+        assets.push(Asset { path: path.clone(), file: file.clone(), content_type: content_type.clone(), bytes })
+    }
+    assets
+}
+
+pub layer Site(move roster: arterial.mailbox.Roster, move assets: Vec<Asset>): http.App
+    needs { arterial.port.Store, arterial.port.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for i in 0..assets.len() { b.add(.Get, assets[i].path, i.to_u32())? }
+        b.add(.Post, "/v1", API)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return guarded(answer.clone()) }
+        if req.route_id == API {
+            let answer = arterial.mailbox.handle(roster, req.body_bytes())
+            return guarded(http.Response.bytes(200, answer))
+        }
+        let asset = assets[req.route_id.to_u64()]
+        guarded(http.Response.bytes(200, asset.bytes.clone()).with_content_type(asset.content_type))
+    }
+}
+
+priv fn guarded(move r: http.Response) -> http.Response {
+    r.with_header("Content-Security-Policy", PAGE_POLICY)
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Cache-Control", "no-cache")
+}
