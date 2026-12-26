@@ -1,0 +1,126 @@
+/// The real client against the real mailbox, one situation at a time.
+namespace arterial.replay
+
+const NOTE: str = "synthetic note: the owl lands at nine"
+const NAME: str = "owl-landing-plan.txt"
+
+fn payload() -> Vec<u8> { std.bytes.of_str("synthetic attachment body, long enough to recognise if it ever leaked") }
+
+fn send_note(mut w: World, from: u64, to: u64) {
+    w.run(from, .Compose { to: w.people[to].me.id, text: NOTE.clone(), file: .Some((NAME.clone(), payload())) })
+}
+
+fn catch_up(mut w: World, i: u64) {
+    w.pass(i, 6_000)
+    w.run(i, .Tick)
+    w.serve_all(i)
+}
+
+fn assert_received(w: World, i: u64) needs { std.test.Asserts } {
+    let items = w.items(i)
+    assert items.len() == 1
+    assert items[0].state is .Received && items[0].text == NOTE
+    assert items[0].file is .Some(f) && f.name == NAME && w.people[i].disk.files.lookup("file/${f.id.hex()}") == .Some(payload())
+}
+
+fn holds(disk: Disk, needle: [u8]) -> bool {
+    disk.files.values().any({ v => std.bytes.find(v, 0, v.len(), needle) < v.len() })
+}
+
+test "a closed recipient gets the message later, and the node never holds plaintext" {
+    let w = World.start(.Standard, .Nothing)
+    w.close(1)
+    send_note(mut w, 0, 1)
+    w.serve_all(0)
+    assert w.node.count("mail/") == 1 && w.node.count("blob/") == 1
+    // The search works: the sender's own disk does hold all three.
+    for secret in [std.bytes.of_str(NOTE), std.bytes.of_str(NAME), payload()] {
+        assert holds(w.people[0].disk, secret)
+        assert !holds(w.node, secret)
+    }
+    w.open(1)
+    catch_up(mut w, 1)
+    assert_received(w, 1)
+    assert w.node.count("mail/") == 0 && w.node.count("blob/") == 0
+}
+
+test "a message and attachment from someone unlisted are readable" {
+    let w = World.start(.Standard, .Nothing)
+    w.run(0, .Publish(false))
+    w.serve_all(0)
+    // Grace has never seen Ada's card.
+    w.people[1].disk.files.shift_remove("card/${w.people[0].me.id.hex()}")
+    w.close(1)
+    w.open(1)
+    send_note(mut w, 0, 1)
+    w.serve_all(0)
+    catch_up(mut w, 1)
+    assert w.people[1].app is .Some(app) && app.people.len() == 0
+    assert_received(w, 1)
+}
+
+test "the client drops a directory card the workspace did not sign" {
+    let w = World.start(.Standard, .Nothing)
+    w.pass(1, 6_000)
+    w.run(1, .Tick)
+    let at = w.people[1].flying.find_index({ p => p.call().op is .Directory }) ?? 0
+    let tag = w.people[1].flying[at].tag
+    let real = w.roster.members[0].clone()
+    let eve = arterial.Identity.from_seed(seed(66))
+    let forged: Vec<arterial.Entry> = [
+        arterial.Entry { box: eve.box, ..real.clone() }
+        arterial.Entry { name: "Grace", ..real.clone() }
+        arterial.Entry.certify(eve, "Ada", seed(67))
+    ]
+    w.run(1, .Reply { tag, answer: arterial.pack(arterial.Answer.People(forged)) })
+    assert w.people[1].app is .Some(app) && app.people.len() == 0
+    assert w.people[1].disk.count("card/") == 1
+}
+
+test "a message altered by the node shows as broken, never as text" {
+    let w = World.start(.Standard, .Nothing)
+    w.run(0, .Compose { to: w.people[1].me.id, text: NOTE.clone(), file: .None })
+    w.serve_all(0)
+    for key in w.node.files.keys() {
+        if key.starts_with("mail/") {
+            let bytes = w.node.files.lookup(key) ?? []
+            let last = bytes.len() - 1
+            bytes[last] = bytes[last] ^ 1
+            w.node.files.insert(key.clone(), bytes)
+        }
+    }
+    catch_up(mut w, 1)
+    let items = w.items(1)
+    assert items.len() == 1 && items[0].state is .Broken && items[0].text == ""
+}
+
+test "a node that stops halfway through a confirmation catches up without a duplicate" {
+    let w = World.start(.Standard, .Nothing)
+    send_note(mut w, 0, 1)
+    w.serve_all(0)
+    let before = w.node.clone()
+    catch_up(mut w, 1)
+    let after = w.node.clone()
+    // `finish` writes four times. Stop after each of the first three.
+    for stage in 1..=3u64 {
+        w.node = before.clone()
+        for key in after.files.keys() {
+            if key.starts_with("done/blob/") || stage == 3 && key.starts_with("done/mail/") { w.node.files.insert(key.clone(), b"1") }
+        }
+        if stage >= 2 { for key in before.files.keys() { if key.starts_with("blob/") { w.node.files.shift_remove(key) } } }
+        catch_up(mut w, 1)
+        catch_up(mut w, 1)
+        assert_received(w, 1)
+        assert w.node.count("mail/") == 0 && w.node.count("blob/") == 0
+    }
+}
+
+test "opening a second invite leaves the first identity in place" {
+    let w = World.start(.Standard, .Nothing)
+    let disk = std.hot.box_new<Disk>(w.people[0].disk.clone())
+    provide { DiskStore(disk, .Nothing) } {
+        assert arterial.accept_invite(w.people[0].invite)?
+        assert !arterial.accept_invite(w.people[1].invite)?
+    }
+    assert std.hot.box_into_inner<Disk>(disk).files.lookup("invite") == .Some(arterial.pack(w.people[0].invite))
+}

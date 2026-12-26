@@ -1,0 +1,132 @@
+/// Many messages both ways with every request free to overlap, arrive late, repeat or vanish.
+/// The model covers one item with one request per side. This covers what it leaves out.
+namespace arterial.replay
+
+const MESSAGES: u64 = 6
+
+fn storm_text(from: u64, n: u64) -> str { "storm text $from/$n" }
+
+fn storm_file(from: u64, n: u64) -> Vec<u8> { std.rand.stream_bytes(from * 100 + n, 40 + n * 977) }
+
+struct Storm { world: World, rng: std.rand.Rng, late: Vec<Vec<u8>>, written: [u64; 2], repeats: u64, losses: u64, restarts: u64 }
+
+fn Storm.write(mut s: Storm, who: u64) {
+    if s.written[who] == MESSAGES || s.world.people[who].app.is_none() { return }
+    let n = s.written[who]
+    let file: Option<(str, Vec<u8>)> = if n % 2 == 1 { .Some(("storm-$n.bin", storm_file(who, n))) } else { .None }
+    s.world.run(who, .Compose { to: s.world.people[1 - who].me.id, text: storm_text(who, n), file })
+    s.written[who] += 1
+}
+
+/// Something happens to one request in flight.
+fn Storm.disturb(mut s: Storm, who: u64) {
+    let count = s.world.people[who].flying.len()
+    if count == 0 { return }
+    let packet = s.world.people[who].flying.remove(s.rng.below(count)) ?? return
+    let fate = s.rng.below(10)
+    if fate < 2 {
+        s.losses += 1
+    } else {
+        let answer = s.world.serve(packet.frame)
+        if fate < 4 { s.late.push(packet.frame.clone()) }
+        if fate < 8 { return s.world.run(who, .Reply { tag: packet.tag, answer }) }
+        s.losses += 1
+    }
+    s.world.run(who, .Lost(packet.tag))
+}
+
+fn Storm.step(mut s: Storm) {
+    let who = s.rng.below(2)
+    match s.rng.below(12) {
+        0 => s.write(who)
+        1 => {
+            if s.world.people[who].app.is_some() { s.world.close(who) } else { s.world.open(who) }
+            s.restarts += 1
+        }
+        2 => if s.late.len() > 0 {
+            let _ = s.world.serve(s.late[s.rng.below(s.late.len())])
+            s.repeats += 1
+        }
+        3 | 4 | 5 => {
+            let ms = s.rng.below(2_500)
+            s.world.pass(0, ms)
+            s.world.pass(1, ms)
+            s.world.run(who, .Tick)
+        }
+        _ => s.disturb(who)
+    }
+}
+
+/// The network heals and both people stay online until nothing is left to do.
+fn Storm.calm(mut s: Storm) {
+    for who in 0..2u64 {
+        if s.world.people[who].app.is_none() { s.world.open(who) }
+        while s.written[who] < MESSAGES { s.write(who) }
+    }
+    for _ in 0..40u64 {
+        for who in 0..2u64 {
+            s.world.pass(who, 2_000)
+            s.world.run(who, .Tick)
+            s.world.serve_all(who)
+        }
+    }
+}
+
+fn assert_storm(seed: u64) -> (u64, u64, u64) needs { std.test.Asserts } {
+    let s = Storm {
+        world: World.start(.Standard, .Nothing), rng: std.rand.seeded(seed), late: [], written: [0; 2]
+        repeats: 0, losses: 0, restarts: 0,
+    }
+    for _ in 0..400u64 { s.step() }
+    s.calm()
+    for frame in s.late {
+        let _ = s.world.serve(frame)
+    }
+    for who in 0..2u64 {
+        let other = 1 - who
+        let items = s.world.items(who)
+        assert items.len() == MESSAGES * 2
+        for n in 0..MESSAGES {
+            let mine = items.filter({ i => i.key.from_id == s.world.people[who].me.id && i.text == storm_text(who, n) })
+            let theirs = items.filter({ i => i.key.from_id != s.world.people[who].me.id && i.text == storm_text(other, n) })
+            assert mine.len() == 1 && mine[0].state is .Sent
+            assert theirs.len() == 1 && theirs[0].state is .Received
+            if n % 2 == 1 {
+                assert theirs[0].file.is_some()
+                if theirs[0].file is .Some(file) {
+                    assert file.name == "storm-$n.bin"
+                    assert s.world.people[who].disk.files.lookup("file/${file.id.hex()}") == .Some(storm_file(other, n))
+                }
+            } else {
+                assert theirs[0].file.is_none()
+            }
+        }
+        assert s.world.people[who].disk.count("upload/") == 0
+        assert s.world.people[who].disk.count("sealed/") == 0
+    }
+    assert s.world.node.count("mail/") == 0
+    assert s.world.node.count("blob/") == 0
+    (s.losses, s.repeats, s.restarts)
+}
+
+fn assert_storms(first: u64) needs { std.test.Asserts } {
+    let losses: u64 = 0
+    let repeats: u64 = 0
+    let restarts: u64 = 0
+    for seed in first..first + 25 {
+        let (l, r, o) = assert_storm(seed)
+        losses += l
+        repeats += r
+        restarts += o
+    }
+    // A storm that never lost, repeated or restarted anything would prove nothing.
+    assert losses > 500 && repeats > 200 && restarts > 200
+}
+
+test "storms 0 to 24 deliver everything once" { assert_storms(0) }
+
+test "storms 25 to 49 deliver everything once" { assert_storms(25) }
+
+test "storms 50 to 74 deliver everything once" { assert_storms(50) }
+
+test "storms 75 to 99 deliver everything once" { assert_storms(75) }

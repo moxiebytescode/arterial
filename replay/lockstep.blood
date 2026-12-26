@@ -1,0 +1,267 @@
+/// Walks the real client and mailbox beside the model: from every state the model can reach,
+/// every action it allows is carried out on the real code, and the two must then agree.
+namespace arterial.replay
+
+const SENDER: u64 = 0
+const READER: u64 = 1
+const TEXT: str = "synthetic lockstep text"
+const FILE_NAME: str = "lockstep.bin"
+
+fn file_bytes() -> Vec<u8> { std.rand.stream_bytes(7, 300) }
+
+/// The real system in one state, with what the model tracks but the code does not store.
+pub struct Real {
+    world: World
+    path: Path
+    file: bool
+    /// An abandoned upload still travelling.
+    stray: Option<Packet> = .None
+    revoked: Revoked = .Nobody
+    intruded: bool = false
+}
+
+pub fn Real.start(s: State, fault: Fault) -> Real {
+    let real = Real {
+        world: World.start(if s.path is .Direct { .Standard } else { .TorOnly }, fault)
+        path: s.path, file: s.file,
+    }
+    real.world.close(READER)
+    if s.path is .TorDown { real.set_tor(false) }
+    real
+}
+
+priv fn Real.set_tor(mut r: Real, tor: bool) {
+    for i in 0..2u64 {
+        r.world.people[i].tor = tor
+        if r.world.people[i].app.is_some() {
+            r.world.close(i)
+            r.world.open(i)
+        }
+    }
+}
+
+priv fn Real.me(r: Real, i: u64) -> arterial.Id { r.world.people[i].me.id }
+
+/// Which modelled request `call` is, if any. The rest is background traffic: a directory refresh,
+/// or the sender's own empty mailbox.
+priv fn is_modelled(who: u64, call: arterial.Call) -> bool {
+    if who == SENDER { call.op is .Put { .. } } else { call.op is .List | .Fetch { .. } | .Ack(_) }
+}
+
+priv fn Real.find(r: Real, who: u64) -> Option<u64> {
+    r.world.people[who].flying.find_index({ p => is_modelled(who, p.call()) })
+}
+
+/// Lets time pass on one device until its next request leaves.
+priv fn Real.wait_for_request(mut r: Real, who: u64) {
+    for _ in 0..80u64 {
+        r.world.run(who, .Tick)
+        if r.find(who).is_some() { return }
+        r.world.pass(who, 500)
+    }
+}
+
+/// The node answers a request in flight, and the answer starts its way back.
+priv fn Real.deliver(mut r: Real, who: u64) {
+    let .Some(at) = r.find(who) else { return }
+    let frame = r.world.people[who].flying[at].frame.clone()
+    r.world.people[who].flying[at].answer = .Some(r.offer(frame))
+}
+
+/// Gives the node a frame and notices anything new it keeps from a revoked sender.
+priv fn Real.offer(mut r: Real, frame: [u8]) -> Vec<u8> {
+    let before = r.world.node.count("mail/") + r.world.node.count("blob/")
+    let answer = r.world.serve(frame)
+    let after = r.world.node.count("mail/") + r.world.node.count("blob/")
+    if r.revoked is .Sender && after > before { r.intruded = true }
+    answer
+}
+
+priv fn Real.lose(mut r: Real, who: u64) {
+    let .Some(at) = r.find(who) else { return }
+    let packet = r.world.people[who].flying.remove(at) ?? return
+    r.world.run(who, .Lost(packet.tag))
+}
+
+priv fn Real.answer(mut r: Real, who: u64) {
+    let .Some(at) = r.find(who) else { return }
+    let packet = r.world.people[who].flying.remove(at) ?? return
+    if packet.answer is .Some(answer) { r.world.run(who, .Reply { tag: packet.tag, answer: answer.clone() }) }
+}
+
+priv fn Real.revoke(mut r: Real, who: u64, as_who: Revoked) {
+    r.world.node.files.insert("revoked/${r.me(who).hex()}", b"1")
+    r.revoked = as_who
+}
+
+/// Carries out one of the model's actions on the real code.
+pub fn Real.act(mut r: Real, a: Act) {
+    match a {
+        .Compose => {
+            let file: Option<(str, Vec<u8>)> = if r.file { .Some((FILE_NAME.clone(), file_bytes())) } else { .None }
+            r.world.run(SENDER, .Compose { to: r.me(READER), text: TEXT.clone(), file })
+        }
+        .Retry => r.wait_for_request(SENDER)
+        .DeliverUpload => r.deliver(SENDER)
+        .DropUpload => r.lose(SENDER)
+        .Abandon => {
+            if r.find(SENDER) is .Some(at) { r.stray = .Some(r.world.people[SENDER].flying[at].clone()) }
+            r.lose(SENDER)
+        }
+        .DeliverStray => {
+            let stray = std.mem.replace(mut r.stray, .None)
+            if stray is .Some(p) { let _ = r.offer(p.frame) }
+        }
+        .AnswerSender => r.answer(SENDER)
+        .RestartSender => {
+            r.world.close(SENDER)
+            r.world.open(SENDER)
+        }
+        .OpenReader => r.world.open(READER)
+        .CloseReader => r.world.close(READER)
+        .Poll => r.wait_for_request(READER)
+        .DeliverInward => r.deliver(READER)
+        .DropInward => r.lose(READER)
+        .AnswerReader => r.answer(READER)
+        .RevokeSender => r.revoke(SENDER, .Sender)
+        .RevokeRecipient => r.revoke(READER, .Recipient)
+        .TorChanges => {
+            r.path = if r.path is .TorUp { .TorDown } else { .TorUp }
+            r.set_tor(r.path is .TorUp)
+        }
+    }
+}
+
+priv fn Real.box(r: Real, name: str) -> Box {
+    if r.world.node.count("done/$name/") > 0 { .Done }
+    else if r.world.node.count("$name/") > 0 { .Held }
+    else { .Absent }
+}
+
+priv fn is_cut(w: World, i: u64) -> bool { w.people[i].app is .Some(app) && app.link is .Removed }
+
+/// What the real code's screens, disks and packets add up to, in the model's words.
+pub fn Real.observe(r: Real) -> State {
+    let s = State { path: r.path, file: r.file, revoked: r.revoked, intruded: r.intruded, leaked: r.world.leaked }
+    let sent = r.world.items(SENDER)
+    if sent.len() > 0 {
+        s.mine = match sent[0].state {
+            .Sent => .Sent
+            .Refused(_) => .Refused
+            _ => if r.world.people[SENDER].disk.count("upload/") == 2 { .Blob } else { .Letter }
+        }
+    }
+    if r.find(SENDER) is .Some(at) {
+        s.out = match (try arterial.unpack<arterial.Answer>(r.world.people[SENDER].flying[at].answer ?? [])).ok() {
+            .Some(.Done) => .Taken
+            .Some(.Refused(.NoRecipient)) => .NoRecipient
+            .Some(_) => .Denied
+            .None => .Asked
+        }
+    }
+    if r.stray is .Some(p) && p.call().op is .Put { kind, .. } { s.stray = if kind is .Blob { .Blob } else { .Letter } }
+    s.sender_cut = is_cut(r.world, SENDER)
+    s.letter = r.box("mail")
+    s.blob = r.box("blob")
+    s.open = r.world.people[READER].app.is_some()
+    s.reader_cut = is_cut(r.world, READER)
+    let got = r.world.items(READER)
+    s.shown = std.num.min(got.len(), 2).to_u8()
+    if got.len() > 0 { s.got = if got[0].state is .Fetching { .Fetching } else { .Complete } }
+    if r.find(READER) is .Some(at) { s.inward = inward_of(r.world.people[READER].flying[at]) }
+    s
+}
+
+priv fn inward_of(p: Packet) -> In {
+    let answer = (try arterial.unpack<arterial.Answer>(p.answer ?? [])).ok()
+    if answer is .Some(.Refused(_)) { return .Denied }
+    match p.call().op {
+        .List => match answer {
+            .Some(.Mail(letters)) => if letters.len() == 0 { .GotNone } else { .GotLetter }
+            _ => .AskList
+        }
+        .Fetch { .. } => if answer.is_some() { .GotBlob } else { .AskBlob }
+        _ => if answer.is_some() { .GotConfirm } else { .AskConfirm }
+    }
+}
+
+/// Whether everything on the reader's screen is what the sender wrote.
+pub fn Real.is_intact(r: Real) -> bool {
+    for item in r.world.items(READER) {
+        if item.state is .Broken || item.text != TEXT { return false }
+        if item.state is .Received && r.file {
+            let .Some(file) = item.file else { return false }
+            if file.name != FILE_NAME { return false }
+            if r.world.people[READER].disk.files.lookup("file/${file.id.hex()}") != .Some(file_bytes()) { return false }
+        }
+    }
+    true
+}
+
+pub struct Walk {
+    pub states: u64 = 0
+    pub steps: u64 = 0
+    /// How the real code first differed from the model or broke a promise, and the way there.
+    pub fault: Option<(str, Vec<Act>)> = .None
+}
+
+priv struct Stop { state: State, real: Real, path: Vec<Act> }
+
+/// A model state as the real code reached it. Code that agrees with the model on screen but keeps
+/// something extra on a disk has another footprint, so its future is explored too.
+@derive(Copy, Eq, Hash)
+priv struct Place { state: State, node_keys: u64, sender_keys: u64, reader_keys: u64 }
+
+priv fn place(state: State, r: Real) -> Place {
+    Place {
+        state, node_keys: r.world.node.files.len()
+        sender_keys: r.world.people[SENDER].disk.files.len(), reader_keys: r.world.people[READER].disk.files.len(),
+    }
+}
+
+/// Visits every state `model` reaches, breadth first, taking every step on the real code.
+pub fn walk(model: Delivery, fault: Fault) -> Walk {
+    let result = Walk {}
+    let seen: Set<Place> = Set.new()
+    let queue: Vec<Stop> = []
+    let roots: Vec<State> = []
+    model.init(mut roots)
+    for s in roots {
+        let real = Real.start(s, fault)
+        seen.insert(place(s, real))
+        queue.push(Stop { state: s, real, path: [] })
+    }
+    let acts: Vec<Act> = []
+    loop (at: u64 = 0) {
+        if at == queue.len() { break }
+        let stop = queue[at].clone()
+        acts.clear()
+        model.actions(stop.state, mut acts)
+        for a in acts {
+            let .Some(want) = model.step(stop.state, a) else { continue }
+            let real = stop.real.clone()
+            real.act(a)
+            result.steps += 1
+            let path = stop.path.clone()
+            path.push(a)
+            let have = real.observe()
+            let broken = broken_rules(have)
+            if broken.len() > 0 {
+                result.fault = .Some((broken[0].clone(), path))
+                return result
+            }
+            if have != want {
+                result.fault = .Some(("expected $want but the code is in $have", path))
+                return result
+            }
+            if !real.is_intact() {
+                result.fault = .Some(("content changed", path))
+                return result
+            }
+            if seen.insert(place(want, real)) { queue.push(Stop { state: want, real, path }) }
+        }
+        continue(at + 1)
+    }
+    result.states = seen.len()
+    result
+}
