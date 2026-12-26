@@ -1,0 +1,79 @@
+/// The demo's own provisioner and node binaries, run as child processes on a private data directory.
+namespace arterial.e2e
+
+pub struct Setup {
+    pub chrome: str
+    pub bin: str
+    pub web: str
+    pub work: str
+    pub port: u64
+}
+
+pub fn Setup.origin(s: Setup) -> str { "http://127.0.0.1:${s.port}" }
+pub fn Setup.data(s: Setup) -> str { "${s.work}/data" }
+
+/// `CHROME BUILD_DIR WORK_DIR PORT`. The work directory must not exist yet.
+pub fn Setup.from_args(args: Vec<str>) -> Setup needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if args.len() != 4 { fail Problem { what: "usage: CHROME BUILD_DIR WORK_DIR PORT" } }
+    let port = std.num.parse_u64(args[3]) ?? fail Problem { what: "bad port" }
+    if std.sys.Fs.exists(args[2])? { fail Problem { what: "${args[2]} already exists" } }
+    std.sys.Fs.make_dir_all(args[2])?
+    Setup { chrome: args[0].clone(), bin: args[1].clone(), web: "${args[1]}/web", work: args[2].clone(), port }
+}
+
+/// Provisions the workspace and returns the two invite links.
+pub fn Setup.provision(s: Setup) -> (str, str) needs { std.sys.Process } fails { Problem, std.sys.IoError } {
+    let cmd = std.sys.command("${s.bin}/arterial-provision")
+    cmd.args = ["--data", s.data(), "--host", "127.0.0.1", "--port", "${s.port}"]
+    let out = std.sys.Process.run_status(cmd)?
+    let links: Vec<str> = []
+    for line in out.stdout.lines() {
+        if (try line.find("http://")).ok() is .Some(at) { links.push(line[at..].trim()) }
+    }
+    if links.len() != 2 { fail Problem { what: "expected two invites, got: ${out.stdout}${out.stderr}" } }
+    (links[0].clone(), links[1].clone())
+}
+
+pub linear struct Node { child: std.sys.IoChild }
+
+pub fn Node.start(s: Setup) -> Node needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("${s.bin}/arterial-node")
+    cmd.args = ["--data", s.data(), "--web", s.web.clone(), "--host", "127.0.0.1", "--port", "${s.port}"]
+    Node { child: std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+    })? }
+}
+
+pub fn Node.pid(n: Node) -> u32 { n.child.pid() }
+
+pub fn Node.stop(move n: Node) needs { std.sys.Process } {
+    let Node { child } = move n
+    child.abort()
+}
+
+/// Every file under `dir`, with its bytes.
+pub fn read_tree(dir: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found: Vec<(str, Vec<u8>)> = []
+    let todo: Vec<str> = [dir.clone()]
+    while (try todo.pop()).ok() is .Some(at) {
+        for entry in std.sys.Fs.list(at)? {
+            let path = std.path.join(at, entry.name)
+            if entry.kind is .Dir { todo.push(path) } else {
+                let bytes = std.sys.Fs.read(path)?
+                found.push((path, bytes))
+            }
+        }
+    }
+    found
+}
+
+/// The files under `dir` whose path or contents contain `needle`.
+pub fn files_with(dir: str, needle: [u8]) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hits: Vec<str> = []
+    for (path, bytes) in read_tree(dir)? {
+        if contains(bytes, needle) || contains(path, needle) { hits.push(path.clone()) }
+    }
+    hits
+}
+
+priv fn contains(hay: [u8], needle: [u8]) -> bool { hay.find(0, hay.len(), needle) < hay.len() }

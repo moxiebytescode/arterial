@@ -1,0 +1,223 @@
+/// One Chrome process with its own profile directory, driven through `--remote-debugging-pipe`.
+namespace arterial.e2e
+
+@derive(Eq, Show)
+pub struct Problem { pub what: str }
+
+pub linear struct Browser {
+    child: std.sys.IoChild
+    pub name: str
+    rx: std.bytes.Bytes
+    next_id: u64
+    session: str
+    /// While set, answers from the node are thrown away before the page sees them.
+    pub drop_answers: bool
+    pub dropped: u64
+    /// Every URL the page asked for.
+    pub requested: Vec<str>
+    /// Console errors and uncaught exceptions.
+    pub errors: Vec<str>
+}
+
+priv const STEP_MS: u64 = 30_000
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Starts Chrome on an empty page. End it with `quit`.
+pub fn Browser.start(chrome: str, profile: str, name: str) -> Browser
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(profile)?
+    let cmd = std.sys.command("sh")
+    // Chrome reads commands on fd 3 and writes answers on fd 4.
+    cmd.args = [
+        "-c", r#"exec "$@" 3<&0 4>&1 >/dev/null 2>/dev/null"#, "sh", chrome.clone(), "--headless=new",
+        "--no-sandbox", "--no-first-run", "--disable-background-networking", "--disable-component-update",
+        "--remote-debugging-pipe", "--user-data-dir=$profile", "about:blank",
+    ]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
+    })?
+    Browser {
+        child, name: name.clone(), rx: std.bytes.Bytes.new(), next_id: 1, session: "", drop_answers: false,
+        dropped: 0, requested: [], errors: [],
+    }
+}
+
+/// Attaches to the page and opens `url`.
+pub fn Browser.visit(mut b: Browser, url: str) needs { std.sys.Clock } fails { Problem } {
+    if b.session.is_empty() {
+        let targets = b.call("Target.getTargets", "{}")?
+        let page = page_target(targets)?
+        let attached = b.call("Target.attachToTarget", "{\"targetId\":${quote(page)},\"flatten\":true}")?
+        b.session = text_at(attached, "sessionId")?
+        for domain in ["Page", "Runtime", "Network"] { let _ = b.call("$domain.enable", "{}")? }
+    }
+    let _ = b.call("Page.navigate", "{\"url\":${quote(url)}}")?
+}
+
+/// Closes Chrome the way a person would, then makes sure it is gone.
+pub fn Browser.quit(move b: Browser) needs { std.sys.Process, std.sys.Clock } {
+    b.session = ""
+    let asked = try b.call("Browser.close", "{}")
+    let gone = (try b.child.wait_within(10_000_000_000)).ok() ?? .None
+    let Browser { child, .. } = move b
+    let _ = asked.is_ok() && gone.is_some()
+    child.abort()
+}
+
+pub fn quote(text: str) -> str { std.json.encode(text) }
+
+priv fn text_at(v: std.json.Value, key: str) -> str fails { Problem } {
+    if v.get_view(key) is .Some(found) && found.as_str() is .Some(text) { return text }
+    fail Problem { what: "Chrome's answer has no text field $key: ${v.encode()}" }
+}
+
+priv fn page_target(targets: std.json.Value) -> str fails { Problem } {
+    let .Some(list) = targets.get_view("targetInfos") else { fail Problem { what: "Chrome listed no targets" } }
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(t) && text_at(t, "type")? == "page" { return text_at(t, "targetId")? }
+    }
+    fail Problem { what: "Chrome has no page" }
+}
+
+/// Runs one DevTools command and returns its result.
+pub fn Browser.call(mut b: Browser, method: str, params: str) -> std.json.Value
+    needs { std.sys.Clock } fails { Problem } {
+    let id = b.post(method, params)?
+    let deadline = now_ms() + STEP_MS
+    while now_ms() < deadline {
+        let .Some(message) = b.next_message(200)? else { continue }
+        if message.get_view("id") is .Some(v) && v.as_u64() is .Some(got) {
+            if got != id { continue }
+            if message.get_view("error") is .Some(e) { fail Problem { what: "${b.name}: $method failed: ${e.encode()}" } }
+            return message.get("result") ?? std.json.Value.Null
+        }
+    }
+    fail Problem { what: "${b.name}: no answer to $method" }
+}
+
+priv fn Browser.post(mut b: Browser, method: str, params: str) -> u64 fails { Problem } {
+    let id = b.next_id
+    b.next_id += 1
+    let session = if b.session.is_empty() { "" } else { ",\"sessionId\":${quote(b.session)}" }
+    let line = std.bytes.of_str("{\"id\":$id,\"method\":\"$method\",\"params\":$params$session}")
+    line.push(0)
+    try { b.child.write_all(line)? } catch { std.sys.IoError { .. } => fail Problem { what: "${b.name}: Chrome is gone" } }
+    id
+}
+
+/// The next message, after acting on it if it is an event. `.None` if none came in time.
+priv fn Browser.next_message(mut b: Browser, wait_ms: u64) -> Option<std.json.Value> fails { Problem } {
+    let end = b.rx.view_of().find_byte(0, b.rx.len(), 0)
+    if end == b.rx.len() {
+        let got = try { b.child.read_stdout_within(mut b.rx, wait_ms * 1_000_000)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return .None
+            std.sys.IoError { .. } => fail Problem { what: "${b.name}: lost Chrome" }
+        }
+        if got == 0 { fail Problem { what: "${b.name}: Chrome exited" } }
+        return .None
+    }
+    let parsed = try { std.json.Value.parse_bytes(b.rx.view_range(0, end))? } catch {
+        _ => fail Problem { what: "${b.name}: Chrome sent bad JSON" }
+    }
+    b.rx.consume(end + 1)
+    b.on_event(parsed)?
+    .Some(parsed)
+}
+
+priv fn Browser.on_event(mut b: Browser, message: std.json.Value) fails { Problem } {
+    let .Some(name) = message.get_view("method") else { return }
+    let .Some(params) = message.get_view("params") else { return }
+    match name.as_str() ?? "" {
+        "Network.requestWillBeSent" => {
+            if params.get_view("request") is .Some(r) { b.requested.push(text_at(r, "url")?) }
+        }
+        "Runtime.exceptionThrown" => b.errors.push(params.encode())
+        "Runtime.consoleAPICalled" => if text_at(params, "type")? == "error" { b.errors.push(params.encode()) }
+        "Fetch.requestPaused" => {
+            let id = quote(text_at(params, "requestId")?)
+            if b.drop_answers {
+                b.dropped += 1
+                let _ = b.post("Fetch.failRequest", "{\"requestId\":$id,\"errorReason\":\"ConnectionReset\"}")?
+            } else {
+                let _ = b.post("Fetch.continueRequest", "{\"requestId\":$id}")?
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Starts or stops losing answers. The node still receives and acts on every request.
+pub fn Browser.lose_answers(mut b: Browser, on: bool) needs { std.sys.Clock } fails { Problem } {
+    b.drop_answers = on
+    if on {
+        let _ = b.call("Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*/v1\",\"requestStage\":\"Response\"}]}")?
+    } else {
+        let _ = b.call("Fetch.disable", "{}")?
+    }
+}
+
+/// The value of a JavaScript expression in the page.
+pub fn Browser.eval(mut b: Browser, js: str) -> std.json.Value needs { std.sys.Clock } fails { Problem } {
+    let out = b.call("Runtime.evaluate", "{\"expression\":${quote(js)},\"awaitPromise\":true,\"returnByValue\":true,\"userGesture\":true}")?
+    if out.get_view("exceptionDetails") is .Some(e) { fail Problem { what: "${b.name}: $js threw ${e.encode()}" } }
+    let .Some(result) = out.get_view("result") else { fail Problem { what: "${b.name}: $js gave no result" } }
+    result.get("value") ?? std.json.Value.Null
+}
+
+pub fn Browser.text(mut b: Browser, js: str) -> str needs { std.sys.Clock } fails { Problem } { b.eval(js)?.as_str() ?? "" }
+
+pub fn Browser.count(mut b: Browser, js: str) -> u64 needs { std.sys.Clock } fails { Problem } { b.eval(js)?.as_u64() ?? 0 }
+
+/// Waits until `js` is true, and says what it was waiting for when it never is.
+pub fn Browser.wait_for(mut b: Browser, what: str, js: str) needs { std.sys.Clock } fails { Problem } {
+    let deadline = now_ms() + STEP_MS
+    while now_ms() < deadline {
+        if b.eval("Boolean($js)")?.as_bool() ?? false { return }
+        b.idle(50)?
+    }
+    let page = b.text("document.body.innerText")?
+    fail Problem { what: "${b.name}: waited for $what. The page says:\n$page" }
+}
+
+/// Lets `ms` pass while still answering Chrome's events.
+pub fn Browser.idle(mut b: Browser, ms: u64) needs { std.sys.Clock } fails { Problem } {
+    let until = now_ms() + ms
+    while now_ms() < until { let _ = b.next_message(std.num.max(1u64, until - std.num.min(until, now_ms())))? }
+}
+
+pub fn Browser.click(mut b: Browser, css: str) needs { std.sys.Clock } fails { Problem } {
+    b.wait_for(css, "document.querySelector(${quote(css)}) && !document.querySelector(${quote(css)}).disabled")?
+    let _ = b.eval("document.querySelector(${quote(css)}).click()")?
+}
+
+/// Types `text` into the field `css` the way a keyboard would.
+pub fn Browser.type_into(mut b: Browser, css: str, text: str) needs { std.sys.Clock } fails { Problem } {
+    b.wait_for(css, "document.querySelector(${quote(css)})")?
+    let _ = b.eval("document.querySelector(${quote(css)}).focus()")?
+    let _ = b.call("Input.insertText", "{\"text\":${quote(text)}}")?
+}
+
+pub fn Browser.choose_file(mut b: Browser, css: str, path: str) needs { std.sys.Clock } fails { Problem } {
+    let found = b.call("Runtime.evaluate", "{\"expression\":${quote("document.querySelector(${quote(css)})")}}")?
+    let .Some(result) = found.get_view("result") else { fail Problem { what: "no $css" } }
+    let object = quote(text_at(result, "objectId")?)
+    let _ = b.call("DOM.setFileInputFiles", "{\"files\":[${quote(path)}],\"objectId\":$object}")?
+}
+
+/// Saves downloads into `dir`.
+pub fn Browser.download_to(mut b: Browser, dir: str) needs { std.sys.Clock } fails { Problem } {
+    let session = std.mem.take(mut b.session)
+    let _ = b.call("Browser.setDownloadBehavior", "{\"behavior\":\"allow\",\"downloadPath\":${quote(dir)}}")?
+    b.session = session
+}
+
+/// Writes a PNG of the page to `path`.
+pub fn Browser.screenshot(mut b: Browser, path: str) needs { std.sys.Clock, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let shot = b.call("Page.captureScreenshot", "{\"format\":\"png\"}")?
+    let bytes = try { std.enc.base64_decode_vec(text_at(shot, "data")?, .Standard)? } catch {
+        std.Malformed { .. } => fail Problem { what: "Chrome sent a bad picture" }
+        Problem { what } => fail Problem { what }
+    }
+    std.sys.Fs.write(path, bytes)?
+}
