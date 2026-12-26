@@ -1,0 +1,287 @@
+/// The TLS 1.3 client half of a link to a relay (RFC 8446), with one suite, one group and one
+/// signature scheme. A relay's certificate names nobody, so no certificate path is checked here:
+/// `Tls.peer` is compared with the relay's own Ed25519 certificates instead (see link.blood).
+namespace tor
+
+const EMPTY_SHA256: [u8; 32] = [
+    0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+    0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+]
+/// SHA-256("HelloRetryRequest"), the random value that marks one.
+const RETRY_START: [u8; 4] = [0xcf, 0x21, 0xad, 0x74]
+const MAX_RECORD: u64 = 16384 + 256
+
+@derive(Copy)
+struct Keys { secret: [u8; 32], key: [u8; 32], iv: [u8; 12], seq: u64 }
+
+fn Keys.of(secret: [u8; 32]) -> Keys {
+    let k = Keys { secret, key: [0; 32], iv: [0; 12], seq: 0 }
+    tls.hkdf_expand_label(.Sha256, secret, "key", "", mut k.key)
+    tls.hkdf_expand_label(.Sha256, secret, "iv", "", mut k.iv)
+    k
+}
+
+fn Keys.next(k: Keys) -> Keys {
+    let secret: [u8; 32] = [0; 32]
+    tls.hkdf_expand_label(.Sha256, k.secret, "traffic upd", "", mut secret)
+    Keys.of(secret)
+}
+
+fn Keys.nonce(mut k: Keys) -> [u8; 12] {
+    let n = k.iv
+    for i in 0..8u64 { n[4 + i] = n[4 + i] ^ ((k.seq >> (56 - 8 * i)) & 255).to_u8() }
+    k.seq += 1
+    n
+}
+
+fn Keys.seal(mut k: Keys, kind: u8, content: [u8], mut out: std.bytes.Bytes) {
+    let inner = std.bytes.Bytes.with_capacity(content.len + 1)
+    inner.push_bytes(content)
+    inner.push_byte(kind)
+    let head = std.bytes.Bytes.with_capacity(5)
+    head.push_u24_be(0x170303)
+    head.push_u16_be((inner.len() + 16).to_u16())
+    out.push_bytes(head)
+    let sealed = try std.crypto.chacha20_poly1305_seal(k.key, k.nonce(), head, inner, mut out)
+    assert sealed.is_ok()
+}
+
+/// The content of one protected record and its real type.
+fn Keys.open(mut k: Keys, head: [u8], body: [u8]) -> (u8, Vec<u8>) fails { Bad } {
+    let out = std.bytes.Bytes.with_capacity(body.len)
+    if (try std.crypto.chacha20_poly1305_open(k.key, k.nonce(), head, body, mut out)).is_err() {
+        fail Bad { why: "a TLS record was altered" }
+    }
+    let plain = out.into_vec()
+    while plain.len() > 0 && plain[plain.len() - 1] == 0 { let _ = try plain.pop() }
+    let kind = (try plain.pop()).ok() ?? fail Bad { why: "empty TLS record" }
+    (kind, plain)
+}
+
+enum TlsStage { Hello, Flight, Open }
+
+struct Tls {
+    stage: TlsStage
+    /// The X25519 secret, then the TLS master secret.
+    secret: [u8; 32]
+    transcript: Vec<u8>
+    rx: Vec<u8>
+    /// Handshake bytes that do not yet make a whole message.
+    inbox: Vec<u8>
+    read: Keys
+    write: Keys
+    leaf: Vec<u8>
+    /// The server sent CertificateRequest, so it expects an (empty) client certificate.
+    asked: bool
+    verified: bool
+    /// SHA-256 of the certificate whose key signed this handshake.
+    peer: [u8; 32]
+}
+
+fn extension(mut out: std.bytes.Bytes, code: u16, body: [u8]) {
+    out.push_u16_be(code)
+    out.push_u16_be(body.len.to_u16())
+    out.push_bytes(body)
+}
+
+fn Tls.start(secret: [u8; 32], random: [u8; 32], session: [u8; 32], mut tx: std.bytes.Bytes) -> Tls {
+    let ext = std.bytes.Bytes.new()
+    extension(mut ext, 43, [2u8, 3, 4])                // supported_versions: TLS 1.3
+    extension(mut ext, 10, [0u8, 2, 0, 29])            // supported_groups: x25519
+    extension(mut ext, 13, [0u8, 2, 8, 4])             // signature_algorithms: rsa_pss_rsae_sha256
+    let share = std.bytes.Bytes.new()
+    share.push_u16_be(36)
+    share.push_u16_be(29)
+    share.push_u16_be(32)
+    share.push_bytes(std.crypto.x25519_public(secret))
+    extension(mut ext, 51, share)
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(0x0303)
+    body.push_bytes(random)
+    body.push_byte(32)
+    body.push_bytes(session)
+    body.push_bytes([0u8, 2, 0x13, 3, 1, 0])           // TLS_CHACHA20_POLY1305_SHA256, no compression
+    body.push_u16_be(ext.len().to_u16())
+    body.push_bytes(ext)
+    let hello = message(1, body)
+    tx.push_u24_be(0x160301)
+    tx.push_u16_be(hello.len().to_u16())
+    tx.push_bytes(hello)
+    let none = Keys { secret: [0; 32], key: [0; 32], iv: [0; 12], seq: 0 }
+    Tls {
+        stage: .Hello, secret, transcript: hello, rx: [], inbox: [], read: none, write: none, leaf: [],
+        asked: false, verified: false, peer: [0; 32],
+    }
+}
+
+/// One handshake message.
+fn message(kind: u8, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(body.len + 4)
+    out.push_byte(kind)
+    out.push_u24_be(body.len.to_u32())
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+fn Tls.is_open(t: Tls) -> bool { t.stage is .Open }
+
+fn Tls.send(mut t: Tls, plain: [u8], mut tx: std.bytes.Bytes) requires t.is_open() {
+    let at = 0u64
+    while at < plain.len {
+        let end = std.num.min(at + 16384, plain.len)
+        t.write.seal(23, plain[at..end], mut tx)
+        at = end
+    }
+}
+
+/// Takes bytes from the relay. Appends application data to `plain` and replies to `tx`.
+fn Tls.receive(mut t: Tls, bytes: [u8], mut plain: Vec<u8>, mut tx: std.bytes.Bytes) fails { Bad } {
+    t.rx.push_bytes(bytes)
+    let rx = std.mem.take(mut t.rx)
+    let at = 0u64
+    while rx.len() - at >= 5 {
+        let len = be16(rx, at + 3)
+        if len > MAX_RECORD { fail Bad { why: "TLS record is too long" } }
+        if rx.len() - at < 5 + len { break }
+        t.record(rx[at..at + 5], rx[at + 5..at + 5 + len], mut plain, mut tx)?
+        at += 5 + len
+    }
+    t.rx = std.slice.to_vec(rx[at..])
+}
+
+fn Tls.record(mut t: Tls, head: [u8], body: [u8], mut plain: Vec<u8>, mut tx: std.bytes.Bytes) fails { Bad } {
+    if head[0] == 20 && !t.is_open() { return }
+    if t.stage is .Hello {
+        if head[0] != 22 { fail Bad { why: "the relay refused the TLS handshake" } }
+        t.inbox.push_bytes(body)
+    } else {
+        if head[0] != 23 { fail Bad { why: "unprotected TLS record" } }
+        let (kind, content) = t.read.open(head, body)?
+        match kind {
+            22 => t.inbox.push_bytes(content)
+            23 if t.is_open() => { plain.push_bytes(content); return }
+            _ => fail Bad { why: "the relay closed the TLS session" }
+        }
+    }
+    while t.inbox.len() >= 4 {
+        let end = 4 + (be32(t.inbox, 0) & 0xffffff)
+        if end > 65536 { fail Bad { why: "TLS handshake message is too long" } }
+        if t.inbox.len() < end { break }
+        let msg = std.slice.to_vec(t.inbox[0..end])
+        t.inbox = std.slice.to_vec(t.inbox[end..])
+        t.handshake(msg, mut tx)?
+    }
+}
+
+fn Tls.hash(t: Tls) -> [u8; 32] { std.crypto.sha256(t.transcript) }
+
+fn finished(secret: [u8; 32], hash: [u8; 32]) -> [u8; 32] {
+    let key: [u8; 32] = [0; 32]
+    tls.hkdf_expand_label(.Sha256, secret, "finished", "", mut key)
+    std.crypto.hmac_sha256(key, hash)
+}
+
+fn derive(secret: [u8; 32], label: str, hash: [u8; 32]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    tls.derive_secret(.Sha256, secret, label, hash, mut out)
+    out
+}
+
+fn Tls.handshake(mut t: Tls, msg: [u8], mut tx: std.bytes.Bytes) fails { Bad } {
+    let unexpected = "unexpected TLS handshake message"
+    match (t.stage, msg[0]) {
+        (.Hello, 2) => t.server_hello(msg)?
+        (.Flight, 8) => t.transcript.push_bytes(msg)
+        (.Flight, 13) => { t.asked = true; t.transcript.push_bytes(msg) }
+        (.Flight, 11) => t.certificate(msg)?
+        (.Flight, 15) => t.certificate_verify(msg)?
+        (.Flight, 20) => t.server_finished(msg, mut tx)?
+        (.Open, 4) => {}
+        (.Open, 24) => {
+            t.read = t.read.next()
+            if msg.len == 5 && msg[4] == 1 {
+                t.write.seal(22, message(24, [0u8]), mut tx)
+                t.write = t.write.next()
+            }
+        }
+        _ => fail Bad { why: unexpected }
+    }
+}
+
+fn Tls.server_hello(mut t: Tls, msg: [u8]) fails { Bad } {
+    let r = Reader { at: 6 }
+    if take(msg, mut r, 32)?[0..4] == RETRY_START { fail Bad { why: "the relay wants another key share" } }
+    let echoed = take8(msg, mut r)?
+    let _ = take(msg, mut r, echoed)?
+    if take16(msg, mut r)? != 0x1303 { fail Bad { why: "the relay chose another TLS suite" } }
+    let _ = take(msg, mut r, 3)?
+    let share: Option<[u8; 32]> = .None
+    let version = 0u64
+    while r.at < msg.len {
+        let code = take16(msg, mut r)?
+        let size = take16(msg, mut r)?
+        let body = take(msg, mut r, size)?
+        if code == 43 && size == 2 { version = be16(body, 0) }
+        if code == 51 && size == 36 && be16(body, 0) == 29 { share = .Some(array32(body[4..36])) }
+    }
+    if version != 0x0304 { fail Bad { why: "the relay does not speak TLS 1.3" } }
+    let theirs = share ?? fail Bad { why: "the relay sent no key share" }
+    let shared = (try std.crypto.x25519_shared(t.secret, theirs)).ok() ?? fail Bad { why: "bad TLS key share" }
+    t.transcript.push_bytes(msg)
+    let zero: [u8; 32] = [0; 32]
+    let early = std.crypto.hkdf_sha256_extract(zero, zero)
+    let secret = std.crypto.hkdf_sha256_extract(derive(early, "derived", EMPTY_SHA256), shared)
+    t.write = Keys.of(derive(secret, "c hs traffic", t.hash()))
+    t.read = Keys.of(derive(secret, "s hs traffic", t.hash()))
+    t.secret = std.crypto.hkdf_sha256_extract(derive(secret, "derived", EMPTY_SHA256), zero)
+    if t.inbox.len() > 0 { fail Bad { why: "bytes after ServerHello" } }
+    t.stage = .Flight
+}
+
+fn Tls.certificate(mut t: Tls, msg: [u8]) fails { Bad } {
+    let r = Reader { at: 5 }
+    if msg[4] != 0 || t.leaf.len() > 0 { fail Bad { why: "bad TLS certificate message" } }
+    let _ = take(msg, mut r, 3)?
+    let size = (take8(msg, mut r)? << 16) | take16(msg, mut r)?
+    t.leaf = std.slice.to_vec(take(msg, mut r, size)?)
+    t.peer = std.crypto.sha256(t.leaf)
+    t.transcript.push_bytes(msg)
+}
+
+fn Tls.certificate_verify(mut t: Tls, msg: [u8]) fails { Bad } {
+    let r = Reader { at: 4 }
+    if take16(msg, mut r)? != 0x0804 { fail Bad { why: "unexpected TLS signature scheme" } }
+    let size = take16(msg, mut r)?
+    let signature = take(msg, mut r, size)?
+    let signed = std.bytes.Bytes.new()
+    for _ in 0..64u64 { signed.push_byte(32) }
+    signed.push_str("TLS 1.3, server CertificateVerify")
+    signed.push_byte(0)
+    signed.push_bytes(t.hash())
+    let cert = (try tls.Cert.parse(t.leaf)).ok() ?? fail Bad { why: "unreadable TLS certificate" }
+    let tls.PublicKey.Rsa { n, e, .. } = cert.key else { fail Bad { why: "the TLS certificate has no RSA key" } }
+    let modulus = t.leaf[n.off.to_u64()..n.off.to_u64() + n.len.to_u64()]
+    let exponent = t.leaf[e.off.to_u64()..e.off.to_u64() + e.len.to_u64()]
+    if (try tls.rsa_pss_verify(modulus, exponent, .Sha256, std.crypto.sha256(signed), signature)).is_err() {
+        fail Bad { why: "the TLS certificate did not sign this handshake" }
+    }
+    t.verified = true
+    t.transcript.push_bytes(msg)
+}
+
+fn Tls.server_finished(mut t: Tls, msg: [u8], mut tx: std.bytes.Bytes) fails { Bad } {
+    if !t.verified || msg.len != 36 || !std.crypto.ct_eq(finished(t.read.secret, t.hash()), msg[4..36]) {
+        fail Bad { why: "the TLS handshake was altered" }
+    }
+    t.transcript.push_bytes(msg)
+    let hash = t.hash()
+    if t.asked {
+        let empty = message(11, [0u8, 0, 0, 0])
+        t.transcript.push_bytes(empty)
+        t.write.seal(22, empty, mut tx)
+    }
+    t.write.seal(22, message(20, finished(t.write.secret, t.hash())), mut tx)
+    t.write = Keys.of(derive(t.secret, "c ap traffic", hash))
+    t.read = Keys.of(derive(t.secret, "s ap traffic", hash))
+    t.stage = .Open
+}

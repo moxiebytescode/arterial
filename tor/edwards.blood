@@ -1,0 +1,273 @@
+/// Ed25519 public-key blinding for onion addresses (rend-spec-v3, KEYBLIND). Blood's standard library
+/// keeps its curve arithmetic private. The field functions at the end are copied from
+/// std/crypto/ed25519.blood in Blood 0.0.24 (MIT, Copyright (c) 2026 Anomaly). The point functions
+/// are new, and are variable-time because an onion address and a time period are not secret.
+namespace tor
+
+@derive(Copy)
+priv struct Point { x: [u64; 4], y: [u64; 4], z: [u64; 4], t: [u64; 4] }
+
+/// `scalar * point`, or `.None` when `point` is not on the curve.
+pub fn ed25519_multiply(scalar: [u8; 32], point: [u8; 32]) -> Option<[u8; 32]> {
+    let p = point_decode(point)?
+    let sum = Point { x: FE_ZERO, y: FE_ONE, z: FE_ONE, t: FE_ZERO }
+    for i in 0..256u64 {
+        let bit = 255 - i
+        sum = point_add(sum, sum)
+        if (scalar[bit / 8] >> (bit % 8).to_u8()) & 1 == 1 { sum = point_add(sum, p) }
+    }
+    let inverse = fe_invert(sum.z)
+    let out = ed_pack(fe_mul(sum.y, inverse))
+    out[31] = out[31] | ((ed_pack(fe_mul(sum.x, inverse))[0] & 1) << 7)
+    .Some(out)
+}
+
+/// The complete addition law, so it also doubles and accepts the identity.
+priv fn point_add(p: Point, q: Point) -> Point {
+    let a = fe_mul(fe_sub(p.y, p.x), fe_sub(q.y, q.x))
+    let b = fe_mul(fe_add(p.y, p.x), fe_add(q.y, q.x))
+    let c = fe_mul(fe_mul(p.t, ED_D2), q.t)
+    let zz = fe_mul(p.z, q.z)
+    let d = fe_add(zz, zz)
+    let e = fe_sub(b, a)
+    let f = fe_sub(d, c)
+    let g = fe_add(d, c)
+    let h = fe_add(b, a)
+    Point { x: fe_mul(e, f), y: fe_mul(g, h), z: fe_mul(f, g), t: fe_mul(e, h) }
+}
+
+/// RFC 8032 section 5.1.3.
+priv fn point_decode(bytes: [u8; 32]) -> Option<Point> {
+    let y: [u64; 4] = [0; 4]
+    for i in 0..4u64 { y[i] = std.bytes.load_u64_le(bytes, 8 * i) }
+    let sign = (y[3] >> 63).to_u8()
+    y[3] = y[3] & 0x7fffffffffffffff
+    let yy = fe_sq(y)
+    let u = fe_sub(yy, FE_ONE)
+    let v = fe_add(fe_mul(yy, ED_D), FE_ONE)
+    let v3 = fe_mul(fe_sq(v), v)
+    let v7 = fe_mul(fe_sq(v3), v)
+    let x = fe_mul(fe_mul(u, v3), fe_pow2523_pub(fe_mul(u, v7)))
+    let check = ed_pack(fe_mul(v, fe_sq(x)))
+    if check != ed_pack(u) {
+        if check != ed_pack(fe_sub(FE_ZERO, u)) { return .None }
+        x = fe_mul(x, ED_I)
+    }
+    if ed_pack(x)[0] & 1 != sign { x = fe_sub(FE_ZERO, x) }
+    .Some(Point { x, y, z: FE_ONE, t: fe_mul(x, y) })
+}
+
+priv const FE_ZERO: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+
+priv const FE_ONE: [u64; 4] = [1u64, 0u64, 0u64, 0u64]
+
+priv const ED_D: [u64; 4] = [0x75eb4dca135978a3u64,0x700a4d4141d8abu64,0x8cc740797779e898u64,0x52036cee2b6ffe73u64]
+
+priv const ED_D2: [u64; 4] = [0xebd69b9426b2f159u64,0xe0149a8283b156u64,0x198e80f2eef3d130u64,0x2406d9dc56dffce7u64]
+
+priv const ED_I: [u64; 4] = [0xc4ee1b274a0ea0b0u64,0x2f431806ad2fe478u64,0x2b4d00993dfbd7a7u64,0x2b8324804fc1df0bu64]
+
+/// Fold borrow/carry bit `c` (`0` or `1`) into `38` via `sbb` + `black_box` (no branch or `cmov`).
+@inline(always) @overflow(wrap) priv fn fe_b38(bw: u64) -> u64 {
+    let (m, _) = std.u64.sub_borrow(0u64, 0u64, bw)
+    m.black_box() & 38u64
+}
+
+@inline(always) @overflow(wrap) priv fn fe_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (r0, c) = std.u64.add_carry(a[0], b[0], 0u64)
+    let (r1, c) = std.u64.add_carry(a[1], b[1], c)
+    let (r2, c) = std.u64.add_carry(a[2], b[2], c)
+    let (r3, c) = std.u64.add_carry(a[3], b[3], c)
+    let (r4, _) = std.u64.add_carry(0u64, 0u64, c)
+    let h = ((r4 << 1) + (r3 >> 63)) * 19u64
+    let (r0, c) = std.u64.add_carry(r0, h, 0u64)
+    let (r1, c) = std.u64.add_carry(r1, 0u64, c)
+    let (r2, c) = std.u64.add_carry(r2, 0u64, c)
+    [r0, r1, r2, (r3 & 0x7fffffffffffffffu64) + c]
+}
+
+@inline(always) @overflow(wrap) priv fn fe_sub(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (r0, bw) = std.u64.sub_borrow(a[0], b[0], 0u64)
+    let (r1, bw) = std.u64.sub_borrow(a[1], b[1], bw)
+    let (r2, bw) = std.u64.sub_borrow(a[2], b[2], bw)
+    let (r3, bw) = std.u64.sub_borrow(a[3], b[3], bw)
+    let (r0, bw) = std.u64.sub_borrow(r0, fe_b38(bw), 0u64)
+    let (r1, bw) = std.u64.sub_borrow(r1, 0u64, bw)
+    let (r2, bw) = std.u64.sub_borrow(r2, 0u64, bw)
+    let (r3, bw) = std.u64.sub_borrow(r3, 0u64, bw)
+    [r0 - fe_b38(bw), r1, r2, r3]
+}
+
+@inline(always) @overflow(wrap) priv fn fe_cmov(a: [u64; 4], b: [u64; 4], m: u64) -> [u64; 4] {
+    [a[0] ^ (m & (a[0] ^ b[0])), a[1] ^ (m & (a[1] ^ b[1])),
+     a[2] ^ (m & (a[2] ^ b[2])), a[3] ^ (m & (a[3] ^ b[3]))]
+}
+
+/// One accumulate row `s[0..4] + ai * b[0..4]` in two unbroken `add`/`adc` chains (lows then highs).
+@inline(always) @overflow(wrap)
+priv fn fe_mul_row(s0: u64, s1: u64, s2: u64, s3: u64, ai: u64, b0: u64, b1: u64, b2: u64, b3: u64) -> (u64, u64, u64, u64, u64) {
+    let p0 = ai.mul_wide(b0); let p1 = ai.mul_wide(b1); let p2 = ai.mul_wide(b2); let p3 = ai.mul_wide(b3)
+    let (r0, c) = std.u64.add_carry(s0, p0.lo, 0u64)
+    let (r1, c) = std.u64.add_carry(s1, p1.lo, c)
+    let (r2, c) = std.u64.add_carry(s2, p2.lo, c)
+    let (r3, c) = std.u64.add_carry(s3, p3.lo, c)
+    let r4 = p3.hi + c
+    let (r1, c) = std.u64.add_carry(r1, p0.hi, 0u64)
+    let (r2, c) = std.u64.add_carry(r2, p1.hi, c)
+    let (r3, c) = std.u64.add_carry(r3, p2.hi, c)
+    (r0, r1, r2, r3, r4 + c)
+}
+
+/// Reduce 512-bit `l0..l7` modulo `2^255 - 19` (`2^256 == 38 mod p`, bit 255 folded into `19`).
+@inline(always) @overflow(wrap)
+priv fn fe_reduce8(l0: u64, l1: u64, l2: u64, l3: u64, l4: u64, l5: u64, l6: u64, l7: u64) -> [u64; 4] {
+    let q0 = 38u64.mul_wide(l4); let q1 = 38u64.mul_wide(l5); let q2 = 38u64.mul_wide(l6); let q3 = 38u64.mul_wide(l7)
+    let (r0, k) = std.u64.add_carry(l0, q0.lo, 0u64)
+    let (r1, k) = std.u64.add_carry(l1, q1.lo, k)
+    let (r2, k) = std.u64.add_carry(l2, q2.lo, k)
+    let (r3, k) = std.u64.add_carry(l3, q3.lo, k)
+    let (r1, c) = std.u64.add_carry(r1, q0.hi, 0u64)
+    let (r2, c) = std.u64.add_carry(r2, q1.hi, c)
+    let (r3, c) = std.u64.add_carry(r3, q2.hi, c)
+    let top = (((q3.hi + k + c) << 1) + (r3 >> 63)) * 19u64
+    let (r0, c) = std.u64.add_carry(r0, top, 0u64)
+    let (r1, c) = std.u64.add_carry(r1, 0u64, c)
+    let (r2, c) = std.u64.add_carry(r2, 0u64, c)
+    [r0, r1, r2, (r3 & 0x7fffffffffffffffu64) + c]
+}
+
+/// Product `a * b mod (2^255 - 19)` via two-pass 4x64 schoolbook multiplication (16 + 4 wide muls).
+/// Factored through `fe_mul_row` and `fe_reduce8` so each helper stays under `DIRECT_LEAF_ALWAYS_INLINE_MAX_OPS`.
+@inline(always) @overflow(wrap)
+priv fn fe_mul_in(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let b0 = b[0]; let b1 = b[1]; let b2 = b[2]; let b3 = b[3]
+    let a0 = a[0]
+    let p0 = a0.mul_wide(b0); let p1 = a0.mul_wide(b1); let p2 = a0.mul_wide(b2); let p3 = a0.mul_wide(b3)
+    let r0 = p0.lo
+    let (r1, c) = std.u64.add_carry(p1.lo, p0.hi, 0u64)
+    let (r2, c) = std.u64.add_carry(p2.lo, p1.hi, c)
+    let (r3, c) = std.u64.add_carry(p3.lo, p2.hi, c)
+    let r4 = p3.hi + c
+    let (r1, r2, r3, r4, r5) = fe_mul_row(r1, r2, r3, r4, a[1], b0, b1, b2, b3)
+    let (r2, r3, r4, r5, r6) = fe_mul_row(r2, r3, r4, r5, a[2], b0, b1, b2, b3)
+    let (r3, r4, r5, r6, r7) = fe_mul_row(r3, r4, r5, r6, a[3], b0, b1, b2, b3)
+    fe_reduce8(r0, r1, r2, r3, r4, r5, r6, r7)
+}
+
+priv fn fe_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { fe_mul_in(a, b) }
+
+/// Square `z^2 mod (2^255 - 19)` (6 doubled off-diagonal + 4 diagonal + 4 fold products by 38).
+@inline(always) @overflow(wrap)
+priv fn fe_sq_in(z: [u64; 4]) -> [u64; 4] {
+    let a0 = z[0]; let a1 = z[1]; let a2 = z[2]; let a3 = z[3]
+    let p01 = a0.mul_wide(a1); let p02 = a0.mul_wide(a2); let p03 = a0.mul_wide(a3)
+    let p12 = a1.mul_wide(a2); let p13 = a1.mul_wide(a3); let p23 = a2.mul_wide(a3)
+    let t1 = p01.lo
+    let (t2, c) = std.u64.add_carry(p02.lo, p01.hi, 0u64)
+    let (t3, c) = std.u64.add_carry(p03.lo, p02.hi, c)
+    let (t4, c) = std.u64.add_carry(p13.lo, p03.hi, c)
+    let (t5, c) = std.u64.add_carry(p23.lo, p13.hi, c)
+    let (t6, _) = std.u64.add_carry(p23.hi, 0u64, c)
+    let (t3, c) = std.u64.add_carry(t3, p12.lo, 0u64)
+    let (t4, c) = std.u64.add_carry(t4, p12.hi, c)
+    let (t5, c) = std.u64.add_carry(t5, 0u64, c)
+    let (t6, _) = std.u64.add_carry(t6, 0u64, c)
+    let (r1, c) = std.u64.add_carry(t1, t1, 0u64)
+    let (r2, c) = std.u64.add_carry(t2, t2, c)
+    let (r3, c) = std.u64.add_carry(t3, t3, c)
+    let (r4, c) = std.u64.add_carry(t4, t4, c)
+    let (r5, c) = std.u64.add_carry(t5, t5, c)
+    let (r6, c) = std.u64.add_carry(t6, t6, c)
+    let r7 = c
+    let d0 = a0.mul_wide(a0); let d1 = a1.mul_wide(a1); let d2 = a2.mul_wide(a2); let d3 = a3.mul_wide(a3)
+    let r0 = d0.lo
+    let (r1, c) = std.u64.add_carry(r1, d0.hi, 0u64)
+    let (r2, c) = std.u64.add_carry(r2, d1.lo, c)
+    let (r3, c) = std.u64.add_carry(r3, d1.hi, c)
+    let (r4, c) = std.u64.add_carry(r4, d2.lo, c)
+    let (r5, c) = std.u64.add_carry(r5, d2.hi, c)
+    let (r6, c) = std.u64.add_carry(r6, d3.lo, c)
+    let (r7, _) = std.u64.add_carry(r7, d3.hi, c)
+    fe_reduce8(r0, r1, r2, r3, r4, r5, r6, r7)
+}
+
+priv fn fe_sq(z: [u64; 4]) -> [u64; 4] { fe_sq_in(z) }
+
+/// Repeat squaring `n` times in registers (14 wide muls/step, 2x unrolled).
+@overflow(wrap)
+priv fn fe_sqn(z: [u64; 4], n: u64) -> [u64; 4] {
+    let r = z; let rem = n
+    while rem >= 2u64 { r = fe_sq_in(fe_sq_in(r)); rem = rem - 2u64 }
+    if rem != 0u64 { r = fe_sq_in(r) }
+    r
+}
+
+@inline(always) @overflow(wrap) priv fn fe_sub_p_ct(a: [u64; 4]) -> [u64; 4] {
+    let (d0, bw) = std.u64.sub_borrow(a[0], 0xffffffffffffffedu64, 0u64)
+    let (d1, bw) = std.u64.sub_borrow(a[1], 0xffffffffffffffffu64, bw)
+    let (d2, bw) = std.u64.sub_borrow(a[2], 0xffffffffffffffffu64, bw)
+    let (d3, bw) = std.u64.sub_borrow(a[3], 0x7fffffffffffffffu64, bw)
+    let m = 0u64.wrapping_sub((1u64 - bw).black_box()).black_box()
+    fe_cmov(a, [d0, d1, d2, d3], m)
+}
+
+/// Constant-time canonical reduction from `[0, 2^256)` into `[0, p)` (`2^256 - 1 = 2p + 37`).
+@overflow(wrap) priv fn fe_canon(a: [u64; 4]) -> [u64; 4] { fe_sub_p_ct(fe_sub_p_ct(a)) }
+
+/// Constant-time canonical reduction from `[0, 2^256)` into `[0, p)` (`2^256 - 1 = 2p + 37`).
+/// Constant-time canonical 32-byte little-endian encoding of a field element mod `2^255 - 19`.
+priv fn ed_pack(a: [u64; 4]) -> [u8; 32] {
+    let ws = fe_canon(a); let out: [u8; 32] = [0u8; 32]
+    std.bytes.store_u64_le_slice(mut out, 0, ws[0])
+    std.bytes.store_u64_le_slice(mut out, 8, ws[1])
+    std.bytes.store_u64_le_slice(mut out, 16, ws[2])
+    std.bytes.store_u64_le_slice(mut out, 24, ws[3]); std.mem.volatile_zero_slice(mut ws)
+    out
+}
+
+@derive(Copy)
+priv struct Pow22501 { priv t19: [u64; 4], priv t3: [u64; 4] }
+
+/// Shared addition chain for `z^(2^250 - 1)` and `z^11` (249 squarings + 10 muls), written into `out`.
+priv fn fe_pow22501(z: [u64; 4], mut out: Pow22501) {
+    let t0 = fe_sq_in(z)
+    let t1 = fe_sq_in(fe_sq_in(t0))
+    t1 = fe_mul_in(z, t1)
+    t0 = fe_mul_in(t0, t1)
+    let t2 = fe_sq_in(t0)
+    t1 = fe_mul_in(t1, t2)
+    t2 = fe_sqn(t1, 5); t1 = fe_mul_in(t2, t1)
+    t2 = fe_sqn(t1, 10); t2 = fe_mul_in(t2, t1)
+    let t3 = fe_sqn(t2, 20); t2 = fe_mul_in(t3, t2)
+    t2 = fe_sqn(t2, 10); t1 = fe_mul_in(t2, t1)
+    t2 = fe_sqn(t1, 50); t2 = fe_mul_in(t2, t1)
+    t3 = fe_sqn(t2, 100); t2 = fe_mul_in(t3, t2)
+    t2 = fe_sqn(t2, 50)
+    out.t19 = fe_mul_in(t2, t1)
+    out.t3 = t0
+    std.mem.volatile_zero_slice(mut t0); std.mem.volatile_zero_slice(mut t1); std.mem.volatile_zero_slice(mut t2); std.mem.volatile_zero_slice(mut t3)
+}
+
+priv fn fe_invert(z: [u64; 4]) -> [u64; 4] {
+    let p = Pow22501 { t19: FE_ZERO, t3: FE_ZERO }
+    fe_pow22501(z, mut p)
+    let sq = fe_sqn(p.t19, 5)
+    let out = fe_mul(sq, p.t3)
+    std.mem.volatile_zero_slice(mut sq); std.mem.volatile_zero_slice(mut p.t19); std.mem.volatile_zero_slice(mut p.t3)
+    out
+}
+
+/// Public-input `z^(2^252 - 3)` without secret wipes (verification only).
+priv fn fe_pow2523_pub(z: [u64; 4]) -> [u64; 4] {
+    let t0 = fe_sq_in(z)
+    let t1 = fe_mul_in(z, fe_sq_in(fe_sq_in(t0)))
+    let t2 = fe_mul_in(t1, fe_sq_in(fe_mul_in(t0, t1)))
+    t1 = fe_mul_in(fe_sqn(t2, 5), t2)
+    t2 = fe_mul_in(fe_sqn(t1, 10), t1)
+    t2 = fe_mul_in(fe_sqn(t2, 20), t2)
+    t1 = fe_mul_in(fe_sqn(t2, 10), t1)
+    t2 = fe_mul_in(fe_sqn(t1, 50), t1)
+    t2 = fe_mul_in(fe_sqn(t2, 100), t2)
+    t1 = fe_mul_in(fe_sqn(t2, 50), t1)
+    fe_mul_in(fe_sq_in(fe_sq_in(t1)), z)
+}

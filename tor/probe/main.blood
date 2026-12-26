@@ -1,0 +1,88 @@
+/// `tor.probe CLIENT_CONF`: opens the onion service named there, sends one HTTP request, and prints
+/// the answer.
+namespace tor.probe
+
+@derive(Show)
+struct Problem { what: str }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            if args.len() != 1 { fail Problem { what: "usage: tor.probe CLIENT_CONF" } }
+            run(Setup.read(args[0])?)?
+            0
+        } catch {
+            Problem { what } => { std.sys.Stdio.eprintln("FAIL $what"); 1 }
+            tor.Bad { why } => { std.sys.Stdio.eprintln("FAIL $why"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("FAIL $kind at $path"); 1 }
+        }
+    }
+}
+
+/// The file tor/testnet writes.
+struct Setup { config: tor.Config, port: u16, onion: tor.Onion }
+
+fn Setup.read(path: str) -> Setup needs { std.sys.Fs } fails { Problem, tor.Bad, std.sys.IoError } {
+    let text = (try std.text.from_utf8(std.sys.Fs.read(path)?)).ok() ?? fail Problem { what: "$path is not text" }
+    let config = tor.Config { authorities: [], entry: [0; 32], entry_addr: [0; 4] }
+    let port = 0u16
+    let onion: Option<tor.Onion> = .None
+    for line in text.lines() {
+        let words = line.split(" ")
+        match words[0] {
+            "authority" => {
+                let id: [u8; 20] = [0; 20]
+                if (try std.enc.hex_decode(words[1], mut id)).is_err() { fail Problem { what: "bad authority" } }
+                config.authorities.push(id)
+            }
+            "entry" => {
+                let at = words[1].split(":")
+                config.entry_addr = tor.ipv4(at[0])?
+                let n: Option<u64> = try std.num.parse_u64(at[1])
+                port = (n ?? 0).to_u16()
+                if (try std.enc.base64_decode_into(words[2], .StandardNoPad, mut config.entry)).is_err() { fail Problem { what: "bad entry" } }
+            }
+            "onion" => onion = .Some(tor.Onion.parse(words[1])?)
+            _ => {}
+        }
+    }
+    Setup { config, port, onion: onion ?? fail Problem { what: "no onion address" } }
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000 }
+
+fn run(move s: Setup)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem, tor.Bad, std.sys.IoError } {
+    let seed: [u8; 32] = [0; 32]
+    let raw = (try std.sys.Random.bytes(32)).ok() ?? fail Problem { what: "no randomness" }
+    for i in 0..32u64 { seed[i] = raw[i] }
+    let Setup { config, port, onion } = s
+    let start = now_ms()
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(config.entry_addr), port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let client = tor.Client.start(config, seed, start)
+    let conn = 0u64
+    let into = std.bytes.Bytes.new()
+    loop {
+        std.sys.Net.send(fd, client.output())?
+        into.clear()
+        let n = std.sys.Net.recv_upto(fd, mut into, 65536)?
+        if n == 0 { fail Problem { what: "the relay closed the link" } }
+        client.receive(into, now_ms())?
+        client.tick(now_ms())?
+        for event in client.take_events() {
+            let ms = now_ms() - start
+            match event {
+                .Ready => { std.sys.Stdio.eprintln("ready after $ms ms"); conn = client.connect(onion, 80, now_ms()) }
+                .Connected(_) => {
+                    std.sys.Stdio.eprintln("connected after $ms ms")
+                    let _ = client.send(conn, "GET / HTTP/1.0\r\n\r\n")
+                }
+                .Data { bytes, .. } => std.sys.Stdio.write_out(bytes)?
+                .Closed(_) => { std.sys.Stdio.eprintln("closed after $ms ms"); return }
+                .Failed { why, .. } => fail Problem { what: why.clone() }
+            }
+        }
+    }
+}

@@ -1,0 +1,247 @@
+/// Onion service addresses, descriptors and the end-to-end handshake (rend-spec-v3).
+namespace tor
+
+@derive(Copy, Eq)
+pub struct Onion { pub key: [u8; 32] }
+
+/// Reads `<56 characters>.onion` and checks its checksum.
+pub fn Onion.parse(address: str) -> Onion fails { Bad } {
+    let bad = "not an onion address"
+    if address.len() != 62 || !address.ends_with(".onion") { fail Bad { why: bad.clone() } }
+    let upper = std.bytes.Bytes.new()
+    for i in 0..56u64 {
+        let b = address.byte(i)
+        upper.push_byte(if b >= 97 && b <= 122 { b - 32 } else { b })
+    }
+    let raw = (try std.enc.base32_decode_vec(upper, .StandardNoPad)).ok() ?? fail Bad { why: bad.clone() }
+    if raw.len() != 35 || raw[34] != 3 { fail Bad { why: bad.clone() } }
+    let sum = sha3([".onion checksum", raw[0..32], raw[34..35]])
+    if raw[32] != sum[0] || raw[33] != sum[1] { fail Bad { why: bad.clone() } }
+    Onion { key: array32(raw[0..32]) }
+}
+
+fn int8(n: u64) -> [u8; 8] {
+    let out: [u8; 8] = [0; 8]
+    std.bytes.store_u64_be_slice(mut out, 0, n)
+    out
+}
+
+/// When a descriptor is valid, and the random value that places it, both from the consensus.
+@derive(Copy)
+struct Period { number: u64, minutes: u64, random: [u8; 32] }
+
+fn Period.at(c: Consensus) -> Period {
+    // The shared random protocol runs for 24 votes, and a period starts halfway through a run.
+    let run = 24 * c.interval
+    let minutes = c.params.lookup("hsdir-interval") ?? std.num.max(run / 60, 1)
+    let length = minutes * 60
+    let number = (c.valid_after - run / 2) / length
+    let run_start = c.valid_after - c.valid_after % run
+    let next_period = ((run_start - run / 2) / length + 1) * length + run / 2
+    let shared = if c.valid_after < next_period { c.previous } else { c.current }
+    let random = shared ?? sha3(["shared-random-disaster", int8(minutes), int8(number)])
+    Period { number, minutes, random }
+}
+
+fn blind(key: [u8; 32], period: Period) -> [u8; 32] fails { Bad } {
+    let base = "(15112221349535400772501151409588531511454012693041857206046113283949847762202, 46316835694926478169428394003475163141307993866256225615783033603165251855960)"
+    let h = sha3(["Derive temporary signing key", [0u8], key, base, "key-blind", int8(period.number), int8(period.minutes)])
+    h[0] = h[0] & 248
+    h[31] = (h[31] & 63) | 64
+    ed25519_multiply(h, key) ?? fail Bad { why: "the onion address is not a valid key" }
+}
+
+fn subcredential(key: [u8; 32], blinded: [u8; 32]) -> [u8; 32] {
+    sha3(["subcredential", sha3(["credential", key]), blinded])
+}
+
+/// The relays that should hold the descriptor, nearest first in each replica, replicas interleaved.
+fn responsible(relays: Vec<Relay>, blinded: [u8; 32], period: Period, params: Map<str, u64>) -> Vec<Relay> {
+    let ring: Vec<([u8; 32], Relay)> = []
+    for relay in relays {
+        if relay.hsdir { ring.push((sha3(["node-idx", relay.ed, period.random, int8(period.number), int8(period.minutes)]), relay)) }
+    }
+    ring.sort_by { a, b => a.0.cmp(b.0) }
+    let spread = params.lookup("hsdir_spread_fetch") ?? 3
+    let out: Vec<Relay> = []
+    if ring.is_empty() { return out }
+    let starts: Vec<u64> = []
+    for replica in 1..(params.lookup("hsdir_n_replicas") ?? 2) + 1 {
+        let index = sha3(["store-at-idx", blinded, int8(replica), int8(period.minutes), int8(period.number)])
+        starts.push(ring.find_index({ r => r.0.cmp(index) is .Greater | .Equal }) ?? 0)
+    }
+    for step in 0..std.num.min(spread, ring.len()) {
+        for start in starts {
+            let relay = ring[(start + step) % ring.len()].1
+            if !out.contains(relay) { out.push(relay) }
+        }
+    }
+    out
+}
+
+/// A relay that passes introductions to the service, and the keys to introduce with.
+@derive(Copy)
+struct Intro { relay: Relay, auth: [u8; 32], enc: [u8; 32] }
+
+fn read_descriptor(body: [u8], blinded: [u8; 32], sub: [u8; 32], now: u64) -> Vec<Intro> fails { Bad } {
+    let text = text_of(body)?
+    let lines = text.lines()
+    let revision = 0u64
+    let cert: Option<EdCert> = .None
+    let sealed: Vec<u8> = []
+    let signature: Vec<u8> = []
+    if lines.len() == 0 || lines[0] != "hs-descriptor 3" { fail Bad { why: "not an onion descriptor" } }
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.starts_with("revision-counter ") { revision = number(line[17..])? }
+        if line == "descriptor-signing-key-cert" { cert = .Some(read_cert(object(lines, i)?, now)?) }
+        if line == "superencrypted" { sealed = object(lines, i)? }
+        if line.starts_with("signature ") { signature = unbase64(line[10..])? }
+    }
+    let signing = cert ?? fail Bad { why: "unsigned onion descriptor" }
+    if signing.kind != 8 || !signing.is_signed_by(blinded) { fail Bad { why: "the onion descriptor is not from this address" } }
+    let end = (try text.find("\nsignature ")).ok() ?? fail Bad { why: "unsigned onion descriptor" }
+    let signed = "Tor onion service descriptor sig v3${text[0..end + 1]}"
+    if std.crypto.ed25519_verify_bytes(signing.key, signed, signature) is .Invalid { fail Bad { why: "forged onion descriptor" } }
+
+    let middle = text_of(open_layer(sealed, blinded, sub, revision, "hsdir-superencrypted-data")?)?
+    let middle_lines = middle.lines()
+    let at = middle_lines.find_index({ l => l == "encrypted" }) ?? fail Bad { why: "empty onion descriptor" }
+    let sealed_intros = object(middle_lines, at)?
+    let plain = (try open_layer(sealed_intros, blinded, sub, revision, "hsdir-encrypted-data")).ok() ?? fail Bad { why: "this onion service only admits clients it knows" }
+    read_intros(text_of(plain)?.lines(), signing.key, now)?
+}
+
+/// `salt || ciphertext || mac`, keyed by the address and the period.
+fn open_layer(sealed: [u8], blinded: [u8; 32], sub: [u8; 32], revision: u64, purpose: str) -> Vec<u8> fails { Bad } {
+    if sealed.len < 48 { fail Bad { why: "short onion descriptor" } }
+    let salt = sealed[0..16]
+    let body = std.slice.to_vec(sealed[16..sealed.len - 32])
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(blinded)
+    input.push_bytes(sub)
+    input.push_bytes(int8(revision))
+    input.push_bytes(salt)
+    input.push_str(purpose)
+    let keys = std.crypto.shake256(input, 80)
+    let mac = sha3([int8(32), keys[48..80], int8(16), salt, body])
+    if !std.crypto.ct_eq(mac, sealed[sealed.len - 32..]) { fail Bad { why: "the onion descriptor was altered" } }
+    let cipher = Ctr.new(keys[0..32], keys[32..48])
+    let n = body.len()
+    cipher.apply(mut body.items.slice_mut(0, n))
+    while body.len() > 0 && body[body.len() - 1] == 0 { let _ = try body.pop() }
+    body
+}
+
+fn read_intros(lines: Vec<str>, signing: [u8; 32], now: u64) -> Vec<Intro> fails { Bad } {
+    let out: Vec<Intro> = []
+    if !lines.any({ l => l.starts_with("create2-formats ") && l.split(" ").contains("2") }) {
+        fail Bad { why: "the onion service needs a newer handshake" }
+    }
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.starts_with("introduction-point ") {
+            let relay = read_specifiers(unbase64(line[19..])?)?
+            out.push(Intro { relay, auth: [0; 32], enc: [0; 32] })
+        }
+        if out.is_empty() { continue }
+        let last = out.len() - 1
+        if line.starts_with("onion-key ntor ") { out[last].relay.ntor = unbase64_32(line[15..])? }
+        if line.starts_with("enc-key ntor ") { out[last].enc = unbase64_32(line[13..])? }
+        if line == "auth-key" {
+            let cert = read_cert(object(lines, i)?, now)?
+            if cert.kind != 9 || !cert.is_signed_by(signing) { fail Bad { why: "forged introduction point" } }
+            out[last].auth = cert.key
+        }
+    }
+    if out.is_empty() { fail Bad { why: "the onion service is not accepting connections" } }
+    out
+}
+
+fn read_specifiers(raw: [u8]) -> Relay fails { Bad } {
+    let relay = Relay { rsa: [0; 20], ed: [0; 32], ntor: [0; 32], addr: [0; 4], port: 0, hsdir: false, weight: 0 }
+    let r = Reader { at: 0 }
+    for _ in 0..take8(raw, mut r)? {
+        let kind = take8(raw, mut r)?
+        let size = take8(raw, mut r)?
+        let body = take(raw, mut r, size)?
+        match (kind, size) {
+            (0, 6) => { for i in 0..4u64 { relay.addr[i] = body[i] }; relay.port = be16(body, 4).to_u16() }
+            (2, 20) => relay.rsa = array20(body)
+            (3, 32) => relay.ed = array32(body)
+            _ => {}
+        }
+    }
+    if relay.port == 0 { fail Bad { why: "an introduction point has no IPv4 address" } }
+    relay
+}
+
+const HS_NTOR: str = "tor-hs-ntor-curve25519-sha3-256-1"
+
+fn hs_mac(key: [u8], text: [u8]) -> [u8; 32] { sha3([int8(key.len), key, text]) }
+
+/// The INTRODUCE1 message: asks the service to meet this client at `meeting` under `cookie`.
+fn introduce(intro: Intro, secret: [u8; 32], sub: [u8; 32], cookie: [u8; 20], meeting: Relay) -> Vec<u8> fails { Bad } {
+    let mine = std.crypto.x25519_public(secret)
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(exchange(secret, intro.enc)?)
+    input.push_bytes(intro.auth)
+    input.push_bytes(mine)
+    input.push_bytes(intro.enc)
+    input.push_str(HS_NTOR)
+    input.push_str("${HS_NTOR}:hs_key_extract")
+    input.push_str("${HS_NTOR}:hs_key_expand")
+    input.push_bytes(sub)
+    let keys = std.crypto.shake256(input, 64)
+    let plain = std.bytes.Bytes.new()
+    plain.push_bytes(cookie)
+    plain.push_bytes([0u8, 1, 0, 32])
+    plain.push_bytes(meeting.ntor)
+    plain.push_bytes(link_specifiers(meeting))
+    // Padding hides how the meeting relay was described.
+    while plain.len() < 246 { plain.push_byte(0) }
+    let sealed = plain.into_vec()
+    let iv: [u8; 16] = [0; 16]
+    let cipher = Ctr.new(keys[0..32], iv)
+    let n = sealed.len()
+    cipher.apply(mut sealed.items.slice_mut(0, n))
+    let out = std.bytes.Bytes.new()
+    for _ in 0..20u64 { out.push_byte(0) }
+    out.push_bytes([2u8, 0, 32])
+    out.push_bytes(intro.auth)
+    out.push_byte(0)
+    out.push_bytes(mine)
+    out.push_bytes(sealed)
+    out.push_bytes(hs_mac(keys[32..64], out))
+    out.into_vec()
+}
+
+/// Checks the service's answer and returns the layer shared only with it.
+fn meet(intro: Intro, secret: [u8; 32], answer: [u8]) -> Hop fails { Bad } {
+    if answer.len < 64 { fail Bad { why: "short rendezvous answer" } }
+    let mine = std.crypto.x25519_public(secret)
+    let theirs = array32(answer[0..32])
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(exchange(secret, theirs)?)
+    input.push_bytes(exchange(secret, intro.enc)?)
+    input.push_bytes(intro.auth)
+    input.push_bytes(intro.enc)
+    input.push_bytes(mine)
+    input.push_bytes(theirs)
+    input.push_str(HS_NTOR)
+    let auth = std.bytes.Bytes.new()
+    auth.push_bytes(hs_mac(input, "${HS_NTOR}:hs_verify"))
+    auth.push_bytes(intro.auth)
+    auth.push_bytes(intro.enc)
+    auth.push_bytes(theirs)
+    auth.push_bytes(mine)
+    auth.push_str(HS_NTOR)
+    auth.push_str("Server")
+    if !std.crypto.ct_eq(hs_mac(auth, "${HS_NTOR}:hs_mac"), answer[32..64]) {
+        fail Bad { why: "the onion service could not prove its key" }
+    }
+    let seed = std.bytes.Bytes.new()
+    seed.push_bytes(hs_mac(input, "${HS_NTOR}:hs_key_extract"))
+    seed.push_str("${HS_NTOR}:hs_key_expand")
+    Hop.service(std.crypto.shake256(seed, 128))
+}

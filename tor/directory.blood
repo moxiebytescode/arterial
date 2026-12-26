@@ -1,0 +1,307 @@
+/// The network directory: which relays exist, signed by a majority of the directory authorities.
+namespace tor
+
+@derive(Copy, Eq)
+pub struct Relay {
+    pub rsa: [u8; 20]
+    pub ed: [u8; 32]
+    pub ntor: [u8; 32]
+    pub addr: [u8; 4]
+    pub port: u16
+    pub hsdir: bool
+    pub weight: u64
+}
+
+/// A relay the consensus lists. The rest of its keys are in the microdescriptor with this digest.
+@derive(Copy)
+struct Listed { relay: Relay, digest: [u8; 32] }
+
+struct Consensus {
+    valid_after: u64
+    interval: u64
+    valid_until: u64
+    /// Shared random values, which place onion descriptors on the relays that hold them.
+    current: Option<[u8; 32]>
+    previous: Option<[u8; 32]>
+    params: Map<str, u64>
+    listed: Vec<Listed>
+}
+
+/// One authority's signing key, certified by the identity the client was configured with.
+struct Authority { id: [u8; 20], modulus: Vec<u8>, exponent: Vec<u8> }
+
+fn text_of(bytes: [u8]) -> str fails { Bad } {
+    (try std.text.from_utf8_slice(bytes)).ok() ?? fail Bad { why: "a directory document is not text" }
+}
+
+fn unbase64(text: str) -> Vec<u8> fails { Bad } {
+    let bare = text.trim()
+    while bare.ends_with("=") { bare = bare[0..bare.len() - 1].clone() }
+    (try std.enc.base64_decode_vec(bare, .StandardNoPad)).ok() ?? fail Bad { why: "bad base64 in a directory document" }
+}
+fn unbase64_32(text: str) -> [u8; 32] fails { Bad } {
+    let raw = unbase64(text)?
+    if raw.len() != 32 { fail Bad { why: "wrong key length in a directory document" } }
+    array32(raw)
+}
+fn hex20(text: str) -> [u8; 20] fails { Bad } {
+    let raw = (try std.enc.hex_decode_vec(text.trim())).ok() ?? fail Bad { why: "bad fingerprint" }
+    if raw.len() != 20 { fail Bad { why: "bad fingerprint" } }
+    array20(raw)
+}
+fn parsed(text: str) -> Option<u64> { let n: Option<u64> = try std.num.parse_u64(text); n }
+fn number(text: str) -> u64 fails { Bad } {
+    parsed(text) ?? fail Bad { why: "bad number in a directory document" }
+}
+
+/// Seconds since the Unix epoch for `YYYY-MM-DD HH:MM:SS`, which is always UTC.
+fn seconds(text: str) -> u64 fails { Bad } {
+    let t = text.trim()
+    if t.len() != 19 { fail Bad { why: "bad date" } }
+    let year = number(t[0..4])?
+    let month = number(t[5..7])?
+    let day = number(t[8..10])?
+    if year < 1970 || month < 1 || month > 12 || day < 1 || day > 31 { fail Bad { why: "bad date" } }
+    // Days from 0000-03-01, so the leap day ends the year.
+    let y = if month <= 2 { year - 1 } else { year }
+    let m = (month + 9) % 12
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 1 - 719468
+    days * 86400 + number(t[11..13])? * 3600 + number(t[14..16])? * 60 + number(t[17..19])?
+}
+
+/// The base64 object after line `at`, without its BEGIN and END lines.
+fn object(lines: Vec<str>, at: u64) -> Vec<u8> fails { Bad } {
+    let body = ""
+    let i = at + 1
+    if i >= lines.len() || !lines[i].starts_with("-----BEGIN ") { fail Bad { why: "missing object" } }
+    i += 1
+    while i < lines.len() && !lines[i].starts_with("-----END ") {
+        body.push(lines[i])
+        i += 1
+    }
+    if i >= lines.len() { fail Bad { why: "unfinished object" } }
+    unbase64(body)?
+}
+
+/// Modulus and exponent of a DER RSAPublicKey, without leading zeros.
+fn rsa_key(der: [u8]) -> (Vec<u8>, Vec<u8>) fails { Bad } {
+    let r = Reader { at: 0 }
+    let _ = der_item(der, mut r, 0x30)?
+    let n = der_item(der, mut r, 2)?
+    let modulus = take(der, mut r, n)?
+    let e = der_item(der, mut r, 2)?
+    let exponent = take(der, mut r, e)?
+    if modulus.len < 2 || exponent.len < 1 { fail Bad { why: "bad RSA key" } }
+    let n_bare = std.slice.to_vec(if modulus[0] == 0 { modulus[1..] } else { modulus })
+    if !tls.rsa_key_ok(n_bare, exponent) { fail Bad { why: "bad RSA key" } }
+    (n_bare, std.slice.to_vec(exponent))
+}
+fn der_item(der: [u8], mut r: Reader, tag: u64) -> u64 fails { Bad } {
+    if take8(der, mut r)? != tag { fail Bad { why: "bad RSA key" } }
+    let first = take8(der, mut r)?
+    match first {
+        0x81 => take8(der, mut r)?
+        0x82 => take16(der, mut r)?
+        _ if first < 0x80 => first
+        _ => fail Bad { why: "bad RSA key" }
+    }
+}
+
+/// Tor signs a bare digest with PKCS#1 v1.5 padding and no algorithm name.
+fn rsa_signed(modulus: [u8], exponent: [u8], digest: [u8], signature: [u8]) -> bool {
+    if signature.len != modulus.len || modulus.len < digest.len + 11 { return false }
+    if !tls.rsa_key_ok(modulus, exponent) || !below(signature, modulus) { return false }
+    let out = std.bytes.Bytes.new()
+    tls.rsa_modpow(signature, exponent, modulus, mut out)
+    let want = std.bytes.Bytes.new()
+    want.push_u16_be(1)
+    for _ in 0..modulus.len - digest.len - 3 { want.push_byte(255) }
+    want.push_byte(0)
+    want.push_bytes(digest)
+    std.crypto.ct_eq(out, want)
+}
+fn below(a: [u8], b: [u8]) -> bool requires a.len == b.len {
+    for i in 0..a.len { if a[i] != b[i] { return a[i] < b[i] } }
+    false
+}
+
+/// The signing keys in `body` that a configured authority certifies and that are not expired.
+fn read_authorities(body: [u8], trusted: Vec<[u8; 20]>, now: u64) -> Vec<Authority> fails { Bad } {
+    let out: Vec<Authority> = []
+    for part in text_of(body)?.split("dir-key-certificate-version ") {
+        if part.is_empty() { continue }
+        // One unreadable certificate must not hide the others.
+        if (try read_authority("dir-key-certificate-version $part", trusted, now)) is .Ok(a) { out.push(a) }
+    }
+    out
+}
+
+fn read_authority(cert: str, trusted: Vec<[u8; 20]>, now: u64) -> Authority fails { Bad } {
+    let lines = cert.lines()
+    let id: [u8; 20] = [0; 20]
+    let identity: Vec<u8> = []
+    let signing: Vec<u8> = []
+    let signature: Vec<u8> = []
+    let expires = 0u64
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.starts_with("fingerprint ") { id = hex20(line[12..])? }
+        if line.starts_with("dir-key-expires ") { expires = seconds(line[16..])? }
+        if line == "dir-identity-key" { identity = object(lines, i)? }
+        if line == "dir-signing-key" { signing = object(lines, i)? }
+        if line == "dir-key-certification" { signature = object(lines, i)? }
+    }
+    if !trusted.contains(id) || std.crypto.sha1(identity) != id { fail Bad { why: "unknown directory authority" } }
+    if expires < now { fail Bad { why: "expired authority key" } }
+    let mark = "\ndir-key-certification\n"
+    let end = (try cert.find(mark)).ok() ?? fail Bad { why: "unsigned authority key" }
+    let (n, e) = rsa_key(identity)?
+    if !rsa_signed(n, e, std.crypto.sha1(cert[0..end + mark.len()]), signature) { fail Bad { why: "forged authority key" } }
+    let (modulus, exponent) = rsa_key(signing)?
+    Authority { id, modulus, exponent }
+}
+
+/// Reads a microdescriptor consensus that more than half of `trusted` signed and that is current.
+fn read_consensus(body: [u8], keys: Vec<Authority>, trusted: Vec<[u8; 20]>, now: u64) -> Consensus fails { Bad } {
+    let text = text_of(body)?
+    let mark = "\ndirectory-signature "
+    let end = (try text.find(mark)).ok() ?? fail Bad { why: "unsigned consensus" }
+    let digest = std.crypto.sha256(text[0..end + mark.len()])
+    let lines = text[end + 1..].lines()
+    let signers: Vec<[u8; 20]> = []
+    for i in 0..lines.len() {
+        let words = lines[i].split(" ")
+        if words[0] != "directory-signature" || words.len() != 4 || words[1] != "sha256" { continue }
+        let id = hex20(words[2])?
+        if signers.contains(id) || !trusted.contains(id) { continue }
+        let signature = object(lines, i)?
+        if keys.any({ k => k.id == id && rsa_signed(k.modulus, k.exponent, digest, signature) }) { signers.push(id) }
+    }
+    if signers.len() * 2 <= trusted.len() { fail Bad { why: "too few directory authorities signed the consensus" } }
+
+    let c = Consensus { valid_after: 0, interval: 0, valid_until: 0, current: .None, previous: .None, params: Map.new(), listed: [] }
+    let running = false
+    for line in text[0..end].lines() {
+        let words = line.split(" ")
+        match words[0] {
+            "valid-after" => c.valid_after = seconds(line[12..])?
+            "fresh-until" => {
+                let fresh = seconds(line[12..])?
+                if c.valid_after == 0 || fresh <= c.valid_after { fail Bad { why: "bad consensus dates" } }
+                c.interval = fresh - c.valid_after
+            }
+            "valid-until" => c.valid_until = seconds(line[12..])?
+            "shared-rand-current-value" if words.len() >= 3 => c.current = .Some(unbase64_32(words[2])?)
+            "shared-rand-previous-value" if words.len() >= 3 => c.previous = .Some(unbase64_32(words[2])?)
+            "params" => for p in words[1..] {
+                let pair = p.split("=")
+                if pair.len() == 2 && parsed(pair[1]) is .Some(v) { c.params.insert(pair[0].clone(), v) }
+            }
+            "r" if words.len() >= 8 => {
+                let id = unbase64(words[2])?
+                if id.len() != 20 { fail Bad { why: "bad relay identity" } }
+                let relay = Relay {
+                    rsa: array20(id), ed: [0; 32], ntor: [0; 32], addr: ipv4(words[5])?, port: port_of(words[6])?,
+                    hsdir: false, weight: 0,
+                }
+                c.listed.push(Listed { relay, digest: [0; 32] })
+                running = false
+            }
+            "m" if c.listed.len() > 0 && words.len() >= 2 => c.listed[c.listed.len() - 1].digest = unbase64_32(words[1])?
+            "s" if c.listed.len() > 0 => {
+                running = words.contains("Running") && words.contains("Valid")
+                c.listed[c.listed.len() - 1].relay.hsdir = running && words.contains("HSDir")
+            }
+            "w" if c.listed.len() > 0 && running && words.len() >= 2 && words[1].starts_with("Bandwidth=") =>
+                c.listed[c.listed.len() - 1].relay.weight = number(words[1][10..])?
+            _ => {}
+        }
+    }
+    // The dates allow the clock skew that Tor clients allow.
+    if c.interval == 0 || c.valid_after > now + 1800 || c.valid_until + 1800 < now { fail Bad { why: "the consensus is not current" } }
+    c
+}
+
+pub fn ipv4(text: str) -> [u8; 4] fails { Bad } {
+    let parts = text.split(".")
+    if parts.len() != 4 { fail Bad { why: "bad IPv4 address" } }
+    let out: [u8; 4] = [0; 4]
+    for i in 0..4u64 {
+        let n = number(parts[i])?
+        if n > 255 { fail Bad { why: "bad IPv4 address" } }
+        out[i] = n.to_u8()
+    }
+    out
+}
+fn port_of(text: str) -> u16 fails { Bad } {
+    let n = number(text)?
+    if n > 65535 { fail Bad { why: "bad port" } }
+    n.to_u16()
+}
+
+/// Completes each listed relay whose microdescriptor is in `body`. The consensus signed the digests.
+fn read_microdescriptors(body: [u8], wanted: Vec<Listed>) -> Vec<Relay> fails { Bad } {
+    let out: Vec<Relay> = []
+    let text = "\n${text_of(body)?}"
+    for part in text.split("\nonion-key\n") {
+        if part.trim().is_empty() { continue }
+        let whole = if part.ends_with("\n") { "onion-key\n$part" } else { "onion-key\n$part\n" }
+        let digest = std.crypto.sha256(whole)
+        let .Some(listed) = wanted.find({ l => l.digest == digest }) else { continue }
+        let relay = listed.relay
+        let keys = 0u64
+        for line in whole.lines() {
+            if line.starts_with("ntor-onion-key ") { relay.ntor = unbase64_32(line[15..])?; keys += 1 }
+            if line.starts_with("id ed25519 ") { relay.ed = unbase64_32(line[11..])?; keys += 1 }
+        }
+        if keys == 2 { out.push(relay) }
+    }
+    out
+}
+
+/// An Ed25519 certificate (cert-spec.txt).
+struct EdCert { kind: u8, key: [u8; 32], signer: Option<[u8; 32]>, raw: Vec<u8> }
+
+fn read_cert(raw: [u8], now: u64) -> EdCert fails { Bad } {
+    let r = Reader { at: 0 }
+    if take8(raw, mut r)? != 1 { fail Bad { why: "unknown certificate version" } }
+    let kind = take8(raw, mut r)?.to_u8()
+    if take32(raw, mut r)? * 3600 < now { fail Bad { why: "expired relay certificate" } }
+    let _ = take8(raw, mut r)?
+    let key = array32(take(raw, mut r, 32)?)
+    let signer: Option<[u8; 32]> = .None
+    for _ in 0..take8(raw, mut r)? {
+        let size = take16(raw, mut r)?
+        let extension = take8(raw, mut r)?
+        let flags = take8(raw, mut r)?
+        let body = take(raw, mut r, size)?
+        if extension == 4 && size == 32 { signer = .Some(array32(body)) }
+        else if flags & 1 == 1 { fail Bad { why: "unknown certificate extension" } }
+    }
+    if raw.len - r.at != 64 { fail Bad { why: "bad certificate length" } }
+    EdCert { kind, key, signer, raw: std.slice.to_vec(raw) }
+}
+
+fn EdCert.is_signed_by(c: EdCert, key: [u8; 32]) -> bool {
+    let end = c.raw.len() - 64
+    std.crypto.ed25519_verify_bytes(key, c.raw[0..end], c.raw[end..]) is .Valid
+}
+
+/// Checks a CERTS cell: the relay with identity `ed` certified a signing key, which certified the
+/// certificate `peer` that this TLS session used.
+fn check_link(body: [u8], ed: [u8; 32], peer: [u8; 32], now: u64) fails { Bad } {
+    let r = Reader { at: 0 }
+    let signing: Option<EdCert> = .None
+    let link: Option<EdCert> = .None
+    for _ in 0..take8(body, mut r)? {
+        let kind = take8(body, mut r)?
+        let size = take16(body, mut r)?
+        let raw = take(body, mut r, size)?
+        if kind == 4 { signing = .Some(read_cert(raw, now)?) }
+        if kind == 5 { link = .Some(read_cert(raw, now)?) }
+    }
+    let s = signing ?? fail Bad { why: "the first relay sent no signing key" }
+    let l = link ?? fail Bad { why: "the first relay sent no link certificate" }
+    if s.kind != 4 || !s.is_signed_by(ed) { fail Bad { why: "the first relay is not the configured one" } }
+    if l.kind != 5 || !l.is_signed_by(s.key) || l.key != peer { fail Bad { why: "someone is between this client and the first relay" } }
+}

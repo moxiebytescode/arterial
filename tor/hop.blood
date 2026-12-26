@@ -1,0 +1,153 @@
+/// Circuit cryptography: the key exchanges with each relay, and the layered relay cells.
+namespace tor
+
+const CELL_BODY: u64 = 509
+const RELAY_DATA: u64 = 498
+const NTOR: str = "ntor-curve25519-sha256-1"
+
+enum Sum { Sha1(std.crypto.Sha1), Sha3(std.crypto.Sha3_256) }
+
+/// The running digest after `body`.
+fn Sum.with(s: Sum, body: [u8]) -> Sum {
+    match s {
+        .Sha1(h) => { let next = h; next.update(body); .Sha1(next) }
+        .Sha3(h) => { let next = h.fork(); next.update(body); .Sha3(next) }
+    }
+}
+
+fn Sum.first20(s: Sum) -> [u8; 20] {
+    match s {
+        .Sha1(h) => { let out: [u8; 20] = [0; 20]; h.finish_into(mut out); out }
+        .Sha3(h) => { let out: [u8; 32] = [0; 32]; h.finish_into(mut out); array20(out[0..20]) }
+    }
+}
+
+/// One layer of a circuit: a relay, or the onion service at the far end.
+struct Hop { out: Ctr, back: Ctr, out_sum: Sum, back_sum: Sum }
+
+fn Hop.relay(keys: [u8]) -> Hop requires keys.len == 72 {
+    let out = std.crypto.Sha1.new()
+    let back = std.crypto.Sha1.new()
+    out.update(keys[0..20])
+    back.update(keys[20..40])
+    let iv: [u8; 16] = [0; 16]
+    Hop { out: Ctr.new(keys[40..56], iv), back: Ctr.new(keys[56..72], iv), out_sum: .Sha1(out), back_sum: .Sha1(back) }
+}
+
+fn Hop.service(keys: [u8]) -> Hop requires keys.len == 128 {
+    let out = std.crypto.Sha3_256.new()
+    let back = std.crypto.Sha3_256.new()
+    out.update(keys[0..32])
+    back.update(keys[32..64])
+    let iv: [u8; 16] = [0; 16]
+    Hop { out: Ctr.new(keys[64..96], iv), back: Ctr.new(keys[96..128], iv), out_sum: .Sha3(out), back_sum: .Sha3(back) }
+}
+
+/// A relay message for the last hop, encrypted for every hop. Also returns that hop's digest,
+/// which its answer to a full window must repeat.
+fn seal_relay(mut hops: Vec<Hop>, command: u8, stream: u64, data: [u8]) -> (Vec<u8>, [u8; 20])
+    requires hops.len() > 0 && data.len <= RELAY_DATA {
+    let body = Vec.filled<u8>(CELL_BODY, 0)
+    body[0] = command
+    body[3] = (stream >> 8).to_u8()
+    body[4] = (stream & 255).to_u8()
+    body[9] = (data.len >> 8).to_u8()
+    body[10] = (data.len & 255).to_u8()
+    for i in 0..data.len { body[11 + i] = data[i] }
+    let last = hops.len() - 1
+    hops[last].out_sum = hops[last].out_sum.with(body)
+    let digest = hops[last].out_sum.first20()
+    for i in 0..4u64 { body[5 + i] = digest[i] }
+    for i in 0..hops.len() { hops[last - i].out.apply(mut body.items.slice_mut(0, CELL_BODY)) }
+    (body, digest)
+}
+
+struct RelayCell { hop: u64, command: u8, stream: u64, data: Vec<u8>, digest: [u8; 20] }
+
+/// Peels layers until one hop's digest matches.
+fn open_relay(mut hops: Vec<Hop>, move body: Vec<u8>) -> RelayCell fails { Bad } {
+    for i in 0..hops.len() {
+        hops[i].back.apply(mut body.items.slice_mut(0, CELL_BODY))
+        if body[1] != 0 || body[2] != 0 { continue }
+        let sent = [body[5], body[6], body[7], body[8]]
+        for j in 5..9u64 { body[j] = 0 }
+        let sum = hops[i].back_sum.with(body)
+        let digest = sum.first20()
+        if std.crypto.ct_eq(digest[0..4], sent) {
+            hops[i].back_sum = sum
+            let len = be16(body, 9)
+            if len > RELAY_DATA { fail Bad { why: "relay message is too long" } }
+            return RelayCell { hop: i, command: body[0], stream: be16(body, 3), data: std.slice.to_vec(body[11..11 + len]), digest }
+        }
+        for j in 0..4u64 { body[5 + j] = sent[j] }
+    }
+    fail Bad { why: "a relay cell was altered" }
+}
+
+/// The keys of CREATE_FAST, which relies on the TLS link alone (tor-spec, KDF-TOR).
+fn fast_keys(mine: [u8], answer: [u8]) -> Hop fails { Bad } {
+    let seed = std.slice.to_vec(mine)
+    seed.push_bytes(answer[0..20])
+    let out: Vec<u8> = []
+    for i in 0..5u8 {
+        let part = seed.clone()
+        part.push(i)
+        out.push_bytes(std.crypto.sha1(part))
+    }
+    if !std.crypto.ct_eq(out[0..20], answer[20..40]) { fail Bad { why: "the first relay sent bad keys" } }
+    Hop.relay(out[20..92])
+}
+
+fn exchange(secret: [u8; 32], peer: [u8; 32]) -> [u8; 32] fails { Bad } {
+    (try std.crypto.x25519_shared(secret, peer)).ok() ?? fail Bad { why: "bad key share" }
+}
+
+fn ntor_request(relay: Relay, secret: [u8; 32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(relay.rsa)
+    out.push_bytes(relay.ntor)
+    out.push_bytes(std.crypto.x25519_public(secret))
+    out.into_vec()
+}
+
+fn ntor_finish(relay: Relay, secret: [u8; 32], answer: [u8]) -> Hop fails { Bad } {
+    if answer.len < 64 { fail Bad { why: "short circuit answer" } }
+    let mine = std.crypto.x25519_public(secret)
+    let theirs = array32(answer[0..32])
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(exchange(secret, theirs)?)
+    input.push_bytes(exchange(secret, relay.ntor)?)
+    input.push_bytes(relay.rsa)
+    input.push_bytes(relay.ntor)
+    input.push_bytes(mine)
+    input.push_bytes(theirs)
+    input.push_str(NTOR)
+    let auth = std.bytes.Bytes.new()
+    auth.push_bytes(std.crypto.hmac_sha256("${NTOR}:verify", input))
+    auth.push_bytes(relay.rsa)
+    auth.push_bytes(relay.ntor)
+    auth.push_bytes(theirs)
+    auth.push_bytes(mine)
+    auth.push_str(NTOR)
+    auth.push_str("Server")
+    if !std.crypto.ct_eq(std.crypto.hmac_sha256("${NTOR}:mac", auth), answer[32..64]) {
+        fail Bad { why: "a relay could not prove its key" }
+    }
+    let seed = std.crypto.hmac_sha256("${NTOR}:key_extract", input)
+    let keys: [u8; 72] = [0; 72]
+    tls.hkdf_expand(.Sha256, seed, "${NTOR}:key_expand", mut keys)
+    Hop.relay(keys)
+}
+
+/// How to reach a relay, as EXTEND2 and INTRODUCE1 write it.
+fn link_specifiers(relay: Relay) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([3u8, 0, 6])
+    out.push_bytes(relay.addr)
+    out.push_u16_be(relay.port)
+    out.push_bytes([2u8, 20])
+    out.push_bytes(relay.rsa)
+    out.push_bytes([3u8, 32])
+    out.push_bytes(relay.ed)
+    out.into_vec()
+}

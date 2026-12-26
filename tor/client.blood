@@ -1,0 +1,680 @@
+/// The client: one link to a pinned entry relay, circuits over it, and connections to onion services.
+/// It performs no input or output. The host passes in bytes and the time, then moves `output` to the
+/// relay and reads `events`. It never offers another route: without the link, nothing is sent.
+namespace tor
+
+/// What a client must know before it trusts anything from the network.
+pub struct Config {
+    /// SHA-1 of each directory authority's identity key.
+    pub authorities: Vec<[u8; 20]>
+    /// The Ed25519 identity and address of the first relay.
+    pub entry: [u8; 32]
+    pub entry_addr: [u8; 4]
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    /// The directory is loaded, so connections can start.
+    Ready
+    Connected(u64)
+    Data { conn: u64, bytes: Vec<u8> }
+    /// The far side closed the connection.
+    Closed(u64)
+    Failed { conn: u64, why: str }
+}
+
+const MAX_TRIES: u64 = 3
+const ATTEMPT_MS: u64 = 30_000
+const START_MS: u64 = 60_000
+const MAX_DOCUMENT: u64 = 16 * 1024 * 1024
+/// Microdescriptors asked for in one request.
+const BATCH: u64 = 90
+
+/// An unpredictable stream from the host's 32-byte seed.
+struct Random { seed: [u8; 32], count: u64 }
+fn Random.next(mut r: Random) -> [u8; 32] {
+    r.count += 1
+    sha3(["arterial tor random", r.seed, int8(r.count)])
+}
+
+enum LinkStage { Tls, Versions, Certificates, Open }
+
+@derive(Copy, Eq)
+enum Goal { Directory, Descriptor(u64), Meeting(u64), Introduction(u64) }
+
+@derive(Copy, Eq)
+enum Job { Authorities, Consensus, Relays, Descriptor(u64), Connection(u64) }
+
+struct Stream {
+    id: u64
+    job: Job
+    is_open: bool
+    body: Vec<u8>
+    outbox: Vec<u8>
+    sent: u64
+    credit: u64
+    received: u64
+}
+
+struct Circuit {
+    id: u32
+    goal: Goal
+    /// Empty for the one-hop directory circuit, which uses CREATE_FAST.
+    path: Vec<Relay>
+    hops: Vec<Hop>
+    secret: [u8; 32]
+    streams: Vec<Stream>
+    next_stream: u64
+    /// Data cells this side may still send, and the digests the far side must prove it received.
+    credit: u64
+    sent: u64
+    proofs: Vec<[u8; 20]>
+    received: u64
+    dead: bool
+}
+
+struct Conn {
+    id: u64
+    onion: Onion
+    port: u16
+    is_open: bool
+    blinded: [u8; 32]
+    sub: [u8; 32]
+    /// Relays still to ask for the descriptor, then introduction points still to try.
+    places: Vec<Relay>
+    intros: Vec<Intro>
+    intro: Option<Intro>
+    secret: [u8; 32]
+    cookie: [u8; 20]
+    meeting: Option<Relay>
+    meeting_ready: bool
+    tries: u64
+    deadline_ms: u64
+}
+
+pub struct Client {
+    priv config: Config
+    priv random: Random
+    priv now_ms: u64
+    priv start_deadline_ms: u64
+    priv tls: Tls
+    priv tx: std.bytes.Bytes
+    priv cells: Vec<u8>
+    priv link: LinkStage
+    priv link_checked: bool
+    priv circuits: Vec<Circuit>
+    priv next_circuit: u32
+    priv conns: Vec<Conn>
+    priv next_conn: u64
+    priv events: Vec<Event>
+    priv authorities: Vec<Authority>
+    priv consensus: Option<Consensus>
+    /// A newer consensus whose relays are still loading.
+    priv loading: Option<Consensus>
+    /// Relay keys by `digest_name`.
+    priv known: Map<str, Relay>
+    priv relays: Vec<Relay>
+}
+
+/// Starts a client. `seed` must be 32 fresh bytes from a cryptographic random source.
+pub fn Client.start(move config: Config, seed: [u8; 32], now_ms: u64) -> Client {
+    let random = Random { seed, count: 0 }
+    let tx = std.bytes.Bytes.new()
+    let link = Tls.start(random.next(), random.next(), random.next(), mut tx)
+    Client {
+        config, random, now_ms, start_deadline_ms: now_ms + START_MS, tls: link, tx, cells: [], link: .Tls,
+        link_checked: false, circuits: [], next_circuit: 0x80000001, conns: [], next_conn: 1, events: [],
+        authorities: [], consensus: .None, loading: .None, known: Map.new(), relays: [],
+    }
+}
+
+/// Bytes to send to the entry relay, in order.
+pub fn Client.output(mut c: Client) -> Vec<u8> {
+    let out = std.mem.replace(mut c.tx, std.bytes.Bytes.new())
+    out.into_vec()
+}
+
+pub fn Client.take_events(mut c: Client) -> Vec<Event> { std.mem.take(mut c.events) }
+
+pub fn Client.is_ready(c: Client) -> bool { c.consensus.is_some() }
+
+/// Takes bytes from the entry relay. A failure ends this client: the link cannot be trusted.
+pub fn Client.receive(mut c: Client, bytes: [u8], now_ms: u64) fails { Bad } {
+    c.now_ms = now_ms
+    let was_open = c.tls.is_open()
+    c.tls.receive(bytes, mut c.cells, mut c.tx)?
+    if !was_open && c.tls.is_open() {
+        c.tls.send([0u8, 0, 7, 0, 4, 0, 4, 0, 5], mut c.tx)      // VERSIONS: 4 and 5
+        c.link = .Versions
+    }
+    let cells = std.mem.take(mut c.cells)
+    let at = 0u64
+    loop {
+        let r = Reader { at }
+        let .Ok((circuit, command, body)) = try read_cell(cells, mut r, c.link is .Versions) else { break }
+        at = r.at
+        c.cell(circuit, command, body)?
+    }
+    let rest = std.slice.to_vec(cells[at..])
+    c.cells = move rest
+    c.circuits.retain({ x => !x.dead })
+}
+
+/// Call it about once a second: it ends attempts that take too long and keeps the directory current.
+pub fn Client.tick(mut c: Client, now_ms: u64) fails { Bad } {
+    c.now_ms = now_ms
+    let due = false
+    match c.consensus {
+        .None => if now_ms > c.start_deadline_ms { fail Bad { why: "the Tor network did not answer in time" } }
+        .Some(d) => due = now_ms / 1000 > d.valid_after + d.interval * 3 / 2
+    }
+    if due && !c.circuits.any({ x => x.goal is .Directory }) { c.load_directory() }
+    let late: Vec<u64> = []
+    for conn in c.conns { if !conn.is_open && now_ms > conn.deadline_ms { late.push(conn.id) } }
+    for id in late { c.retry(id, "the onion service did not answer in time") }
+    c.circuits.retain({ x => !x.dead })
+}
+
+/// Starts a connection to an onion service. `Connected` or `Failed` follows.
+pub fn Client.connect(mut c: Client, onion: Onion, port: u16, now_ms: u64) -> u64 requires c.is_ready() {
+    c.now_ms = now_ms
+    let id = c.next_conn
+    c.next_conn += 1
+    c.conns.push(Conn {
+        id, onion, port, is_open: false, blinded: [0; 32], sub: [0; 32], places: [], intros: [], intro: .None,
+        secret: [0; 32], cookie: [0; 20], meeting: .None, meeting_ready: false, tries: 0, deadline_ms: 0,
+    })
+    c.attempt(id)
+    id
+}
+
+/// Sends on an open connection. Returns false when it is not open.
+pub fn Client.send(mut c: Client, conn: u64, bytes: [u8]) -> bool {
+    for i in 0..c.circuits.len() {
+        if c.circuits[i].dead || c.circuits[i].goal != .Meeting(conn) { continue }
+        for s in 0..c.circuits[i].streams.len() {
+            if !c.circuits[i].streams[s].is_open { continue }
+            c.circuits[i].streams[s].outbox.push_bytes(bytes)
+            c.flush(i)
+            return true
+        }
+    }
+    false
+}
+
+/// Bytes accepted by `send` that the far side's window does not allow yet.
+pub fn Client.waiting(c: Client, conn: u64) -> u64 {
+    let n = 0u64
+    for x in c.circuits { if x.goal == .Meeting(conn) { for s in x.streams { n += s.outbox.len() - s.sent } } }
+    n
+}
+
+pub fn Client.close(mut c: Client, conn: u64) {
+    c.drop_circuits(conn)
+    c.conns.retain({ x => x.id != conn })
+}
+
+// Cells.
+
+fn read_cell(b: [u8], mut r: Reader, short: bool) -> (u32, u8, Vec<u8>) fails { Bad } {
+    let circuit = if short { take16(b, mut r)? } else { take32(b, mut r)? }
+    let command = take8(b, mut r)?.to_u8()
+    let size = if command == 7 || command >= 128 { take16(b, mut r)? } else { CELL_BODY }
+    (circuit.to_u32(), command, std.slice.to_vec(take(b, mut r, size)?))
+}
+
+fn Client.put_cell(mut c: Client, circuit: u32, command: u8, body: [u8]) requires body.len <= CELL_BODY {
+    let out = std.bytes.Bytes.with_capacity(514)
+    out.push_u32_be(circuit)
+    out.push_byte(command)
+    out.push_bytes(body)
+    while out.len() < 514 { out.push_byte(0) }
+    c.tls.send(out, mut c.tx)
+}
+
+fn Client.cell(mut c: Client, circuit: u32, command: u8, move body: Vec<u8>) fails { Bad } {
+    match (c.link, command) {
+        (.Versions, 7) => {
+            let ok = false
+            for i in 0..body.len() / 2 { if be16(body, 2 * i) == 4 || be16(body, 2 * i) == 5 { ok = true } }
+            if !ok { fail Bad { why: "the first relay speaks another link version" } }
+            c.link = .Certificates
+        }
+        (.Certificates, 129) => {
+            check_link(body, c.config.entry, c.tls.peer, c.now_ms / 1000)?
+            c.link_checked = true
+        }
+        (.Certificates, 8) => {
+            if !c.link_checked { fail Bad { why: "the first relay did not prove who it is" } }
+            let info = std.bytes.Bytes.new()
+            info.push_u32_be(0)
+            info.push_bytes([4u8, 4])
+            info.push_bytes(c.config.entry_addr)
+            info.push_byte(0)
+            c.put_cell(0, 8, info)
+            c.link = .Open
+            c.load_directory()
+        }
+        (.Open, 3 | 4 | 6 | 11) => {
+            let .Some(i) = c.circuits.find_index({ x => x.id == circuit && !x.dead }) else { return }
+            // A broken circuit is replaced. Only the link itself is fatal.
+            let handled = try c.circuit_cell(i, command, move body)
+            if handled is .Err(e) { c.lost(i, e.why)? }
+        }
+        (.Versions, _) => fail Bad { why: "unexpected cell before the link opened" }
+        _ => {}
+    }
+}
+
+fn Client.circuit_cell(mut c: Client, i: u64, command: u8, move body: Vec<u8>) fails { Bad } {
+    let mine = c.circuits[i].secret
+    let at = c.circuits[i].hops.len()
+    match command {
+        6 if at == 0 && c.circuits[i].path.is_empty() => {
+            c.circuits[i].hops.push(fast_keys(mine[0..20], body)?)
+            c.built(i)?
+        }
+        11 if at == 0 && c.circuits[i].path.len() > 0 => {
+            if be16(body, 0) != 64 { fail Bad { why: "bad circuit answer" } }
+            c.circuits[i].hops.push(ntor_finish(c.circuits[i].path[0], mine, body[2..66])?)
+            c.extend(i)?
+        }
+        3 if at > 0 => {
+            let cell = open_relay(mut c.circuits[i].hops, move body)?
+            c.relay_cell(i, cell)?
+        }
+        4 => fail Bad { why: "a relay closed the circuit" }
+        _ => fail Bad { why: "unexpected circuit cell" }
+    }
+}
+
+fn Client.relay_send(mut c: Client, i: u64, command: u8, stream: u64, data: [u8]) -> [u8; 20] {
+    let (body, digest) = seal_relay(mut c.circuits[i].hops, command, stream, data)
+    // Only RELAY_EARLY may carry EXTEND2.
+    c.put_cell(c.circuits[i].id, if command == 14 { 9 } else { 3 }, body)
+    digest
+}
+
+fn Client.relay_cell(mut c: Client, i: u64, cell: RelayCell) fails { Bad } {
+    if cell.command == 9 { fail Bad { why: "a relay could not extend the circuit" } }
+    if cell.hop + 1 != c.circuits[i].hops.len() { fail Bad { why: "a relay in the middle spoke out of turn" } }
+    let goal = c.circuits[i].goal
+    match cell.command {
+        2 | 3 | 4 => c.stream_cell(i, cell)?
+        5 if cell.stream == 0 => {
+            if c.circuits[i].proofs.is_empty() { fail Bad { why: "unexpected window update" } }
+            let proof = c.circuits[i].proofs[0]
+            let _ = try c.circuits[i].proofs.remove(0)
+            if cell.data.len() < 23 || !std.crypto.ct_eq(cell.data[3..23], proof) { fail Bad { why: "false window update" } }
+            c.circuits[i].credit += 100
+            c.flush(i)
+        }
+        5 => {
+            for s in mut c.circuits[i].streams { if s.id == cell.stream { s.credit = std.num.min(s.credit + 50, 500) } }
+            c.flush(i)
+        }
+        15 => {
+            let at = c.circuits[i].hops.len()
+            if at >= c.circuits[i].path.len() || cell.data.len() < 66 { fail Bad { why: "bad circuit answer" } }
+            let hop = ntor_finish(c.circuits[i].path[at], c.circuits[i].secret, cell.data[2..66])?
+            c.circuits[i].hops.push(hop)
+            c.extend(i)?
+        }
+        39 => if goal is .Meeting(conn) {
+            for x in mut c.conns { if x.id == conn { x.meeting_ready = true } }
+            c.introduce_next(conn)
+        }
+        40 => if goal is .Introduction(conn) {
+            if cell.data.len() < 2 || be16(cell.data, 0) != 0 { fail Bad { why: "the introduction point refused" } }
+            c.destroy(i)
+        }
+        37 => if goal is .Meeting(conn) {
+            let .Some(at) = c.conns.find_index({ x => x.id == conn }) else { return }
+            let intro = c.conns[at].intro ?? fail Bad { why: "unexpected rendezvous" }
+            if c.conns[at].is_open || c.circuits[i].streams.len() > 0 { fail Bad { why: "repeated rendezvous" } }
+            c.circuits[i].hops.push(meet(intro, c.conns[at].secret, cell.data)?)
+            c.begin(i, .Connection(conn), 1, ":${c.conns[at].port}\0", [])
+        }
+        _ => {}
+    }
+}
+
+// Circuits.
+
+fn Client.open_circuit(mut c: Client, goal: Goal, move path: Vec<Relay>) {
+    let id = c.next_circuit
+    c.next_circuit += 1
+    let secret = c.random.next()
+    if path.is_empty() {
+        c.put_cell(id, 5, secret[0..20])
+    } else {
+        let body = std.bytes.Bytes.new()
+        body.push_u16_be(2)
+        body.push_u16_be(84)
+        body.push_bytes(ntor_request(path[0], secret))
+        c.put_cell(id, 10, body)
+    }
+    c.circuits.push(Circuit {
+        id, goal, path, hops: [], secret, streams: [], next_stream: 1, credit: 1000, sent: 0, proofs: [],
+        received: 0, dead: false,
+    })
+}
+
+fn Client.extend(mut c: Client, i: u64) fails { Bad } {
+    let at = c.circuits[i].hops.len()
+    if at == c.circuits[i].path.len() { c.built(i)?; return }
+    let next = c.circuits[i].path[at]
+    let secret = c.random.next()
+    c.circuits[i].secret = secret
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(link_specifiers(next))
+    body.push_u16_be(2)
+    body.push_u16_be(84)
+    body.push_bytes(ntor_request(next, secret))
+    let _ = c.relay_send(i, 14, 0, body)
+}
+
+/// The circuit has all its hops.
+fn Client.built(mut c: Client, i: u64) fails { Bad } {
+    match c.circuits[i].goal {
+        .Directory => {
+            c.get(i, .Authorities, "/tor/keys/all")
+            c.get(i, .Consensus, "/tor/status-vote/current/consensus-microdesc")
+        }
+        .Descriptor(conn) => {
+            let .Some(x) = c.conns.find_index({ x => x.id == conn }) else { return }
+            c.get(i, .Descriptor(conn), "/tor/hs/3/${std.enc.base64_str(c.conns[x].blinded, .StandardNoPad)}")
+        }
+        .Meeting(conn) => {
+            let .Some(x) = c.conns.find_index({ x => x.id == conn }) else { return }
+            let cookie = c.conns[x].cookie
+            let _ = c.relay_send(i, 33, 0, cookie)
+        }
+        .Introduction(conn) => {
+            let .Some(x) = c.conns.find_index({ x => x.id == conn }) else { return }
+            let intro = c.conns[x].intro ?? fail Bad { why: "no introduction point" }
+            let meeting = c.conns[x].meeting ?? fail Bad { why: "no meeting point" }
+            let body = introduce(intro, c.conns[x].secret, c.conns[x].sub, c.conns[x].cookie, meeting)?
+            let _ = c.relay_send(i, 34, 0, body)
+        }
+    }
+}
+
+fn Client.destroy(mut c: Client, i: u64) {
+    if c.circuits[i].dead { return }
+    c.circuits[i].dead = true
+    c.put_cell(c.circuits[i].id, 4, [0u8])
+}
+
+fn Client.drop_circuits(mut c: Client, conn: u64) {
+    for i in 0..c.circuits.len() {
+        if c.circuits[i].goal == .Descriptor(conn) || c.circuits[i].goal == .Meeting(conn) || c.circuits[i].goal == .Introduction(conn) {
+            c.destroy(i)
+        }
+    }
+}
+
+/// A circuit broke: do the same work another way.
+fn Client.lost(mut c: Client, i: u64, why: str) fails { Bad } {
+    let goal = c.circuits[i].goal
+    c.destroy(i)
+    match goal {
+        .Directory => { c.loading = .None; if !c.is_ready() { fail Bad { why: why.clone() } } }
+        .Descriptor(conn) => c.find_descriptor(conn, why)
+        .Introduction(conn) => c.introduce_next(conn)
+        .Meeting(conn) => {
+            if c.conns.any({ x => x.id == conn && x.is_open }) { c.close(conn); c.events.push(.Closed(conn)) }
+            else { c.retry(conn, why) }
+        }
+    }
+}
+
+/// A relay chosen by bandwidth, other than those in `not`.
+fn Client.pick(mut c: Client, not: Vec<[u8; 20]>) -> Option<Relay> {
+    let total = 0u64
+    for r in c.relays { if !not.contains(r.rsa) { total += r.weight } }
+    if total == 0 { return .None }
+    let at = be64(c.random.next(), 0) % total
+    for r in c.relays {
+        if not.contains(r.rsa) { continue }
+        if at < r.weight { return .Some(r) }
+        at -= r.weight
+    }
+    .None
+}
+
+/// Entry, middle, target. A relay will not extend back to where the circuit came from, so a target
+/// that is also the entry gets a second middle.
+fn Client.route(mut c: Client, target: Relay) -> Option<Vec<Relay>> {
+    let .Some(entry) = c.relays.find({ r => r.ed == c.config.entry }) else { return .None }
+    let first = c.pick([entry.rsa, target.rsa])?
+    if target.rsa != entry.rsa { return .Some([entry, first, target]) }
+    let second = c.pick([entry.rsa, first.rsa])?
+    .Some([entry, first, second, target])
+}
+
+// Streams.
+
+fn Client.begin(mut c: Client, i: u64, job: Job, command: u8, address: str, move outbox: Vec<u8>) {
+    let id = c.circuits[i].next_stream
+    c.circuits[i].next_stream += 1
+    c.circuits[i].streams.push(Stream { id, job, is_open: false, body: [], outbox, sent: 0, credit: 500, received: 0 })
+    let _ = c.relay_send(i, command, id, address)
+}
+
+fn Client.get(mut c: Client, i: u64, job: Job, path: str) {
+    c.begin(i, job, 13, "", std.bytes.of_str("GET $path HTTP/1.0\r\n\r\n"))
+}
+
+fn Client.flush(mut c: Client, i: u64) {
+    for s in 0..c.circuits[i].streams.len() {
+        loop {
+            let from = c.circuits[i].streams[s].sent
+            let end = std.num.min(from + RELAY_DATA, c.circuits[i].streams[s].outbox.len())
+            if from == end || !c.circuits[i].streams[s].is_open { break }
+            if c.circuits[i].credit == 0 || c.circuits[i].streams[s].credit == 0 { break }
+            let part = std.slice.to_vec(c.circuits[i].streams[s].outbox[from..end])
+            let digest = c.relay_send(i, 2, c.circuits[i].streams[s].id, part)
+            c.circuits[i].streams[s].sent = end
+            c.circuits[i].streams[s].credit -= 1
+            c.circuits[i].credit -= 1
+            c.circuits[i].sent += 1
+            if c.circuits[i].sent % 100 == 0 { c.circuits[i].proofs.push(digest) }
+        }
+        if c.circuits[i].streams[s].sent == c.circuits[i].streams[s].outbox.len() {
+            c.circuits[i].streams[s].sent = 0
+            c.circuits[i].streams[s].outbox = []
+        }
+    }
+}
+
+fn Client.stream_cell(mut c: Client, i: u64, cell: RelayCell) fails { Bad } {
+    let at = c.circuits[i].streams.find_index({ s => s.id == cell.stream })
+    if cell.command == 2 {
+        // Every data cell counts against the circuit, even for a stream that already ended.
+        c.circuits[i].received += 1
+        if c.circuits[i].received % 100 == 0 {
+            let proof = std.bytes.Bytes.new()
+            proof.push_bytes([1u8, 0, 20])
+            proof.push_bytes(cell.digest)
+            let _ = c.relay_send(i, 5, 0, proof)
+        }
+    }
+    let .Some(s) = at else { return }
+    let job = c.circuits[i].streams[s].job
+    match cell.command {
+        4 => {
+            c.circuits[i].streams[s].is_open = true
+            if job is .Connection(conn) {
+                for x in mut c.conns { if x.id == conn { x.is_open = true } }
+                c.events.push(.Connected(conn))
+            }
+            c.flush(i)
+        }
+        2 => {
+            if !c.circuits[i].streams[s].is_open { fail Bad { why: "data before the stream opened" } }
+            c.circuits[i].streams[s].received += 1
+            if c.circuits[i].streams[s].received % 50 == 0 { let _ = c.relay_send(i, 5, cell.stream, "") }
+            if job is .Connection(conn) {
+                c.events.push(.Data { conn, bytes: cell.data.clone() })
+            } else {
+                if c.circuits[i].streams[s].body.len() > MAX_DOCUMENT { fail Bad { why: "a directory document is too long" } }
+                c.circuits[i].streams[s].body.push_bytes(cell.data)
+            }
+        }
+        _ => {
+            let body = std.mem.take(mut c.circuits[i].streams[s].body)
+            let _ = try c.circuits[i].streams.remove(s)
+            if job is .Connection(conn) {
+                c.close(conn)
+                c.events.push(.Closed(conn))
+            } else {
+                c.document(i, job, http_body(body)?)?
+            }
+        }
+    }
+}
+
+fn http_body(answer: [u8]) -> Vec<u8> fails { Bad } {
+    let head = 0u64
+    while head + 4 <= answer.len && answer[head..head + 4] != b"\r\n\r\n" { head += 1 }
+    if head + 4 > answer.len || answer.len < 12 { fail Bad { why: "a directory relay sent no answer" } }
+    if answer[9..12] != b"200" { fail Bad { why: "a directory relay does not have the document" } }
+    std.slice.to_vec(answer[head + 4..])
+}
+
+// The directory.
+
+/// How a request names a microdescriptor.
+fn digest_name(digest: [u8; 32]) -> str { std.enc.base64_str(digest, .StandardNoPad) }
+
+fn Client.load_directory(mut c: Client) { c.open_circuit(.Directory, []) }
+
+fn Client.document(mut c: Client, i: u64, job: Job, body: [u8]) fails { Bad } {
+    let now = c.now_ms / 1000
+    match job {
+        .Authorities => c.authorities = read_authorities(body, c.config.authorities, now)?
+        .Consensus => {
+            // The keys were asked for first. A relay may still answer out of order.
+            if c.authorities.is_empty() { fail Bad { why: "no directory authority keys" } }
+            c.loading = .Some(read_consensus(body, c.authorities, c.config.authorities, now)?)
+            c.load_relays(i)
+        }
+        .Relays => {
+            if c.loading is .Some(d) { for relay in read_microdescriptors(body, d.listed)? {
+                if d.listed.find({ l => l.relay.rsa == relay.rsa }) is .Some(l) { c.known.insert(digest_name(l.digest), relay) }
+            } }
+        }
+        .Descriptor(conn) => {
+            c.destroy(i)
+            let .Some(x) = c.conns.find_index({ x => x.id == conn }) else { return }
+            match try read_descriptor(body, c.conns[x].blinded, c.conns[x].sub, now) {
+                .Ok(intros) => { c.conns[x].intros = intros; c.introduce_next(conn) }
+                .Err(e) => c.find_descriptor(conn, e.why)
+            }
+        }
+        .Connection(_) => {}
+    }
+    if c.circuits[i].goal is .Directory && c.loading.is_some() && c.circuits[i].streams.is_empty() { c.use_directory(i)? }
+}
+
+/// Asks for the relays the new consensus lists that this client has no keys for.
+fn Client.load_relays(mut c: Client, i: u64) {
+    let missing: Vec<str> = []
+    if c.loading is .Some(d) {
+        for l in d.listed { if !c.known.contains(digest_name(l.digest)) { missing.push(digest_name(l.digest)) } }
+    }
+    let at = 0u64
+    while at < missing.len() {
+        let end = std.num.min(at + BATCH, missing.len())
+        c.get(i, .Relays, "/tor/micro/d/${std.text.join(missing.slice(at, end), "-")}")
+        at = end
+    }
+}
+
+fn Client.use_directory(mut c: Client, i: u64) fails { Bad } {
+    let .Some(d) = std.mem.take(mut c.loading) else { return }
+    let relays: Vec<Relay> = []
+    for l in d.listed {
+        if l.relay.weight == 0 { continue }
+        if c.known.lookup(digest_name(l.digest)) is .Some(k) { relays.push(Relay { ed: k.ed, ntor: k.ntor, ..l.relay }) }
+    }
+    if !relays.any({ r => r.ed == c.config.entry }) || relays.len() < 4 { fail Bad { why: "the directory lists too few relays" } }
+    let first = !c.is_ready()
+    c.relays = move relays
+    c.consensus = .Some(d)
+    c.destroy(i)
+    if first { c.events.push(.Ready) }
+}
+
+// Onion services.
+
+/// Looks up the descriptor and prepares a meeting point at the same time.
+fn Client.attempt(mut c: Client, id: u64) {
+    let .Some(x) = c.conns.find_index({ x => x.id == id }) else { return }
+    let .Some(entry) = c.relays.find({ r => r.ed == c.config.entry }) else { return }
+    let key = c.conns[x].onion.key
+    c.conns[x].tries += 1
+    c.conns[x].deadline_ms = c.now_ms + ATTEMPT_MS
+    c.conns[x].cookie = array20(c.random.next()[0..20])
+    c.conns[x].intros = []
+    c.conns[x].intro = .None
+    c.conns[x].meeting_ready = false
+    let places: Option<Vec<Relay>> = .None
+    if c.consensus is .Some(d) {
+        let period = Period.at(d)
+        if (try blind(key, period)) is .Ok(blinded) {
+            c.conns[x].blinded = blinded
+            c.conns[x].sub = subcredential(key, blinded)
+            places = .Some(responsible(c.relays, blinded, period, d.params))
+        }
+    }
+    let .Some(found) = places else { c.give_up(id, "the onion address is not a valid key"); return }
+    c.conns[x].places = found
+    let meeting = c.pick([entry.rsa])
+    c.conns[x].meeting = meeting
+    if meeting is .Some(relay) { if c.route(relay) is .Some(path) { c.open_circuit(.Meeting(id), path) } }
+    c.find_descriptor(id, "no relay holds the onion descriptor")
+}
+
+fn Client.retry(mut c: Client, id: u64, why: str) {
+    let .Some(x) = c.conns.find_index({ x => x.id == id }) else { return }
+    c.drop_circuits(id)
+    if c.conns[x].tries >= MAX_TRIES { c.give_up(id, why) } else { c.attempt(id) }
+}
+
+fn Client.give_up(mut c: Client, id: u64, why: str) {
+    c.close(id)
+    c.events.push(.Failed { conn: id, why: why.clone() })
+}
+
+/// Asks the next relay that should hold the descriptor. `why` says what the last one did.
+fn Client.find_descriptor(mut c: Client, id: u64, why: str) {
+    let .Some(x) = c.conns.find_index({ x => x.id == id }) else { return }
+    if c.conns[x].places.is_empty() { c.retry(id, why); return }
+    let place = c.conns[x].places[0]
+    let _ = try c.conns[x].places.remove(0)
+    match c.route(place) {
+        .Some(path) => c.open_circuit(.Descriptor(id), path)
+        .None => c.give_up(id, "there are too few relays for a circuit")
+    }
+}
+
+/// Introduces this client once both the descriptor and the meeting point are ready.
+fn Client.introduce_next(mut c: Client, id: u64) {
+    let .Some(x) = c.conns.find_index({ x => x.id == id }) else { return }
+    if !c.conns[x].meeting_ready { return }
+    if c.conns[x].intros.is_empty() {
+        if c.conns[x].intro.is_some() { c.retry(id, "no introduction point answered") }
+        return
+    }
+    let at = be64(c.random.next(), 0) % c.conns[x].intros.len()
+    let intro = c.conns[x].intros[at]
+    let _ = try c.conns[x].intros.remove(at)
+    c.conns[x].intro = .Some(intro)
+    c.conns[x].secret = c.random.next()
+    match c.route(intro.relay) {
+        .Some(path) => c.open_circuit(.Introduction(id), path)
+        .None => c.give_up(id, "there are too few relays for a circuit")
+    }
+}

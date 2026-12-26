@@ -1,0 +1,109 @@
+#!/bin/sh
+# Runs a private Tor network on 127.0.0.1 with the standard Tor program: three directory authorities,
+# five relays, and one onion service that forwards port 80 to SERVICE_PORT. It is a test peer for the
+# Blood client and never contacts the public Tor network.
+#   tor/testnet start DIR SERVICE_PORT    writes DIR/client.conf when the network answers
+#   tor/testnet stop DIR
+# TOR and TOR_GENCERT name the programs. The defaults are the ones on PATH.
+set -eu
+
+tor=${TOR:-tor}
+gencert=${TOR_GENCERT:-tor-gencert}
+base=17000
+die() { echo "testnet: $*" >&2; exit 1; }
+
+stop() {
+    for pid in "$1"/*/pid; do
+        [ -f "$pid" ] && kill "$(cat "$pid")" 2>/dev/null || true
+    done
+}
+
+common() { # NAME INDEX
+    cat <<EOF
+DataDirectory $dir/$1
+PidFile $dir/$1/pid
+Log notice file $dir/$1/log
+RunAsDaemon 1
+TestingTorNetwork 1
+AssumeReachable 1
+PathsNeededToBuildCircuits 0.25
+ShutdownWaitLength 0
+SocksPort 0
+EOF
+}
+relay() { # NAME INDEX
+    common "$1"
+    cat <<EOF
+Nickname $1
+Address 127.0.0.1
+ORPort 127.0.0.1:$((base + $2))
+ExitRelay 0
+ContactInfo none
+EOF
+}
+
+case "${1:-}" in
+    stop) stop "$2"; exit 0 ;;
+    start) dir=$2; service=$3 ;;
+    *) die "usage: testnet start DIR SERVICE_PORT | stop DIR" ;;
+esac
+[ ! -e "$dir" ] || die "$dir already exists"
+command -v "$tor" >/dev/null || die "needs the standard Tor program; set TOR"
+umask 077
+mkdir -p "$dir"
+dir=$(cd "$dir" && pwd)
+
+authorities=""
+for i in 1 2 3; do
+    name=auth$i
+    mkdir -p "$dir/$name/keys"
+    (cd "$dir/$name/keys" && echo test | "$gencert" --create-identity-key --passphrase-fd 0 -m 12 -a "127.0.0.1:$((base + 100 + i))" 2>/dev/null)
+    relay $name $i >"$dir/$name/torrc"
+    cat >>"$dir/$name/torrc" <<EOF
+DirPort 127.0.0.1:$((base + 100 + i))
+AuthoritativeDirectory 1
+V3AuthoritativeDirectory 1
+TestingV3AuthInitialVotingInterval 20
+TestingV3AuthInitialVoteDelay 4
+TestingV3AuthInitialDistDelay 4
+V3AuthVotingInterval 20
+V3AuthVoteDelay 4
+V3AuthDistDelay 4
+TestingDirAuthVoteGuard *
+TestingDirAuthVoteHSDir *
+TestingMinExitFlagThreshold 0
+EOF
+    v3=$(sed -n 's/^fingerprint //p' "$dir/$name/keys/authority_certificate")
+    fp=$("$tor" -f "$dir/$name/torrc" --DirAuthority "x v3ident=$v3 127.0.0.1:1 0000000000000000000000000000000000000001" --list-fingerprint --quiet | tail -1 | cut -d' ' -f2- | tr -d ' ')
+    [ ${#fp} = 40 ] || die "no fingerprint for $name"
+    authorities="$authorities
+DirAuthority $name orport=$((base + i)) no-v2 v3ident=$v3 127.0.0.1:$((base + 100 + i)) $fp"
+    echo "authority $v3" >>"$dir/client.part"
+done
+for i in 4 5 6 7 8; do
+    mkdir -p "$dir/relay$i"
+    relay relay$i $i >"$dir/relay$i/torrc"
+done
+mkdir -p "$dir/onion"
+common onion >"$dir/onion/torrc"
+cat >>"$dir/onion/torrc" <<EOF
+HiddenServiceDir $dir/onion/service
+HiddenServicePort 80 127.0.0.1:$service
+EOF
+for torrc in "$dir"/*/torrc; do
+    echo "$authorities" >>"$torrc"
+    "$tor" -f "$torrc" --quiet
+done
+
+tries=0
+until grep -q 'Bootstrapped 100%' "$dir/onion/log" 2>/dev/null && [ -s "$dir/onion/service/hostname" ]; do
+    tries=$((tries + 1))
+    [ $tries -lt 120 ] || { stop "$dir"; die "the network did not start; see $dir/*/log"; }
+    sleep 1
+done
+# The client pins its entry relay by Ed25519 identity.
+entry=$(cut -d' ' -f2 "$dir/relay4/fingerprint-ed25519")
+echo "entry 127.0.0.1:$((base + 4)) $entry" >>"$dir/client.part"
+echo "onion $(cat "$dir/onion/service/hostname")" >>"$dir/client.part"
+mv "$dir/client.part" "$dir/client.conf"
+cat "$dir/client.conf"
