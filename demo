@@ -1,0 +1,87 @@
+#!/bin/sh
+# Builds and starts the local demo. The app and the node are Blood. This script only fetches the
+# pinned compiler and calls it.
+set -eu
+cd "$(dirname "$0")"
+
+VERSION=0.0.24
+host=127.0.0.1
+port=8787
+data=data
+reset=0
+build_only=0
+
+usage() {
+    cat <<'EOF'
+usage: ./demo [--host IPv4] [--port N] [--data DIR] [--reset] [--build-only]
+  --host IPv4    the one address to listen on (default 127.0.0.1; 0.0.0.0 is refused)
+  --port N       TCP port (default 8787)
+  --data DIR     demo data, relative to this directory (default data)
+  --reset        delete the demo data first, which makes new identities
+  --build-only   build, but don't start the node
+EOF
+}
+die() { echo "demo: $*" >&2; exit 1; }
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --host|--port|--data)
+            [ $# -ge 2 ] && [ -n "$2" ] || die "$1 needs a value"
+            case "$1" in --host) host=$2 ;; --port) port=$2 ;; --data) data=$2 ;; esac
+            shift 2 ;;
+        --reset) reset=1; shift ;;
+        --build-only) build_only=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+
+# The compiler links through these two.
+command -v "${BLOOD_CC:-clang}" >/dev/null || die "needs Clang 16 or newer. Ubuntu or Debian: sudo apt install clang lld. macOS: brew install llvm lld"
+command -v "${BLOOD_WASM_LD:-wasm-ld}" >/dev/null || die "needs wasm-ld. Ubuntu or Debian: sudo apt install lld. macOS: brew install lld"
+
+toolchain=".toolchain/blood-$VERSION"
+if [ ! -x "$toolchain/blood" ]; then
+    case "$(uname -sm)" in
+        "Linux x86_64") name=linux-x86_64 sha=e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94 ;;
+        "Linux aarch64") name=linux-arm64 sha=668b100fa33ad18a6ecd06977bf758c0c24eccdcdf2ea8f813d37d83c7f483d9 ;;
+        "Darwin arm64") name=macos-arm64 sha=092cfc0b1a1b47b59e237d0ccf419a0c39ccc57e2f88b348fea947490574fac7 ;;
+        *) die "no Blood $VERSION build for $(uname -sm)" ;;
+    esac
+    echo "demo: downloading Blood $VERSION for $name"
+    mkdir -p .toolchain
+    work=$(mktemp -d .toolchain/download.XXXXXX)
+    trap 'rm -rf "$work"' EXIT
+    curl -fsSL "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-$name.tar.gz" -o "$work/blood.tar.gz"
+    if command -v sha256sum >/dev/null; then got=$(sha256sum "$work/blood.tar.gz"); else got=$(shasum -a 256 "$work/blood.tar.gz"); fi
+    [ "${got%% *}" = "$sha" ] || die "the Blood archive does not match its pinned SHA-256"
+    mkdir "$work/blood"
+    tar -xzf "$work/blood.tar.gz" -C "$work/blood"
+    mv "$work/blood" "$toolchain"
+    rm -rf "$work"
+    trap - EXIT
+fi
+blood="$toolchain/blood"
+
+mkdir -p build/web
+"$blood" build arterial.web --target wasm32-unknown-unknown --emit cdylib -o build/web/app.wasm
+"$blood" build arterial.node.main -o build/arterial-node
+"$blood" build arterial.node.provision.main -o build/arterial-provision
+cp web/host/* assets/icon.svg build/web/
+[ "$build_only" = 0 ] || exit 0
+
+# --reset only deletes a directory this script marked as its own.
+marker="$data/.arterial-demo"
+if [ "$reset" = 1 ] && [ -e "$data" ]; then
+    [ -f "$marker" ] || die "$data was not made by this script, so --reset won't delete it"
+    rm -rf "$data"
+fi
+if [ ! -e "$data" ]; then
+    (umask 077 && mkdir -p "$data" && : >"$marker")
+fi
+
+echo
+echo "Open each link in its own Chrome profile. A link is that person's private key."
+build/arterial-provision --data "$data/node" --invites "$data/invites" --host "$host" --port "$port"
+echo
+exec build/arterial-node --data "$data/node" --web build/web --host "$host" --port "$port"
