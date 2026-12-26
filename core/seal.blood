@@ -1,0 +1,54 @@
+/// EXPERIMENTAL. Unaudited code over Blood's unaudited crypto, for disposable keys and synthetic
+/// data in the local demo only. It has no forward secrecy against a stolen recipient key.
+/// docs/decisions.md says what must replace it.
+namespace arterial.port
+
+priv const EPHEMERAL_LEN: u64 = 32
+/// Bytes a sealed box adds to its plaintext.
+pub const SEAL_OVERHEAD: u64 = 48
+
+/// `ephemeral public key || ChaCha20-Poly1305 ciphertext`, keyed by HKDF over an ephemeral and a
+/// static X25519 exchange. Each box has a fresh key, so the nonce is constant.
+pub layer Sealer.Experimental: Sealer needs { Entropy } {
+    fn seal(from: arterial.Identity, to: arterial.Key, context: [u8], plain: [u8]) -> Option<Vec<u8>> {
+        let secret = Entropy.key()
+        let ephemeral = arterial.Key { raw: std.crypto.x25519_public(secret.raw) }
+        let .Some(key) = box_key(secret, from.box_secret, to, to, ephemeral, from.box, to, context) else { return .None }
+        let out = std.bytes.Bytes.with_capacity(plain.len() + SEAL_OVERHEAD)
+        out.push_bytes(ephemeral.raw)
+        try { std.crypto.chacha20_poly1305_seal(key.raw, [0; 12], context, plain, mut out)? } catch { _ => return .None }
+        .Some(out.into_vec())
+    }
+
+    fn open(to: arterial.Identity, from: arterial.Key, context: [u8], sealed: [u8]) -> Option<Vec<u8>> {
+        if sealed.len() < SEAL_OVERHEAD { return .None }
+        let ephemeral = arterial.Key { raw: [0; 32] }
+        for i in 0..EPHEMERAL_LEN { ephemeral.raw[i] = sealed[i] }
+        let .Some(key) = box_key(to.box_secret, to.box_secret, ephemeral, from, ephemeral, from, to.box, context) else { return .None }
+        let out = std.bytes.Bytes.with_capacity(sealed.len() - SEAL_OVERHEAD)
+        try { std.crypto.chacha20_poly1305_open(key.raw, [0; 12], context, sealed[EPHEMERAL_LEN..], mut out)? } catch { _ => return .None }
+        .Some(out.into_vec())
+    }
+}
+
+/// `.None` when either exchange hits a low-order public key.
+priv fn box_key(
+    secret_a: arterial.Key, secret_b: arterial.Key, peer_a: arterial.Key, peer_b: arterial.Key,
+    ephemeral: arterial.Key, sender: arterial.Key, recipient: arterial.Key, context: [u8],
+) -> Option<arterial.Key> {
+    let shared = std.bytes.Bytes.with_capacity(64)
+    try {
+        shared.push_bytes(std.crypto.x25519_shared(secret_a.raw, peer_a.raw)?)
+        shared.push_bytes(std.crypto.x25519_shared(secret_b.raw, peer_b.raw)?)
+    } catch { _ => return .None }
+    let info = std.bytes.Bytes.new()
+    info.push_str("arterial experimental box v1")
+    info.push_bytes(ephemeral.raw)
+    info.push_bytes(sender.raw)
+    info.push_bytes(recipient.raw)
+    info.push_bytes(context)
+    let key = arterial.Key { raw: [0; 32] }
+    let prk = std.crypto.hkdf_sha256_extract("", shared)
+    try { std.crypto.hkdf_sha256_expand_into(prk, info, mut key.raw)? } catch { _ => return .None }
+    .Some(key)
+}

@@ -1,0 +1,135 @@
+/// Answers signed frames for one workspace. The node sees who writes to whom, when, and how many
+/// bytes. It holds no key that opens a message.
+namespace arterial.mailbox
+
+/// Everyone allowed in, as provisioned. Public cards only.
+@derive(bind.Pack)
+pub struct Roster { pub workspace: arterial.Key, pub name: str, pub members: Vec<arterial.Entry> }
+
+pub const MAX_WAITING_MESSAGES: u64 = 256
+pub const MAX_WAITING_BLOBS: u64 = 16
+/// The most letters in one `List` answer.
+priv const PAGE: u64 = 32
+
+@derive(bind.Pack)
+priv struct Held { arrived_ms: u64, sealed: Vec<u8> }
+
+/// The packed `Answer` to one frame.
+pub fn handle(roster: Roster, frame: [u8]) -> Vec<u8> needs { arterial.port.Store, arterial.port.Clock } {
+    let answer = try { decide(roster, frame)? } catch {
+        std.Malformed { .. } => arterial.Answer.Refused(.Malformed)
+        arterial.port.Unavailable { .. } => arterial.Answer.Refused(.Unavailable)
+    }
+    arterial.pack(answer)
+}
+
+priv fn decide(roster: Roster, frame: [u8]) -> arterial.Answer
+    needs { arterial.port.Store, arterial.port.Clock } fails { std.Malformed, arterial.port.Unavailable } {
+    let call = arterial.Call.read_unverified(frame)?
+    let .Some(caller) = roster.members.find({ m => m.id == call.from_id }) else { return .Refused(.Denied) }
+    if call.workspace != roster.workspace || !arterial.is_signed_by(frame, caller.sign) { return .Refused(.Denied) }
+    if is_marked("revoked", caller.id)? { return .Refused(.Denied) }
+    let now = arterial.port.Clock.now_ms()
+    if std.num.max(call.at_ms, now) - std.num.min(call.at_ms, now) > arterial.MAX_SKEW_MS { return .Refused(.Stale) }
+    match call.op {
+        .Join => .Joined { listed: is_marked("listed", caller.id)? }
+        .Publish(listed) => {
+            if listed { arterial.port.Store.put(mark("listed", caller.id), b"1")? }
+            else { arterial.port.Store.remove(mark("listed", caller.id))? }
+            .Done
+        }
+        .Directory => directory(roster)?
+        .Put { to, id, kind, sealed } => put(roster, caller.id, to, id, kind, sealed, now)?
+        .List => list(roster, caller.id)?
+        .Fetch { from_id, id } => {
+            match arterial.port.Store.get(slot(.Blob, caller.id, from_id, id))? {
+                .Some(held) => .Blob(arterial.unpack<Held>(held)?.sealed)
+                .None => .Refused(.Missing)
+            }
+        }
+        .Ack(receipt) => {
+            // The message goes last: until it does, `list` repeats it and the client confirms again.
+            if receipt.blob is .Some(blob) { finish(.Blob, caller.id, receipt.from_id, blob)? }
+            finish(.Message, caller.id, receipt.from_id, receipt.id)?
+            .Done
+        }
+    }
+}
+
+priv fn mark(what: str, id: arterial.Id) -> str { "$what/${id.hex()}" }
+
+priv fn is_marked(what: str, id: arterial.Id) -> bool
+    needs { arterial.port.Store } fails { arterial.port.Unavailable } {
+    arterial.port.Store.get(mark(what, id))?.is_some()
+}
+
+priv fn box_name(kind: arterial.Kind) -> str { if kind is .Blob { "blob" } else { "mail" } }
+
+priv fn slot(kind: arterial.Kind, to: arterial.Id, from: arterial.Id, id: arterial.Id) -> str {
+    "${box_name(kind)}/${to.hex()}/${from.hex()}-${id.hex()}"
+}
+
+/// Remembers that `to` already has this item, so a late repeat is not stored again.
+priv fn tombstone(kind: arterial.Kind, to: arterial.Id, from: arterial.Id, id: arterial.Id) -> str {
+    "done/${slot(kind, to, from, id)}"
+}
+
+priv fn directory(roster: Roster) -> arterial.Answer
+    needs { arterial.port.Store } fails { arterial.port.Unavailable } {
+    let listed: Vec<arterial.Entry> = []
+    for m in roster.members {
+        if is_marked("listed", m.id)? && !is_marked("revoked", m.id)? { listed.push(m.clone()) }
+    }
+    .People(listed)
+}
+
+priv fn put(
+    roster: Roster, from: arterial.Id, to: arterial.Id, id: arterial.Id, kind: arterial.Kind, sealed: Vec<u8>, now_ms: u64,
+) -> arterial.Answer needs { arterial.port.Store } fails { std.Malformed, arterial.port.Unavailable } {
+    if !roster.members.any({ m => m.id == to }) || is_marked("revoked", to)? { return .Refused(.NoRecipient) }
+    let (max_bytes, max_waiting) = if kind is .Blob { (arterial.MAX_BLOB, MAX_WAITING_BLOBS) }
+        else { (arterial.MAX_MESSAGE, MAX_WAITING_MESSAGES) }
+    if sealed.len() > max_bytes { return .Refused(.TooLarge) }
+    if arterial.port.Store.get(tombstone(kind, to, from, id))?.is_some() { return .Done }
+    let key = slot(kind, to, from, id)
+    if arterial.port.Store.get(key)? is .Some(held) {
+        return if arterial.unpack<Held>(held)?.sealed == sealed { .Done } else { .Refused(.Conflict) }
+    }
+    if arterial.port.Store.keys("${box_name(kind)}/${to.hex()}/")?.len() >= max_waiting { return .Refused(.Full) }
+    arterial.port.Store.put(key, arterial.pack(Held { arrived_ms: now_ms, sealed: sealed.clone() }))?
+    .Done
+}
+
+priv struct Waiting { arrived_ms: u64, letter: arterial.Letter }
+
+priv fn list(roster: Roster, to: arterial.Id) -> arterial.Answer
+    needs { arterial.port.Store } fails { std.Malformed, arterial.port.Unavailable } {
+    let prefix = "mail/${to.hex()}/"
+    let waiting: Vec<Waiting> = []
+    for key in arterial.port.Store.keys(prefix)? {
+        let name: view str = key[prefix.len()..]
+        if name.len() != 65 { continue }
+        let from = arterial.Id.from_hex(name[..32])?
+        let id = arterial.Id.from_hex(name[33..])?
+        let .Some(sender) = roster.members.find({ m => m.id == from }) else { continue }
+        if arterial.port.Store.get(tombstone(.Message, to, from, id))?.is_some() {
+            arterial.port.Store.remove(key)?
+            continue
+        }
+        if arterial.port.Store.get(key)? is .Some(bytes) {
+            let held = arterial.unpack<Held>(bytes)?
+            waiting.push(Waiting { arrived_ms: held.arrived_ms, letter: arterial.Letter { sender, id, sealed: held.sealed } })
+        }
+    }
+    waiting.sort_by { a, b => a.arrived_ms.cmp(b.arrived_ms) }
+    waiting.truncate(PAGE)
+    .Mail([w.letter.clone() for w in waiting])
+}
+
+/// Records delivery, then drops the ciphertext. Safe to repeat and safe to stop halfway.
+priv fn finish(kind: arterial.Kind, to: arterial.Id, from: arterial.Id, id: arterial.Id)
+    needs { arterial.port.Store } fails { arterial.port.Unavailable } {
+    let key = slot(kind, to, from, id)
+    arterial.port.Store.put(tombstone(kind, to, from, id), b"1")?
+    arterial.port.Store.remove(key)?
+}

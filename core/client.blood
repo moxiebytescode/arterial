@@ -1,0 +1,434 @@
+/// One member's side of a workspace: a state machine that takes user actions, replies and ticks,
+/// saves through `Store`, and asks `Transport` to send.
+///
+/// The wire is at-least-once and the screen is exactly-once. The sender saves sealed bytes before
+/// sending them and resends those same bytes until the node confirms. The node drops repeats by
+/// id. The recipient saves an item before confirming it and ignores an id it already has.
+namespace arterial
+
+pub const POLL_MS: u64 = 1_000
+priv const PEOPLE_MS: u64 = 5_000
+priv const MAX_BACKOFF_MS: u64 = 16_000
+
+/// A name for one item that both ends agree on: ids are only unique per sender.
+@derive(Copy, Eq, Hash, bind.Pack)
+pub struct ItemKey { pub from_id: Id, pub id: Id }
+
+pub fn ItemKey.path(key: ItemKey) -> str { "${key.from_id.hex()}-${key.id.hex()}" }
+
+@derive(Eq, bind.Pack)
+pub struct File { pub id: Id, pub name: str, pub size: u64 }
+
+/// The plaintext inside a sealed message.
+@derive(Eq, bind.Pack)
+priv struct Body { text: str, file: Option<File> }
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum ItemState {
+    /// Mine, saved here and not yet confirmed by the node.
+    Queued
+    /// Mine, confirmed saved by the node.
+    Sent
+    /// Mine, and the node will never take it.
+    Refused(Refusal)
+    /// Theirs, waiting for its attachment.
+    Fetching
+    /// Theirs, complete.
+    Received
+    /// Theirs, but it did not decrypt or its attachment is gone.
+    Broken
+}
+
+@derive(Eq, bind.Pack)
+pub struct Item {
+    pub key: ItemKey
+    pub peer: Id
+    /// Position in this device's timeline.
+    pub order: u64
+    pub at_ms: u64
+    pub text: str
+    pub file: Option<File>
+    pub state: ItemState
+}
+
+/// One upload the node has not confirmed. Its sealed bytes are in the store under `sealed/`.
+@derive(Copy, Eq, bind.Pack)
+priv struct Job {
+    order: u64
+    to: Id
+    id: Id
+    kind: Kind
+    /// The timeline item this upload belongs to.
+    item: ItemKey
+    /// For a message, the attachment that must be confirmed first.
+    after: Option<Id>
+}
+
+@derive(Copy)
+priv struct Pending { job: Job, attempts: u64 = 0, due_ms: u64 = 0 }
+
+/// What a request in flight was for.
+@derive(Copy, Eq)
+priv enum Purpose {
+    Join
+    Publish(bool)
+    People
+    Poll
+    Upload { id: Id, lane: port.Lane }
+    Fetch(ItemKey)
+    Confirm(ItemKey)
+}
+
+@derive(Copy)
+priv struct Flight { tag: u64, purpose: Purpose }
+
+@derive(Copy, Eq, Show)
+pub enum Link { Connecting, Online, Offline, NoRoute, Removed }
+
+pub struct Client {
+    pub me: Identity
+    pub invite: Invite
+    pub joined: bool
+    pub listed: bool
+    pub link: Link
+    /// Everyone listed in the directory, apart from this member.
+    pub people: Vec<Entry>
+    /// Every certified member this device has seen, listed or not.
+    priv cards: Vec<Entry>
+    pub items: Vec<Item>
+    priv routes: Routes
+    priv uploads: Vec<Pending>
+    priv flights: Vec<Flight>
+    priv next_tag: u64
+    priv next_order: u64
+    priv misses: u64
+    priv quiet_until_ms: u64
+    priv next_poll_ms: u64
+    priv next_people_ms: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum ComposeError { Empty, TextTooLong, FileTooLarge, NoSuchPerson, Storage }
+
+/// Saves `invite` as this profile's identity. A profile holds one identity: opening another
+/// member's invite fails, and opening the same one again changes nothing.
+pub fn accept_invite(invite: Invite) -> bool needs { port.Store } fails { port.Unavailable } {
+    if port.Store.get("invite")? is .Some(saved) { return saved == pack(invite) }
+    port.Store.put("invite", pack(invite))?
+    true
+}
+
+/// This profile's client, rebuilt from the store, or `.None` before any invite.
+pub fn Client.open(routes: Routes) -> Option<Client> needs { port.Store } fails { port.Unavailable, std.Malformed } {
+    let .Some(saved) = port.Store.get("invite")? else { return .None }
+    let invite = unpack<Invite>(saved)?
+    let items: Vec<Item> = []
+    for key in port.Store.keys("item/")? {
+        if port.Store.get(key)? is .Some(bytes) { items.push(unpack<Item>(bytes)?) }
+    }
+    let cards: Vec<Entry> = []
+    for key in port.Store.keys("card/")? {
+        if port.Store.get(key)? is .Some(bytes) { cards.push(unpack<Entry>(bytes)?) }
+    }
+    items.sort_by { a, b => a.order.cmp(b.order) }
+    let uploads: Vec<Pending> = []
+    for key in port.Store.keys("upload/")? {
+        if port.Store.get(key)? is .Some(bytes) { uploads.push(Pending { job: unpack<Job>(bytes)? }) }
+    }
+    uploads.sort_by { a, b => a.job.order.cmp(b.job.order) }
+    let next_order = if items.len() == 0 { 0 } else { items[items.len() - 1].order + 1 }
+    .Some(Client {
+        me: Identity.from_seed(invite.seed), invite, joined: port.Store.get("joined")?.is_some(), listed: false,
+        link: .Connecting, people: [], cards, items, routes, uploads, flights: [], next_tag: 1, next_order,
+        misses: 0, quiet_until_ms: 0, next_poll_ms: 0, next_people_ms: 0,
+    })
+}
+
+pub fn Client.person(c: Client, id: Id) -> Option<Entry> { c.cards.find({ p => p.id == id }) }
+
+/// Keeps `card` if the workspace certified it. A card never changes, because its id is a hash of
+/// its keys and the workspace signs one name for it.
+priv fn Client.remember(mut c: Client, card: Entry) -> bool needs { port.Store } fails { port.Unavailable } {
+    if !card.is_certified_by(c.invite.workspace) { return false }
+    if c.person(card.id).is_none() {
+        port.Store.put("card/${card.id.hex()}", pack(card))?
+        c.cards.push(card.clone())
+    }
+    true
+}
+
+pub fn Client.queued(c: Client) -> u64 { c.uploads.len() }
+
+/// Saves a message for `to`, with an optional attachment, and starts sending it.
+pub fn Client.compose(mut c: Client, to: Id, text: str, file: Option<(str, Vec<u8>)>)
+    needs { port.Store, port.Clock, port.Entropy, port.Sealer, port.Transport } fails { ComposeError } {
+    if text.trim().len() == 0 && file.is_none() { fail .Empty }
+    let .Some(person) = c.person(to) else { fail .NoSuchPerson }
+    let id = port.Entropy.key().to_id()
+    let key = ItemKey { from_id: c.me.id, id }
+    let attached: Option<File> = match file {
+        .Some((name, bytes)) => {
+            if bytes.len() + port.SEAL_OVERHEAD > MAX_BLOB { fail .FileTooLarge }
+            .Some(File { id: port.Entropy.key().to_id(), name: name.clone(), size: bytes.len() })
+        }
+        .None => .None
+    }
+    let body = pack(Body { text: text.clone(), file: attached.clone() })
+    if body.len() + port.SEAL_OVERHEAD > MAX_MESSAGE { fail .TextTooLong }
+    let order = c.next_order
+    let item = Item { key, peer: to, order, at_ms: port.Clock.now_ms(), text: text.clone(), file: attached.clone(), state: .Queued }
+    try {
+        if file is .Some((_, bytes)) && attached is .Some(f) {
+            port.Store.put("file/${f.id.hex()}", bytes)?
+            c.enqueue(Job { order: order * 2, to, id: f.id, kind: .Blob, item: key, after: .None }, person.box, bytes)?
+        }
+        let after: Option<Id> = if attached is .Some(f) { .Some(f.id) } else { .None }
+        c.enqueue(Job { order: order * 2 + 1, to, id, kind: .Message, item: key, after }, person.box, body)?
+        c.save(item)?
+    } catch { port.Unavailable { .. } => fail .Storage }
+    c.next_order += 1
+    c.items.push(move item)
+    c.pump()
+}
+
+/// Seals once. Every retry resends these bytes, so a repeat is recognisable by the node.
+priv fn Client.enqueue(mut c: Client, job: Job, box: Key, plain: [u8])
+    needs { port.Store, port.Sealer } fails { port.Unavailable } {
+    let context = seal_context(c.invite.workspace, c.me.id, job.to, job.id, job.kind)
+    let .Some(sealed) = port.Sealer.seal(c.me, box, context, plain) else { fail port.Unavailable {} }
+    port.Store.put("sealed/${job.id.hex()}", sealed)?
+    port.Store.put("upload/${job.id.hex()}", pack(job))?
+    c.uploads.push(Pending { job })
+}
+
+priv fn Client.save(c: Client, item: Item) needs { port.Store } fails { port.Unavailable } {
+    port.Store.put("item/${item.key.path()}", pack(item))?
+}
+
+/// Asks the node to show or hide this member in the directory.
+pub fn Client.publish(mut c: Client, listed: bool) needs { port.Clock, port.Transport } {
+    c.send(.Publish(listed), .Chat, .Publish(listed))
+}
+
+/// Starts whatever is due. Call it about once a second.
+pub fn Client.tick(mut c: Client) needs { port.Store, port.Clock, port.Transport } { c.pump() }
+
+/// The request `tag` never got an answer. The node may or may not have acted on it.
+pub fn Client.lost(mut c: Client, tag: u64) needs { port.Clock } {
+    let .Some(purpose) = c.land(tag) else { return }
+    if c.link != .Removed { c.link = .Offline }
+    c.misses += 1
+    let now = port.Clock.now_ms()
+    c.quiet_until_ms = now + backoff_ms(c.misses)
+    if purpose is .Upload { id, .. } { c.retry_later(id, now) }
+}
+
+pub fn backoff_ms(misses: u64) -> u64 {
+    if misses >= 6 { MAX_BACKOFF_MS } else { std.num.min(500u64 << misses, MAX_BACKOFF_MS) }
+}
+
+priv fn Client.retry_later(mut c: Client, id: Id, now_ms: u64) {
+    for up in mut c.uploads {
+        if up.job.id == id {
+            up.attempts += 1
+            up.due_ms = now_ms + backoff_ms(up.attempts)
+        }
+    }
+}
+
+/// Removes the flight `tag`: a second answer for one tag does nothing.
+priv fn Client.land(mut c: Client, tag: u64) -> Option<Purpose> {
+    for i in 0..c.flights.len() {
+        if c.flights[i].tag == tag {
+            let purpose = c.flights[i].purpose
+            let _ = try c.flights.swap_remove(i)
+            return .Some(purpose)
+        }
+    }
+    .None
+}
+
+/// Takes the node's answer to the request `tag`.
+pub fn Client.reply(mut c: Client, tag: u64, bytes: [u8])
+    needs { port.Store, port.Clock, port.Sealer, port.Transport } fails { port.Unavailable } {
+    let answer = try { unpack<Answer>(bytes)? } catch { std.Malformed { .. } => return c.lost(tag) }
+    let .Some(purpose) = c.land(tag) else { return }
+    c.misses = 0
+    c.quiet_until_ms = 0
+    c.link = if answer is .Refused(.Denied) { .Removed } else { .Online }
+    match answer {
+        .Joined { listed } => {
+            c.joined = true
+            c.listed = listed
+            port.Store.put("joined", b"1")?
+        }
+        .Done => c.done(purpose)?
+        .People(people) => {
+            let known: Vec<Entry> = []
+            for p in people { if p.id != c.me.id && c.remember(p)? { known.push(p.clone()) } }
+            c.people = known
+        }
+        .Mail(letters) => for letter in letters { c.receive(letter)? }
+        .Blob(sealed) => if purpose is .Fetch(key) { c.attach(key, .Some(sealed))? }
+        .Refused(why) => c.refused(purpose, why)?
+    }
+    c.pump()
+}
+
+priv fn Client.done(mut c: Client, purpose: Purpose) needs { port.Store } fails { port.Unavailable } {
+    match purpose {
+        .Publish(listed) => c.listed = listed
+        .Upload { id, .. } => c.settle(id, .Sent)?
+        _ => {}
+    }
+}
+
+priv fn Client.refused(mut c: Client, purpose: Purpose, why: Refusal)
+    needs { port.Store, port.Clock, port.Sealer, port.Transport } fails { port.Unavailable } {
+    match purpose {
+        .Upload { id, .. } => {
+            if why.is_temporary() || why is .Denied {
+                c.retry_later(id, port.Clock.now_ms())
+            } else {
+                c.settle(id, .Refused(why))?
+            }
+        }
+        .Fetch(key) if why is .Missing => c.attach(key, .None)?
+        _ => c.quiet_until_ms = port.Clock.now_ms() + POLL_MS
+    }
+}
+
+/// Ends the upload `id`. A message decides its item's state. A refused attachment takes its
+/// message with it, because the recipient could never complete it.
+priv fn Client.settle(mut c: Client, id: Id, state: ItemState) needs { port.Store } fails { port.Unavailable } {
+    let .Some(job) = c.uploads.find({ u => u.job.id == id }) else { return }
+    let ends_item = job.job.kind is .Message || !(state is .Sent)
+    for up in c.uploads {
+        if up.job.id == id || ends_item && up.job.item == job.job.item {
+            port.Store.remove("upload/${up.job.id.hex()}")?
+            port.Store.remove("sealed/${up.job.id.hex()}")?
+        }
+    }
+    c.uploads.retain({ u => !(u.job.id == id || ends_item && u.job.item == job.job.item) })
+    if ends_item { c.set_state(job.job.item, state)? }
+}
+
+priv fn Client.set_state(mut c: Client, key: ItemKey, state: ItemState) needs { port.Store } fails { port.Unavailable } {
+    let .Some(at) = c.items.find_index({ i => i.key == key }) else { return }
+    c.items[at].state = state
+    c.save(c.items[at])?
+}
+
+priv fn Client.receive(mut c: Client, letter: Letter)
+    needs { port.Store, port.Clock, port.Sealer, port.Transport } fails { port.Unavailable } {
+    let key = ItemKey { from_id: letter.sender.id, id: letter.id }
+    if port.Store.get("item/${key.path()}")? is .None {
+        let body = if c.remember(letter.sender)? { c.open_body(letter) } else { Option<Body>.None }
+        let state: ItemState = match body {
+            .Some(b) => if b.file.is_some() { .Fetching } else { .Received }
+            .None => .Broken
+        }
+        let shown = body ?? Body { text: "", file: .None }
+        let item = Item {
+            key, peer: letter.sender.id, order: c.next_order, at_ms: port.Clock.now_ms(),
+            text: shown.text, file: shown.file, state,
+        }
+        c.save(item)?
+        c.next_order += 1
+        c.items.push(move item)
+    }
+    c.advance(key)
+}
+
+/// Asks for the next thing an incoming item needs: its attachment, or a confirmation.
+priv fn Client.advance(mut c: Client, key: ItemKey) needs { port.Clock, port.Transport } {
+    let .Some(item) = c.items.find({ i => i.key == key }) else { return }
+    let blob: Option<Id> = if item.file is .Some(f) { .Some(f.id) } else { .None }
+    if item.state is .Fetching && blob is .Some(id) {
+        if !c.is_flying(.Fetch(key)) { c.send(.Fetch { from_id: key.from_id, id }, .Bulk, .Fetch(key)) }
+    } else if !c.is_flying(.Confirm(key)) {
+        c.send(.Ack(Receipt { from_id: key.from_id, id: key.id, blob }), .Chat, .Confirm(key))
+    }
+}
+
+priv fn Client.open_body(c: Client, letter: Letter) -> Option<Body> needs { port.Sealer } {
+    let context = seal_context(c.invite.workspace, letter.sender.id, c.me.id, letter.id, .Message)
+    let .Some(plain) = port.Sealer.open(c.me, letter.sender.box, context, letter.sealed) else { return .None }
+    (try unpack<Body>(plain)).ok()
+}
+
+/// Completes the item `key` with its sealed attachment, or marks it broken without one.
+priv fn Client.attach(mut c: Client, key: ItemKey, sealed: Option<Vec<u8>>)
+    needs { port.Store, port.Clock, port.Sealer, port.Transport } fails { port.Unavailable } {
+    let .Some(item) = c.items.find({ i => i.key == key }) else { return }
+    let .Some(file) = item.file else { return }
+    let state: ItemState = .Broken
+    if sealed is .Some(bytes) && c.person(key.from_id) is .Some(sender) {
+        let context = seal_context(c.invite.workspace, key.from_id, c.me.id, file.id, .Blob)
+        if port.Sealer.open(c.me, sender.box, context, bytes) is .Some(plain) && plain.len() == file.size {
+            port.Store.put("file/${file.id.hex()}", plain)?
+            state = .Received
+        }
+    }
+    c.set_state(key, state)?
+    c.advance(key)
+}
+
+/// The bytes of an attachment this device holds.
+pub fn Client.file_bytes(_c: Client, id: Id) -> Option<Vec<u8>> needs { port.Store } fails { port.Unavailable } {
+    port.Store.get("file/${id.hex()}")?
+}
+
+priv fn Client.is_flying(c: Client, purpose: Purpose) -> bool { c.flights.any({ f => f.purpose == purpose }) }
+
+priv fn Client.pump(mut c: Client) needs { port.Store, port.Clock, port.Transport } {
+    let now = port.Clock.now_ms()
+    if c.link is .Removed { return }
+    if c.invite.policy.route(c.routes).is_none() {
+        c.link = .NoRoute
+        return
+    }
+    if now < c.quiet_until_ms { return }
+    if !c.joined {
+        if !c.is_flying(.Join) { c.send(.Join, .Chat, .Join) }
+        return
+    }
+    c.upload_next(.Chat, now)
+    c.upload_next(.Bulk, now)
+    if now >= c.next_people_ms && !c.is_flying(.People) {
+        c.next_people_ms = now + PEOPLE_MS
+        c.send(.Directory, .Chat, .People)
+    }
+    if now >= c.next_poll_ms && !c.is_flying(.Poll) {
+        c.next_poll_ms = now + POLL_MS
+        c.send(.List, .Chat, .Poll)
+    }
+}
+
+/// Starts the oldest due upload in `lane` unless one is already in flight there.
+priv fn Client.upload_next(mut c: Client, lane: port.Lane, now_ms: u64) needs { port.Store, port.Clock, port.Transport } {
+    if c.flights.any({ f => f.purpose is .Upload { lane: l, .. } && l == lane }) { return }
+    for i in 0..c.uploads.len() {
+        let up = c.uploads[i]
+        let blocked = up.job.after is .Some(blob) && c.uploads.any({ u => u.job.id == blob })
+        if lane_of(up.job.kind) == lane && up.due_ms <= now_ms && !blocked {
+            let sealed = (try port.Store.get("sealed/${up.job.id.hex()}")).ok() ?? .None
+            if sealed is .Some(bytes) {
+                c.send(.Put { to: up.job.to, id: up.job.id, kind: up.job.kind, sealed: bytes.clone() }, lane, .Upload { id: up.job.id, lane })
+            }
+            return
+        }
+    }
+}
+
+priv fn lane_of(kind: Kind) -> port.Lane { if kind is .Blob { .Bulk } else { .Chat } }
+
+/// The only place a request leaves the core: with no allowed route, nothing is sent.
+priv fn Client.send(mut c: Client, move op: Op, lane: port.Lane, purpose: Purpose) needs { port.Clock, port.Transport } {
+    let .Some(route) = c.invite.policy.route(c.routes) else { return }
+    let tag = c.next_tag
+    c.next_tag += 1
+    c.flights.push(Flight { tag, purpose })
+    let call = Call { workspace: c.invite.workspace, from_id: c.me.id, at_ms: port.Clock.now_ms(), op }
+    port.Transport.send(tag, lane, route, call.sign(c.me))
+}

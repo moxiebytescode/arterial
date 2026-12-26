@@ -1,0 +1,83 @@
+namespace arterial
+
+/// One member's disposable keys in one workspace, all derived from one seed.
+@derive(Copy)
+pub struct Identity {
+    pub id: Id
+    pub sign: Key
+    pub box: Key
+    pub sign_secret: Key
+    pub box_secret: Key
+}
+
+pub fn Identity.from_seed(seed: Key) -> Identity {
+    let sign_secret = derive_key("arterial sign key", seed)
+    let box_secret = derive_key("arterial box key", seed)
+    let sign = Key { raw: std.crypto.ed25519_public(sign_secret.raw) }
+    let box = Key { raw: std.crypto.x25519_public(box_secret.raw) }
+    Identity { id: member_id(sign, box), sign, box, sign_secret, box_secret }
+}
+
+priv fn derive_key(label: str, seed: Key) -> Key {
+    Key { raw: std.crypto.hmac_sha256(seed.raw, label) }
+}
+
+/// A member's name is a hash of their public keys, so nobody can swap a key and keep the name.
+priv fn member_id(sign: Key, box: Key) -> Id {
+    let hash = std.crypto.Sha256.new()
+    hash.update(sign.raw)
+    hash.update(box.raw)
+    Key { raw: hash.finish() }.to_id()
+}
+
+/// A member's public card. `cert` is the workspace key's signature over the rest.
+@derive(Eq, bind.Pack)
+pub struct Entry {
+    pub id: Id
+    pub name: str
+    pub sign: Key
+    pub box: Key
+    pub cert: Vec<u8>
+}
+
+@derive(bind.Pack)
+priv struct Card { workspace: Key, name: str, sign: Key, box: Key }
+
+priv fn card_bytes(workspace: Key, name: str, sign: Key, box: Key) -> Vec<u8> {
+    let out: Vec<u8> = std.bytes.of_str("arterial member card v1")
+    Card { workspace, name: name.clone(), sign, box }.pack(mut out.items)
+    out
+}
+
+/// Signs `who` into the workspace whose private key is `workspace_secret`.
+pub fn Entry.certify(who: Identity, name: str, workspace_secret: Key) -> Entry {
+    let workspace = Key { raw: std.crypto.ed25519_public(workspace_secret.raw) }
+    let card = card_bytes(workspace, name, who.sign, who.box)
+    let cert = std.crypto.ed25519_sign_bytes(workspace_secret.raw, card)
+    Entry { id: who.id, name: name.clone(), sign: who.sign, box: who.box, cert: cert.to_vec() }
+}
+
+pub fn Entry.is_certified_by(entry: Entry, workspace: Key) -> bool {
+    let card = card_bytes(workspace, entry.name, entry.sign, entry.box)
+    entry.id == member_id(entry.sign, entry.box)
+        && std.crypto.ed25519_verify_bytes(workspace.raw, card, entry.cert) is .Valid
+}
+
+/// Everything a browser profile needs to become one pre-provisioned member.
+/// `seed` is a secret: an invite is a private key, not a public link.
+@derive(Eq, bind.Pack)
+pub struct Invite {
+    pub workspace: Key
+    pub workspace_name: str
+    pub policy: Policy
+    pub name: str
+    pub seed: Key
+}
+
+pub fn Invite.to_text(invite: Invite) -> str {
+    std.enc.base64_str(pack(invite), .UrlNoPad)
+}
+
+pub fn Invite.from_text(text: str) -> Invite fails { std.Malformed } {
+    unpack<Invite>(std.enc.base64_decode_vec(text, .UrlNoPad)?)?
+}

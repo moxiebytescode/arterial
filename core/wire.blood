@@ -1,0 +1,91 @@
+/// The protocol between a member and a node: one signed frame in, one packed `Answer` out.
+namespace arterial
+
+pub const MAX_MESSAGE: u64 = 64 * 1024
+pub const MAX_BLOB: u64 = 4 * 1024 * 1024
+/// A frame signed more than this long ago, or ahead, is stale.
+pub const MAX_SKEW_MS: u64 = 5 * 60 * 1000
+priv const SIGNATURE_LEN: u64 = 64
+
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub enum Kind { Message, Blob }
+
+@derive(Eq, bind.Pack)
+pub enum Op {
+    Join
+    Publish(bool)
+    Directory
+    Put { to: Id, id: Id, kind: Kind, sealed: Vec<u8> }
+    List
+    Fetch { from_id: Id, id: Id }
+    Ack(Receipt)
+}
+
+/// Says a message, and its attachment if it has one, is saved on the recipient's device.
+@derive(Copy, Eq, bind.Pack)
+pub struct Receipt { pub from_id: Id, pub id: Id, pub blob: Option<Id> }
+
+@derive(Eq, bind.Pack)
+pub struct Call { pub workspace: Key, pub from_id: Id, pub at_ms: u64, pub op: Op }
+
+@derive(Eq, bind.Pack)
+pub struct Letter { pub sender: Entry, pub id: Id, pub sealed: Vec<u8> }
+
+@derive(Eq, bind.Pack)
+pub enum Answer {
+    Joined { listed: bool }
+    Done
+    People(Vec<Entry>)
+    Mail(Vec<Letter>)
+    Blob(Vec<u8>)
+    Refused(Refusal)
+}
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum Refusal {
+    /// Not a current member, or the signature is wrong.
+    Denied
+    NoRecipient
+    /// The same message id was already used for different bytes.
+    Conflict
+    TooLarge
+    Missing
+    Malformed
+    /// The caller's clock is too far from the node's.
+    Stale
+    /// The recipient's mailbox is full.
+    Full
+    /// The node could not reach its disk.
+    Unavailable
+}
+
+/// Whether sending the same bytes again later can succeed.
+pub fn Refusal.is_temporary(r: Refusal) -> bool { r is .Stale | .Full | .Unavailable }
+
+/// `signature || packed Call`.
+pub fn Call.sign(call: Call, who: Identity) -> Vec<u8> {
+    let body = pack(call)
+    let out = std.bytes.Bytes.with_capacity(SIGNATURE_LEN + body.len())
+    out.push_bytes(std.crypto.ed25519_sign_bytes(who.sign_secret.raw, body))
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+/// Reads the call in `frame` without checking who signed it: see `is_signed_by`.
+pub fn Call.read_unverified(frame: [u8]) -> Call fails { std.Malformed } {
+    if frame.len() < SIGNATURE_LEN { fail std.Malformed { at: 0 } }
+    unpack<Call>(frame[SIGNATURE_LEN..])?
+}
+
+pub fn is_signed_by(frame: [u8], sign: Key) -> bool {
+    frame.len() >= SIGNATURE_LEN
+        && std.crypto.ed25519_verify_bytes(sign.raw, frame[SIGNATURE_LEN..], frame[..SIGNATURE_LEN]) is .Valid
+}
+
+/// Binds a ciphertext to its workspace, sender, recipient, id and kind.
+pub fn seal_context(workspace: Key, from_id: Id, to: Id, id: Id, kind: Kind) -> Vec<u8> {
+    pack(SealContext { workspace, from_id, to, id, kind })
+}
+
+@derive(bind.Pack)
+priv struct SealContext { workspace: Key, from_id: Id, to: Id, id: Id, kind: Kind }
