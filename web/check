@@ -1,0 +1,48 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+mode=${1:-peers}
+case "$mode" in peers|interop|passkeys|tor) ;; *) echo "usage: web/check [peers|interop|passkeys|tor]" >&2; exit 2;; esac
+if [ -z "${ARTERIAL_MOUNT:-}" ]; then
+  vault=$(mktemp -d)
+  trap 'rm -rf "$vault"' EXIT
+  ./encrypted-run "$vault" --ephemeral web/check "$mode"
+  exit 0
+fi
+dir=$ARTERIAL_MOUNT
+chrome=${CHROME:-$(command -v google-chrome || command -v chromium)}
+blood=.toolchain/blood-0.0.24/blood
+if [ "$mode" = tor ]; then
+  trap 'tor/testnet stop "$dir/net"' EXIT
+  tor/testnet start "$dir/net" 17910 >/dev/null
+  "$blood" build tor.pipe.main -o build/tor-pipe
+  "$blood" build tor.pipe.exchange.main -o build/tor-exchange
+  "$blood" build arterial.e2e.community.main -o build/community
+  web/bundle "" "$dir/plain.html"
+  web/bundle "$dir/net/client.conf" "$dir/tor.html"
+  # The same network with another entry relay. A saved community must refuse it.
+  sed 's/^entry 127.0.0.1:17004 /entry 127.0.0.1:17005 /' "$dir/net/client.conf" >"$dir/changed.conf"
+  web/bundle "$dir/changed.conf" "$dir/changed.html"
+  build/community "$chrome" "$dir/tor.html" "$dir/plain.html" "$dir/changed.html" "$dir/net/client.conf" "$dir/run"
+  exit
+fi
+web/bundle
+page=$PWD/build/arterial.html
+if [ "$mode" = interop ]; then
+  sed '/^boot().catch(crash);/r web/pq/interop.js' "$page" >"$dir/interop.html"
+  page=$dir/interop.html
+fi
+"$blood" build arterial.e2e.baseline.main -o build/baseline
+if [ "$mode" = passkeys ] || [ "$mode" = peers ]; then
+  "$blood" build arterial.e2e.site.main -o build/passkey-site
+  build/passkey-site &
+  site=$!
+  trap 'kill "$site" 2>/dev/null || true' EXIT
+  build/baseline "$chrome" "$page" "$dir" passkeys
+  kill "$site"
+  wait "$site"
+  trap - EXIT
+  if [ "$mode" = passkeys ]; then exit 0; fi
+  build/baseline "$chrome" "$page" "$dir" keyless
+fi
+build/baseline "$chrome" "$page" "$dir" "$mode"

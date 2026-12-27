@@ -2,18 +2,22 @@
 
 Milestone 1 does not settle these. Each one needs an explicit design decision.
 
-| Decision | What the demo does | What must be settled |
+| Decision | What it does today | What must be settled |
 | --- | --- | --- |
 | Production end-to-end protocol | `Sealer.Experimental`, behind the `port.Sealer` service | Adopt an established, reviewed protocol and implementation, such as MLS or the Signal protocol. Both keep state for each conversation, so expect `Sealer` to change shape. |
 | Identity and key recovery | One seed for each profile. Clearing the profile loses it. | Device keys, several devices for one person, backup, and recovery |
-| Key discovery | One provisioner signs both cards | How strangers verify each other's keys |
-| Gateway and mailbox migration | One fixed node | How a member moves without a new identity. The member id does not depend on the node, so it can stay. |
+| Key discovery | The community’s creator signs every card | How strangers verify each other's keys |
+| Gateway and mailbox migration | Every member’s tab, and optional volunteers | How a member moves without a new identity. The member id does not depend on the node, so it can stay. |
 | Mailbox quotas and expiry | 256 messages and 16 attachments wait for each recipient. Nothing expires. | Expiry periods, limits for each sender, and how long to keep delivery records |
 | Mobile transports | None | Background delivery and Tor on phones |
-| Saved keys in a downloaded file | Not built | Chrome lets any local HTML file read them. Choose a passphrase, or save nothing. See [tor.md](tor.md). |
+| Saved keys in a downloaded file | Passphrase-encrypted IndexedDB | Review rollback, backup, local file isolation and key derivation. See [tor.md](tor.md). |
 | Forwarding to Tor | A test forwarder with one fixed relay | Which relays a node may reach, limits for each member, and how to prevent abuse |
-| Package approval | None | Who approves a build, who revokes it, and how nodes learn about it |
+| Package approval | None on screen. The core and mailbox can limit a signed build to one room | Who approves a build, who revokes it, and how nodes learn about it |
 
 ## Transport policy
 
-An invite fixes the policy to `Standard` or `TorOnly`. `Policy.route` is the only code that chooses a route, and `Client.send` is the only code that uses it. An ordinary Chrome tab has no Tor route, so a `TorOnly` workspace there keeps its work queued and sends nothing. The demo creates only `Standard` workspaces. The Tor client in `tor/` is not connected to it yet.
+An invite fixes the policy to `Standard` or `TorOnly`. `Policy.route` is the only code that chooses a route, and `Client.send` is the only code that uses it. A page advertises the Tor route only for a community whose signed record names the network the page was built with. A build without a network has no Tor route and cannot send a TorOnly frame directly.
+
+## Encryption policy
+
+Everything the desktop encrypts end to end uses post-quantum keys, with no classical mode. Tor is an outer layer and stays classical until Tor itself changes. The older native node demo and onion fixture had no post-quantum keys and were removed on 27 December 2026.

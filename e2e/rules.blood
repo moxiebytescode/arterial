@@ -1,0 +1,274 @@
+/// Three rules that only the page's JavaScript keeps, so no Blood test can see them:
+/// an answer waits until what it reports is saved, a request needs its post-quantum signature, and a
+/// held packet carries the community's revision from when it leaves. Each check drives the real page, and
+/// then copies of it with one rule taken out. Every such copy must be caught, or the check proves nothing.
+namespace arterial.e2e.rules
+
+pub fn run(chrome: str, page: str, dir: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let source = std.text.from_utf8_lossy(std.sys.Fs.read(page)?)
+    let b = arterial.e2e.Browser.start(chrome, "$dir/profile", "Rules")?
+    defer b.quit()
+
+    let good = Seen { own_early: false, helper_early: false, answered: true, forged: 0 }
+    let helper = "durable.then(() => { if (!stopped) respond({id:data.id, reply:true, rev:revision(), bytes}); }, () => {});"
+    let own = "durable.then(() => { if (!stopped) call(\"app_reply\",tab,tag,answer); }, () => {});"
+    let signed = "signed = (...packet) => isSigned(auth,...packet);"
+    expect("the page", visit(mut b, source, dir, "kept")?, good)?
+    expect("a page that answers other tabs before it saves",
+        visit(mut b, swap(source, helper, "respond({id:data.id, reply:true, rev:revision(), bytes});")?, dir, "helper")?,
+        Seen { own_early: false, helper_early: true, answered: true, forged: 0 })?
+    expect("a page that answers itself before it saves",
+        visit(mut b, swap(source, own, "call(\"app_reply\",tab,tag,answer);")?, dir, "own")?,
+        Seen { own_early: true, helper_early: false, answered: true, forged: 0 })?
+    expect("a page that accepts every post-quantum signature",
+        visit(mut b, swap(source, signed, "signed = () => true;")?, dir, "signed")?,
+        Seen { own_early: false, helper_early: false, answered: true, forged: 3 })?
+    std.sys.Stdio.eprintln("ok   answers wait until they are saved, and a changed post-quantum signature gets none")
+
+    let late = "{id,bytes,get rev() { return revision(); }}"
+    if !leaves_current(mut b, source, dir, "late", true)? { fail arterial.e2e.Problem { what: "a held packet left with an old revision" } }
+    if leaves_current(mut b, swap(source, late, "{id,bytes,rev:revision()}")?, dir, "early", false)? {
+        fail arterial.e2e.Problem { what: "the check missed a packet that left with an old revision" }
+    }
+    std.sys.Stdio.eprintln("ok   a held packet leaves with the revision of that moment")
+    if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "a page reported an error: ${b.errors[0]}" } }
+}
+
+/// What one visit saw. Early means before the browser had committed the write.
+@derive(Copy, Eq, Show)
+struct Seen { own_early: bool, helper_early: bool, answered: bool, forged: u64 }
+
+fn expect(what: str, seen: Seen, want: Seen) fails { arterial.e2e.Problem } {
+    if seen != want { fail arterial.e2e.Problem { what: "$what: expected $want, saw $seen" } }
+}
+
+/// The page with one line changed. The line must be there once, so a check cannot go stale unseen.
+fn swap(source: str, old: str, new: str) -> str fails { arterial.e2e.Problem } {
+    let parts = source.split(old)
+    if parts.len() != 2 { fail arterial.e2e.Problem { what: "the page has no single line: $old" } }
+    "${parts[0]}$new${parts[1]}"
+}
+
+/// Records what crosses between tabs. From the first packet that `holdAt` picks until `hold` is false
+/// again, the transaction of every write stays open.
+const WATCH: str = r#"(() => {
+    window.sent = []; window.heard = []; window.held = 0; window.hold = false; window.holdAt = () => false;
+    window.upload = p => !p.reply && p.bytes.length > 5000;
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function(...args) {
+        const request = put.apply(this,args);
+        if (hold) {
+            held++;
+            const wait = () => { if (hold) this.count().onsuccess = wait; };
+            wait();
+        }
+        return request;
+    };
+    window.BroadcastChannel = class extends BroadcastChannel {
+        constructor(name) {
+            super(name);
+            window.bus = this;
+            // This runs before the page's own listener.
+            this.addEventListener("message",({data}) => {
+                heard.push(data);
+                if (holdAt(data)) hold = true;
+            });
+        }
+        postMessage(packet) {
+            sent.push(packet);
+            if (holdAt(packet)) hold = true;
+            super.postMessage(packet);
+        }
+    };
+})()"#
+
+/// One creator and one guest in two tabs.
+fn visit(mut b: arterial.e2e.Browser, page: str, dir: str, name: str) -> Seen
+    needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let url = save(page, dir, name)?
+    let ada = start(mut b, url, WATCH, false)?
+    let invite = invite(mut b)?
+    let words = std.enc.hex_str(std.rand.stream_bytes(91, 3000))
+
+    // Ada is alone, so her own mailbox answers. Hold the write that it makes for this message.
+    let _ = b.eval("holdAt = upload; 0")?
+    say(mut b, words)?
+    b.wait_for("a held write", "held > 0")?
+    b.idle(1500)?
+    let own_early = b.count(SENT)? > 0
+    let _ = b.eval("holdAt = () => false; hold = false; 0")?
+    b.wait_for("the saved message", "$SENT === 1")?
+
+    let grace = join(mut b, url, WATCH, invite)?
+    // Now Ada's tab is the helper that takes Grace's message.
+    b.switch_tab(ada)
+    let _ = b.eval("held = 0; holdAt = upload; 0")?
+    b.switch_tab(grace)
+    b.wait_for("Ada's message", "document.querySelector('[data-state=received]')")?
+    say(mut b, words)?
+    b.wait_for("the upload", "sent.some(upload)")?
+    b.switch_tab(ada)
+    b.wait_for("a held write", "held > 0")?
+    b.switch_tab(grace)
+    b.idle(1500)?
+    let helper_early = b.eval("$SENT > 0 || heard.some(h => h.reply && sent.some(p => upload(p) && p.id === h.id))")?.as_bool() ?? true
+    b.switch_tab(ada)
+    let _ = b.eval("holdAt = () => false; hold = false; 0")?
+    b.switch_tab(grace)
+    b.wait_for("the stored message", "$SENT === 1")?
+
+    // The same request again: three copies with one bit of the ML-DSA signature changed, then a true one.
+    // Byte 0 is the signer and the frame with its Ed25519 signature starts at 3310.
+    let heard = b.count(r#"(async () => {
+        const real = sent.findLast(p => !p.reply && p.bytes.length < 5000);
+        const ids = [1,1655,3309,null].map(at => {
+            const packet = {...real,id:crypto.randomUUID(),bytes:real.bytes.slice()};
+            if (at !== null) packet.bytes[at] ^= 1;
+            bus.postMessage(packet);
+            return packet.id;
+        });
+        const answered = id => heard.some(p => p.reply && p.id === id);
+        for (let i=0; i<100 && !answered(ids[3]); i++) await new Promise(next => setTimeout(next,50));
+        await new Promise(next => setTimeout(next,500));
+        return ids.slice(0,3).filter(answered).length + (answered(ids[3]) ? 10 : 0);
+    })()"#)?
+    close(mut b, ada)?
+    Seen { own_early, helper_early, answered: heard >= 10, forged: heard % 10 }
+}
+
+/// Stands in for Tor and the exchange. `lanes` says which of the two connections work, `left` lists what
+/// went out, and `files` counts the large requests given to the real link.
+const FAKE_TOR: str = r#"
+torOpen = changed => {
+    torLine ??= {up:true};
+    torLine.changed = changed;
+    return torLine;
+};
+torEnd = () => { torLine = null; };
+torBus = (record, receive, changed) => {
+    const bus = new BroadcastChannel("fake tor");
+    let works = [false,false];
+    window.left = [];
+    window.lanes = (...now) => { works = now; changed(...now); };
+    bus.onmessage = ({data}) => { if (works[data.lane]) receive(data,packet => post(data.lane,packet)); };
+    function post(lane,{id,reply,rev,bytes}) {
+        if (!works[lane]) return false;
+        left.push({lane,reply:!!reply,rev});
+        bus.postMessage({lane,id,reply,rev,bytes});
+        return true;
+    }
+    setTimeout(() => lanes(true,true));
+    return {send:(lane,to,packet) => post(lane,packet),close:() => bus.close()};
+};
+window.files = 0;
+const realLink = communityLink;
+communityLink = (...args) => {
+    const link = realLink(...args);
+    return {...link,send(bulk,to,packet) {
+        const over = link.send(bulk,to,packet);
+        if (bulk) files++;
+        return over;
+    }};
+};
+"#
+
+/// Whether a file that Grace's tab held for lack of a route leaves with the revision of that moment. The
+/// creator changes the community while it is held.
+fn leaves_current(mut b: arterial.e2e.Browser, source: str, dir: str, name: str, arrives: bool) -> bool
+    needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let network = std.enc.base64_str(b"entry 127.0.0.1:1\nonion synthetic\n", .Standard)
+    let module = "<script type=\"application/octet-stream\" id=\"binary\">"
+    let page = swap(source, module, "<script type=\"application/octet-stream\" id=\"network\">$network</script>\n$module")?
+    let url = save(swap(page, "boot().catch(crash);", "${FAKE_TOR}boot().catch(crash);")?, dir, name)?
+    let ada = start(mut b, url, "0", true)?
+    let invite = invite(mut b)?
+    let grace = join(mut b, url, "0", invite)?
+    let _ = b.eval("lanes(true,false); 0")?
+    std.sys.Fs.write("$dir/held.bin", std.rand.stream_bytes(92, 9000))?
+    b.choose_file("#file", "$dir/held.bin")?
+    say(mut b, "With a file")?
+    b.wait_for("a held file", "files > 0")?
+    b.switch_tab(ada)
+    b.click("#newRoom")?
+    b.type_into("#roomTitle", "later")?
+    b.click("#roomSave")?
+    b.switch_tab(grace)
+    b.wait_for("the new room", "document.querySelector('.rooms [data-name=later]')")?
+    if b.count("left.filter(p => p.lane === 1).length")? != 0 { fail arterial.e2e.Problem { what: "the file was not held" } }
+    let _ = b.eval("lanes(true,true); 0")?
+    let held = "left.find(p => p.lane === 1 && !p.reply)"
+    b.wait_for("the held file", held)?
+    let current = b.eval("$held.rev === left.findLast(p => p.lane === 0).rev && $held.rev > 1")?.as_bool() ?? false
+    if arrives { b.wait_for("delivery", "$SENT === 1", 10_000)? }
+    close(mut b, ada)?
+    current
+}
+
+const SENT: str = "document.querySelectorAll('#thread [data-state=sent]').length"
+
+fn save(page: str, dir: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("$dir/$name.html", std.bytes.of_str(page))?
+    "file://$dir/$name.html"
+}
+
+/// Opens Ada's community in the current tab, in #general, and returns that tab.
+fn start(mut b: arterial.e2e.Browser, url: str, before: str, tor: bool) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.visit(url)?
+    b.wait_for("the page", "document.body?.dataset.ready==='yes'")?
+    let _ = b.eval(before)?
+    b.click("[data-mode=new]")?
+    b.type_into("#community", "Lab")?
+    b.type_into("#myname", "Ada")?
+    if tor { b.click("#useTor")? }
+    b.type_into("#pass", "synthetic vault only")?
+    b.click("#create")?
+    online(mut b)?
+    b.session.clone()
+}
+
+fn invite(mut b: arterial.e2e.Browser) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.click("#inviteSomeone")?
+    b.type_into("#guest", "Grace")?
+    b.click("#makeInvite")?
+    b.wait_for("an invite", "document.querySelector('#inviteName').textContent==='Invite Grace'")?
+    let text = b.text("document.querySelector('#guestKey').value")?
+    b.click("#closeInvite")?
+    b.click(".rooms [data-name=general]")?
+    text
+}
+
+fn join(mut b: arterial.e2e.Browser, url: str, before: str, ticket: str) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.new_tab()?
+    b.visit(url)?
+    b.wait_for("the page", "document.body?.dataset.ready==='yes'")?
+    let _ = b.eval(before)?
+    b.click("[data-mode=join]")?
+    b.type_into("#ticket", ticket)?
+    b.wait_for("a good invite", "document.querySelector('#accept').checkVisibility()")?
+    b.type_into("#pass", "synthetic guest pass")?
+    b.click("#accept")?
+    online(mut b)?
+    b.click(".rooms [data-name=general]")?
+    b.session.clone()
+}
+
+fn online(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.wait_for("the community", "document.querySelector('[data-link=online]')")?
+    b.click("#nav-chat")?
+}
+
+fn say(mut b: arterial.e2e.Browser, words: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.type_into("#text", words)?
+    b.click("#send")?
+}
+
+/// Leaves both communities, so nothing here answers the next visit. The first tab is used again.
+fn close(mut b: arterial.e2e.Browser, first: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    for tab in [b.session.clone(), first.clone()] {
+        b.switch_tab(tab)
+        b.visit("about:blank")?
+        b.wait_for("a closed page", "location.href==='about:blank'")?
+    }
+}
