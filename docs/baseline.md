@@ -4,7 +4,7 @@ Use synthetic data only. There is one browser build. It can include the [private
 
 ## One HTML file and browser mailboxes
 
-Run `./web/bundle` from the project root. Open `build/arterial.html` in recent desktop Chrome. The printed SHA-256 describes that file. Verify it through a separately trusted channel before sharing. A new disposable signing key makes each build different. The embedded verifier cannot protect against a replaced HTML file.
+Run `./web/bundle` from the project root. Open `build/arterial.html` in recent desktop Chrome or Firefox. The printed SHA-256 describes that file. Verify it through a separately trusted channel before sharing. A new disposable signing key makes each build different. The embedded verifier cannot protect against a replaced HTML file.
 
 1. Select **Create**. Enter a community name such as The Lab and your display name, for example Ada. Choose a password of at least 12 characters or select **Generate password**. Save the generated value before continuing. Each click uses 32 fresh random bytes. The clipboard may retain copied text. On a compatible HTTPS hostname or localhost you can also choose **Use a passkey instead**. See [local storage](#local-storage) for requirements.
 2. Select **Create community**. You can start alone. Every member’s tab keeps a [mailbox](#every-tab-helps) in its encrypted profile. Locking or closing the tab stops it from helping. The question mark in the system bar opens the desktop guide. Each app’s question mark opens its own guide. Close Help with Escape.
@@ -278,6 +278,7 @@ Use the pinned Blood 0.0.24 compiler through the scripts. Set CHROME to a deskto
 | `./check` | Type check, lint, Blood tests, the encrypted test mount and `./web/check` |
 | `./web/check` | Three-member rooms, membership changes, room file digest, guest DMs, four profiles, manual direct channels, listing verification, a room poll with changed and offline votes, offline recovery after loss of first replica, two members paired without a volunteer, saved layout, wrong password, a damaged profile, a page that lost its post-quantum key, answers that wait for the save, a changed post-quantum signature, the revision on a held file |
 | `./web/check passkeys` | Chrome virtual authenticator on localhost port 17912, missing PRF refusal, successful enrollment and decryption after lock, snapshot fields. Also part of `./web/check` |
+| `./web/check firefox` | The checks of `./web/check` in Firefox, without passkeys |
 | `./web/check interop` | Embedded provider compatibility with Chrome Web Crypto |
 | `./web/check tor` | Tor community across three Chrome profiles: rooms, 400,000-byte file, a member away, the creator away and locked, a stalled and a damaged connection, forwarder loss and return, refusal by a copy without Tor or with a changed network, no other connection attempts, no plaintext at the exchange or forwarder |
 | `./tor/check` | Native and Wasm private Tor probes, relay loss, altered traffic and passphrase-protected restart |
@@ -316,7 +317,7 @@ A review of that change found one regression: a packet that waited for a route c
 revision from when it was queued. If the community changed meanwhile, everyone ignored the packet and a
 file could wait two minutes. It now carries the revision from when it leaves. The link also reads the
 signed transport record itself, so its model starts before the choice of route. New
-[page checks](testing.md#real-chrome) use a stand-in for Tor and catch every page with a rule taken out.
+[page checks](testing.md#real-browsers) use a stand-in for Tor and catch every page with a rule taken out.
 
 The review also moved the step that tells the client its news from the page's Wasm code into
 [`mailbox/delivery.blood`](../mailbox/delivery.blood). The delivery models now run it with the real
