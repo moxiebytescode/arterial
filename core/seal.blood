@@ -1,5 +1,5 @@
 /// EXPERIMENTAL. Unaudited code over Blood's unaudited crypto, for disposable keys and synthetic
-/// data in the local demo only. It has no forward secrecy against a stolen recipient key.
+/// data only. It has no forward secrecy against a stolen recipient key.
 /// docs/decisions.md says what must replace it.
 namespace arterial.port
 
@@ -8,33 +8,58 @@ priv const EPHEMERAL_LEN: u64 = 32
 pub const SEAL_OVERHEAD: u64 = 48
 
 /// `ephemeral public key || ChaCha20-Poly1305 ciphertext`, keyed by HKDF over an ephemeral and a
-/// static X25519 exchange. Each box has a fresh key, so the nonce is constant.
-pub layer Sealer.Experimental: Sealer needs { Entropy } {
+/// static X25519 exchange and the pair's ML-KEM secret. Nothing here seals without that secret. Each
+/// box has a fresh key, so the nonce is constant.
+pub layer Sealer.Experimental(kem: arterial.Key): Sealer needs { Entropy } {
     fn seal(from: arterial.Identity, to: arterial.Key, context: [u8], plain: [u8]) -> Option<Vec<u8>> {
-        let secret = Entropy.key()
-        let ephemeral = arterial.Key { raw: std.crypto.x25519_public(secret.raw) }
-        let .Some(key) = box_key(secret, from.box_secret, to, to, ephemeral, from.box, to, context) else { return .None }
-        let out = std.bytes.Bytes.with_capacity(plain.len() + SEAL_OVERHEAD)
-        out.push_bytes(ephemeral.raw)
-        if (try std.crypto.chacha20_poly1305_seal(key.raw, [0; 12], context, plain, mut out)).is_err() { return .None }
-        .Some(out.into_vec())
+        seal_with(kem, from, to, context, plain)
     }
-
     fn open(to: arterial.Identity, from: arterial.Key, context: [u8], sealed: [u8]) -> Option<Vec<u8>> {
-        if sealed.len() < SEAL_OVERHEAD { return .None }
-        let ephemeral = arterial.Key { raw: [0; 32] }
-        for i in 0..EPHEMERAL_LEN { ephemeral.raw[i] = sealed[i] }
-        let .Some(key) = box_key(to.box_secret, to.box_secret, ephemeral, from, ephemeral, from, to.box, context) else { return .None }
-        let out = std.bytes.Bytes.with_capacity(sealed.len() - SEAL_OVERHEAD)
-        if (try std.crypto.chacha20_poly1305_open(key.raw, [0; 12], context, sealed[EPHEMERAL_LEN..], mut out)).is_err() { return .None }
-        .Some(out.into_vec())
+        open_with(kem, to, from, context, sealed)
     }
+}
+
+/// The members' ML-KEM secrets: one for each member in `pairs`, or `single` in a two-person community.
+/// Without a secret for the other member, nothing is sealed or opened.
+pub layer Sealer.Workspace(single: Option<arterial.Key>, pairs: Option<Vec<(arterial.Key, arterial.Key)>>): Sealer needs { Entropy } {
+    fn seal(from: arterial.Identity, to: arterial.Key, context: [u8], plain: [u8]) -> Option<Vec<u8>> {
+        seal_with(secret_for(single, pairs, to)?, from, to, context, plain)
+    }
+    fn open(to: arterial.Identity, from: arterial.Key, context: [u8], sealed: [u8]) -> Option<Vec<u8>> {
+        open_with(secret_for(single, pairs, from)?, to, from, context, sealed)
+    }
+}
+
+priv fn secret_for(single: Option<arterial.Key>, pairs: Option<Vec<(arterial.Key, arterial.Key)>>, member: arterial.Key) -> Option<arterial.Key> {
+    let .Some(keys) = pairs else { return single }
+    let (_, key) = keys.find({ p => p.0 == member })?
+    .Some(key)
+}
+
+priv fn seal_with(kem: arterial.Key, from: arterial.Identity, to: arterial.Key, context: [u8], plain: [u8]) -> Option<Vec<u8>> needs { Entropy } {
+    let secret = Entropy.key()
+    let ephemeral = arterial.Key { raw: std.crypto.x25519_public(secret.raw) }
+    let .Some(key) = box_key(secret, from.box_secret, to, to, ephemeral, from.box, to, context, kem) else { return .None }
+    let out = std.bytes.Bytes.with_capacity(plain.len() + SEAL_OVERHEAD)
+    out.push_bytes(ephemeral.raw)
+    if (try std.crypto.chacha20_poly1305_seal(key.raw, [0; 12], context, plain, mut out)).is_err() { return .None }
+    .Some(out.into_vec())
+}
+
+priv fn open_with(kem: arterial.Key, to: arterial.Identity, from: arterial.Key, context: [u8], sealed: [u8]) -> Option<Vec<u8>> {
+    if sealed.len() < SEAL_OVERHEAD { return .None }
+    let ephemeral = arterial.Key { raw: [0; 32] }
+    for i in 0..EPHEMERAL_LEN { ephemeral.raw[i] = sealed[i] }
+    let .Some(key) = box_key(to.box_secret, to.box_secret, ephemeral, from, ephemeral, from, to.box, context, kem) else { return .None }
+    let out = std.bytes.Bytes.with_capacity(sealed.len() - SEAL_OVERHEAD)
+    if (try std.crypto.chacha20_poly1305_open(key.raw, [0; 12], context, sealed[EPHEMERAL_LEN..], mut out)).is_err() { return .None }
+    .Some(out.into_vec())
 }
 
 /// `.None` when either exchange hits a low-order public key.
 priv fn box_key(
     secret_a: arterial.Key, secret_b: arterial.Key, peer_a: arterial.Key, peer_b: arterial.Key,
-    ephemeral: arterial.Key, sender: arterial.Key, recipient: arterial.Key, context: [u8],
+    ephemeral: arterial.Key, sender: arterial.Key, recipient: arterial.Key, context: [u8], kem: arterial.Key,
 ) -> Option<arterial.Key> {
     let shared = std.bytes.Bytes.with_capacity(64)
     let .Ok(first) = try std.crypto.x25519_shared(secret_a.raw, peer_a.raw) else { return .None }
@@ -42,7 +67,8 @@ priv fn box_key(
     shared.push_bytes(first)
     shared.push_bytes(second)
     let info = std.bytes.Bytes.new()
-    info.push_str("arterial experimental box v1")
+    shared.push_bytes(kem.raw)
+    info.push_str("arterial experimental pair ML-KEM-768 + X25519 v2")
     info.push_bytes(ephemeral.raw)
     info.push_bytes(sender.raw)
     info.push_bytes(recipient.raw)

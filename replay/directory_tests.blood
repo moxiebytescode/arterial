@@ -1,0 +1,119 @@
+/// One private roster, two members. Publishing is opt-in and revocation wins
+/// regardless of the order in which the node receives publication requests.
+namespace arterial.replay
+
+@derive(Copy, Eq, Hash, Ord, Show)
+enum Visibility { Hidden, Listed, Revoked, Invalid }
+
+@derive(Copy, Eq, Hash, Show)
+struct Listing { members: [Visibility; 2] }
+
+@derive(Copy, Eq, Show)
+enum Change { List, Hide, Revoke, Read }
+
+@derive(Copy, Eq, Show)
+struct Edit { member: u64, change: Change }
+
+@derive(Copy)
+struct Directory {}
+
+impl verify.Named<Edit> for Directory {
+    fn action_name(_m: Self, a: Edit) -> str { "${a.change}" }
+}
+
+impl verify.Model<Listing, Edit> for Directory {
+    fn init(_m: Self, mut out: Vec<Listing>) { out.push(Listing { members: [.Hidden; 2] }) }
+    fn actions(_m: Self, _s: Listing, mut out: Vec<Edit>) {
+        for member in 0..2u64 {
+            for change in [Change.List, .Hide, .Revoke, .Read] { out.push(Edit { member, change }) }
+        }
+    }
+    fn step(_m: Self, s: Listing, a: Edit) -> Option<Listing> {
+        let next = s
+        if s.members[a.member] != .Revoked {
+            next.members[a.member] = match a.change {
+                .List => .Listed
+                .Hide => .Hidden
+                .Revoke => .Revoked
+                .Read => s.members[a.member]
+            }
+        }
+        .Some(next)
+    }
+}
+
+impl verify.Symmetric<Listing> for Directory {
+    fn canonical(_m: Self, s: Listing) -> Listing {
+        if s.members[0] > s.members[1] { Listing { members: [s.members[1], s.members[0]] } } else { s }
+    }
+}
+
+struct Registry { world: World, last: arterial.Answer }
+
+fn registry() -> Registry { Registry { world: World.start(.Standard, .Nothing), last: .Done } }
+
+impl verify.Sut<Listing, Edit> for Registry {
+    fn reset(mut r: Self) { r.world.node = Disk.empty(); r.last = .Done }
+    fn apply(mut r: Self, a: Edit) fails { verify.Refused } {
+        r.last = match a.change {
+            .Revoke => {
+                let id = who(r.world, a.member).id.hex()
+                r.world.node.files.insert("revoked/$id", b"1")
+                arterial.Answer.Done
+            }
+            .Read => ask(mut r.world, a.member, .Directory)
+            .List | .Hide => ask(mut r.world, a.member, .Publish(a.change is .List))
+        }
+    }
+    fn observe(r: Self) -> Listing {
+        let w = r.world.clone()
+        let s = Listing { members: [.Hidden; 2] }
+        for i in 0..2u64 {
+            s.members[i] = match ask(mut w, i, .Join) {
+                .Joined { listed } => if listed { .Listed } else { .Hidden }
+                .Refused(.Denied) => .Revoked
+                _ => .Invalid
+            }
+        }
+        s
+    }
+}
+
+/// Keep the actual files, including a previous listing hidden by revocation.
+/// Distinct concrete stores can therefore project onto the same visible state.
+impl verify.Snapshot<Vec<(str, Vec<u8>)>> for Registry {
+    fn save(r: Self) -> Vec<(str, Vec<u8>)> {
+        let files: Vec<(str, Vec<u8>)> = []
+        for key in r.world.node.files.keys() {
+            if r.world.node.files.lookup(key) is .Some(data) { files.push((key.clone(), data.clone())) }
+        }
+        files
+    }
+    fn restore(mut r: Self, move snap: Vec<(str, Vec<u8>)>) {
+        r.world.node = Disk.empty()
+        for (k, v) in snap { r.world.node.files.insert(k.clone(), v.clone()) }
+    }
+}
+
+fn directory_reply(s: Listing, a: Edit, r: Registry) -> bool {
+    if a.change is .Revoke { return r.last == .Done }
+    if s.members[a.member] == .Revoked { return r.last == .Refused(.Denied) }
+    if !(a.change is .Read) { return r.last == .Done }
+    let cards: Vec<arterial.Entry> = []
+    for i in 0..2u64 { if s.members[i] == .Listed { cards.push(r.world.roster.members[i].clone()) } }
+    r.last == .People(cards)
+}
+
+test "directory replies and durable state follow publication and revocation in either order" {
+    let spec = verify.spec<Directory, Listing, Edit>(Directory {})
+    let space = spec.explore(.{ name: "directory", deadlock: true })
+    assert space.states_len() == 9 && space.generated_edges() == 72
+    let sut = registry()
+    spec.conform(space, mut sut, .{ name: "directory" })
+    spec.refine_out(space, mut sut, .{ name: "directory", max_stutter: 0 }, { s: Listing => s }, directory_reply)
+}
+
+test "swapping directory members preserves all available transitions" {
+    let folded = verify.spec<Directory, Listing, Edit>(Directory {}).fold().explore(.{ name: "directory", deadlock: true })
+    assert folded.states_len() == 6
+}

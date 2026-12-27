@@ -1,0 +1,81 @@
+/// Client-observed intervals on one message id. Calls can overlap in transit
+/// even though the node handles one frame at a time.
+namespace arterial.replay
+
+@derive(Copy, Eq, Show)
+enum MailOp { Put, Ack, Seen(bool), Invalid }
+
+@derive(Copy)
+struct Slot {}
+
+impl verify.Named<MailOp> for Slot {
+    fn action_name(_m: Self, a: MailOp) -> str { "$a" }
+}
+
+impl verify.Model<Box, MailOp> for Slot {
+    fn init(_m: Self, mut out: Vec<Box>) { out.push(.Absent) }
+    fn actions(_m: Self, s: Box, mut out: Vec<MailOp>) {
+        out.push(.Put)
+        out.push(.Ack)
+        out.push(.Seen(s == .Held))
+    }
+    fn step(_m: Self, s: Box, a: MailOp) -> Option<Box> {
+        match a {
+            .Put => .Some(if s == .Done { .Done } else { .Held })
+            .Ack => .Some(.Done)
+            .Seen(value) => if value == (s == .Held) { .Some(s) } else { .None }
+            .Invalid => .None
+        }
+    }
+}
+
+fn observe_call(mut w: World, op: MailOp) -> MailOp {
+    let id = arterial.Id { raw: [7; 16] }
+    match op {
+        .Put => if ask(mut w, 0, letter(w, 7, [42])) == .Done { .Put } else { .Invalid }
+        .Ack => {
+            let receipt = arterial.Receipt { from_id: who(w, 0).id, id, blob: .None }
+            if ask(mut w, 1, .Ack(receipt)) == .Done { .Ack } else { .Invalid }
+        }
+        .Seen(_) => {
+            let .Mail(items) = ask(mut w, 1, .List) else { return .Invalid }
+            if items.is_empty() { return .Seen(false) }
+            if items.len() != 1 || items[0].id != id || items[0].sealed != [42u8] { return .Invalid }
+            .Seen(true)
+        }
+        .Invalid => .Invalid
+    }
+}
+
+fn history(order: [u64; 3], fault: Fault) -> Vec<verify.Call<MailOp>> {
+    let w = World.start(.Standard, fault)
+    // First send reached the server but its reply was lost. The recipient
+    // observed the message before starting any of the overlapping calls.
+    let initial = observe_call(mut w, .Put)
+    let h: Vec<verify.Call<MailOp>> = [
+        verify.Call.indeterminate<MailOp>(0, 0, 7, initial),
+        verify.Call.completed<MailOp>(1, 1, 2, 7, observe_call(mut w, .Seen(false))),
+    ]
+    let ops = [MailOp.Put, .Ack, .Seen(false)]
+    let results = [MailOp.Invalid; 3]
+    for i in order { results[i] = observe_call(mut w, ops[i]) }
+    for i in 0..3u64 {
+        h.push(verify.Call.completed<MailOp>((i + 2).to_u16(), 3 + i, 10 + i, 7, results[i]))
+    }
+    h.push(verify.Call.completed<MailOp>(1, 13, 14, 7, observe_call(mut w, .Seen(false))))
+    h
+}
+
+test "all six service orders of retry, receipt and list admit a legal history" {
+    for a in 0..3u64 { for b in 0..3u64 {
+        if a == b { continue }
+        let calls = history([a, b, 3 - a - b], .Nothing)
+        verify.spec<Slot, Box, MailOp>(Slot {}).try_linearizable(calls, name: "mail").assert_proved()
+    } }
+}
+
+test "forgetting a receipt makes a late retry impossible to linearize" {
+    let bad = history([1, 0, 2], .Forgetful)
+    let proof = verify.spec<Slot, Box, MailOp>(Slot {}).try_linearizable(bad, name: "mail")
+    verify.breaks("late duplicate", proof, .{ kind: .Some(.Linearizability) }).assert_caught()
+}

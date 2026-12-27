@@ -1,0 +1,76 @@
+namespace arterial
+
+layer CompressionEntropy: port.Entropy {
+    fn key() -> Key { Key { raw: [77; 32] } }
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum Encoding { Raw, Compressed, Rejected }
+
+@derive(Copy, Eq, Show)
+enum Sample { Empty, Short, Random, Repeated, Oversize, Tampered, Stripped, Truncated, Legacy }
+
+@derive(Copy)
+struct CompressionPolicy {}
+
+impl verify.Named<Sample> for CompressionPolicy {
+    fn action_name(_m: Self, a: Sample) -> str { "$a" }
+}
+
+impl verify.Model<Encoding, Sample> for CompressionPolicy {
+    fn init(_m: Self, mut out: Vec<Encoding>) { out.push(.Raw) }
+    fn actions(_m: Self, _s: Encoding, mut out: Vec<Sample>) {
+        for a in [Sample.Empty, .Short, .Random, .Repeated, .Oversize, .Tampered, .Stripped, .Truncated, .Legacy] { out.push(a) }
+    }
+    fn step(_m: Self, _s: Encoding, a: Sample) -> Option<Encoding> {
+        .Some(match a {
+            .Empty | .Short | .Random | .Legacy => .Raw
+            .Repeated => .Compressed
+            _ => .Rejected
+        })
+    }
+}
+
+@derive(Copy)
+struct Codec { result: Encoding, ignore_limit: bool }
+
+fn exercise(a: Sample, ignore_limit: bool) -> Option<Encoding> needs { port.Sealer } {
+    let alice = Identity.from_seed(Key { raw: [1; 32] })
+    let bob = Identity.from_seed(Key { raw: [2; 32] })
+    let plain = match a {
+        .Empty => Vec.new<u8>()
+        .Short => Vec.filled<u8>(127, 65)
+        .Random => std.rand.stream_bytes(123, 4096)
+        _ => Vec.filled<u8>(4096, 65)
+    }
+    let sealed = if a is .Legacy { port.Sealer.seal(alice, bob.box, "ctx", plain)? }
+        else { seal_payload(alice, bob.box, "ctx", plain)? }
+    if a is .Tampered { sealed[9] = sealed[9] ^ 1 }
+    let start: u64 = if a is .Stripped { 8 } else { 0 }
+    let end = if a is .Truncated { sealed.len() - 1 } else { sealed.len() }
+    let limit = if a is .Oversize && !ignore_limit { plain.len() - 1 } else { plain.len() }
+    let recovered = open_payload(bob, alice.box, "ctx", sealed[start..end], limit)?
+    if recovered != plain { return .None }
+    if sealed.len() < plain.len() + port.SEAL_OVERHEAD { return .Some(.Compressed) }
+    .Some(.Raw)
+}
+
+impl verify.Sut<Encoding, Sample> for Codec {
+    fn reset(mut c: Self) { c.result = .Raw }
+    fn apply(mut c: Self, a: Sample) fails { verify.Refused } {
+        provide { CompressionEntropy, port.Sealer.Experimental(Key { raw: [42; 32] }) } {
+            c.result = exercise(a, c.ignore_limit).unwrap_or(.Rejected)
+        }
+    }
+    fn observe(c: Self) -> Encoding { c.result }
+}
+
+test "independent frames respect authenticated encoding and expansion limits" {
+    let spec = verify.spec<CompressionPolicy, Encoding, Sample>(CompressionPolicy {})
+    let space = spec.explore(.{ name: "compression", deadlock: true })
+    assert space.generated_edges() == 27
+    let c = Codec { result: .Raw, ignore_limit: false }
+    spec.try_conform(space, mut c, .{ name: "compression" }).assert_proved()
+    c.ignore_limit = true
+    verify.breaks("ignore expansion limit", spec.try_conform(space, mut c, .{ name: "compression" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}

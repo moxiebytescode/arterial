@@ -1,0 +1,313 @@
+/// Three real clients vote through the real mailbox. The model knows only which votes were cast and
+/// which of them Ada's device has taken, in any order and any number of times.
+namespace arterial.replay
+
+const LAB: u64 = 0
+const GENERAL: u64 = 1
+
+/// Grace votes up to twice and Dee once. A choice is 1 or 2, and 0 means not cast. `ada` is what
+/// Ada's card should say: votes for the first answer, votes for the second.
+@derive(Copy, Eq, Hash, Show)
+struct Count { first: u64, second: u64, dee: u64, seen_first: bool, seen_second: bool, seen_dee: bool, ada: (u64, u64) }
+
+@derive(Copy, Eq, Show)
+enum Poke { Grace(u64), Dee(u64), Deliver(u64), Reopen }
+
+@derive(Copy)
+struct Voting {}
+
+impl verify.Named<Poke> for Voting { fn action_name(_m: Self, a: Poke) -> str { "$a" } }
+
+impl verify.Model<Count, Poke> for Voting {
+    fn init(_m: Self, mut out: Vec<Count>) {
+        out.push(Count { first: 0, second: 0, dee: 0, seen_first: false, seen_second: false, seen_dee: false, ada: (0, 0) })
+    }
+    fn actions(_m: Self, s: Count, mut out: Vec<Poke>) {
+        for c in [1u64, 2] {
+            if s.second == 0 { out.push(.Grace(c)) }
+            if s.dee == 0 { out.push(.Dee(c)) }
+        }
+        if s.first > 0 { out.push(.Deliver(0)) }
+        if s.second > 0 { out.push(.Deliver(1)) }
+        if s.dee > 0 { out.push(.Deliver(2)) }
+        out.push(.Reopen)
+    }
+    fn step(_m: Self, s: Count, a: Poke) -> Option<Count> {
+        let n = s
+        match a {
+            .Grace(c) => if s.first == 0 { n.first = c } else if s.first != c { n.second = c }
+            .Dee(c) => n.dee = c
+            .Deliver(0) => n.seen_first = true
+            .Deliver(1) => n.seen_second = true
+            .Deliver(_) => n.seen_dee = true
+            .Reopen => {}
+        }
+        // Written out case by case, with no notion of a turn.
+        let grace: u64 = if n.seen_second { n.second } else if n.seen_first { n.first } else { 0 }
+        let dee: u64 = if n.seen_dee { n.dee } else { 0 }
+        n.ada = match (grace, dee) {
+            (0, 0) => (0, 0), (1, 0) | (0, 1) => (1, 0), (2, 0) | (0, 2) => (0, 1)
+            (1, 1) => (2, 0), (2, 2) => (0, 2), _ => (1, 1)
+        }
+        .Some(n)
+    }
+}
+
+/// Wrong ways to count the very same saved votes.
+@derive(Copy, Eq, Show)
+enum Miscount { Nothing, EveryVote, LastToArrive }
+
+struct Hall { fresh: World, w: World, votes: Vec<Packet>, first: u64, second: u64, dee: u64, wrong: Miscount }
+
+fn room_world() -> World {
+    let w = World.gather(3, .Standard, .Nothing)
+    let b = two_rooms()
+    assert b.members.len() == 3
+    b.members = w.roster.members.clone()
+    w.board = .Some(b)
+    for i in 0..3u64 { w.close(i); w.open(i) }
+    w
+}
+
+fn World.room(w: World, i: u64) -> arterial.Id {
+    if w.board is .Some(b) { b.rooms[i].id } else { assert false; seed(0).to_id() }
+}
+
+fn answers() -> Vec<str> { ["Tea", "Coffee"] }
+
+/// Ada has asked #general, and everyone has the question.
+fn Hall.open() -> Hall {
+    let w = room_world()
+    let room = w.room(GENERAL)
+    w.run(0, .Ask { build: .None, room, question: "Tea?", answers: answers() })
+    w.serve_all(0)
+    for i in 1..3u64 { catch_up(mut w, i) }
+    Hall { fresh: w.clone(), w, votes: [], first: 0, second: 0, dee: 0, wrong: .Nothing }
+}
+
+/// The poll as member `i` sees it.
+fn World.question(w: World, i: u64) -> arterial.Item {
+    let .Some(c) = w.people[i].app else { assert false; return w.items(i)[0] }
+    let .Some(item) = c.items.find({ x => c.poll(x).is_some() }) else { assert false; return c.items[0] }
+    item
+}
+
+fn World.tally(w: World, i: u64) -> (u64, u64) {
+    let .Some(c) = w.people[i].app else { return (99, 99) }
+    let votes = c.ballots(w.question(i))
+    (votes.count({ v => v.choice == 0 }), votes.count({ v => v.choice == 1 }))
+}
+
+/// Hands member `to` a letter made from the upload `packet`, whatever the mailbox thought of it.
+fn World.hand(mut w: World, to: u64, packet: Packet) {
+    w.people[to].flying.clear()
+    if w.people[to].app is .Some(_) { w.close(to); w.open(to) }
+    w.run(to, .Tick)
+    let .Some(asked) = w.people[to].flying.find({ p => p.call().op is .List }) else { assert false; return }
+    let call = packet.call()
+    let .Some(sender) = w.roster.members.find({ m => m.id == call.from_id }) else { assert false; return }
+    let .RoomPut { id, sealed, .. } = call.op else { assert false; return }
+    w.run(to, .Reply { tag: asked.tag, answer: arterial.pack(arterial.Answer.Mail([arterial.Letter { sender, id, sealed }])) })
+}
+
+/// Votes as `i` and returns the copy addressed to Ada, after the mailbox took them all.
+fn World.cast(mut w: World, i: u64, choice: u64) -> Option<Packet> {
+    let on = w.question(i).key
+    w.people[i].flying.clear()
+    w.run(i, .Vote { on, choice })
+    let mine: Option<Packet> = .None
+    while w.people[i].flying.len() > 0 {
+        let p = w.people[i].flying[0].clone()
+        if p.call().op is .RoomPut { to, .. } && to == w.people[0].me.id { mine = .Some(p) }
+        w.serve_first(i)
+    }
+    mine
+}
+
+fn Packet.arrived(p: Packet, held: [arterial.Item]) -> bool {
+    if p.frame.is_empty() { return false }
+    let call = p.call()
+    call.op is .RoomPut { id, .. } && held.any({ i => i.key.id == id && i.key.from_id == call.from_id })
+}
+
+impl verify.Sut<Count, Poke> for Hall {
+    fn reset(mut t: Self) { t.w = t.fresh.clone(); t.votes = Vec.filled<Packet>(3, Packet { tag: 0, route: .Gateway, frame: [] }); t.first = 0; t.second = 0; t.dee = 0 }
+    fn apply(mut t: Self, a: Poke) fails { verify.Refused } {
+        match a {
+            .Grace(c) => if t.w.cast(1, c - 1) is .Some(p) {
+                if t.first == 0 { t.first = c; t.votes[0] = p } else { t.second = c; t.votes[1] = p }
+            }
+            .Dee(c) => if t.w.cast(2, c - 1) is .Some(p) { t.dee = c; t.votes[2] = p }
+            .Deliver(n) => t.w.hand(0, t.votes[n])
+            .Reopen => { t.w.close(0); t.w.open(0) }
+        }
+    }
+    fn observe(t: Self) -> Count {
+        let held = t.w.items(0)
+        let seen = [p.arrived(held) for p in t.votes]
+        Count { first: t.first, second: t.second, dee: t.dee, seen_first: seen[0], seen_second: seen[1], seen_dee: seen[2], ada: t.count() }
+    }
+}
+
+fn Hall.count(t: Hall) -> (u64, u64) {
+    if t.wrong is .Nothing { return t.w.tally(0) }
+    let .Some(c) = t.w.people[0].app else { return (99, 99) }
+    let cast: Vec<(arterial.Id, u64)> = []
+    for i in c.items {
+        if c.acts.lookup(i.key) is .Some(.Vote(v)) {
+            if t.wrong is .LastToArrive { cast.retain({ x => x.0 != i.key.from_id }) }
+            cast.push((i.key.from_id, v.choice))
+        }
+    }
+    (cast.count({ x => x.1 == 0 }), cast.count({ x => x.1 == 1 }))
+}
+
+test "each member counts once, for their newest vote, in any order of arrival and after reopening" {
+    let spec = verify.spec<Voting, Count, Poke>(Voting {})
+    let space = spec.explore(.{ name: "votes", deadlock: true })
+    let t = Hall.open()
+    spec.try_conform(space, mut t, .{ name: "votes" }).assert_proved()
+    for wrong in [Miscount.EveryVote, .LastToArrive] {
+        t.wrong = wrong
+        verify.breaks("$wrong", spec.try_conform(space, mut t, .{ name: "votes" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "everyone in the room ends with the same count, and the mailbox never holds the words" {
+    let h = Hall.open()
+    let w = h.w
+    assert !holds(w.node, b"Tea") && holds(w.people[0].disk, b"Coffee")
+    for (who, choice) in [(0u64, 1u64), (1, 0), (2, 0), (1, 1)] {
+        assert w.cast(who, choice).is_some() || who == 0
+    }
+    for i in 0..3u64 { catch_up(mut w, i) }
+    for i in 0..3u64 { assert w.tally(i) == (1, 2) }
+    // A repeat of a standing vote sends nothing.
+    assert w.cast(1, 1).is_none()
+    for i in 0..3u64 { w.close(i); w.open(i); assert w.tally(i) == (1, 2) }
+}
+
+test "a vote from outside the room is refused by the mailbox and by every member" {
+    let w = room_world()
+    let room = w.room(LAB)
+    w.run(0, .Ask { build: .None, room, question: "Lab only?", answers: answers() })
+    w.serve_all(0)
+    catch_up(mut w, 1)
+    catch_up(mut w, 2)
+    assert w.items(1).len() == 1 && w.items(2).is_empty()
+    // Dee learns of the question anyway, and runs a copy that believes she belongs.
+    let forged = w.clone()
+    let board = two_rooms()
+    board.members = w.roster.members.clone()
+    board.rooms[LAB].epochs = [7]
+    forged.board = .Some(board)
+    forged.people[2] = forged.people[1].clone()
+    forged.people[2].me = arterial.Identity.from_seed(seed(2))
+    forged.people[2].invite.seed = seed(2)
+    let invite = arterial.pack(forged.people[2].invite)
+    forged.people[2].disk.files.insert("invite", invite)
+    forged.close(2)
+    forged.open(2)
+    let .Some(vote) = forged.cast(2, 0) else { assert false; return }
+    assert (try arterial.unpack<arterial.Answer>(w.serve(vote.frame))).ok() == .Some(.Refused(.Conflict))
+    w.hand(0, vote)
+    let got = w.items(0)
+    assert got.len() == 2 && got[1].state is .Broken
+    assert w.tally(0) == (0, 0)
+    // The same letter counts where Dee is a member, so the refusal is about the room.
+    forged.close(0)
+    forged.open(0)
+    forged.hand(0, vote)
+    assert forged.tally(0) == (1, 0)
+}
+
+test "a vote sent through another room does not count" {
+    let h = Hall.open()
+    let w = h.w
+    let .Some(c) = std.mem.replace(mut w.people[1].app, .None) else { assert false; return }
+    let lab = w.room(LAB)
+    for i in mut c.items { i.peer = lab }
+    w.people[1].app = .Some(c)
+    let .Some(vote) = w.cast(1, 0) else { assert false; return }
+    w.hand(0, vote)
+    let got = w.items(0)
+    assert got.len() == 2 && got[1].state is .Received && got[1].peer == lab
+    assert w.tally(0) == (0, 0)
+}
+
+fn try_ask(mut c: arterial.Client, build: Option<arterial.Key>, to: arterial.Id, question: str, answers: [str]) -> Option<arterial.ComposeError> {
+    let disk = std.hot.box_new<Disk>(Disk.empty())
+    let sent = std.hot.box_new<Vec<Packet>>([])
+    // Each call draws fresh randomness, as two polls never share an id.
+    let counter = std.hot.box_new<u64>(900 + 100 * c.items.len())
+    provide { DiskStore(disk, .Nothing), SetClock(START_MS), CountingEntropy(counter), CapturingTransport(sent, .Nothing), arterial.port.Sealer.Experimental(arterial.Key { raw: [42; 32] }) } {
+        try { c.ask(build, to, question, answers)?; Option<arterial.ComposeError>.None } catch { e => .Some(e) }
+    }
+}
+
+test "a package needs an allowed room, a member needs a room, and both need a sensible question" {
+    let w = room_world()
+    let build = seed(50)
+    let room = w.room(GENERAL)
+    let .Some(c) = w.people[0].app else { assert false; return }
+    assert try_ask(mut c, .Some(build), room, "Tea?", answers()) == .Some(.NoSuchPerson)
+    assert try_ask(mut c, .None, w.people[1].me.id, "Tea?", answers()) == .Some(.NoSuchPerson)
+    assert try_ask(mut c, .None, seed(3).to_id(), "Tea?", answers()) == .Some(.NoSuchPerson)
+    c.allowed.push((build, room))
+    assert try_ask(mut c, .Some(build), w.room(LAB), "Tea?", answers()) == .Some(.NoSuchPerson)
+    for (q, a) in [(" ", answers()), ("Tea?", ["Yes"]), ("Tea?", ["Yes", " "]), ("Tea?", ["Yes", "Yes "]),
+        ("Tea?", ["a", "b", "c", "d", "e", "f", "g"]), (std.text.join(Vec.filled<str>(241, "q"), ""), answers()),
+        ("Tea?", ["Yes", std.text.join(Vec.filled<str>(81, "a"), "")])] {
+        assert try_ask(mut c, .Some(build), room, q, a) == .Some(.BadPoll)
+    }
+    assert c.items.is_empty()
+    assert try_ask(mut c, .Some(build), room, " Tea? ", ["Yes", "", " No "]).is_none()
+    // The member needs nobody's leave to ask in a room of their own.
+    assert try_ask(mut c, .None, w.room(LAB), "Mine?", answers()).is_none()
+    assert c.poll(c.items[0]) is .Some(p) && p.question == "Tea?" && p.answers == ["Yes", "No"]
+}
+
+test "the approval is repeated before each poll and survives reopening and lost replies" {
+    let w = room_world()
+    let build = seed(50)
+    let room = w.room(GENERAL)
+    w.run(0, .Allow { build, room })
+    for n in 0..2u64 {
+        w.run(0, .Ask { build: .Some(build), room, question: "Again $n?", answers: answers() })
+        assert w.people[0].flying.any({ p => p.call().op is .Permission { .. } }) && !w.people[0].flying.any({ p => p.call().op is .RoomPut { .. } })
+        // The browser closes before any answer. The mailbox forgets, as a fresh replica would.
+        w.close(0)
+        w.node = Disk.empty()
+        w.open(0)
+        assert w.people[0].app is .Some(c) && !c.may_post(build, room)
+        let .Some(app) = std.mem.replace(mut w.people[0].app, .None) else { assert false; return }
+        let disk = std.hot.box_new<Disk>(std.mem.replace(mut w.people[0].disk, Disk.empty()))
+        provide { DiskStore(disk, .Nothing) } { assert (try app.use_build(build)).is_ok() }
+        w.people[0].disk = std.hot.box_into_inner<Disk>(disk)
+        assert app.may_post(build, room)
+        w.people[0].app = .Some(app)
+        w.run(0, .Tick)
+        w.serve_all(0)
+        assert w.items(0)[n].state is .Sent
+    }
+    w.run(0, .Ask { build: .Some(build), room, question: "Stopped?", answers: answers() })
+    w.run(0, .Withdraw(build))
+    assert w.items(0)[2].state is .Refused(.Conflict)
+    w.serve_all(0)
+    assert w.people[0].app is .Some(c) && !c.may_post(build, room)
+    catch_up(mut w, 1)
+    // The first poll went to the mailbox that was wiped.
+    assert w.items(1).len() == 1
+}
+
+test "a poll the mailbox will not allow ends as undelivered and asks for approval again" {
+    let w = room_world()
+    let build = seed(50)
+    let room = w.room(GENERAL)
+    w.node.files.insert("permissions/${w.people[0].me.id.hex()}/${std.enc.hex_str(build.raw)}", arterial.pack(Option<arterial.Id>.None))
+    w.run(0, .Allow { build, room })
+    w.run(0, .Ask { build: .Some(build), room, question: "Tea?", answers: answers() })
+    w.serve_all(0)
+    assert w.items(0)[0].state is .Refused(.Conflict) && w.node.count("mail/") == 0
+    assert w.people[0].app is .Some(c) && !c.may_post(build, room) && c.queued() == 0
+}

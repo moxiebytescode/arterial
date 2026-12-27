@@ -1,4 +1,4 @@
-/// Answers signed frames for one workspace. The node sees who writes to whom, when, and how many
+/// Answers signed frames for one workspace. A mailbox sees who writes to whom, when, and how many
 /// bytes. It holds no key that opens a message.
 namespace arterial.mailbox
 
@@ -15,15 +15,11 @@ priv const PAGE: u64 = 32
 priv struct Held { arrived_ms: u64, sealed: Vec<u8> }
 
 /// The packed `Answer` to one frame.
-pub fn handle(roster: Roster, frame: [u8]) -> Vec<u8> needs { arterial.port.Store, arterial.port.Clock } {
-    let answer = try { decide(roster, frame)? } catch {
-        std.Malformed { .. } => arterial.Answer.Refused(.Malformed)
-        arterial.port.Unavailable { .. } => arterial.Answer.Refused(.Unavailable)
-    }
-    arterial.pack(answer)
+pub fn handle(roster: Roster, frame: [u8], board: Option<arterial.Board> = .None) -> Vec<u8> needs { arterial.port.Store, arterial.port.Clock } {
+    arterial.pack(answer(roster, frame, "", board, .None))
 }
 
-priv fn decide(roster: Roster, frame: [u8]) -> arterial.Answer
+priv fn decide(roster: Roster, frame: [u8], board: Option<arterial.Board>, me: Option<arterial.Id>) -> arterial.Answer
     needs { arterial.port.Store, arterial.port.Clock } fails { std.Malformed, arterial.port.Unavailable } {
     let call = arterial.Call.read_unverified(frame)?
     let .Some(caller) = roster.members.find({ m => m.id == call.from_id }) else { return .Refused(.Denied) }
@@ -34,12 +30,29 @@ priv fn decide(roster: Roster, frame: [u8]) -> arterial.Answer
     match call.op {
         .Join => .Joined { listed: is_marked("listed", caller.id)? }
         .Publish(listed) => {
-            if listed { arterial.port.Store.put(mark("listed", caller.id), b"1")? }
-            else { arterial.port.Store.remove(mark("listed", caller.id))? }
+            // Both choices leave a mark, so a member's own tab can tell the others again later.
+            let (on, off) = if listed { ("listed", "unlisted") } else { ("unlisted", "listed") }
+            arterial.port.Store.put(mark(on, caller.id), b"1")?
+            arterial.port.Store.remove(mark(off, caller.id))?
             .Done
         }
         .Directory => directory(roster)?
-        .Put { to, id, kind, sealed } => put(roster, caller.id, to, id, kind, sealed, now)?
+        .Put { to, id, kind, sealed } => put(roster, caller.id, to, id, kind, sealed, now, me)?
+        .Permission { build, room } => {
+            if room is .Some(r) {
+                let seen = if board is .Some(b) { b.visible(r, caller.id).is_some() } else { false }
+                if !seen { return .Refused(.NoRecipient) }
+                if is_withdrawn(caller.id, build)? { return .Refused(.Conflict) }
+                arterial.port.Store.put(grant(caller.id, build, r), b"1")?
+            } else { arterial.port.Store.put(permission(caller.id, build), arterial.pack(room))? }
+            .Done
+        }
+        .RoomPut { room, epoch, build, to, id, kind, sealed } => {
+            let .Some(b) = board else { return .Refused(.Conflict) }
+            if !b.admits(room, epoch, caller.id, to, true) { return .Refused(.Conflict) }
+            if build is .Some(key) && (kind != .Message || !may_post(caller.id, key, room)?) { return .Refused(.Conflict) }
+            put(roster, caller.id, to, id, kind, sealed, now, me)?
+        }
         .List => list(roster, caller.id)?
         .Fetch { from_id, id } => {
             match arterial.port.Store.get(slot(.Blob, caller.id, from_id, id))? {
@@ -54,6 +67,26 @@ priv fn decide(roster: Roster, frame: [u8]) -> arterial.Answer
             .Done
         }
     }
+}
+
+/// Holds no room once the member withdraws the build. Before one build could post in several rooms,
+/// it held the only room.
+priv fn permission(who: arterial.Id, build: arterial.Key) -> str { "permissions/${who.hex()}/${std.enc.hex_str(build.raw)}" }
+
+priv fn grant(who: arterial.Id, build: arterial.Key, room: arterial.Id) -> str {
+    "grants/${who.hex()}/${std.enc.hex_str(build.raw)}/${room.hex()}"
+}
+
+priv fn is_withdrawn(who: arterial.Id, build: arterial.Key) -> bool
+    needs { arterial.port.Store } fails { arterial.port.Unavailable } {
+    arterial.port.Store.get(permission(who, build))? == .Some(arterial.pack(Option<arterial.Id>.None))
+}
+
+priv fn may_post(who: arterial.Id, build: arterial.Key, room: arterial.Id) -> bool
+    needs { arterial.port.Store } fails { arterial.port.Unavailable } {
+    if is_withdrawn(who, build)? { return false }
+    arterial.port.Store.get(grant(who, build, room))?.is_some() ||
+        arterial.port.Store.get(permission(who, build))? == .Some(arterial.pack(Option<arterial.Id>.Some(room)))
 }
 
 priv fn mark(what: str, id: arterial.Id) -> str { "$what/${id.hex()}" }
@@ -85,6 +118,7 @@ priv fn directory(roster: Roster) -> arterial.Answer
 
 priv fn put(
     roster: Roster, from: arterial.Id, to: arterial.Id, id: arterial.Id, kind: arterial.Kind, sealed: Vec<u8>, now_ms: u64,
+    me: Option<arterial.Id>,
 ) -> arterial.Answer needs { arterial.port.Store } fails { std.Malformed, arterial.port.Unavailable } {
     let (max_bytes, max_waiting) = if kind is .Blob { (arterial.MAX_BLOB, MAX_WAITING_BLOBS) }
         else { (arterial.MAX_MESSAGE, MAX_WAITING_MESSAGES) }
@@ -97,6 +131,11 @@ priv fn put(
     // Only after the repeats above: an item this node already took stays taken.
     if !roster.members.any({ m => m.id == to }) || is_marked("revoked", to)? { return .Refused(.NoRecipient) }
     if arterial.port.Store.keys("${box_name(kind)}/${to.hex()}/")?.len() >= max_waiting { return .Refused(.Full) }
+    if me is .Some(id) && to != id {
+        let mine = "${box_name(kind)}/${id.hex()}/"
+        let most = if kind is .Blob { MAX_HELD_BLOBS } else { MAX_HELD_MESSAGES }
+        if arterial.port.Store.keys("${box_name(kind)}/")?.count({ k => !k.starts_with(mine) }) >= most { return .Refused(.Full) }
+    }
     arterial.port.Store.put(key, arterial.pack(Held { arrived_ms: now_ms, sealed: sealed.clone() }))?
     .Done
 }
@@ -133,4 +172,10 @@ priv fn finish(kind: arterial.Kind, to: arterial.Id, from: arterial.Id, id: arte
     let key = slot(kind, to, from, id)
     arterial.port.Store.put(tombstone(kind, to, from, id), b"1")?
     arterial.port.Store.remove(key)?
+    arterial.port.Store.remove(proof(key))?
+}
+
+/// What `who` last chose about the directory, as this mailbox knows it.
+pub fn standing(who: arterial.Id) -> Option<bool> needs { arterial.port.Store } fails { arterial.port.Unavailable } {
+    if is_marked("listed", who)? { .Some(true) } else if is_marked("unlisted", who)? { .Some(false) } else { .None }
 }

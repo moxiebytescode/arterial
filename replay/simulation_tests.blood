@@ -1,0 +1,91 @@
+/// Tape-driven schedules visit multiple realizations of the same abstract
+/// state, including repeated losses that change the real client's backoff.
+namespace arterial.replay
+
+fn enabled(mask: verify.SwarmMask, a: Act) -> bool {
+    match a {
+        .DropUpload | .DropInward => mask.enabled(0)
+        .Abandon => mask.enabled(1)
+        .CloseReader | .RestartSender => mask.enabled(2)
+        .TorChanges => mask.enabled(3)
+        _ => true
+    }
+}
+
+fn simulate_delivery(mut t: std.Tape, mut reach: verify.ReachTracker, fault: Fault) -> verify.Check {
+    let mask = verify.swarm_fault_mask(mut t, 4)
+    let model = Delivery { paths: [.Direct, .TorDown, .TorUp], files: [false, true], revocation: false }
+    let s = State { path: model.paths[t.pick(3)], file: t.bool() }
+    let real = Real.start(s, fault)
+    let prefix = 1 + t.pick(32)
+    // After the noisy prefix, serve the sender first, then the reader.
+    // Even a lost attachment upload needs fewer than 20 actions to drain.
+    for i in 0..prefix + 20 {
+        let choices: Vec<Act> = []
+        model.actions(s, mut choices)
+        let action = Act.Compose
+        if i == 0 {
+            if s.path is .TorDown { reach.reachable("queued offline") }
+        } else if i < prefix {
+            choices.retain({ a => enabled(mask, a) })
+            if choices.is_empty() { continue }
+            action = choices[t.pick(choices.len())]
+        } else {
+            if s.path is .TorDown { action = .TorChanges }
+            else if !(s.stray is .Nothing) { action = .DeliverStray }
+            else if !(s.mine is .Sent) {
+                action = match s.out { .Quiet => .Retry, .Asked => .DeliverUpload, _ => .AnswerSender }
+            } else if !s.open { action = .OpenReader }
+            else if s.letter == .Done && s.inward == .Quiet {
+                if s.got == .Complete && s.shown == 1 && (!s.file || s.blob == .Done) {
+                    if s.file { reach.reachable("file confirmed") }
+                    return .Pass
+                }
+                return .Fail { op: "receipt", kind: .Custom("missing"), detail: "$s" }
+            } else {
+                action = match s.inward {
+                    .Quiet => .Poll
+                    .AskList | .AskBlob | .AskConfirm => .DeliverInward
+                    _ => .AnswerReader
+                }
+            }
+        }
+        if action is .DeliverStray { reach.reachable("late upload") }
+        if action is .DropUpload | .DropInward { reach.reachable("loss") }
+        if action is .TorChanges { reach.reachable("route change") }
+        let .Some(next) = model.next(s, action) else {
+            return .Fail { op: "schedule", kind: .Custom("illegal"), detail: "$s + $action" }
+        }
+        real.act(action)
+        let observed = real.observe()
+        if observed.leaked { return .Fail { op: "tor_only", kind: .Custom("fallback"), detail: "$action" } }
+        if next != observed || !real.is_intact() {
+            return .Fail { op: "$action", kind: .Custom("drift"), detail: "expected $next got $observed" }
+        }
+        s = next
+    }
+    .Fail { op: "drain", kind: .Custom("timeout"), detail: "$s" }
+}
+
+test "sampled real schedules drain after faults stop and cover late and lost requests" {
+    let reach = verify.ReachTracker.new()
+    for name in ["queued offline", "file confirmed", "late upload", "loss", "route change"] {
+        reach.expect(.Reachable, name)
+    }
+    let proof = verify.simulate_with("drain", .{ seed: 4116, trials: 96 }, mut reach,
+        { mut t, mut r => simulate_delivery(mut t, mut r, .Nothing) })
+    proof.assert_ok()
+    reach.assert_all()
+}
+
+fn bad_route(mut t: std.Tape, mut r: verify.ReachTracker) -> verify.Check {
+    simulate_delivery(mut t, mut r, .Fallback)
+}
+
+test "Blood shrinks and replays the real host sending over the wrong route" {
+    let proof = verify.simulate("route", .{ seed: 41, trials: 16 }, bad_route)
+    let .Violated { witness: .Tape { witness }, .. } = proof else { return std.test.fail_msg("no replay") }
+    assert witness.shrink.replays > 0
+    let reach = verify.ReachTracker.new()
+    assert verify.replay_simulate(witness.token() ?? "", mut reach, bad_route) is .Ok(.Fail { op: "tor_only", .. })
+}

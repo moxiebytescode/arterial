@@ -1,0 +1,83 @@
+/// A member may read any sequence of signed records on copies built for different networks.
+/// The model knows only which community each record describes. It never sees a hash.
+namespace arterial.replay
+
+@derive(Copy, Eq, Hash, Show)
+enum Paper { Plain, OnNorth, OnSouth, Rekeyed, Torn }
+
+@derive(Copy, Eq, Hash, Show)
+enum Built { Without, North, South }
+
+@derive(Copy, Eq, Hash, Show)
+struct Membership { joined: Option<Paper>, last: arterial.Plan }
+
+@derive(Copy, Eq, Show)
+struct Reading { paper: Paper, built: Built }
+
+@derive(Copy)
+struct Kept {}
+
+impl verify.Named<Reading> for Kept {
+    fn action_name(_m: Self, a: Reading) -> str { "$a" }
+}
+
+impl verify.Model<Membership, Reading> for Kept {
+    fn init(_m: Self, mut out: Vec<Membership>) { out.push(Membership { joined: .None, last: .Refused }) }
+    fn actions(_m: Self, _s: Membership, mut out: Vec<Reading>) {
+        for paper in [Paper.Plain, Paper.OnNorth, Paper.OnSouth, Paper.Rekeyed, Paper.Torn] {
+            for built in [Built.Without, Built.North, Built.South] { out.push(Reading { paper, built }) }
+        }
+    }
+    fn step(_m: Self, s: Membership, a: Reading) -> Option<Membership> {
+        let last: arterial.Plan = if s.joined is .Some(held) && held != a.paper { .Refused } else {
+            match (a.paper, a.built) {
+                (.Plain, _) => .Standard
+                (.Torn, _) => .Refused
+                (.OnNorth | .Rekeyed, .North) => .Tor
+                (.OnSouth, .South) => .Tor
+                _ => .OtherNetwork
+            }
+        }
+        let joins = s.joined.is_none() && (last is .Tor | .Standard)
+        .Some(Membership { joined: if joins { .Some(a.paper) } else { s.joined }, last })
+    }
+}
+
+struct Reader { held: Option<Vec<u8>>, joined: Option<Paper>, last: arterial.Plan, forgetful: bool, trusting: bool }
+
+fn paper_bytes(p: Paper) -> Vec<u8> {
+    let secret = arterial.Key { raw: [5; 32] }
+    match p {
+        .Plain => []
+        .OnNorth => arterial.tor_record(b"north", secret)
+        .OnSouth => arterial.tor_record(b"south", secret)
+        .Rekeyed => arterial.tor_record(b"north", arterial.Key { raw: [6; 32] })
+        .Torn => Vec.filled<u8>(63, 1)
+    }
+}
+
+impl verify.Sut<Membership, Reading> for Reader {
+    fn reset(mut r: Self) { r.held = .None; r.joined = .None; r.last = .Refused }
+    fn apply(mut r: Self, a: Reading) fails { verify.Refused } {
+        let record = paper_bytes(a.paper)
+        let previous: Option<Vec<u8>> = if r.forgetful { .None } else { r.held.clone() }
+        let network = std.bytes.of_str(match a.built { .Without => "", .North => "north", .South => "south" })
+        r.last = arterial.plan(record, previous, network)
+        // The mistake this rule exists for: reach the community some other way.
+        if r.trusting && r.last is .OtherNetwork { r.last = .Standard }
+        if r.held.is_none() && (r.last is .Tor | .Standard) { r.held = .Some(record); r.joined = .Some(a.paper) }
+    }
+    fn observe(r: Self) -> Membership { Membership { joined: r.joined, last: r.last } }
+}
+
+test "a community keeps the transport its members joined under" {
+    let spec = verify.spec<Kept, Membership, Reading>(Kept {})
+    let space = spec.explore(.{ name: "transport record", deadlock: true })
+    let r = Reader { held: .None, joined: .None, last: .Refused, forgetful: false, trusting: false }
+    spec.try_conform(space, mut r, .{ name: "transport record" }).assert_proved()
+    r.forgetful = true
+    verify.breaks("forgets the record", spec.try_conform(space, mut r, .{ name: "transport record" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    r.forgetful = false
+    r.trusting = true
+    verify.breaks("falls back to Standard", spec.try_conform(space, mut r, .{ name: "transport record" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}

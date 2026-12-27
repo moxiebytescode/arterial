@@ -1,0 +1,103 @@
+/// Any finite prefix of losses, late requests, restarts and outages may precede
+/// recovery. After recovery both participants stay online and keep their grants.
+namespace arterial.replay
+
+@derive(Copy, Eq, Hash)
+struct Progress { item: State, stable: bool }
+
+@derive(Copy, Eq, Show)
+enum Step { Event(Act), Recover, Send(Act), Receive(Act), Idle }
+
+@derive(Copy, Eq)
+enum Fair { Recover, Send, Receive }
+
+struct Recovery { delivery: Delivery, disable_retry: bool }
+
+impl verify.Named<Step> for Recovery {
+    fn action_name(_m: Self, a: Step) -> str { "$a" }
+}
+
+impl verify.Model<Progress, Step> for Recovery {
+    fn init(m: Self, mut out: Vec<Progress>) {
+        for path in m.delivery.paths { for file in m.delivery.files {
+            out.push(Progress { item: State { path, file }, stable: false })
+        } }
+    }
+    fn actions(m: Self, s: Progress, mut out: Vec<Step>) {
+        if !s.stable {
+            out.push(.Recover)
+            for a in ACTS { if m.delivery.next(s.item, a).is_some() { out.push(.Event(a)) } }
+            return
+        }
+        out.push(.Idle)
+        for a in [Act.Compose, .Retry, .DeliverUpload, .AnswerSender] {
+            if m.disable_retry && a is .Retry { continue }
+            if m.delivery.next(s.item, a).is_some() { out.push(.Send(a)) }
+        }
+        for a in [Act.Poll, .DeliverInward, .AnswerReader] {
+            if m.delivery.next(s.item, a).is_some() { out.push(.Receive(a)) }
+        }
+        if !(s.item.stray is .Nothing) { out.push(.Event(.DeliverStray)) }
+    }
+    fn step(m: Self, s: Progress, a: Step) -> Option<Progress> {
+        let item = s.item
+        match a {
+            .Recover => {
+                if item.path is .TorDown { item = m.delivery.next(item, .TorChanges) ?? return .None }
+                if !item.open { item = m.delivery.next(item, .OpenReader) ?? return .None }
+                return .Some(Progress { item, stable: true })
+            }
+            .Idle => return .Some(s)
+            .Event(op) => item = m.delivery.next(item, op) ?? return .None
+            .Send(op) => item = m.delivery.next(item, op) ?? return .None
+            .Receive(op) => item = m.delivery.next(item, op) ?? return .None
+        }
+        .Some(Progress { item, stable: s.stable })
+    }
+    fn check(m: Self, s: Progress, mut broken: Vec<verify.FailureId>) {
+        verify.Model.check(m.delivery, s.item, mut broken)
+    }
+}
+
+@derive(Copy)
+enum Goal { Delivered }
+
+impl verify.Temporal<Progress, Step, Goal, Fair> for Recovery {
+    fn law(_m: Self, a: Step) -> Option<Fair> {
+        match a {
+            .Recover => .Some(.Recover)
+            .Send(_) => .Some(.Send)
+            .Receive(_) => .Some(.Receive)
+            _ => .None
+        }
+    }
+    fn law_bit(_m: Self, law: Fair) -> u8 {
+        match law { .Recover => 0, .Send => 1, .Receive => 2 }
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Goal>>, mut fair: Vec<verify.Fairness<Fair>>) {
+        props.push(.EventuallyAlways { pred: .Delivered })
+        for law in [Fair.Recover, .Send, .Receive] { fair.push(.Weak { law }) }
+    }
+    fn holds(_m: Self, _goal: Goal, s: Progress) -> bool {
+        let i = s.item
+        s.stable && i.mine is .Sent && i.got is .Complete && i.shown == 1 &&
+            i.letter is .Done && (!i.file || i.blob is .Done)
+    }
+}
+
+fn progress(disable_retry: bool) -> verify.Proof<Step> needs { std.test.Asserts } {
+    let delivery = Delivery { paths: [.Direct, .TorDown, .TorUp], files: [false, true], revocation: false }
+    let spec = verify.spec<Recovery, Progress, Step>(Recovery { delivery, disable_retry })
+    let space = spec.explore(.{ name: "recovery", deadlock: true })
+    spec.try_liveness(space, .{ name: "recovery" })
+}
+
+test "fair recovery eventually delivers and confirms text and attachments" {
+    progress(false).assert_proved()
+}
+
+test "a sender that never retries leaves a fair non-delivery cycle" {
+    let proof = progress(true)
+    assert proof is .Violated { witness: .Lasso { .. }, .. }
+    verify.breaks("no retry", proof, .{ kind: .Some(.Liveness) }).assert_caught()
+}
