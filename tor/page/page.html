@@ -14,6 +14,8 @@
 </style>
 <h1>Tor inside this tab</h1>
 <p>This file contains the whole Tor client. It connects only to the forwarder below, which sees encrypted bytes and your address. It is an experiment and does not make you anonymous.</p>
+<label for="pass">Test vault passphrase</label><input type="password" id="pass" autocomplete="off">
+<button id="unlock">Unlock test</button>
 <form id="form">
   <label for="pipe">Forwarder</label><input id="pipe" value="@PIPE@">
   <label for="address">Onion address</label><input id="address" spellcheck="false">
@@ -88,7 +90,7 @@ $("form").addEventListener("submit", (event) => {
 // Whether this file can keep data between visits.
 function store(mode, work) {
   return new Promise((resolve, reject) => {
-    const opening = indexedDB.open("arterial-tor-test", 1);
+    const opening = indexedDB.open("arterial-tor-test-v2", 1);
     opening.onupgradeneeded = () => opening.result.createObjectStore("kv");
     opening.onerror = () => reject(opening.error);
     opening.onsuccess = () => {
@@ -99,12 +101,22 @@ function store(mode, work) {
     };
   });
 }
-const remember = (answer) => store("readwrite", (kv) => kv.put(answer, "last")).then(() => { document.body.dataset.saved = "yes"; });
+let key, salt;
+async function remember(answer) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = await crypto.subtle.encrypt({ name:"AES-GCM", iv },key,utf8.encode(answer));
+  await store("readwrite", kv => kv.put({salt,iv,data},"last"));
+  document.body.dataset.saved = "yes";
+}
 
 async function start() {
   $("address").value = config.split("\n").find((line) => line.startsWith("onion "))?.slice(6) ?? "";
   const last = await store("readonly", (kv) => kv.get("last"));
-  if (last) $("last").textContent = `Saved from the last visit: ${last.split("\r\n\r\n").at(-1)}`;
+  salt = last ? last.salt : crypto.getRandomValues(new Uint8Array(16));
+  const material = await crypto.subtle.importKey("raw",utf8.encode($("pass").value),"PBKDF2",false,["deriveKey"]);
+  $("pass").value = "";
+  key = await crypto.subtle.deriveKey({name:"PBKDF2",hash:"SHA-256",iterations:600000,salt},material,{name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
+  if (last) $("last").textContent = new TextDecoder().decode(await crypto.subtle.decrypt({name:"AES-GCM",iv:last.iv},key,last.data));
   const module = Uint8Array.from(atob($("wasm").textContent.replace(/\s/g, "")), (c) => c.charCodeAt(0));
   wasm = (await WebAssembly.instantiate(module, { env })).instance.exports;
   wasm.__wasm_call_ctors?.();
@@ -119,6 +131,10 @@ async function start() {
   socket.onmessage = ({ data }) => call("tor_receive", handle, new Uint8Array(data), now());
   socket.onclose = () => { clearInterval(clock); say("The forwarder is not reachable. Nothing is sent any other way."); $("open").disabled = true; };
 }
-start().catch((error) => say(`This browser cannot run the test. ${error}`));
+$("unlock").onclick = () => {
+  if ($("pass").value.length < 12) return say("Enter at least twelve characters");
+  $("unlock").disabled = true;
+  start().catch(() => { say("Could not unlock or start"); $("unlock").disabled = false; });
+};
 </script>
 </html>

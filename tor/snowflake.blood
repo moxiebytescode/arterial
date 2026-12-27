@@ -1,0 +1,196 @@
+/// Snowflake v2.15.5 Turbo Tunnel interoperability probe. One short smux v2
+/// stream over ordered, reliable loopback WebSocket. No proxy changes or packet
+/// loss recovery. Abort on gaps and stay below the initial smux credit.
+namespace tor
+
+priv const CREDIT: u64 = 128 * 1024
+priv const MTU: u64 = 1400
+
+pub struct Tunnel {
+    conv: u64
+    send_sn: u64
+    recv_sn: u64
+    sent: u64
+    received: u64
+    wire: Vec<u8>
+    mux: Vec<u8>
+    tx: std.bytes.Bytes
+    broken: bool
+}
+
+priv fn little(b: [u8]) -> u64 {
+    let n = 0u64
+    for i in 0..b.len { n = n | (b[i].to_u64() << (8 * i)) }
+    n
+}
+
+priv fn word(mut b: std.bytes.Bytes, n: u64) {
+    for i in 0..4u64 { b.push_byte(((n >> (8 * i)) & 255).to_u8()) }
+}
+
+/// Fresh random client ID (8 bytes) and conversation ID (4 bytes) per connection.
+pub fn Tunnel.open(entropy: [u8]) -> Tunnel requires entropy.len == 12 {
+    let t = Tunnel { conv: little(entropy[8..]), send_sn: 0, recv_sn: 0, sent: 0, received: 0,
+        wire: [], mux: [], tx: std.bytes.Bytes.new(), broken: false }
+    t.tx.push_bytes([0x12u8, 0x93, 0x60, 0x5d, 0x27, 0x81, 0x75, 0xf5])
+    t.tx.push_bytes(entropy[0..8])
+    t.packet(81, 0, 0, [2u8, 0, 0, 0, 3, 0, 0, 0])
+    t.send_sn = 1
+    t
+}
+
+/// Snowflake length prefix followed by one KCP segment. Stream mode has no fragments.
+priv fn Tunnel.packet(mut t: Tunnel, cmd: u8, ts: u64, sn: u64, data: [u8]) {
+    let size = data.len + 24
+    if size < 64 { t.tx.push_byte((128 + size).to_u8()) }
+    else { t.tx.push_byte((192 + (size >> 7)).to_u8()); t.tx.push_byte((size & 127).to_u8()) }
+    word(mut t.tx, t.conv)
+    t.tx.push_bytes([cmd, 0, 128, 0])
+    word(mut t.tx, ts)
+    word(mut t.tx, sn)
+    word(mut t.tx, t.recv_sn)
+    word(mut t.tx, data.len)
+    t.tx.push_bytes(data)
+}
+
+pub fn Tunnel.output(mut t: Tunnel, link_bytes: [u8], timestamp_ms: u64) -> Vec<u8> fails { Bad } {
+    if t.broken || link_bytes.len > CREDIT - t.sent { fail Bad { why: "Snowflake probe closed or send limit reached" } }
+    let at = 0u64
+    while at < link_bytes.len {
+        let n = std.num.min(link_bytes.len - at, MTU - 32)
+        let frame = std.bytes.Bytes.new()
+        frame.push_bytes([2u8, 2, (n & 255).to_u8(), (n >> 8).to_u8(), 3, 0, 0, 0])
+        frame.push_bytes(link_bytes[at..at + n])
+        t.packet(81, timestamp_ms, t.send_sn, frame)
+        t.send_sn += 1
+        at += n
+    }
+    t.sent += link_bytes.len
+    std.mem.replace(mut t.tx, std.bytes.Bytes.new()).into_vec()
+}
+
+pub fn Tunnel.receive(mut t: Tunnel, bytes: [u8]) -> Vec<u8> fails { Bad } {
+    if t.broken { fail Bad { why: "Snowflake tunnel closed" } }
+    t.broken = true
+    if bytes.len > 65536 { fail Bad { why: "oversized Snowflake input" } }
+    t.wire.push_bytes(bytes)
+    let at = 0u64
+    while at < t.wire.len() {
+        let flag = t.wire[at]
+        let n = (flag & 63).to_u64()
+        let head = 1u64
+        let more = (flag & 64) != 0
+        while more && head < 3 && at + head < t.wire.len() {
+            let b = t.wire[at + head]
+            n = (n << 7) | (b & 127).to_u64()
+            more = (b & 128) != 0
+            head += 1
+        }
+        if more && head < 3 { break }
+        if more || n > MTU { fail Bad { why: "invalid Snowflake chunk length" } }
+        if at + head + n > t.wire.len() { break }
+        at += head
+        if flag & 128 != 0 {
+            let chunk = std.slice.to_vec(t.wire[at..at + n])
+            t.segments(chunk)?
+        }
+        at += n
+    }
+    t.wire = std.slice.to_vec(t.wire[at..])
+    let out = t.frames()?
+    t.broken = false
+    out
+}
+
+priv fn Tunnel.segments(mut t: Tunnel, chunk: [u8]) fails { Bad } {
+    let r = Reader { at: 0 }
+    loop {
+        let h = take(chunk, mut r, 24)?
+        let payload = take(chunk, mut r, little(h[20..]))?
+        let sn = little(h[12..16])
+        if little(h[0..4]) != t.conv || h[5] != 0 || little(h[16..20]) > t.send_sn {
+            fail Bad { why: "invalid KCP header" }
+        }
+        if h[4] == 81 {
+            if sn > t.recv_sn { fail Bad { why: "KCP gap on ordered link" } }
+            if sn == t.recv_sn {
+                t.mux.push_bytes(payload)
+                t.recv_sn += 1
+            }
+            t.packet(82, little(h[8..12]), sn, [])
+        } else if h[4] != 82 || payload.len != 0 || sn >= t.send_sn {
+            fail Bad { why: "unexpected KCP control" }
+        }
+        if r.at == chunk.len { break }
+    }
+}
+
+priv fn Tunnel.frames(mut t: Tunnel) -> Vec<u8> fails { Bad } {
+    let out: Vec<u8> = []
+    let at = 0u64
+    while at + 8 <= t.mux.len() {
+        let h = t.mux[at..at + 8]
+        let n = little(h[2..4])
+        let stream = little(h[4..8])
+        if h[0] != 2 || n > 32768 { fail Bad { why: "invalid smux header" } }
+        if at + 8 + n > t.mux.len() { break }
+        at += 8
+        if h[1] == 2 && stream == 3 && n <= CREDIT - t.received {
+            out.push_bytes(t.mux[at..at + n])
+            t.received += n
+        } else if !(h[1] == 3 && n == 0 && stream == 0) && !(h[1] == 4 && n == 8 && stream == 3) {
+            fail Bad { why: "unexpected smux command ${h[1]} stream $stream length $n after ${t.received} bytes" }
+        }
+        at += n
+    }
+    t.mux = std.slice.to_vec(t.mux[at..])
+    out
+}
+
+test "Snowflake accepts split chunks and padding, acknowledges repeats without duplicate data" {
+    let sender = Tunnel.open([0u8; 12])
+    let receiver = Tunnel.open([0u8; 12])
+    let _ = sender.output([], 0)?
+    let _ = receiver.output([], 0)?
+    sender.send_sn = 0
+    let data = std.rand.stream_bytes(42, 3000)
+    let wire = sender.output(data, 23)?
+    let got: Vec<u8> = []
+    assert receiver.receive([2u8, 1, 2])?.is_empty()
+    for i in 0..wire.len() { got.push_bytes(receiver.receive(wire[i..i + 1])?) }
+    assert got == data
+    let ack = receiver.output([], 30)?
+    assert ack.len() == 75
+    assert receiver.receive(wire)?.is_empty()
+    let repeat = receiver.output([], 40)?
+    assert repeat.len() == ack.len()
+    for i in 0..3u64 {
+        let at = i * 25 + 1
+        assert repeat[at + 4] == 82
+        assert little(repeat[at + 12..at + 16]) == i
+        assert little(repeat[at + 16..at + 20]) == 3
+    }
+}
+
+test "Snowflake refuses missing segments, malformed lengths and data after failure" {
+    let sender = Tunnel.open([0u8; 12])
+    let _ = sender.output([], 0)?
+    let gap = sender.output(b"payload", 0)?
+    let receiver = Tunnel.open([0u8; 12])
+    assert (try receiver.receive(gap)).is_err()
+    assert (try receiver.receive([])).is_err()
+    assert (try receiver.output([], 0)).is_err()
+    let other = Tunnel.open([0u8; 12])
+    assert (try other.receive([255u8, 255, 255])).is_err()
+}
+
+test "a Snowflake connection never falls back to sending bare Tor bytes" {
+    let config = Config { authorities: [[1; 20]], entry: [2; 32], entry_addr: [127, 0, 0, 1], entry_port: 17009, bridge: .Some([3; 20]) }
+    let client = Client.start(config, [4; 32], 0)
+    let hello = client.output()?
+    assert std.enc.hex_str(hello[0..8]) == "1293605d278175f5"
+    assert (try client.receive([255u8, 255, 255], 1)).is_err()
+    assert (try client.output()).is_err()
+    assert (try client.tick(2)).is_err()
+    assert !client.is_ready()
+}

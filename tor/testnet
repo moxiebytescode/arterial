@@ -4,17 +4,26 @@
 # Blood client and never contacts the public Tor network.
 #   tor/testnet start DIR SERVICE_PORT    writes DIR/client.conf when the network answers
 #   tor/testnet stop DIR
+#   tor/testnet resume DIR                 starts a stopped network with its keys and address
 # TOR and TOR_GENCERT name the programs. The defaults are the ones on PATH.
 set -eu
 
 tor=${TOR:-tor}
 gencert=${TOR_GENCERT:-tor-gencert}
-base=17000
+# Another base lets a second network run beside the tests.
+base=${TESTNET_BASE:-17000}
+# Nine small processes, so keep each one's memory small too.
+export MALLOC_ARENA_MAX=1
 die() { echo "testnet: $*" >&2; exit 1; }
 
 stop() {
-    for pid in "$1"/*/pid; do
-        [ -f "$pid" ] && kill "$(cat "$pid")" 2>/dev/null || true
+    # After a crash or a reboot a saved number may belong to another program. Only stop our own.
+    for file in "$1"/*/pid; do
+        [ -f "$file" ] || continue
+        pid=$(cat "$file")
+        case $(ps -p "$pid" -o args= 2>/dev/null) in
+            *" -f ${file%/pid}/torrc "*) kill "$pid" 2>/dev/null || true ;;
+        esac
     done
 }
 
@@ -29,7 +38,21 @@ AssumeReachable 1
 PathsNeededToBuildCircuits 0.25
 ShutdownWaitLength 0
 SocksPort 0
+NumCPUs 1
 EOF
+}
+# The entry relay first learns which relays exist, and up to a minute later the details a client asks it for.
+known_relays() { cat "$dir/relay4/cached-microdescs" "$dir/relay4/cached-microdescs.new" 2>/dev/null | grep '^id ed25519 ' | sort -u | wc -l; }
+wait_ready() {
+    tries=0
+    # The first relay list leaves out relays that joined late, and the service publishes itself after that.
+    until [ "$(grep -c '^r ' "$dir/relay4/cached-microdesc-consensus" 2>/dev/null)" = 8 ] &&
+        [ "$(known_relays)" -ge 8 ] &&
+        grep -q 'Uploaded hidden service descriptor (status 200' "$dir/onion/log" 2>/dev/null; do
+        tries=$((tries + 1))
+        [ $tries -lt 120 ] || { stop "$dir"; die "the network did not start; see $dir/*/log"; }
+        sleep 1
+    done
 }
 relay() { # NAME INDEX
     common "$1"
@@ -43,9 +66,22 @@ EOF
 }
 
 case "${1:-}" in
-    stop) stop "$2"; exit 0 ;;
+    stop) stop "$(cd "$2" && pwd)"; exit 0 ;;
+    resume)
+        dir=$(cd "$2" && pwd)
+        [ -f "$dir/client.conf" ] || die "$dir has no finished network"
+        stop "$dir"
+        sleep 2
+        umask 077
+        # Only what this run writes counts as ready. With the old descriptors kept, two of eight relays
+        # dropped out of the list within minutes of a restart. With the old relay lists kept in diff-cache,
+        # the service prepared for the time before the stop, and nobody could find it for minutes.
+        rm -rf "$dir"/*/log "$dir"/*/cached-* "$dir"/*/diff-cache
+        for torrc in "$dir"/*/torrc; do "$tor" -f "$torrc" --quiet; done
+        wait_ready
+        exit 0 ;;
     start) dir=$2; service=$3 ;;
-    *) die "usage: testnet start DIR SERVICE_PORT | stop DIR" ;;
+    *) die "usage: testnet start DIR SERVICE_PORT | resume DIR | stop DIR" ;;
 esac
 [ ! -e "$dir" ] || die "$dir already exists"
 command -v "$tor" >/dev/null || die "needs the standard Tor program; set TOR"
@@ -96,17 +132,11 @@ for torrc in "$dir"/*/torrc; do
     "$tor" -f "$torrc" --quiet
 done
 
-tries=0
-# The first relay list leaves out relays that joined late, and the service publishes itself after that.
-until [ "$(grep -c '^r ' "$dir/relay4/cached-microdesc-consensus" 2>/dev/null)" = 8 ] &&
-    grep -q 'Uploaded hidden service descriptor (status 200' "$dir/onion/log" 2>/dev/null; do
-    tries=$((tries + 1))
-    [ $tries -lt 120 ] || { stop "$dir"; die "the network did not start; see $dir/*/log"; }
-    sleep 1
-done
+wait_ready
 # The client pins its entry relay by Ed25519 identity.
 entry=$(cut -d' ' -f2 "$dir/relay4/fingerprint-ed25519")
 echo "entry 127.0.0.1:$((base + 4)) $entry" >>"$dir/client.part"
 echo "onion $(cat "$dir/onion/service/hostname")" >>"$dir/client.part"
+[ -z "${FORWARDER:-}" ] || echo "forwarder $FORWARDER" >>"$dir/client.part"
 mv "$dir/client.part" "$dir/client.conf"
 cat "$dir/client.conf"

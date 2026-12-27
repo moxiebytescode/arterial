@@ -1,0 +1,142 @@
+namespace tor
+
+@derive(Copy, Eq, Show)
+enum Evidence { Valid, Missing, KeyMismatch, SignerMismatch, WrongType, Expired, Duplicate, BadSignature, GoodCredit, BadVersion, BadLength, BadProof }
+
+@derive(Copy)
+struct Admission {}
+
+impl verify.Named<Evidence> for Admission {
+    fn action_name(_m: Self, a: Evidence) -> str { "$a" }
+}
+
+impl verify.Model<bool, Evidence> for Admission {
+    fn init(_m: Self, mut out: Vec<bool>) { out.push(false) }
+    fn actions(_m: Self, _s: bool, mut out: Vec<Evidence>) {
+        for a in [Evidence.Valid, .Missing, .KeyMismatch, .SignerMismatch, .WrongType, .Expired, .Duplicate, .BadSignature, .GoodCredit, .BadVersion, .BadLength, .BadProof] { out.push(a) }
+    }
+    fn step(_m: Self, _s: bool, a: Evidence) -> Option<bool> {
+        .Some(a is .Valid | .GoodCredit)
+    }
+}
+
+fn intro_fixture(a: Evidence, mut lines: Vec<str>, kind: u8, seed: [u8;32]) {
+    let raw: Vec<u8> = [1,kind,0,0,0,1,1]
+    let subject: [u8;32] = [0x66;32]
+    subject[0] = 0x58
+    if a is .KeyMismatch { subject[0] = 0x59 }
+    if a is .WrongType { raw[1] = 9 }
+    raw.push_bytes(subject)
+    raw.push_bytes([1u8,0,32,4,0])
+    let signer = std.crypto.ed25519_public(seed)
+    if a is .SignerMismatch { signer[0] ^= 1 }
+    raw.push_bytes(signer)
+    let signature = std.crypto.ed25519_sign_bytes(seed, raw)
+    if a is .BadSignature { signature[0] ^= 1 }
+    raw.push_bytes(signature)
+    lines.push(if kind == 9 { "auth-key" } else { "enc-key-cert" })
+    lines.push("-----BEGIN ED25519 CERT-----")
+    lines.push(std.enc.base64_str(raw, .StandardNoPad))
+    lines.push("-----END ED25519 CERT-----")
+}
+
+fn admit(a: Evidence) -> bool {
+    if a is .GoodCredit | .BadVersion | .BadLength | .BadProof {
+        let data: Vec<u8> = [1,0,20]
+        data.push_bytes([7u8;20])
+        if a is .BadVersion { data[0] = 2 }
+        if a is .BadLength { data[2] = 19 }
+        if a is .BadProof { data[4] = 0 }
+        return authenticated_update(data, [7;20])
+    }
+    let seed: [u8;32] = [1;32]
+    let key: [u8;32] = [0;32]
+    key[0] = 9
+    let k = std.enc.base64_str(key, .StandardNoPad)
+    let lines: Vec<str> = ["create2-formats 2", "introduction-point AQAGfwAAAQBQ", "onion-key ntor $k", "enc-key ntor $k"]
+    intro_fixture(.Valid, mut lines, 9, seed)
+    if !(a is .Missing) { intro_fixture(a, mut lines, 11, seed) }
+    if a is .Duplicate { intro_fixture(.Valid, mut lines, 11, seed) }
+    (try read_intros(lines, std.crypto.ed25519_public(seed), if a is .Expired { 3601 } else { 1 })).is_ok()
+}
+
+struct Checks { ok: bool, bypass: Evidence }
+
+impl verify.Sut<bool, Evidence> for Checks {
+    fn reset(mut t: Self) { t.ok = false }
+    fn apply(mut t: Self, a: Evidence) fails { verify.Refused } { t.ok = admit(a) || a == t.bypass }
+    fn observe(t: Self) -> bool { t.ok }
+}
+
+test "introduction certificates and authenticated credit require complete consistent evidence" {
+    let spec = verify.spec<Admission, bool, Evidence>(Admission {})
+    let space = spec.explore(.{ name: "evidence", deadlock: true })
+    assert space.generated_edges() == 24
+    let t = Checks { ok: false, bypass: .Valid }
+    assert admit(.Valid)
+    spec.try_conform(space, mut t, .{ name: "evidence" }).assert_proved()
+    for fault in [Evidence.KeyMismatch, .BadLength] {
+        t.bypass = fault
+        verify.breaks("unchecked evidence", spec.try_conform(space, mut t, .{ name: "evidence" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "backpressure rejects whole writes and reclaims drained prefixes" {
+    let s = Stream { id: 1, job: .Connection(1), is_open: true, body: [], outbox: Vec.filled<u8>(MAX_QUEUED, 7), sent: 0, credit: 0, received: 0 }
+    assert !s.enqueue(b"x")
+    assert s.outbox.len() == MAX_QUEUED && s.sent == 0
+    s.sent = MAX_QUEUED - 2
+    assert s.enqueue(b"x")
+    assert s.outbox == [7u8,7,120].to_vec() && s.sent == 0
+}
+
+@derive(Copy, Eq, Show)
+enum QueueStep { One, Two, Drain }
+
+@derive(Copy)
+struct QueueLimit {}
+
+impl verify.Named<QueueStep> for QueueLimit {
+    fn action_name(_m: Self, a: QueueStep) -> str { "$a" }
+}
+
+@derive(Copy, Eq, Hash, Show)
+struct Capacity { free: u64, accepted: bool }
+
+impl verify.Model<Capacity, QueueStep> for QueueLimit {
+    fn init(_m: Self, mut out: Vec<Capacity>) { out.push(Capacity { free: 2, accepted: true }) }
+    fn actions(_m: Self, _s: Capacity, mut out: Vec<QueueStep>) {
+        for a in [QueueStep.One, .Two, .Drain] { out.push(a) }
+    }
+    fn step(_m: Self, s: Capacity, a: QueueStep) -> Option<Capacity> {
+        .Some(match a {
+            .Drain => Capacity { free: 2, accepted: true }
+            .One if s.free > 0 => Capacity { free: s.free - 1, accepted: true }
+            .Two if s.free == 2 => Capacity { free: 0, accepted: true }
+            _ => Capacity { free: s.free, accepted: false }
+        })
+    }
+}
+
+struct PendingBytes { stream: Stream, accepted: bool, broken: bool }
+
+impl verify.Sut<Capacity, QueueStep> for PendingBytes {
+    fn reset(mut t: Self) { t.stream.sent = 0; t.stream.outbox.truncate(MAX_QUEUED - 2); t.accepted = true }
+    fn apply(mut t: Self, a: QueueStep) fails { verify.Refused } {
+        if a is .Drain { t.stream.sent = t.stream.outbox.len() - (MAX_QUEUED - 2); t.accepted = true; return }
+        t.accepted = if a is .Two { t.stream.enqueue(b"xx") } else { t.stream.enqueue(b"x") }
+        if !t.accepted && t.broken { let _ = t.stream.enqueue(b"x") }
+    }
+    fn observe(t: Self) -> Capacity { Capacity { free: MAX_QUEUED - (t.stream.outbox.len() - t.stream.sent), accepted: t.accepted } }
+}
+
+test "the final two bytes of capacity retain atomic writes under flow control" {
+    let spec = verify.spec<QueueLimit, Capacity, QueueStep>(QueueLimit {})
+    let space = spec.explore(.{ name: "queue", deadlock: true })
+    assert space.states_len() == 5
+    let stream = Stream { id: 1, job: .Connection(1), is_open: true, body: [], outbox: Vec.filled<u8>(MAX_QUEUED - 2, 0), sent: 0, credit: 0, received: 0 }
+    let t = PendingBytes { stream, accepted: true, broken: false }
+    spec.try_conform(space, mut t, .{ name: "queue" }).assert_proved()
+    t.broken = true
+    verify.breaks("partial write on refusal", spec.try_conform(space, mut t, .{ name: "queue" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}

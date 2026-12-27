@@ -1,0 +1,43 @@
+/// Loopback-only WebSocket adapter for an unmodified Snowflake server in test mode.
+namespace tor.probe
+
+fn entropy(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Problem } {
+    (try std.sys.Random.bytes(n)).ok() ?? fail Problem { what: "no randomness" }
+}
+
+fn upgrade(fd: std.os.Fd) needs { std.sys.Net, std.sys.Random } fails { Problem, std.sys.IoError } {
+    let key = std.enc.base64_str(entropy(16)?, .Standard)
+    std.sys.Net.send(fd, "GET / HTTP/1.1\r\nHost: 127.0.0.1:17801\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n")?
+    let buf = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(buf).ends_with("\r\n\r\n") {
+        if buf.len() >= 4096 || std.sys.Net.recv_upto(fd, mut buf, 1)? == 0 { fail Problem { what: "missing Snowflake upgrade" } }
+    }
+    let reply = std.text.from_utf8_lossy(buf)
+    let accept = http.websocket_accept_key(key)
+    if !reply.starts_with("HTTP/1.1 101 ") || !reply.contains("\r\nSec-WebSocket-Accept: $accept\r\n") {
+        fail Problem { what: "Snowflake rejected the upgrade" }
+    }
+}
+
+fn send_frame(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net, std.sys.Random } fails { Problem, std.sys.IoError } {
+    if bytes.len == 0 { return }
+    let m = entropy(4)?
+    std.sys.Net.send(fd, http.ws_encode_frame(true, http.WS_OPCODE_BINARY, bytes, .Some([m[0], m[1], m[2], m[3]])))?
+}
+
+fn decode(mut frames: Vec<u8>, bytes: [u8]) -> Vec<u8> fails { Problem } {
+    frames.push_bytes(bytes)
+    let out: Vec<u8> = []
+    loop {
+        match http.ws_decode_frame(frames, 65536) {
+            .Incomplete => break
+            .Frame { frame, consumed } => {
+                if frame.opcode != http.WS_OPCODE_BINARY && frame.opcode != 0 { fail Problem { what: "Snowflake socket closed or unexpected frame" } }
+                out.push_bytes(frame.payload)
+                frames = std.slice.to_vec(frames[consumed..])
+            }
+            _ => fail Problem { what: "bad WebSocket frame" }
+        }
+    }
+    out
+}
