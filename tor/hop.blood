@@ -23,7 +23,15 @@ fn Sum.first20(s: Sum) -> [u8; 20] {
 }
 
 /// One layer of a circuit: a relay, or the onion service at the far end.
-struct Hop { out: Ctr, back: Ctr, out_sum: Sum, back_sum: Sum }
+struct Hop {
+    out: Ctr
+    back: Ctr
+    out_sum: Sum
+    back_sum: Sum
+    /// What both ends of a relay's key exchange know beside the keys ("KH" in tor-spec). A service proves with
+    /// it that ESTABLISH_INTRO belongs to this circuit. Zero for a layer that did not come from a relay.
+    nonce: [u8; 20]
+}
 
 fn Hop.relay(keys: [u8]) -> Hop requires keys.len == 72 {
     let out = std.crypto.Sha1.new()
@@ -31,16 +39,22 @@ fn Hop.relay(keys: [u8]) -> Hop requires keys.len == 72 {
     out.update(keys[0..20])
     back.update(keys[20..40])
     let iv: [u8; 16] = [0; 16]
-    Hop { out: Ctr.new(keys[40..56], iv), back: Ctr.new(keys[56..72], iv), out_sum: .Sha1(out), back_sum: .Sha1(back) }
+    Hop { out: Ctr.new(keys[40..56], iv), back: Ctr.new(keys[56..72], iv), out_sum: .Sha1(out), back_sum: .Sha1(back), nonce: [0; 20] }
 }
 
+/// The end-to-end layer as the caller holds it.
 fn Hop.service(keys: [u8]) -> Hop requires keys.len == 128 {
     let out = std.crypto.Sha3_256.new()
     let back = std.crypto.Sha3_256.new()
     out.update(keys[0..32])
     back.update(keys[32..64])
     let iv: [u8; 16] = [0; 16]
-    Hop { out: Ctr.new(keys[64..96], iv), back: Ctr.new(keys[96..128], iv), out_sum: .Sha3(out), back_sum: .Sha3(back) }
+    Hop { out: Ctr.new(keys[64..96], iv), back: Ctr.new(keys[96..128], iv), out_sum: .Sha3(out), back_sum: .Sha3(back), nonce: [0; 20] }
+}
+
+/// The same layer as the other end holds it. Ciphers and digests both change places.
+fn Hop.reversed(move h: Hop) -> Hop {
+    Hop { out: h.back, back: h.out, out_sum: h.back_sum, back_sum: h.out_sum, nonce: h.nonce }
 }
 
 /// A relay message for the last hop, encrypted for every hop. Also returns that hop's digest,
@@ -95,7 +109,9 @@ fn fast_keys(mine: [u8], answer: [u8]) -> Hop fails { Bad } {
         out.push_bytes(std.crypto.sha1(part))
     }
     if !std.crypto.ct_eq(out[0..20], answer[20..40]) { fail Bad { why: "the first relay sent bad keys" } }
-    Hop.relay(out[20..92])
+    let hop = Hop.relay(out[20..92])
+    hop.nonce = array20(out[0..20])
+    hop
 }
 
 fn exchange(secret: [u8; 32], peer: [u8; 32]) -> [u8; 32] fails { Bad } {
@@ -134,9 +150,11 @@ fn ntor_finish(relay: Relay, secret: [u8; 32], answer: [u8]) -> Hop fails { Bad 
         fail Bad { why: "a relay could not prove its key" }
     }
     let seed = std.crypto.hmac_sha256("${NTOR}:key_extract", input)
-    let keys: [u8; 72] = [0; 72]
+    let keys: [u8; 92] = [0; 92]
     tls.hkdf_expand(.Sha256, seed, "${NTOR}:key_expand", mut keys)
-    Hop.relay(keys)
+    let hop = Hop.relay(keys[0..72])
+    hop.nonce = array20(keys[72..92])
+    hop
 }
 
 /// How to reach a relay, as EXTEND2 and INTRODUCE1 write it.

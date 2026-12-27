@@ -1,0 +1,703 @@
+/// The descriptor writer against C Tor's own bytes, a separate writer, a relay and callers.
+///
+/// Where the recorded values come from:
+/// - `desc_recorded`: a descriptor made by C Tor, from Arti's tor-netdoc/testdata/hsdesc1.txt, with its keys from
+///   `test_data` in tor-netdoc/src/doc/hsdesc.rs. Certificates run out on 2023-01-26.
+/// - The points inside it, and the hashes of whole descriptors: a separate Python program that follows the
+///   specification with hashlib, textbook Ed25519 and `openssl enc -aes-256-ctr`. It first took the recorded
+///   descriptor apart and rebuilt it byte for byte.
+namespace tor
+
+fn desc_hex(text: str) -> Vec<u8> { (try std.enc.hex_decode_vec(text)).ok() ?? [] }
+fn desc_32(text: str) -> [u8; 32] { array32(desc_hex(text)) }
+
+const DESC_BLINDED: str = "43cc0d62fc6252f578705ca645a46109e265290343b1137e90189744b20b3f2d"
+const DESC_SUB: str = "78210a0d2c72bb7a0caf606bcd938b9a3696894fdddbc3b87d424753a7e3df37"
+/// 2023-01-23 15:00 UTC.
+const DESC_READ_AT: u64 = 1674486000
+
+/// Link specifiers, relay key, authentication key and encryption key of each point.
+fn desc_recorded_points() -> Vec<Vec<str>> {
+    [
+        ["0300067f000001138b0214d1b98673d8d1120c7b62edf3a5e3547e7115e41f0320c203d5f763ba6f806ac3fe2f0ca98834a4efb5f9ce22aa22c6bd296dd5511ca7", "553bf9f9e1979d6f5d5d7d20bb3fe7272e32e22b6e86e35c76a7ca8a377e402f", "7d40e272a9ad698100d405a16fce9d775b064191dfbd48a9ba2ac29d9be06c8b", "835a8c44f659f2d0d350a82747a9ba3879343f63ac647c62ed3c92da0d88c63a"]
+        ["0300067f000001138d0214aadbbc4cdeed8eeb51feb0689502f1fc4d73179a0320c2e9de92a9a9ef50b5d9e8bc74d75a7c10d083770950d845536323c0885dfc35", "718dd742221ecd1067a748839247b557f77649dda9b1193fcc355c904fccc457", "6da41aaf9c3e3a00c8d40f0aa98f2c641e6db55d48fc6a3c4d893d7da1cb0a26", "57310abe16ae7d30c1931a53bd9f9da9a4bc5e1af063ae63dbad4b11c94b886d"]
+        ["0300067f000001138902143657ddbe93ba8ab90c12533378bd9d27c6c9624203207fa9acf2dc6faceb1f647fabcc62f7321f352c43701583f883cda2c1a3047df4", "9bd4bc884b5542f91dcf8cbf51bca73f07dc2ec18e6f16e4b278e100747aba49", "9aff2d5be86b3e7eda0197d5aa3dddf7758d2a7e6e0a3ba1d1a390c637452a53", "2c54c8d30eb24c1a43f7f94fd36cf154361a6dbd06d7941aeacb8561e07d9872"]
+    ]
+}
+
+test "the reader opens a descriptor that C Tor made" {
+    let found = read_descriptor(std.bytes.of_str(desc_recorded()), desc_32(DESC_BLINDED), desc_32(DESC_SUB), DESC_READ_AT)?
+    let known = desc_recorded_points()
+    assert found.len() == 3
+    for i in 0..3u64 {
+        assert link_specifiers(found[i].relay) == desc_hex(known[i][0])
+        assert found[i].relay.ntor == desc_32(known[i][1])
+        assert found[i].auth == desc_32(known[i][2]) && found[i].enc == desc_32(known[i][3])
+    }
+    // The same document for another address, and after its certificates ran out.
+    assert (try read_descriptor(std.bytes.of_str(desc_recorded()), [12; 32], desc_32(DESC_SUB), DESC_READ_AT)) is .Err(_)
+    assert (try read_descriptor(std.bytes.of_str(desc_recorded()), desc_32(DESC_BLINDED), desc_32(DESC_SUB), DESC_READ_AT + 72 * 3600)) is .Err(_)
+}
+
+/// The bytes between BEGIN and END after the line `name`.
+fn desc_object(text: str, name: str) -> Vec<u8> fails { Bad } {
+    let lines = text.lines()
+    object(lines, lines.find_index({ l => l == name }) ?? fail Bad { why: "missing $name" })?
+}
+
+test "the writer's parts rebuild C Tor's descriptor byte for byte" {
+    let blinded = desc_32(DESC_BLINDED)
+    let sub = desc_32(DESC_SUB)
+    let revision = 19655750u64
+    let text = desc_recorded()
+    let cert = desc_object(text, "descriptor-signing-key-cert")?
+    let signing = array32(cert[7..39])
+    // Its certificates end 465195 hours after 1970, and an hour earlier for the points.
+    assert certificate(8, 465195, signing, blinded) == std.slice.to_vec(cert[0..76])
+    let outside = desc_object(text, "superencrypted")?
+    let document = outer_document(cert, revision, outside).into_vec()
+    assert document == std.slice.to_vec(std.bytes.of_str(text)[0..document.len()])
+    assert text.len() == document.len() + 10 + 86 + 1
+
+    let middle = open_layer(outside, blinded, sub, revision, "hsdir-superencrypted-data")?
+    let lines = text_of(middle)?.lines()
+    let clients: Vec<u8> = []
+    for line in lines {
+        if !line.starts_with("auth-client ") { continue }
+        for word in line.split(" ") { if word != "auth-client" { clients.push_bytes(unbase64(word)?) } }
+    }
+    let sealed = desc_object(text_of(middle)?, "encrypted")?
+    let rebuilt = middle_layer(unbase64_32(lines[1][24..])?, clients, sealed)
+    assert rebuilt.len() == 10_000
+    // The first 16 bytes of a layer are its salt.
+    assert seal_layer(rebuilt, outside[0..16], blinded, sub, revision, "hsdir-superencrypted-data") == outside
+
+    let inner = open_layer(sealed, blinded, sub, revision, "hsdir-encrypted-data")?
+    let parts = text_of(inner)?.split("introduction-point ")
+    let points = std.bytes.Bytes.new()
+    points.push_str("create2-formats 2\n")
+    let known = desc_recorded_points()
+    for i in 0..3u64 {
+        let auth = desc_object(parts[i + 1], "auth-key")?
+        let enc = desc_object(parts[i + 1], "enc-key-cert")?
+        let key = desc_32(known[i][3])
+        assert certificate(9, 465194, desc_32(known[i][2]), signing) == std.slice.to_vec(auth[0..76])
+        assert certificate(11, 465194, edwards_of_x25519(key) ?? [0; 32], signing) == std.slice.to_vec(enc[0..76])
+        put_point(mut points, desc_hex(known[i][0]), desc_32(known[i][1]), auth, key, enc)
+    }
+    assert points.view_of() == inner
+    assert seal_layer(points, sealed[0..16], blinded, sub, revision, "hsdir-encrypted-data") == sealed
+}
+
+/// The member of the separate reference in `onion_key_tests`, and points that the Python program also makes.
+fn desc_key() -> OnionKey {
+    let r = ok_reference()
+    OnionKey.member(r.seed, r.factor)
+}
+fn desc_label(name: str, i: u64) -> [u8; 32] {
+    let raw = std.bytes.of_str(name)
+    raw.push((i + 1).to_u8())
+    std.crypto.sha256(raw)
+}
+fn desc_points(n: u64) -> Vec<Intro> {
+    let out: Vec<Intro> = []
+    for i in 0..n {
+        let keys = PointKeys.new(desc_label("auth", i), desc_label("enc", i))
+        let relay = Relay {
+            rsa: array20(desc_label("rsa", i)[0..20]), ed: desc_label("ed", i), ntor: desc_label("ntor", i)
+            addr: [10, 0, 0, (i + 1).to_u8()], port: (9001 + i).to_u16(), hsdir: false, weight: 0
+        }
+        out.push(Intro { relay, auth: keys.auth, enc: keys.enc })
+    }
+    out
+}
+fn desc_period(number: u64, minutes: u64) -> Period { Period { number, minutes, random: [0; 32] } }
+
+/// `read_descriptor` for someone who knows `address`.
+fn desc_read(document: [u8], address: [u8; 32], period: Period, now: u64) -> Vec<Intro> fails { Bad } {
+    let blinded = blind(address, period)?
+    read_descriptor(document, blinded, subcredential(address, blinded), now)?
+}
+
+fn desc_same(a: Vec<Intro>, b: Vec<Intro>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if link_specifiers(a[i].relay) != link_specifiers(b[i].relay) || a[i].relay.ntor != b[i].relay.ntor { return false }
+        if a[i].auth != b[i].auth || a[i].enc != b[i].enc { return false }
+    }
+    true
+}
+
+test "whole descriptors equal those of a separate writer" {
+    let key = desc_key()
+    let cases: Vec<(Period, u64, u64, u64, u8, u64, str)> = [
+        (desc_period(1234, 1440), 3, 1798300800, 1798300800, 5, 14111, "f8bec915993b9df564e1578867f351fb9ae3f2dd11ca75dec7b92e27201c270c")
+        // One second past an hour, and the last second of one: certificates round up outside and down inside.
+        (desc_period(3746460, 8), 1, 1798300801, 1798300801, 6, 14111, "43d53fdaae7bf53da59065896a7b804e054e001e6bcf57bbfa228544ac1eccb3")
+        (desc_period(1235, 1440), 6, 1, 1798304399, 7, 14102, "432d918049ef7a8864f9e9146858742c4b2931e6b0a2494e2df19661ababdc24")
+        (desc_period(1235, 1440), 20, 18446744073709551615, 1798304400, 8, 41201, "e748a60990cca6a6dbf381893f8facce7423b8e79911dc9e23fba9869699a559")
+    ]
+    for c in cases {
+        let made = write_descriptor(key, c.0, desc_points(c.1), c.2, c.3, [c.4; 32])?
+        assert made.len() == c.5
+        assert std.enc.hex_str(sha3([made])) == c.6
+        assert desc_same(desc_read(made, key.onion().key, c.0, c.3)?, desc_points(c.1))
+    }
+}
+
+test "the size shows neither the number of points nor the time, and stays below a relay's limit" {
+    let key = desc_key()
+    for n in 1..21u64 {
+        let made = write_descriptor(key, desc_period(1234, 1440), desc_points(n), 1798300800, 1798300800 + n, [n.to_u8(); 32])?
+        assert made.len() < 50_000
+        if n <= 6 { assert made.len() == 14_111 }
+    }
+}
+
+test "nothing secret or random is used twice when the same page is written again" {
+    let key = desc_key()
+    let period = desc_period(1234, 1440)
+    let blinded = key.at(period).blinded()
+    let sub = subcredential(key.onion().key, blinded)
+    let once: Vec<Vec<u8>> = []
+    for seed in 0..4u8 {
+        let made = write_descriptor(key, period, desc_points(3), 9, 1798300800, [seed; 32])?
+        let text = text_of(made)?
+        let outside = desc_object(text, "superencrypted")?
+        let middle = text_of(open_layer(outside, blinded, sub, 9, "hsdir-superencrypted-data")?)?
+        once.push(std.slice.to_vec(desc_object(text, "descriptor-signing-key-cert")?[7..39]))
+        once.push(std.slice.to_vec(outside[0..16]))
+        once.push(std.slice.to_vec(desc_object(middle, "encrypted")?[0..16]))
+        for line in middle.lines() {
+            if line.starts_with("desc-auth-ephemeral-key ") { once.push(unbase64(line[24..])?) }
+            if line.starts_with("auth-client ") { for word in line.split(" ") { if word != "auth-client" { once.push(unbase64(word)?) } } }
+        }
+    }
+    assert once.len() == 4 * (4 + 48)
+    for i in 0..once.len() { for j in 0..i { assert once[i] != once[j] } }
+}
+
+test "input that would make a useless descriptor is refused, and nothing traps" {
+    let key = desc_key()
+    let period = desc_period(1234, 1440)
+    let good = desc_points(2)
+    assert (try write_descriptor(key, period, [], 1, 1798300800, [1; 32])) is .Err(_)
+    assert (try write_descriptor(key, period, desc_points(21), 1, 1798300800, [1; 32])) is .Err(_)
+    let no_port = good.clone()
+    no_port[1].relay.port = 0
+    assert (try write_descriptor(key, period, no_port, 1, 1798300800, [1; 32])) is .Err(_)
+    // Zero, and a number that is not the key of any secret (it is on the twist).
+    for u in [0u8, 2] {
+        let bad = good.clone()
+        bad[1].enc = [0; 32]
+        bad[1].enc[0] = u
+        assert (try write_descriptor(key, period, bad, 1, 1798300800, [1; 32])) is .Err(_)
+    }
+    // The last time that fits a certificate, and those after it.
+    let last = 4294967240u64 * 3600
+    assert (try write_descriptor(key, period, good, 1, last, [1; 32])).is_ok()
+    for now in [last + 1, last + 3600, 18446744073709551615] { assert (try write_descriptor(key, period, good, 1, now, [1; 32])) is .Err(_) }
+    for n in [0u64, 18446744073709551615] {
+        let odd = desc_period(n, n)
+        assert desc_read(write_descriptor(key, odd, good, n, 0, [1; 32])?, key.onion().key, odd, 0)?.len() == 2
+    }
+}
+
+test "a changed or shortened descriptor is refused" {
+    let key = desc_key()
+    let period = desc_period(1234, 1440)
+    let made = write_descriptor(key, period, desc_points(3), 7, 1798300800, [3; 32])?
+    let address = key.onion().key
+    // Everything before the last newline: densely around the start and the end, and in steps between.
+    for i in 0..made.len() - 1 {
+        if i > 420 && i < made.len() - 160 && i % 151 != 0 { continue }
+        let bad = made.clone()
+        bad[i] ^= 1
+        if (try desc_read(bad, address, period, 1798300800)).is_ok() { std.test.fail_msg("byte $i was changed") }
+        if i % 5 == 0 && (try desc_read(made[0..i], address, period, 1798300800)).is_ok() { std.test.fail_msg("only $i bytes") }
+    }
+}
+
+// The model: one service, one relay that stores its pages, and people who read them.
+
+@derive(Copy, Eq, Hash, Show)
+enum DescWho {
+    /// Knows the address.
+    Caller
+    /// Knows another address and mistakes the page for that one's.
+    Stranger
+    /// Has the page and the key it is stored under, but not the address.
+    Holder
+}
+@derive(Copy, Eq, Hash, Show)
+enum DescDo {
+    Upload { period: u64, points: u64, revision: u64 }
+    /// Reads what the relay has for `period`, 53 hours after it was written or 56.
+    Read { period: u64, who: DescWho, late: bool }
+}
+@derive(Copy, Eq, Hash, Show)
+enum DescSaw { Nothing, Kept, Refused, Found(u64) }
+/// Points and revision of the page that the relay has for each period. No points is no page.
+@derive(Copy, Eq, Hash, Show)
+struct DescPage { points: u64, revision: u64 }
+@derive(Copy, Eq, Hash, Show)
+struct DescWorld { pages: [DescPage; 2], size: u64, saw: DescSaw }
+
+const DESC_EMPTY: DescWorld = DescWorld { pages: [DescPage { points: 0, revision: 0 }; 2], size: 0, saw: .Nothing }
+
+@derive(Copy)
+struct DescRules {}
+impl verify.Named<DescDo> for DescRules { fn action_name(_m: Self, a: DescDo) -> str { "$a" } }
+
+fn desc_actions() -> Vec<DescDo> {
+    let out: Vec<DescDo> = []
+    for period in 0..2u64 {
+        for points in [1u64, 3] { for revision in 1..3u64 { out.push(DescDo.Upload { period, points, revision }) } }
+        for who in [DescWho.Caller, .Stranger, .Holder] { out.push(DescDo.Read { period, who, late: false }) }
+        out.push(DescDo.Read { period, who: .Caller, late: true })
+    }
+    out
+}
+
+impl verify.Model<DescWorld, DescDo> for DescRules {
+    fn init(_m: Self, mut out: Vec<DescWorld>) { out.push(DESC_EMPTY) }
+    fn actions(_m: Self, _s: DescWorld, mut out: Vec<DescDo>) { for a in desc_actions() { out.push(a) } }
+    fn step(_m: Self, s: DescWorld, a: DescDo) -> Option<DescWorld> {
+        let next = s
+        match a {
+            .Upload { period, points, revision } => {
+                // The relay sees one size, whatever is inside.
+                next.size = 14_102
+                if revision > s.pages[period].revision {
+                    next.pages[period] = DescPage { points, revision }
+                    next.saw = .Kept
+                } else { next.saw = .Refused }
+            }
+            .Read { period, who, late } => {
+                let there = s.pages[period].points
+                next.saw = if there > 0 && who is .Caller && !late { .Found(there) } else { .Nothing }
+            }
+        }
+        .Some(next)
+    }
+}
+
+/// What a relay checks before it stores a page (C Tor, cache_store_v3_as_dir), read by position and
+/// without the client's reader. Returns the key it stores under and the revision.
+fn desc_relay(document: [u8], now: u64) -> Option<([u8; 32], u64)> {
+    let text = (try std.text.from_utf8_slice(document)).ok()?
+    let head = "hs-descriptor 3\ndescriptor-lifetime 180\ndescriptor-signing-key-cert\n-----BEGIN ED25519 CERT-----\n"
+    if !text.starts_with(head) { return .None }
+    // 140 bytes are 188 characters: two full lines and one of 60.
+    let at = head.len()
+    let cert = (try std.enc.base64_decode_vec("${text[at..at + 64]}${text[at + 65..at + 129]}${text[at + 130..at + 190]}", .Standard)).ok()?
+    let rest = text[at + 191..].clone()
+    let next = "-----END ED25519 CERT-----\nrevision-counter "
+    if !rest.starts_with(next) || cert.len() != 140 { return .None }
+    let digits = rest[next.len()..rest.len()].lines()[0].clone()
+    let revision: Option<u64> = try std.num.parse_u64(digits)
+    if !rest[next.len() + digits.len()..].starts_with("\nsuperencrypted\n-----BEGIN MESSAGE-----\n") { return .None }
+    // `signature`, a space, 86 characters and a newline end the document.
+    let end = text.len() - 97
+    if !text[0..end].ends_with("\n-----END MESSAGE-----\n") || !text[end..].starts_with("signature ") || !text.ends_with("\n") { return .None }
+    let signature = (try std.enc.base64_decode_vec(text[end + 10..end + 96], .StandardNoPad)).ok()?
+    if cert[0] != 1 || cert[1] != 8 || cert[6] != 1 || cert[39..44] != [1u8, 0, 32, 4, 0] { return .None }
+    if be32(cert, 2) * 3600 < now { return .None }
+    let blinded = array32(cert[44..76])
+    if std.crypto.ed25519_verify_bytes(blinded, cert[0..76], cert[76..]) is .Invalid { return .None }
+    let signed = "Tor onion service descriptor sig v3${text[0..end]}"
+    if std.crypto.ed25519_verify_bytes(array32(cert[7..39]), signed, signature) is .Invalid { return .None }
+    .Some((blinded, revision?))
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum DescFault {
+    None
+    /// The address key signs, not the period's.
+    WrongKey
+    /// The layers are sealed for the other period.
+    OtherPeriod
+    /// The encryption certificate keeps a sign bit.
+    SignBit
+    /// The certificates are the way round that their names suggest.
+    Backwards
+    NoPadding
+    /// A page that changed is sent with the revision of the first.
+    OldRevision
+    /// Certificates end when they begin.
+    NoLifetime
+}
+
+/// The writer put together again from its own parts, with one rule broken.
+fn desc_assemble(key: OnionKey, period: Period, points: Vec<Intro>, revision: u64, now: u64, seed: [u8; 32], fault: DescFault) -> Vec<u8> fails { Bad } {
+    let signer = key.at(period)
+    let blinded = signer.blinded()
+    let sealed_for = if fault is .OtherPeriod { key.at(desc_period(period.number ^ 1, period.minutes)).blinded() } else { blinded }
+    let sub = subcredential(key.onion().key, sealed_for)
+    let number = if fault is .OldRevision { 1 } else { revision }
+    let life = if fault is .NoLifetime { 0u64 } else { 54 }
+    let hidden = std.bytes.of_str("arterial descriptor v1")
+    hidden.push_bytes(seed)
+    let noise = std.crypto.shake256(hidden, 736)
+    let signing = array32(noise[0..32])
+    let public = std.crypto.ed25519_public(signing)
+    let inner = std.bytes.Bytes.new()
+    inner.push_str("create2-formats 2\n")
+    for i in 0..points.len() {
+        let p = points[i]
+        let enc = edwards_of_x25519(p.enc) ?? [0; 32]
+        if fault is .SignBit { enc[31] = enc[31] | 128 }
+        let auth_cert = signed_by(signing, certificate(9, now / 3600 + life, p.auth, public))
+        if fault is .Backwards { auth_cert = signed_by(desc_label("auth", i), certificate(9, now / 3600 + life, public, p.auth)) }
+        put_point(mut inner, link_specifiers(p.relay), p.relay.ntor, auth_cert, p.enc, signed_by(signing, certificate(11, now / 3600 + life, enc, public)))
+    }
+    let sealed = seal_layer(inner, noise[64..80], blinded, sub, number, "hsdir-encrypted-data")
+    let middle = middle_layer(std.crypto.x25519_public(array32(noise[32..64])), noise[96..], sealed).into_vec()
+    if fault is .NoPadding { while middle[middle.len() - 1] == 0 { let _ = try middle.pop() } }
+    let cert = certificate(8, (now + 3599) / 3600 + life, public, blinded)
+    cert.push_bytes(if fault is .WrongKey { key.secret.sign(cert) } else { signer.sign(cert)? })
+    let out = outer_document(cert, number, seal_layer(middle, noise[80..96], blinded, sub, number, "hsdir-superencrypted-data"))
+    let signed = std.bytes.of_str("Tor onion service descriptor sig v3")
+    signed.push_bytes(out)
+    out.push_str("signature ${std.enc.base64_str(std.crypto.ed25519_sign_bytes(signing, signed), .StandardNoPad)}\n")
+    out.into_vec()
+}
+
+const DESC_NOW: u64 = 1798300800
+
+/// A page, and what the relay reads in it.
+struct DescMade { page: Vec<u8>, read: Option<([u8; 32], u64)> }
+
+/// The real writer, the relay above and the real reader. Each does its work once for every different
+/// question and remembers the answer, because the walk through the model asks the same ones thousands of times.
+struct DescNetwork {
+    key: OnionKey, fault: DescFault, under: [[u8; 32]; 2], world: DescWorld
+    /// The upload that the relay kept last for each period.
+    stored: [Option<DescDo>; 2]
+    made: Map<DescDo, DescMade>, reads: Map<(DescDo, DescDo), u64>
+}
+
+fn desc_time(period: u64) -> Period { desc_period(1234 + period, 1440) }
+
+fn DescNetwork.new(fault: DescFault) -> DescNetwork {
+    let key = desc_key()
+    DescNetwork {
+        key, fault, under: [key.at(desc_time(0)).blinded(), key.at(desc_time(1)).blinded()], world: DESC_EMPTY
+        stored: [.None, .None], made: Map.new(), reads: Map.new()
+    }
+}
+
+fn DescNetwork.write(mut t: DescNetwork, a: DescDo, period: u64, points: u64, revision: u64) fails { Bad } {
+    if t.made.contains(a) { return }
+    let seed: [u8; 32] = [(period * 16 + points * 4 + revision).to_u8(); 32]
+    let page = if t.fault is .None { write_descriptor(t.key, desc_time(period), desc_points(points), revision, DESC_NOW, seed)? }
+    else { desc_assemble(t.key, desc_time(period), desc_points(points), revision, DESC_NOW, seed, t.fault)? }
+    let read = desc_relay(page, DESC_NOW)
+    t.made.insert(a, DescMade { page, read })
+}
+
+fn DescNetwork.read(mut t: DescNetwork, a: DescDo, period: u64, who: DescWho, late: bool) -> u64 {
+    let from = t.stored[period] ?? return 0
+    if t.reads.lookup((from, a)) is .Some(n) { return n }
+    let made = t.made.lookup(from) ?? return 0
+    let now = DESC_NOW + if late { 56 * 3600 } else { 53 * 3600 }
+    let found = match who {
+        .Caller => try desc_read(made.page, t.key.onion().key, desc_time(period), now)
+        .Stranger => try desc_read(made.page, OnionKey.of_seed([9; 32]).onion().key, desc_time(period), now)
+        .Holder => try read_descriptor(made.page, t.under[period], subcredential(t.under[period], t.under[period]), now)
+    }
+    let n = match found { .Ok(points) => if desc_same(points, desc_points(points.len())) { points.len() } else { 99 }, .Err(_) => 0 }
+    t.reads.insert((from, a), n)
+    n
+}
+
+impl verify.Sut<DescWorld, DescDo> for DescNetwork {
+    fn reset(mut t: Self) { t.stored = [.None, .None]; t.world = DESC_EMPTY }
+    fn apply(mut t: Self, a: DescDo) fails { verify.Refused } {
+        match a {
+            .Upload { period, points, revision } => {
+                (try t.write(a, period, points, revision)).ok() ?? fail verify.Refused {}
+                let made = t.made.lookup(a) ?? fail verify.Refused {}
+                t.world.size = made.page.len()
+                t.world.saw = .Refused
+                if made.read is .Some((under, number)) {
+                    if under == t.under[period] && number > t.world.pages[period].revision {
+                        t.world.saw = .Kept
+                        t.world.pages[period] = DescPage { points, revision: number }
+                        t.stored[period] = .Some(a)
+                    }
+                }
+            }
+            .Read { period, who, late } => {
+                let n = t.read(a, period, who, late)
+                t.world.saw = if n == 0 { .Nothing } else { .Found(n) }
+            }
+        }
+    }
+    fn observe(t: Self) -> DescWorld { t.world }
+}
+
+test "a relay keeps the newest page, and only a caller with the address reads its points, until it runs out" {
+    let spec = verify.spec<DescRules, DescWorld, DescDo>(DescRules {})
+    let space = spec.explore(.{ name: "pages", deadlock: true })
+    // Before the comparison, so that a smaller model cannot pass unnoticed.
+    assert space.states_len() == 105 && space.generated_edges() == 1680
+    let t = DescNetwork.new(.None)
+    spec.try_conform(space, mut t, .{ name: "pages" }).assert_proved()
+    for fault in [DescFault.WrongKey, .OtherPeriod, .SignBit, .Backwards, .NoPadding, .OldRevision, .NoLifetime] {
+        let broken = DescNetwork.new(fault)
+        verify.breaks("$fault", spec.try_conform(space, mut broken, .{ name: "pages" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "the broken copies differ from the writer in one rule only, and each has its own symptom" {
+    let key = desc_key()
+    let period = desc_period(1234, 1440)
+    let points = desc_points(3)
+    let good = write_descriptor(key, period, points, 2, DESC_NOW, [7; 32])?
+    assert desc_assemble(key, period, points, 2, DESC_NOW, [7; 32], .None)? == good
+    // Does a relay keep it, over revision 1? Does a caller read it an hour later? Is the size right?
+    let expected: Vec<(DescFault, bool, bool, bool)> = [
+        (.None, true, true, true), (.WrongKey, false, false, true), (.OtherPeriod, true, false, true), (.SignBit, true, false, true)
+        (.Backwards, true, false, true), (.NoPadding, true, true, false), (.OldRevision, false, true, true), (.NoLifetime, true, false, true)
+    ]
+    for e in expected {
+        let page = desc_assemble(key, period, points, 2, DESC_NOW, [7; 32], e.0)?
+        let kept = match desc_relay(page, DESC_NOW) { .Some((under, revision)) => under == key.at(period).blinded() && revision > 1, .None => false }
+        let read = (try desc_read(page, key.onion().key, period, DESC_NOW + 3600)).is_ok()
+        if (kept, read, page.len() == 14_102) != (e.1, e.2, e.3) { std.test.fail_msg("${e.0}: $kept $read ${page.len()}") }
+    }
+    // The relay of this test also takes C Tor's own descriptor.
+    assert desc_relay(std.bytes.of_str(desc_recorded()), DESC_READ_AT) == .Some((desc_32(DESC_BLINDED), 19655750))
+}
+
+fn desc_recorded() -> str {
+    let lines: Vec<str> = [
+        "hs-descriptor 3"
+        "descriptor-lifetime 180"
+        "descriptor-signing-key-cert"
+        "-----BEGIN ED25519 CERT-----"
+        "AQgABxkrAQrYrm6iwT9TAr4kfUsQFvW64zCkoLkBRP7x5Lt5BOF6AQAgBABDzA1i"
+        "/GJS9XhwXKZFpGEJ4mUpA0OxE36QGJdEsgs/LfW41RhfJSpAwk/1k++LkJOolfaR"
+        "nfuvBUh6eXyCVDtziY3eI1xzDhsHfAdvZhWbE+5yNlVQ3+N7fiRvfdk6jA4="
+        "-----END ED25519 CERT-----"
+        "revision-counter 19655750"
+        "superencrypted"
+        "-----BEGIN MESSAGE-----"
+        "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"
+        "cG7CjXbGhXl03sKcaBxjqw=="
+        "-----END MESSAGE-----"
+        "signature 06pPfQ7s8IdxA1Pigk1d5F6XGwg5/I7E0Fx7YI7/D0UY3tsOsBDwZE1W6xA9Iq3nDH8+q0jbHGnCnQbR3Sh5AQ"
+    ]
+    let out = ""
+    for line in lines { out.push(line); out.push("\n") }
+    out
+}
