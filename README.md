@@ -2,9 +2,12 @@
 
 # Arterial
 
-Arterial is an experimental browser workspace. Chat and Directory share a desktop with Files and Settings. Rooms can hold polls. The heartbeat in the system bar shows the connection and opens Pulse. The core, UI, mailboxes and Tor client are written in [Blood](https://github.com/anomalyco/blood). Browser bindings supply storage, WebCrypto, rendering and network I/O.
+> [!WARNING]
+> **This is not for you.** Arterial is an experiment, made for fun. Do not use it with real data.
+>
+> The end-to-end encryption and the Tor client are new, nobody has audited them, and they promise no security or anonymity. Use throwaway identities, unique test passphrases and made-up messages, and keep these builds off the public internet.
 
-> **Experimental. Do not use it with real data.** The end-to-end encryption and the Tor client are new, nobody has audited them, and they promise no security or anonymity. Use throwaway identities, unique test passphrases and made-up messages, and keep these builds off the public internet.
+Arterial is an experimental browser workspace. Chat and Directory share a desktop with Files and Settings. Rooms can hold polls. The heartbeat in the system bar shows the connection and opens Pulse. The core, UI, mailboxes and Tor client are written in [Blood](https://github.com/anomalyco/blood). Browser bindings supply storage, WebCrypto, rendering and network I/O.
 
 ## Open the single file
 
