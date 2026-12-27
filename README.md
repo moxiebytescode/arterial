@@ -6,7 +6,7 @@ Arterial is an open-source workspace that you join from an ordinary Chrome tab. 
 
 This is milestone 1: one local node, two test members, Chat, and Directory. Messages and files are encrypted in the browser, and the node stores only ciphertext.
 
-> **Warning:** The encryption is experimental and nobody has reviewed it. Use the demo with test data only, and do not put it on the public internet.
+> **Experimental. Do not use it with real data.** The encryption and the Tor client are new, nobody has audited them, and they promise no security or anonymity. Use throwaway identities and made-up messages, and do not put it on the public internet.
 
 ## Run the demo
 
@@ -66,3 +66,7 @@ This command runs the type checker, the linter, all Blood tests, and then the tw
 | `e2e/` | The Chrome tests and the measurements |
 
 [docs/protocol.md](docs/protocol.md) explains how an invite binds to membership, how a sender gets the recipient's key, and what the node can see. [docs/decisions.md](docs/decisions.md) lists the open decisions. [docs/tor.md](docs/tor.md) covers the Tor client and its limits.
+
+## License
+
+[MIT](LICENSE). [Third-party notices](THIRD-PARTY-NOTICES.md) covers copied code.
