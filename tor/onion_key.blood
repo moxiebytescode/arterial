@@ -1,0 +1,123 @@
+/// The private side of an onion address: a member's address key, and the key that signs in one period.
+/// `m` is SHA512(seed), `t` the clamped factor that a community's members share, and `B` the base point.
+///
+///     A  = t * clamp(m[0..32]) * B       everyone in the community can work it out
+///     a  = t * clamp(m[0..32]) mod L     only the owner of the seed can
+///     a' = h * a mod L,  A' = h * A      one period, Tor's own scheme (rend-spec-v3, KEYBLIND)
+namespace tor
+
+/// An Ed25519 private key after the hash of its seed. A multiplied key has no seed, so std cannot sign with it.
+struct Expanded {
+    /// Clamped for a key from a seed. Reduced modulo L, and never to be clamped again, after `times`.
+    scalar: [u8; 32]
+    /// Keeps the one-time number of every signature secret.
+    prefix: [u8; 32]
+    key: [u8; 32]
+}
+
+fn clamp(bytes: [u8; 32]) -> [u8; 32] {
+    let out = bytes
+    out[0] = out[0] & 248
+    out[31] = (out[31] & 63) | 64
+    out
+}
+
+fn Expanded.of_seed(seed: [u8; 32]) -> Expanded {
+    let h = std.crypto.Sha512.new()
+    h.update(seed)
+    let m: [u8; 64] = [0; 64]
+    h.finish_into_wipe(mut m)
+    let scalar = clamp(array32(m[0..32]))
+    let out = Expanded { scalar, prefix: array32(m[32..64]), key: base_multiply(scalar) }
+    std.mem.volatile_zero_slice(mut m); std.mem.volatile_zero_slice(mut scalar)
+    out
+}
+
+/// The key `clamp(factor) * k`. Its public half is `ed25519_multiply(clamp(factor), k.key)`. It is never
+/// zero: a clamped factor is a multiple of 8 below 2^255, and the least such multiple of L is above that.
+fn Expanded.times(k: Expanded, factor: [u8; 32], label: str) -> Expanded {
+    let none: [u8; 32] = [0; 32]
+    let t = clamp(factor)
+    let scalar = scalar_muladd(t, k.scalar, none)
+    let h = std.crypto.Sha512.new()
+    h.update(label)
+    h.update(k.prefix)
+    let p: [u8; 64] = [0; 64]
+    h.finish_into_wipe(mut p)
+    let out = Expanded { scalar, prefix: array32(p[0..32]), key: base_multiply(scalar) }
+    std.mem.volatile_zero_slice(mut p); std.mem.volatile_zero_slice(mut scalar); std.mem.volatile_zero_slice(mut t)
+    out
+}
+
+/// RFC 8032 section 5.1.6 from its second step.
+fn Expanded.sign(k: Expanded, message: [u8]) -> [u8; 64] {
+    let wide: [u8; 64] = [0; 64]
+    let h = std.crypto.Sha512.new()
+    h.update(k.prefix)
+    h.update(message)
+    h.finish_into_wipe(mut wide)
+    let r = scalar_reduce(wide)
+    std.mem.volatile_zero_slice(mut wide)
+    let point = base_multiply(r)
+    let challenge = std.crypto.Sha512.new()
+    challenge.update(point)
+    challenge.update(k.key)
+    challenge.update(message)
+    let s = scalar_muladd(scalar_reduce(challenge.finish()), k.scalar, r)
+    std.mem.volatile_zero_slice(mut r)
+    let out: [u8; 64] = [0; 64]
+    for i in 0..32u64 { out[i] = point[i]; out[32 + i] = s[i] }
+    out
+}
+
+/// The permanent key of one onion address. It signs nothing itself.
+pub struct OnionKey { secret: Expanded }
+
+/// The address of the member who holds `seed`, in the community that shares `factor`.
+pub fn OnionKey.member(seed: [u8; 32], factor: [u8; 32]) -> OnionKey {
+    let own = Expanded.of_seed(seed)
+    let out = OnionKey { secret: own.times(factor, "arterial onion v1 nonce") }
+    std.mem.volatile_zero_slice(mut own.scalar); std.mem.volatile_zero_slice(mut own.prefix)
+    out
+}
+
+/// An address as standard Tor makes it, for tests and the probe.
+pub fn OnionKey.of_seed(seed: [u8; 32]) -> OnionKey { OnionKey { secret: Expanded.of_seed(seed) } }
+
+pub fn OnionKey.onion(k: OnionKey) -> Onion { Onion { key: k.secret.key } }
+
+/// The same address from the member's public key. `.None` when `key` is not a point, or has small order.
+pub fn Onion.member(key: [u8; 32], factor: [u8; 32]) -> Option<Onion> {
+    let address = ed25519_multiply(clamp(factor), key)?
+    let identity: [u8; 32] = [0; 32]
+    identity[0] = 1
+    if std.crypto.ct_eq(address, identity) { return .None }
+    .Some(Onion { key: address })
+}
+
+/// The private half of `blind(address, period)`.
+struct PeriodKey { secret: Expanded }
+
+/// What the address key is multiplied by in `period`, before clamping.
+fn period_factor(address: [u8; 32], period: Period) -> [u8; 32] {
+    let base = "(15112221349535400772501151409588531511454012693041857206046113283949847762202, 46316835694926478169428394003475163141307993866256225615783033603165251855960)"
+    sha3(["Derive temporary signing key", [0u8], address, base, "key-blind", int8(period.number), int8(period.minutes)])
+}
+
+fn OnionKey.at(k: OnionKey, period: Period) -> PeriodKey {
+    PeriodKey { secret: k.secret.times(period_factor(k.secret.key, period), "Derive temporary signing key hash input") }
+}
+
+fn PeriodKey.blinded(k: PeriodKey) -> [u8; 32] { k.secret.key }
+
+/// Checks its own work, because a wrong signature can give the private key away.
+/// Every period of an address shares one prefix. So `message` must contain `blinded()`, as a descriptor's
+/// certificate does: the same bytes signed in two periods would let anyone who knows the address solve for its key.
+fn PeriodKey.sign(k: PeriodKey, message: [u8]) -> [u8; 64] fails { Bad } {
+    checked(k.secret, message, k.secret.sign(message))?
+}
+
+fn checked(k: Expanded, message: [u8], signature: [u8; 64]) -> [u8; 64] fails { Bad } {
+    if std.crypto.ed25519_verify_bytes(k.key, message, signature) is .Invalid { fail Bad { why: "this tab made a wrong signature" } }
+    signature
+}

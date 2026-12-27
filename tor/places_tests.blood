@@ -1,0 +1,604 @@
+/// When and where a descriptor is stored, how many introduction points it may list, and the pass that an
+/// introduction carries. The oracles are written from rend-spec-v3 and C Tor 0.4.9.11 and share no code
+/// with `onion.blood`: they count votes, measure distances around the ring, and join bytes by hand.
+namespace tor
+
+fn places_hash(parts: Vec<[u8]>) -> [u8; 32] {
+    let all = std.bytes.Bytes.new()
+    for p in parts { all.push_bytes(p) }
+    let h = std.crypto.Sha3_256.new()
+    h.update(all)
+    h.finish()
+}
+fn places_be8(n: u64) -> [u8; 8] {
+    let out: [u8; 8] = [0; 8]
+    let rest = n
+    for i in 0..8u64 { out[7 - i] = (rest % 256).to_u8(); rest = rest / 256 }
+    out
+}
+fn places_hex(text: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(text)? }
+
+// Time.
+
+/// The period a descriptor belongs to and the random value that places it. Both count runs from the
+/// start of the test. A value the network lost is replaced by one made from the period's own number.
+@derive(Copy, Eq, Hash, Show)
+struct PlacesPage { period: u64, value: u64, lost: bool }
+
+@derive(Copy, Eq, Hash, Show)
+struct PlacesMeeting { host: u64, caller: u64, first: PlacesPage, second: PlacesPage, wanted: PlacesPage, found: bool }
+
+/// The votes that made the service's relay list and the caller's.
+@derive(Copy, Eq, Show)
+struct PlacesLists { host: u64, caller: u64 }
+
+const PLACES_NOWHERE: PlacesPage = PlacesPage { period: 0, value: 0, lost: false }
+const PLACES_NOBODY: PlacesMeeting = PlacesMeeting { host: 0, caller: 0, first: PLACES_NOWHERE, second: PLACES_NOWHERE, wanted: PLACES_NOWHERE, found: false }
+
+/// The table in rend-spec-v3, "Using time periods and SRVs". Random value k appears at vote 24k, and
+/// period k starts at vote 24k + 12. `gone` is a random value that the authorities never made.
+@derive(Copy)
+struct PlacesTime { gone: u64 }
+
+fn PlacesTime.page(m: PlacesTime, period: u64, value: u64) -> PlacesPage {
+    if value == m.gone { PlacesPage { period, value: period, lost: true } } else { PlacesPage { period, value, lost: false } }
+}
+fn PlacesTime.at(m: PlacesTime, host: u64, caller: u64) -> PlacesMeeting {
+    let newest = host / 24
+    let (first, second) = if host % 24 >= 12 {
+        // Period `newest` has started: the previous period with the previous value, then the current ones.
+        (m.page(newest - 1, newest - 1), m.page(newest, newest))
+    } else {
+        // Period `newest` is still to come: the current period with the previous value, then the next one.
+        let current = newest - 1
+        (m.page(current, newest - 1), m.page(current + 1, newest))
+    }
+    let seen = caller / 24
+    let wanted = if caller % 24 >= 12 { m.page(seen, seen) } else { m.page(seen - 1, seen - 1) }
+    PlacesMeeting { host, caller, first, second, wanted, found: true }
+}
+
+impl verify.Named<PlacesLists> for PlacesTime {
+    fn action_name(_m: Self, a: PlacesLists) -> str { "$a" }
+}
+impl verify.Model<PlacesMeeting, PlacesLists> for PlacesTime {
+    fn init(_m: Self, mut out: Vec<PlacesMeeting>) { out.push(PLACES_NOBODY) }
+    fn actions(_m: Self, s: PlacesMeeting, mut out: Vec<PlacesLists>) {
+        if s.host != 0 { return }
+        for host in 240..312u64 { for caller in host - 12..host + 13 { out.push(PlacesLists { host, caller }) } }
+    }
+    fn step(m: Self, _s: PlacesMeeting, a: PlacesLists) -> Option<PlacesMeeting> { .Some(m.at(a.host, a.caller)) }
+}
+
+@derive(Copy, Eq, Show)
+enum PlacesSlip { Healthy, OneValue, OneDescriptor, TurnsEarly }
+
+struct PlacesClock { interval: u64, start: u64, gone: u64, slip: PlacesSlip, seen: PlacesMeeting }
+
+fn PlacesClock.made(t: PlacesClock, k: u64) -> Option<[u8; 32]> {
+    if k == t.gone { .None } else { .Some([k.to_u8(); 32]) }
+}
+fn PlacesClock.list(t: PlacesClock, vote: u64) -> Consensus {
+    Consensus {
+        valid_after: (t.start * 24 + vote) * t.interval, interval: t.interval, valid_until: 0,
+        current: t.made(vote / 24), previous: t.made(vote / 24 - 1), params: Map.new(), listed: [],
+    }
+}
+fn PlacesClock.read(t: PlacesClock, p: Period) -> PlacesPage {
+    let period = p.number - t.start
+    let minutes = t.interval * 24 / 60
+    if p.minutes != minutes { return PlacesPage { period, value: 999, lost: true } }
+    if p.random == places_hash(["shared-random-disaster", places_be8(minutes), places_be8(p.number)]) {
+        return PlacesPage { period, value: period, lost: true }
+    }
+    for k in 1..20u64 { if p.random == [k.to_u8(); 32] { return PlacesPage { period, value: k, lost: false } } }
+    PlacesPage { period, value: 999, lost: false }
+}
+fn PlacesClock.look(mut t: PlacesClock, host: u64, caller: u64) {
+    let list = t.list(host)
+    if t.slip is .OneValue { list.previous = list.current }
+    if t.slip is .TurnsEarly { list.valid_after += 12 * t.interval }
+    let pair = Period.pair(list) ?? [Period { number: 0, minutes: 0, random: [0; 32] }; 2]
+    let wanted = t.read(Period.at(t.list(caller)))
+    let first = t.read(pair[0])
+    let second = if t.slip is .OneDescriptor { first } else { t.read(pair[1]) }
+    t.seen = PlacesMeeting { host, caller, first, second, wanted, found: wanted == first || wanted == second }
+}
+
+impl verify.Sut<PlacesMeeting, PlacesLists> for PlacesClock {
+    fn reset(mut t: Self) { t.seen = PLACES_NOBODY }
+    fn apply(mut t: Self, a: PlacesLists) fails { verify.Refused } {
+        if t.seen.host != 0 { fail verify.Refused {} }
+        t.look(a.host, a.caller)
+    }
+    fn observe(t: Self) -> PlacesMeeting { t.seen }
+}
+
+test "a caller whose relay list is up to half a run older or newer finds one of the two descriptors" {
+    // Run 20000 on the public network, the run of the recorded outage on the test network, and a faster one.
+    for (interval, start) in [(3600u64, 20_000u64), (20, 3_746_650), (10, 7_493_300)] {
+        for gone in [0u64, 9, 11, 12] {
+            let spec = verify.spec<PlacesTime, PlacesMeeting, PlacesLists>(PlacesTime { gone })
+            let space = spec.explore(.{ name: "two periods" })
+            // Every vote of three runs, and every caller at most 12 votes away.
+            assert space.generated_edges() == 72 * 25
+            let t = PlacesClock { interval, start, gone, slip: .Healthy, seen: PLACES_NOBODY }
+            spec.try_conform(space, mut t, .{ name: "two periods" }).assert_proved()
+            for slip in [PlacesSlip.OneValue, .OneDescriptor, .TurnsEarly] {
+                t.slip = slip
+                verify.breaks("$slip", spec.try_conform(space, mut t, .{ name: "two periods" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+            }
+        }
+    }
+}
+
+fn places_list(valid_after: u64, interval: u64) -> Consensus {
+    Consensus { valid_after, interval, valid_until: 0, current: .Some([2; 32]), previous: .Some([1; 32]), params: Map.new(), listed: [] }
+}
+
+test "the period length comes from the parameter that Tor reads" {
+    // C Tor 0.4.9.11, hs_common.c:256, and param-spec: `hsdir_interval`, 5 to 14400 minutes.
+    for (value, minutes) in [(720u64, 720u64), (2880, 2880), (0, 5), (4, 5), (5, 5), (14400, 14400), (14401, 14400), (18446744073709551615, 14400)] {
+        let c = places_list(1_460_546_101, 3600)
+        c.params.insert("hsdir_interval", value)
+        assert Period.at(c).minutes == minutes
+        assert Period.pair(c).is_none()
+    }
+    let named = places_list(1_460_546_101, 3600)
+    named.params.insert("hsdir_interval", 1440)
+    assert Period.pair(named).is_some()
+    // The hyphen is only in the text of rend-spec. No network votes that name, so it must change nothing.
+    let misnamed = places_list(1_460_546_101, 3600)
+    misnamed.params.insert("hsdir-interval", 720)
+    assert Period.at(misnamed).minutes == 1440
+}
+
+test "period numbers match rend-spec and C Tor for every period length" {
+    // rend-spec-v3, "Dividing time into periods": 2016-04-13 11:15:01 UTC is in period 16903.
+    assert Period.at(places_list(1_460_546_101, 3600)).number == 16903
+    assert Period.at(places_list(16903 * 86400 + 43200, 3600)).number == 16903
+    assert Period.at(places_list(16903 * 86400 + 43199, 3600)).number == 16902
+    // hs_get_time_period_num and hs_in_period_between_tp_and_srv, with C Tor's division into minutes.
+    for minutes in [5u64, 7, 30, 720, 1440, 2880, 14400] {
+        for vote in 0..240u64 {
+            let c = places_list(1_460_505_600 + vote * 3600, 3600)
+            c.params.insert("hsdir_interval", minutes)
+            let run_start = c.valid_after / 86400 * 86400
+            let next = ((run_start / 60 - 720) / minutes + 1) * minutes * 60 + 43200
+            let p = Period.at(c)
+            assert p.number == (c.valid_after / 60 - 720) / minutes
+            assert p.random[0] == if c.valid_after < next { 1 } else { 2 }
+        }
+    }
+}
+
+test "no dates or parameters that a relay list may carry can stop the client" {
+    // `read_consensus` admits intervals of 1 to 86400 seconds, from the fortieth day on.
+    let values: [u64; 5] = [0, 1, 5, 14400, 18446744073709551615]
+    for interval in [1u64, 5, 7, 20, 3600, 36000, 36001, 86400] {
+        for after in [40u64 * 86400, 40 * 86400 + 1, 1_798_392_860, 253_402_300_799] {
+            for value in values {
+                let c = places_list(after, interval)
+                assert Period.at(c).minutes >= 1 && Period.at(c).minutes <= 14400
+                let _ = Period.pair(c)
+                c.params.insert("hsdir_interval", value)
+                assert Period.at(c).minutes >= 5 && Period.at(c).minutes <= 14400
+                let _ = Period.pair(c)
+                for name in ["hsdir_n_replicas", "hsdir_spread_store", "hsdir_spread_fetch"] { c.params.insert(name.clone(), value) }
+                let relays: Vec<Relay> = [places_relay(0, [1; 32]), places_relay(1, [2; 32]), places_relay(2, [3; 32])]
+                assert holders(relays, [9; 32], Period.at(c), c.params).len() >= 1
+                assert responsible(relays, [9; 32], Period.at(c), c.params).len() >= 1
+            }
+        }
+    }
+}
+
+// Place.
+
+test "places on the ring match the values recorded from C Tor" {
+    // src/test/test_hs_common.c, test_hs_indexes, made by hs_indexes.py: key 42.., value 43.., period 42.
+    let period = Period { number: 42, minutes: 1440, random: [0x43; 32] }
+    let stored = places_hex("37e5cbbd56a22823714f18f1623ece5983a0d64c78495a8cfab854245e5f9a8a")?
+    let relay = places_hex("db475361014a09965e7e5e4d4a25b8f8d4b8f16cb1d8a7e95eed50249cc1a2d5")?
+    let key: [u8; 32] = [0x42; 32]
+    assert std.slice.to_vec(descriptor_place(key, 1, period)) == stored
+    assert std.slice.to_vec(relay_place(places_relay(0, key), period)) == relay
+    // The oracle below uses its own formulas, which must also match.
+    assert std.slice.to_vec(places_descriptor(key, 1, period)) == stored
+    assert std.slice.to_vec(places_node(key, period)) == relay
+}
+
+fn places_relay(n: u64, ed: [u8; 32]) -> Relay {
+    // Every third relay has no measured bandwidth. Tor still gives it a place on the ring.
+    Relay { rsa: [n.to_u8(); 20], ed, ntor: [0; 32], addr: [127, 0, 0, 1], port: (n + 1).to_u16(), hsdir: true, weight: n % 3 }
+}
+fn places_descriptor(blinded: [u8; 32], replica: u64, p: Period) -> [u8; 32] {
+    places_hash(["store-at-idx", blinded, places_be8(replica), places_be8(p.minutes), places_be8(p.number)])
+}
+fn places_node(ed: [u8; 32], p: Period) -> [u8; 32] {
+    places_hash(["node-idx", ed, p.random, places_be8(p.number), places_be8(p.minutes)])
+}
+/// How far `to` lies after `from`, going up and around the 256-bit ring.
+fn places_ahead(from: [u8; 32], to: [u8; 32]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let borrow = 0u64
+    for i in 0..32u64 {
+        let at = 31 - i
+        let d = 512 + to[at].to_u64() - from[at].to_u64() - borrow
+        out[at] = (d % 256).to_u8()
+        borrow = if d < 512 { 1 } else { 0 }
+    }
+    out
+}
+
+/// `replicas` and `spread` are what the relay list says. `PLACES_UNSAID` means it says nothing.
+@derive(Copy, Eq, Hash, Show)
+struct PlacesCase { size: u64, replicas: u64, spread: u64, key: u64 }
+
+@derive(Eq, Hash, Show)
+struct PlacesFound { asked: Option<PlacesCase>, holders: Vec<u64>, fetched: Vec<u64>, covered: bool }
+
+const PLACES_UNSAID: u64 = 1000
+
+fn PlacesCase.period(c: PlacesCase) -> Period { Period { number: 20_000 + c.key, minutes: 1440, random: [(c.key + 9).to_u8(); 32] } }
+fn PlacesCase.blinded(c: PlacesCase) -> [u8; 32] { array32(std.rand.stream_bytes(900 + c.key, 32)) }
+fn PlacesCase.relays(c: PlacesCase) -> Vec<Relay> {
+    let out: Vec<Relay> = []
+    for n in 0..c.size { out.push(places_relay(n, array32(std.rand.stream_bytes(100 * c.key + n, 32)))) }
+    // A relay that stores no descriptors takes no place.
+    out.push(Relay { hsdir: false, ..places_relay(200, [7; 32]) })
+    out
+}
+fn PlacesCase.params(c: PlacesCase) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    if c.replicas != PLACES_UNSAID { out.insert("hsdir_n_replicas", c.replicas) }
+    if c.spread != PLACES_UNSAID { out.insert("hsdir_spread_store", c.spread); out.insert("hsdir_spread_fetch", c.spread) }
+    out
+}
+
+/// For each replica the nearest relays ahead that no earlier replica took.
+fn PlacesCase.nearest(c: PlacesCase, spread: u64) -> Vec<Vec<u64>> {
+    let p = c.period()
+    let blinded = c.blinded()
+    let relays = c.relays()
+    let taken: Vec<u64> = []
+    let out: Vec<Vec<u64>> = []
+    let count = if c.replicas == PLACES_UNSAID { 2 } else { std.num.clamp(c.replicas, 1, 16) }
+    for replica in 1..count + 1 {
+        let from = places_descriptor(blinded, replica, p)
+        let mine: Vec<u64> = []
+        while mine.len() < spread {
+            let best: Option<(u64, [u8; 32])> = .None
+            for n in 0..c.size {
+                if taken.contains(n) { continue }
+                let ahead = places_ahead(from, places_node(relays[n].ed, p))
+                if best is .Some(b) && !(ahead.cmp(b.1) is .Less) { continue }
+                best = .Some((n, ahead))
+            }
+            let .Some(b) = best else { break }
+            mine.push(b.0)
+            taken.push(b.0)
+        }
+        out.push(mine)
+    }
+    out
+}
+
+@derive(Copy)
+struct PlacesRing {}
+
+impl verify.Named<PlacesCase> for PlacesRing {
+    fn action_name(_m: Self, a: PlacesCase) -> str { "$a" }
+}
+impl verify.Model<PlacesFound, PlacesCase> for PlacesRing {
+    fn init(_m: Self, mut out: Vec<PlacesFound>) { out.push(PlacesFound { asked: .None, holders: [], fetched: [], covered: true }) }
+    fn actions(_m: Self, s: PlacesFound, mut out: Vec<PlacesCase>) {
+        if s.asked.is_some() { return }
+        for size in [0u64, 1, 3, 8, 9, 30] {
+            for replicas in [PLACES_UNSAID, 1, 2, 3, 0, 99] {
+                for spread in [PLACES_UNSAID, 1, 0, 500] {
+                    for key in 0..3u64 { out.push(PlacesCase { size, replicas, spread, key }) }
+                }
+            }
+        }
+    }
+    fn step(_m: Self, _s: PlacesFound, a: PlacesCase) -> Option<PlacesFound> {
+        let limit = std.num.clamp(a.spread, 1, 128)
+        let holders: Vec<u64> = []
+        for mine in a.nearest(if a.spread == PLACES_UNSAID { 4 } else { limit }) { for n in mine { holders.push(n) } }
+        let near = a.nearest(if a.spread == PLACES_UNSAID { 3 } else { limit })
+        let fetched: Vec<u64> = []
+        for step in 0..128u64 { for mine in near { if step < mine.len() { fetched.push(mine[step]) } } }
+        .Some(PlacesFound { asked: .Some(a), holders, fetched, covered: true })
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum PlacesFault { Healthy, TwoReplicas, Shrinks, SwappedFields, NoUnmeasured, StoresThree, StartsLate }
+
+struct PlacesStore { fault: PlacesFault, seen: PlacesFound }
+
+impl verify.Sut<PlacesFound, PlacesCase> for PlacesStore {
+    fn reset(mut t: Self) { t.seen = PlacesFound { asked: .None, holders: [], fetched: [], covered: true } }
+    fn apply(mut t: Self, a: PlacesCase) fails { verify.Refused } {
+        if t.seen.asked.is_some() { fail verify.Refused {} }
+        let relays = a.relays()
+        let params = a.params()
+        let period = a.period()
+        let blinded = a.blinded()
+        // The same real rule with one part of it broken.
+        match t.fault {
+            .TwoReplicas => { let _ = params.remove("hsdir_n_replicas") }
+            .SwappedFields => period = Period { number: period.minutes, minutes: period.number, random: period.random }
+            .NoUnmeasured => relays = relays.filter({ r => r.weight > 0 })
+            .StoresThree => if a.spread == PLACES_UNSAID { params.insert("hsdir_spread_store", 3) }
+            _ => {}
+        }
+        let kept = holders(relays, blinded, period, params)
+        if t.fault is .Shrinks | .StartsLate {
+            kept = []
+            let ring = ring_of(relays, period)
+            for replica in 1..std.num.clamp(params.lookup("hsdir_n_replicas") ?? 2, 1, 16) + 1 {
+                let place = descriptor_place(blinded, replica, period)
+                let spread = std.num.clamp(params.lookup("hsdir_spread_store") ?? 4, 1, 128)
+                if t.fault is .Shrinks {
+                    for relay in followers(ring, place, spread, []) { if !kept.contains(relay) { kept.push(relay) } }
+                } else {
+                    let near = followers(ring, place, spread + 1, kept)
+                    for n in 1..near.len() { kept.push(near[n]) }
+                }
+            }
+        }
+        let asked = responsible(relays, blinded, period, params)
+        t.seen = PlacesFound {
+            asked: .Some(a),
+            holders: kept.map({ r => r.port.to_u64() - 1 }),
+            fetched: asked.map({ r => r.port.to_u64() - 1 }),
+            covered: asked.all({ r => kept.contains(r) }),
+        }
+    }
+    fn observe(t: Self) -> PlacesFound { t.seen.clone() }
+}
+
+test "a descriptor is stored on the relays where Tor looks for it" {
+    let spec = verify.spec<PlacesRing, PlacesFound, PlacesCase>(PlacesRing {})
+    let space = spec.explore(.{ name: "ring" })
+    assert space.generated_edges() == 6 * 6 * 4 * 3
+    let t = PlacesStore { fault: .Healthy, seen: PlacesFound { asked: .None, holders: [], fetched: [], covered: true } }
+    spec.try_conform(space, mut t, .{ name: "ring" }).assert_proved()
+    for fault in [PlacesFault.TwoReplicas, .Shrinks, .SwappedFields, .NoUnmeasured, .StoresThree, .StartsLate] {
+        t.fault = fault
+        verify.breaks("$fault", spec.try_conform(space, mut t, .{ name: "ring" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+// Introduction points.
+
+@derive(Copy)
+struct PlacesPoints {}
+
+/// How many points a descriptor lists, and how many of them the reader hands on.
+@derive(Copy, Eq, Hash, Show)
+struct PlacesListed { listed: u64, read: u64 }
+
+impl verify.Named<u64> for PlacesPoints {
+    fn action_name(_m: Self, a: u64) -> str { "$a points" }
+}
+impl verify.Model<PlacesListed, u64> for PlacesPoints {
+    fn init(_m: Self, mut out: Vec<PlacesListed>) { out.push(PlacesListed { listed: 0, read: 0 }) }
+    fn actions(_m: Self, s: PlacesListed, mut out: Vec<u64>) {
+        if s.listed == 0 { for n in [1u64, 2, 3, 19, 20, 21, 22, 40] { out.push(n) } }
+    }
+    // rend-spec-v3, "Number of introduction points": at most 20. A longer list is refused, not cut.
+    fn step(_m: Self, _s: PlacesListed, a: u64) -> Option<PlacesListed> {
+        .Some(PlacesListed { listed: a, read: if a > 20 { 0 } else { a } })
+    }
+}
+
+struct PlacesReader { point: Vec<str>, listed: u64, cuts: bool }
+
+fn PlacesReader.count(t: PlacesReader) -> u64 {
+    let lines: Vec<str> = ["create2-formats 2"]
+    for _ in 0..if t.cuts { std.num.min(t.listed, 20) } else { t.listed } { for line in t.point { lines.push(line.clone()) } }
+    (try read_intros(lines, std.crypto.ed25519_public([1; 32]), 1)).ok().map({ move points => points.len() }) ?? 0
+}
+impl verify.Sut<PlacesListed, u64> for PlacesReader {
+    fn reset(mut t: Self) { t.listed = 0 }
+    fn apply(mut t: Self, a: u64) fails { verify.Refused } {
+        if t.listed != 0 { fail verify.Refused {} }
+        t.listed = a
+    }
+    fn observe(t: Self) -> PlacesListed { PlacesListed { listed: t.listed, read: t.count() } }
+}
+
+test "a descriptor with more than twenty introduction points is refused" {
+    let key: [u8; 32] = [0; 32]
+    key[0] = 9
+    let k = std.enc.base64_str(key, .StandardNoPad)
+    let point: Vec<str> = ["introduction-point AQAGfwAAAQBQ", "onion-key ntor $k", "enc-key ntor $k"]
+    intro_fixture(.Valid, mut point, 9, [1; 32])
+    intro_fixture(.Valid, mut point, 11, [1; 32])
+    let spec = verify.spec<PlacesPoints, PlacesListed, u64>(PlacesPoints {})
+    let space = spec.explore(.{ name: "points" })
+    assert space.states_len() == 9
+    let t = PlacesReader { point, listed: 0, cuts: false }
+    spec.try_conform(space, mut t, .{ name: "points" }).assert_proved()
+    t.cuts = true
+    verify.breaks("a long list is cut", spec.try_conform(space, mut t, .{ name: "points" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+// The introduction and its pass.
+
+/// The service's half, from rend-spec-v3, "Encryption handshake: hs-ntor": the plaintext, or none.
+fn places_open(body: [u8], secret: [u8; 32], auth: [u8; 32], sub: [u8; 32]) -> Option<Vec<u8>> {
+    if body.len < 120 || std.slice.to_vec(body[23..55]) != std.slice.to_vec(auth) || body[55] != 0 { return .None }
+    let caller = array32(body[56..88])
+    let name = "tor-hs-ntor-curve25519-sha3-256-1"
+    let input = std.bytes.Bytes.new()
+    let shared = (try exchange(secret, caller)).ok()?
+    input.push_bytes(shared)
+    input.push_bytes(auth)
+    input.push_bytes(caller)
+    input.push_bytes(std.crypto.x25519_public(secret))
+    input.push_str("$name$name:hs_key_extract$name:hs_key_expand")
+    input.push_bytes(sub)
+    let keys = std.crypto.shake256(input, 64)
+    let end = body.len - 32
+    let mac = places_hash([places_be8(32), keys[32..64], body[0..end]])
+    if std.slice.to_vec(mac) != std.slice.to_vec(body[end..]) { return .None }
+    let plain = std.slice.to_vec(body[88..end])
+    let iv: [u8; 16] = [0; 16]
+    let cipher = Ctr.new(keys[0..32], iv)
+    let n = plain.len()
+    cipher.apply(mut plain.items.slice_mut(0, n))
+    .Some(plain)
+}
+
+fn places_spec_intro() -> (Intro, [u8; 32], [u8; 32], [u8; 32]) fails { std.Malformed } {
+    // rend-spec-v3, appendix G.1: the point's keys, the service's secret, the subcredential, the caller's secret.
+    let intro = Intro {
+        relay: places_relay(0, [0; 32]),
+        auth: array32(places_hex("34E171E4358E501BFF21ED907E96AC6BFEF697C779D040BBAF49ACC30FC5D21F")?),
+        enc: array32(places_hex("8E5127A40E83AABF6493E41F142B6EE3604B85A3961CD7E38D247239AFF71979")?),
+    }
+    let secret = array32(places_hex("A0ED5DBF94EEB2EDB3B514E4CF6ABFF6022051CC5F103391F1970A3FCD15296A")?)
+    let sub = array32(places_hex("0085D26A9DEBA252263BF0231AEAC59B17CA11BAD8A218238AD6487CBAD68B57")?)
+    let caller = array32(places_hex("60B4D6BF5234DCF87A4E9D7487BDF3F4A69B6729835E825CA29089CFDDA1E341")?)
+    (intro, secret, sub, caller)
+}
+
+test "an introduction is sealed exactly as in the example of the Tor specification" {
+    let (intro, secret, sub, caller) = places_spec_intro()?
+    let plain = places_hex(std.text.join([
+        "6BD364C12638DD5C3BE23D76ACA05B04E6CE932C0101000100200DE6130E4FCA",
+        "C4EDDA24E21220CC3EADAE403EF6B7D11C8273AC71908DE565450300067F0000",
+        "0113890214F823C4F8CC085C792E0AEE0283FE00AD7520B37D0320728D5DF39B",
+        "7B7077A0118A900FF4456C382F0041300ACF9C58E51C392795EF870000000000",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000",
+    ], ""))?
+    let body = places_hex(std.text.join([
+        "000000000000000000000000000000000000000002002034E171E4358E501BFF",
+        "21ED907E96AC6BFEF697C779D040BBAF49ACC30FC5D21F00BF04348B46D09AED",
+        "726F1D66C618FDEA1DE58E8CB8B89738D7356A0C59111D5DADBECCCB38E37830",
+        "4DCC179D3D9E437B452AF5702CED2CCFEC085BC02C4C175FA446525C1B9D5530",
+        "563C362FDFFB802DAB8CD9EBC7A5EE17DA62E37DEEB0EB187FBB48C63298B0E8",
+        "3F391B7566F42ADC97C46BA7588278273A44CE96BC68FFDAE31EF5F0913B9A9C",
+        "7E0F173DBC0BDDCD4ACB4C4600980A7DDD9EAEC6E7F3FA3FC37CD95E5B8BFB3E",
+        "35717012B78B4930569F895CB349A07538E42309C993223AEA77EF8AEA64F25D",
+        "DEE97DA623F1AEC0A47F150002150455845C385E5606E41A9A199E7111D54EF2",
+        "D1A51B7554D8B3692D85AC587FB9E69DF990EFB776D8",
+    ], ""))?
+    assert seal_introduction(intro, caller, sub, plain.clone())? == body
+    // The reader that judges our own introductions below must open the example too, and nothing damaged.
+    assert places_open(body, secret, intro.auth, sub) == .Some(plain)
+    for at in 0..body.len() {
+        body[at] ^= 1
+        assert places_open(body, secret, intro.auth, sub).is_none()
+        body[at] ^= 1
+    }
+    // The end of the same example: the service's answer.
+    let answer = places_hex("8FBE0DB4D4A9C7FF46701E3E0EE7FD05CD28BE4F302460ADDEEC9E93354EE7004A92E8437B8424D5E5EC279245D5C72B25A0327ACF6DAF902079FCB643D8B208")?
+    assert (try meet(intro, caller, answer)).is_ok()
+}
+
+/// What a caller says, and what others learn from it. `size` and `outside` are what every relay sees.
+@derive(Copy, Eq, Hash, Show)
+struct PlacesCall { said: bool, size: u64, outside: bool, pass: bool, cookie: bool, meeting: bool, padding: bool }
+
+@derive(Copy, Eq, Show)
+enum PlacesSay { Nameless, Named }
+
+@derive(Copy)
+struct PlacesCaller {}
+
+impl verify.Named<PlacesSay> for PlacesCaller {
+    fn action_name(_m: Self, a: PlacesSay) -> str { "$a" }
+}
+impl verify.Model<PlacesCall, PlacesSay> for PlacesCaller {
+    fn init(_m: Self, mut out: Vec<PlacesCall>) {
+        out.push(PlacesCall { said: false, size: 0, outside: false, pass: false, cookie: false, meeting: false, padding: false })
+    }
+    fn actions(_m: Self, _s: PlacesCall, mut out: Vec<PlacesSay>) { out.push(.Nameless); out.push(.Named) }
+    fn step(_m: Self, _s: PlacesCall, a: PlacesSay) -> Option<PlacesCall> {
+        // 56 bytes of header, the caller's key, 246 of plaintext and the checksum. Tor's limit is 490.
+        .Some(PlacesCall { said: true, size: 56 + 32 + 246 + 32, outside: true, pass: a is .Named, cookie: true, meeting: true, padding: true })
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum PlacesLeak { Healthy, Unpadded, OtherKind, PassInClear, PassLost }
+
+struct PlacesPhone { leak: PlacesLeak, intro: Intro, secret: [u8; 32], sub: [u8; 32], caller: [u8; 32], seen: PlacesCall }
+
+impl verify.Sut<PlacesCall, PlacesSay> for PlacesPhone {
+    fn reset(mut t: Self) {
+        t.seen = PlacesCall { said: false, size: 0, outside: false, pass: false, cookie: false, meeting: false, padding: false }
+    }
+    fn apply(mut t: Self, a: PlacesSay) fails { verify.Refused } {
+        let pass = Pass { key: [0xAB; 32], sign: [0xCD; 64] }
+        let cookie: [u8; 20] = [0xEE; 20]
+        let meeting = Relay { ntor: [0x77; 32], ..places_relay(4, [0x55; 32]) }
+        let named = a is .Named
+        let body = (try introduce(t.intro, t.caller, t.sub, cookie, meeting, if named && !(t.leak is .PassLost) { .Some(pass) } else { .None })).ok() ?? fail verify.Refused {}
+        if named && t.leak is .Unpadded | .OtherKind | .PassInClear {
+            // The real sealing of a plaintext that breaks one rule.
+            let plain = places_open(body, t.secret, t.intro.auth, t.sub) ?? fail verify.Refused {}
+            if t.leak is .Unpadded { plain.truncate(219) }
+            if t.leak is .OtherKind { plain[21] = 1 }
+            body = (try seal_introduction(t.intro, t.caller, t.sub, plain)).ok() ?? fail verify.Refused {}
+            if t.leak is .PassInClear { body[55] = 1 }
+        }
+        // The outside is the same for everybody, up to the caller's one-time key.
+        let clear: Vec<u8> = Vec.filled<u8>(20, 0)
+        clear.push_bytes([2u8, 0, 32])
+        clear.push_bytes(t.intro.auth)
+        clear.push_byte(0)
+        clear.push_bytes(std.crypto.x25519_public(t.caller))
+        t.seen = PlacesCall { said: true, size: body.len(), outside: body.slice(0, 88) == clear, pass: false, cookie: false, meeting: false, padding: false }
+        let .Some(plain) = places_open(body, t.secret, t.intro.auth, t.sub) else { return }
+        t.seen.cookie = plain.slice(0, 20) == Vec.filled<u8>(20, 0xEE)
+        let at = 21u64
+        if plain[20] == 1 && plain[21] == 0xA7 && plain[22] == 96 {
+            let want = Vec.filled<u8>(32, 0xAB)
+            want.push_bytes([0xCDu8; 64])
+            t.seen.pass = plain.slice(23, 119) == want
+            at = 119
+        }
+        // The key type and length, the relay's key, and three specifiers: address, RSA and Ed25519 identity.
+        let want: Vec<u8> = [1, 0, 32]
+        want.push_bytes([0x77u8; 32])
+        want.push_bytes([3u8, 0, 6, 127, 0, 0, 1, 0, 5, 2, 20])
+        want.push_bytes([4u8; 20])
+        want.push_bytes([3u8, 32])
+        want.push_bytes([0x55u8; 32])
+        let end = at + want.len()
+        t.seen.meeting = plain.slice(at, end) == want
+        t.seen.padding = plain.slice(end, plain.len()).all({ b => b == 0 })
+    }
+    fn observe(t: Self) -> PlacesCall { t.seen }
+}
+
+test "the service reads the caller's pass, and relays cannot see whether there is one" {
+    let (intro, secret, sub, caller) = places_spec_intro()?
+    let spec = verify.spec<PlacesCaller, PlacesCall, PlacesSay>(PlacesCaller {})
+    let space = spec.explore(.{ name: "pass", deadlock: true })
+    assert space.states_len() == 3
+    let empty = PlacesCall { said: false, size: 0, outside: false, pass: false, cookie: false, meeting: false, padding: false }
+    let t = PlacesPhone { leak: .Healthy, intro, secret, sub, caller, seen: empty }
+    spec.try_conform(space, mut t, .{ name: "pass" }).assert_proved()
+    for leak in [PlacesLeak.Unpadded, .OtherKind, .PassInClear, .PassLost] {
+        t.leak = leak
+        verify.breaks("$leak", spec.try_conform(space, mut t, .{ name: "pass" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "an introduction point with a key that gives no secret is refused" {
+    let (intro, _, sub, caller) = places_spec_intro()?
+    // The two points of low order that are written most simply.
+    for first in [0u8, 1] {
+        intro.enc = [0; 32]
+        intro.enc[0] = first
+        assert (try introduce(intro, caller, sub, [1; 20], places_relay(1, [5; 32]))).is_err()
+    }
+}
