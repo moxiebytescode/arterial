@@ -30,54 +30,108 @@ fn int8(n: u64) -> [u8; 8] {
 @derive(Copy)
 struct Period { number: u64, minutes: u64, random: [u8; 32] }
 
+/// `shared` is the network's random value, if the consensus has it.
+fn Period.of(number: u64, minutes: u64, shared: Option<[u8; 32]>) -> Period {
+    Period { number, minutes, random: shared ?? sha3(["shared-random-disaster", int8(minutes), int8(number)]) }
+}
+
+/// The shared random protocol runs for 24 votes, and a period starts halfway through a run. Periods are
+/// as long as a run unless the consensus says otherwise.
+fn period_minutes(c: Consensus) -> u64 {
+    if c.params.lookup("hsdir_interval") is .Some(minutes) { return std.num.clamp(minutes, 5, 14400) }
+    std.num.clamp(24 * c.interval / 60, 1, 14400)
+}
+
+/// The period in which a caller looks for descriptors.
 fn Period.at(c: Consensus) -> Period {
-    // The shared random protocol runs for 24 votes, and a period starts halfway through a run.
     let run = 24 * c.interval
-    let minutes = std.num.clamp(c.params.lookup("hsdir-interval") ?? run / 60, 1, 14400)
+    let minutes = period_minutes(c)
     let length = minutes * 60
-    let number = (c.valid_after - run / 2) / length
     let run_start = c.valid_after - c.valid_after % run
     let next_period = ((run_start - run / 2) / length + 1) * length + run / 2
-    let shared = if c.valid_after < next_period { c.previous } else { c.current }
-    let random = shared ?? sha3(["shared-random-disaster", int8(minutes), int8(number)])
-    Period { number, minutes, random }
+    Period.of((c.valid_after - run / 2) / length, minutes, if c.valid_after < next_period { c.previous } else { c.current })
+}
+
+/// The two periods in which a service publishes, so that callers find it if their relay list is up to
+/// half a run older or newer. The pair changes only when a run ends. `.None` when a period is not as
+/// long as a run, because then this rule does not hold.
+fn Period.pair(c: Consensus) -> Option<[Period; 2]> {
+    let run = 24 * c.interval
+    let minutes = period_minutes(c)
+    if minutes * 60 != run { return .None }
+    let number = c.valid_after / run
+    .Some([Period.of(number - 1, minutes, c.previous), Period.of(number, minutes, c.current)])
 }
 
 fn blind(key: [u8; 32], period: Period) -> [u8; 32] fails { Bad } {
-    let base = "(15112221349535400772501151409588531511454012693041857206046113283949847762202, 46316835694926478169428394003475163141307993866256225615783033603165251855960)"
-    let h = sha3(["Derive temporary signing key", [0u8], key, base, "key-blind", int8(period.number), int8(period.minutes)])
-    h[0] = h[0] & 248
-    h[31] = (h[31] & 63) | 64
-    ed25519_multiply(h, key) ?? fail Bad { why: "the onion address is not a valid key" }
+    ed25519_multiply(clamp(period_factor(key, period)), key) ?? fail Bad { why: "the onion address is not a valid key" }
 }
 
 fn subcredential(key: [u8; 32], blinded: [u8; 32]) -> [u8; 32] {
     sha3(["subcredential", sha3(["credential", key]), blinded])
 }
 
-/// The relays that should hold the descriptor, nearest first in each replica, replicas interleaved.
-fn responsible(relays: Vec<Relay>, blinded: [u8; 32], period: Period, params: Map<str, u64>) -> Vec<Relay> {
+fn relay_place(relay: Relay, period: Period) -> [u8; 32] {
+    sha3(["node-idx", relay.ed, period.random, int8(period.number), int8(period.minutes)])
+}
+fn descriptor_place(blinded: [u8; 32], replica: u64, period: Period) -> [u8; 32] {
+    sha3(["store-at-idx", blinded, int8(replica), int8(period.minutes), int8(period.number)])
+}
+
+/// Every relay that stores descriptors, in the order of its place. Relays of weight 0 belong here too.
+fn ring_of(relays: Vec<Relay>, period: Period) -> Vec<([u8; 32], Relay)> {
     let ring: Vec<([u8; 32], Relay)> = []
-    for relay in relays {
-        if relay.hsdir { ring.push((sha3(["node-idx", relay.ed, period.random, int8(period.number), int8(period.minutes)]), relay)) }
-    }
+    for relay in relays { if relay.hsdir { ring.push((relay_place(relay, period), relay)) } }
     ring.sort_by { a, b => a.0.cmp(b.0) }
-    let spread = params.lookup("hsdir_spread_fetch") ?? 3
+    ring
+}
+
+/// Walks the ring once from `place` and returns the first `spread` relays that are not in `chosen`.
+fn followers(ring: Vec<([u8; 32], Relay)>, place: [u8; 32], spread: u64, chosen: Vec<Relay>) -> Vec<Relay> {
     let out: Vec<Relay> = []
-    if ring.is_empty() { return out }
-    let starts: Vec<u64> = []
-    for replica in 1..std.num.clamp(params.lookup("hsdir_n_replicas") ?? 2, 1, 16) + 1 {
-        let index = sha3(["store-at-idx", blinded, int8(replica), int8(period.minutes), int8(period.number)])
-        starts.push(ring.find_index({ r => r.0.cmp(index) is .Greater | .Equal }) ?? 0)
-    }
-    for step in 0..std.num.min(spread, ring.len()) {
-        for start in starts {
-            let relay = ring[(start + step) % ring.len()].1
-            if !out.contains(relay) { out.push(relay) }
-        }
+    let start = ring.find_index({ r => r.0.cmp(place) is .Greater | .Equal }) ?? 0
+    for step in 0..ring.len() {
+        if out.len() == spread { break }
+        let relay = ring[(start + step) % ring.len()].1
+        if !chosen.contains(relay) && !out.contains(relay) { out.push(relay) }
     }
     out
 }
+
+/// The relays for each replica of a descriptor. A relay counts for the first replica that reaches it.
+fn replicas(relays: Vec<Relay>, blinded: [u8; 32], period: Period, params: Map<str, u64>, spread: u64) -> Vec<Vec<Relay>> {
+    let ring = ring_of(relays, period)
+    let chosen: Vec<Relay> = []
+    let out: Vec<Vec<Relay>> = []
+    for replica in 1..std.num.clamp(params.lookup("hsdir_n_replicas") ?? 2, 1, 16) + 1 {
+        let found = followers(ring, descriptor_place(blinded, replica, period), spread, chosen)
+        for relay in found { chosen.push(relay) }
+        out.push(found)
+    }
+    out
+}
+
+/// The relays that must be given the descriptor, replica by replica.
+fn holders(relays: Vec<Relay>, blinded: [u8; 32], period: Period, params: Map<str, u64>) -> Vec<Relay> {
+    let spread = std.num.clamp(params.lookup("hsdir_spread_store") ?? 4, 1, 128)
+    let out: Vec<Relay> = []
+    for found in replicas(relays, blinded, period, params, spread) { for relay in found { out.push(relay) } }
+    out
+}
+
+/// The relays to ask for the descriptor, nearest first in each replica, replicas interleaved.
+fn responsible(relays: Vec<Relay>, blinded: [u8; 32], period: Period, params: Map<str, u64>) -> Vec<Relay> {
+    let spread = std.num.clamp(params.lookup("hsdir_spread_fetch") ?? 3, 1, 128)
+    let found = replicas(relays, blinded, period, params, spread)
+    let out: Vec<Relay> = []
+    for step in 0..spread {
+        for replica in found { if step < replica.len() { out.push(replica[step]) } }
+    }
+    out
+}
+
+/// The most introduction points a descriptor may list (rend-spec-v3, "Number of introduction points").
+const MAX_INTROS: u64 = 20
 
 /// A relay that passes introductions to the service, and the keys to introduce with.
 @derive(Copy)
@@ -141,6 +195,7 @@ fn read_intros(lines: Vec<str>, signing: [u8; 32], now: u64) -> Vec<Intro> fails
     let i = 0u64
     while i < lines.len() {
         if !lines[i].starts_with("introduction-point ") { i += 1; continue }
+        if out.len() == MAX_INTROS { fail Bad { why: "too many introduction points" } }
         let relay = read_specifiers(unbase64(lines[i][19..])?)?
         let onion: Option<[u8;32]> = .None
         let enc: Option<[u8;32]> = .None
@@ -202,8 +257,33 @@ const HS_NTOR: str = "tor-hs-ntor-curve25519-sha3-256-1"
 
 fn hs_mac(key: [u8], text: [u8]) -> [u8; 32] { sha3([int8(key.len), key, text]) }
 
-/// The INTRODUCE1 message: asks the service to meet this client at `meeting` under `cookie`.
-fn introduce(intro: Intro, secret: [u8; 32], sub: [u8; 32], cookie: [u8; 20], meeting: Relay) -> Vec<u8> fails { Bad } {
+/// Who is calling: an Ed25519 key, and its signature over "arterial call v1" and the called address key.
+@derive(Copy)
+pub struct Pass { pub key: [u8; 32], pub sign: [u8; 64] }
+
+/// The extension that carries a pass. Services ignore types they do not know.
+const PASS_KIND: u8 = 0xA7
+
+/// The INTRODUCE1 message: asks the service to meet this client at `meeting` under `cookie`. Only the
+/// service can see whether there is a pass.
+fn introduce(intro: Intro, secret: [u8; 32], sub: [u8; 32], cookie: [u8; 20], meeting: Relay, pass: Option<Pass> = .None) -> Vec<u8> fails { Bad } {
+    let plain = std.bytes.Bytes.new()
+    plain.push_bytes(cookie)
+    if pass is .Some(p) {
+        plain.push_bytes([1u8, PASS_KIND, 96])
+        plain.push_bytes(p.key)
+        plain.push_bytes(p.sign)
+    } else { plain.push_byte(0) }
+    plain.push_bytes([1u8, 0, 32])
+    plain.push_bytes(meeting.ntor)
+    plain.push_bytes(link_specifiers(meeting))
+    // Padding hides how the meeting relay was described, and the pass.
+    while plain.len() < 246 { plain.push_byte(0) }
+    seal_introduction(intro, secret, sub, plain.into_vec())?
+}
+
+/// Encrypts `sealed` to the service and puts the header and the checksum around it.
+fn seal_introduction(intro: Intro, secret: [u8; 32], sub: [u8; 32], move sealed: Vec<u8>) -> Vec<u8> fails { Bad } {
     let mine = std.crypto.x25519_public(secret)
     let input = std.bytes.Bytes.new()
     input.push_bytes(exchange(secret, intro.enc)?)
@@ -215,14 +295,6 @@ fn introduce(intro: Intro, secret: [u8; 32], sub: [u8; 32], cookie: [u8; 20], me
     input.push_str("${HS_NTOR}:hs_key_expand")
     input.push_bytes(sub)
     let keys = std.crypto.shake256(input, 64)
-    let plain = std.bytes.Bytes.new()
-    plain.push_bytes(cookie)
-    plain.push_bytes([0u8, 1, 0, 32])
-    plain.push_bytes(meeting.ntor)
-    plain.push_bytes(link_specifiers(meeting))
-    // Padding hides how the meeting relay was described.
-    while plain.len() < 246 { plain.push_byte(0) }
-    let sealed = plain.into_vec()
     let iv: [u8; 16] = [0; 16]
     let cipher = Ctr.new(keys[0..32], iv)
     let n = sealed.len()
