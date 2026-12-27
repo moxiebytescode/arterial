@@ -1,0 +1,36 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../.."
+mkdir -p build/pq
+digest() {
+  if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi
+}
+provider() {
+  lib=$1
+  file=build/pq/$lib.tgz
+  dir=$lib-native-2.1.0
+  if [ ! -f "$file" ]; then
+    curl -fLsS "https://codeload.github.com/pq-code-package/$lib-native/tar.gz/refs/tags/v2.1.0" -o "$file.tmp"
+    mv "$file.tmp" "$file"
+  fi
+  printf '%s  %s\n' "$2" "$file" | digest -c -
+  tar -C build/pq -xzf "$file" "$dir/$lib" "$dir/LICENSE"
+}
+provider mlkem ae8d178cc14c15721644898cbe36234a434568306e8d5e3000e36b538f41d598
+provider mldsa 6983c47f9df878dc327d09bf512ccbf092b8077f8dcde8c7c4c43935f5220a5f
+kem=build/pq/mlkem-native-2.1.0/mlkem
+dsa=build/pq/mldsa-native-2.1.0/mldsa
+compile() {
+  "${BLOOD_CC:-clang}" --target=wasm32 -ffreestanding -O3 -ffunction-sections -fdata-sections \
+    -Iweb/pq/include -I"$kem" -I"$dsa" -DMLK_CONFIG_PARAMETER_SET=768 -DMLD_CONFIG_PARAMETER_SET=65 \
+    -DMLK_CONFIG_NO_RANDOMIZED_API -DMLD_CONFIG_NO_RANDOMIZED_API -c "$1" -o "build/pq/$2.o"
+}
+compile "$kem/mlkem_native.c" mlkem
+compile "$dsa/mldsa_native.c" mldsa
+compile web/pq/adapter.c adapter
+# Blood cannot see the object files appended by our linker wrapper.
+# Give each set of inputs a separate build cache.
+key=$(digest web/pq/link build/pq/adapter.o build/pq/mlkem.o build/pq/mldsa.o | digest | cut -c1-32)
+export ARTERIAL_WASM_LD=${BLOOD_WASM_LD:-wasm-ld}
+BLOOD_WASM_LD="$PWD/web/pq/link" .toolchain/blood-0.0.24/blood build arterial.pq \
+  --slot "pq-$key" --target wasm32-unknown-unknown --emit cdylib -o build/pq/provider.wasm
