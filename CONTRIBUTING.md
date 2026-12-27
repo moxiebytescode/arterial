@@ -36,3 +36,10 @@ behavior unchanged need no new model.
 
 See [the testing guide](docs/testing.md) and the [delivery model](replay/model.blood)
 for examples.
+
+## Releases
+
+Pushing a tag such as `v0.1.0` starts a release. The tag must point to a commit
+on `main`. GitHub runs every check, builds `arterial.html` and attaches it to a
+draft release with its SHA-256. Read the draft, then publish it by hand.
+Pull requests run the same checks but publish nothing.
