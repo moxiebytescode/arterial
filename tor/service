@@ -1,0 +1,56 @@
+#!/bin/sh
+# Keeps the private Tor network running across reboots, as a systemd service.
+#   tor/service install DIR     DIR holds, or will hold, the network's keys (see tor/live)
+#   tor/service remove
+# The service runs its own copy of the programs, so building or removing this checkout does not affect it.
+# Run install again to update the copy. Needs sudo. Everything still listens on 127.0.0.1 only.
+set -eu
+cd "$(dirname "$0")/.."
+unit=/etc/systemd/system/arterial-tor.service
+case "${1:-}" in
+    remove) sudo systemctl disable --now arterial-tor; sudo rm "$unit"; sudo systemctl daemon-reload; exit 0 ;;
+    install) [ $# = 2 ] || { echo "usage: tor/service install DIR | remove" >&2; exit 2; } ;;
+    *) echo "usage: tor/service install DIR | remove" >&2; exit 2 ;;
+esac
+for file in build/tor-pipe build/tor-exchange build/tools/tor build/tools/tor-gencert; do
+    [ -x "$file" ] || { echo "tor/service: needs $file" >&2; exit 1; }
+done
+mkdir -p "$2"
+net=$(cd "$2" && pwd)
+app=$(dirname "$net")/app
+rm -rf "$app.new"
+mkdir -p "$app.new/tor" "$app.new/build/tools"
+cp tor/live tor/testnet "$app.new/tor/"
+cp build/tor-pipe build/tor-exchange "$app.new/build/"
+cp -R build/tools/tor build/tools/tor-gencert "$app.new/build/tools/"
+[ ! -d build/tools/tor-root ] || cp -R build/tools/tor-root "$app.new/build/tools/"
+sudo systemctl stop arterial-tor 2>/dev/null || true
+# A failed unit from systemd-run stays loaded and would hide the installed one.
+sudo systemctl reset-failed arterial-tor 2>/dev/null || true
+rm -rf "$app"
+mv "$app.new" "$app"
+sudo tee "$unit" >/dev/null <<UNIT
+[Unit]
+Description=Arterial private Tor network
+After=network.target time-sync.target
+StartLimitIntervalSec=0
+
+[Service]
+User=$(id -un)
+Group=$(id -gn)
+WorkingDirectory=$app
+ExecStart="$app/tor/live" "$net"
+Restart=always
+RestartSec=5s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths="$net"
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+sudo systemctl daemon-reload
+sudo systemctl enable --now arterial-tor
+[ "$(systemctl show -p FragmentPath --value arterial-tor)" = "$unit" ] || { echo "tor/service: another unit hides $unit" >&2; exit 1; }
