@@ -1,0 +1,962 @@
+/// A host and its callers on a small network inside the test. The clients are real. The relays are not: they
+/// follow tor-spec and rend-spec on their own, with their own half of every key exchange, and they can lose
+/// an acknowledgment, refuse, fall silent or die. Time passes only when a test says so.
+namespace tor
+
+const CALLS_RUN: u64 = 86_400
+/// Six hours into a run of the shared random values. The next run starts at a multiple of `CALLS_RUN`.
+const CALLS_LIST: u64 = 20_800 * 86_400 + 6 * 3600
+const CALLS_PORT: u16 = 80
+
+fn calls_key(label: str, n: u64) -> [u8; 32] { sha3(["calls test", label, int8(n)]) }
+
+/// What a relay does with an introduction for a point it holds.
+@derive(Copy, Eq, Hash, Show)
+enum CallsFate { Works, LosesAck, Refuses, Unlisted }
+
+struct CallsPage { blinded: [u8; 32], revision: u64, document: Vec<u8> }
+
+struct CallsRelay { relay: Relay, secret: [u8; 32], alive: bool, fate: CallsFate, pages: Vec<CallsPage> }
+
+@derive(Copy, Eq)
+enum CallsRole { Path, Point([u8; 32]), Meeting([u8; 20]), Joined(u64) }
+
+/// One circuit as its relays hold it. `at` names them.
+struct CallsCircuit { uid: u64, end: u64, id: u32, hops: Vec<Hop>, at: Vec<u64>, role: CallsRole, stream: u64, request: Vec<u8> }
+
+struct CallsCell { end: u64, id: u32, command: u8, body: Vec<u8> }
+
+/// A client, and the other end of its link.
+struct CallsEnd {
+    c: Client
+    sent: Keys
+    reply: Keys
+    heard: Vec<Event>
+    /// Its answers from meeting relays get lost.
+    deaf: bool
+}
+
+struct CallsTown {
+    now: u64
+    relays: Vec<CallsRelay>
+    ends: Vec<CallsEnd>
+    circuits: Vec<CallsCircuit>
+    next: u64
+    wire: Vec<CallsCell>
+    /// Which client asked for which relay, by the relay's address key. Every EXTEND2 is here.
+    asked: Vec<(u64, [u8; 32])>
+    /// The service's last answer that did not reach a deaf client.
+    unheard: Vec<u8>
+}
+
+fn calls_town(count: u64) -> CallsTown {
+    let relays: Vec<CallsRelay> = []
+    for n in 0..count {
+        let secret = calls_key("relay ntor", n)
+        let relay = Relay {
+            rsa: array20(calls_key("relay rsa", n)[0..20]), ed: std.crypto.ed25519_public(calls_key("relay ed", n)), ntor: std.crypto.x25519_public(secret)
+            addr: [10, 0, 0, (n + 1).to_u8()], port: 9001, hsdir: true, weight: 1000
+        }
+        relays.push(CallsRelay { relay, secret, alive: true, fate: .Works, pages: [] })
+    }
+    CallsTown { now: (CALLS_LIST + 60) * 1000, relays, ends: [], circuits: [], next: 1, wire: [], asked: [], unheard: [] }
+}
+
+/// A client whose link is open. It has no relay list yet.
+fn CallsTown.enter(mut t: CallsTown) -> u64 {
+    let n = t.ends.len()
+    let entry = t.relays[0].relay
+    let config = Config { authorities: [[1; 20]], entry: entry.ed, entry_addr: entry.addr, entry_port: entry.port, bridge: .None }
+    let c = Client.start(config, calls_key("client", n), t.now)
+    c.tx = std.bytes.Bytes.new()
+    c.tls.stage = .Open
+    c.link = .Open
+    c.directory_ms = std.u64.MAX
+    let (sent, reply) = (Keys.of(calls_key("sent", n)), Keys.of(calls_key("reply", n)))
+    c.tls.write = sent
+    c.tls.read = reply
+    t.ends.push(CallsEnd { c, sent, reply, heard: [], deaf: false })
+    n
+}
+
+/// Gives client `e` the relay list of this time, without the relays in `hidden`, the way a loaded directory does.
+fn CallsTown.list(mut t: CallsTown, e: u64, valid_after: u64, hidden: Vec<[u8; 32]>) fails { Bad } {
+    let run = valid_after / CALLS_RUN
+    let d = Consensus {
+        valid_after, interval: 3600, valid_until: valid_after + 3 * 3600, current: .Some(calls_key("shared", run)), previous: .Some(calls_key("shared", run - 1))
+        params: Map.new(), listed: []
+    }
+    for r in t.relays {
+        if hidden.contains(r.relay.ed) { continue }
+        let digest = std.crypto.sha256(r.relay.ed)
+        d.listed.push(Listed { relay: r.relay, digest })
+        t.ends[e].c.known.insert(digest_name(digest), r.relay)
+    }
+    t.ends[e].c.now_ms = t.now
+    t.ends[e].c.loading = .Some(d)
+    t.ends[e].c.open_circuit(.Directory, [])
+    let last = t.ends[e].c.circuits.len() - 1
+    t.ends[e].c.use_directory(last)?
+}
+
+// The relays.
+
+/// The relay's half of ntor (tor-spec, "The ntor handshake"): its layer, and what it answers.
+fn CallsRelay.shake(r: CallsRelay, skin: [u8], fresh: [u8; 32]) -> (Hop, Vec<u8>) fails { Bad } {
+    if skin.len != 84 || skin[0..20] != r.relay.rsa || skin[20..52] != r.relay.ntor { fail Bad { why: "a handshake for another relay" } }
+    let name = "ntor-curve25519-sha256-1"
+    let theirs = array32(skin[52..84])
+    let mine = std.crypto.x25519_public(fresh)
+    let input = std.slice.to_vec(exchange(fresh, theirs)?)
+    for part in [exchange(r.secret, theirs)?, r.relay.ntor, theirs, mine] {
+        if part == r.relay.ntor { input.push_bytes(r.relay.rsa) }
+        input.push_bytes(part)
+    }
+    input.push_bytes(std.bytes.of_str(name))
+    let auth = std.slice.to_vec(std.crypto.hmac_sha256("$name:verify", input))
+    auth.push_bytes(r.relay.rsa)
+    auth.push_bytes(r.relay.ntor)
+    auth.push_bytes(mine)
+    auth.push_bytes(theirs)
+    auth.push_bytes(std.bytes.of_str("${name}Server"))
+    let keys: [u8; 92] = [0; 92]
+    tls.hkdf_expand(.Sha256, std.crypto.hmac_sha256("$name:key_extract", input), "$name:key_expand", mut keys)
+    let hop = Hop.relay(keys[0..72]).reversed()
+    hop.nonce = array20(keys[72..92])
+    let answer: Vec<u8> = [0, 64]
+    answer.push_bytes(mine)
+    answer.push_bytes(std.crypto.hmac_sha256("$name:mac", auth))
+    (hop, answer)
+}
+
+/// Sends one cell to client `end`.
+fn CallsTown.deliver(mut t: CallsTown, end: u64, id: u32, command: u8, body: [u8]) fails { Bad } {
+    let cell = std.bytes.Bytes.new()
+    cell.push_u32_be(id)
+    cell.push_byte(command)
+    cell.push_bytes(body)
+    while cell.len() < 514 { cell.push_byte(0) }
+    let record = std.bytes.Bytes.new()
+    t.ends[end].reply.seal(23, cell, mut record)
+    t.ends[end].c.receive(record, t.now)?
+    t.ends[end].heard.append_move(t.ends[end].c.take_events())
+}
+
+/// Relay number `hop` of circuit `i` speaks to the client.
+fn CallsTown.say(mut t: CallsTown, i: u64, hop: u64, command: u8, stream: u64, data: [u8]) fails { Bad } {
+    let body = Vec.filled<u8>(CELL_BODY, 0)
+    body[0] = command
+    body[3] = (stream >> 8).to_u8()
+    body[4] = (stream & 255).to_u8()
+    body[9] = (data.len >> 8).to_u8()
+    body[10] = (data.len & 255).to_u8()
+    for k in 0..data.len { body[11 + k] = data[k] }
+    t.circuits[i].hops[hop].out_sum = t.circuits[i].hops[hop].out_sum.with(body)
+    let digest = t.circuits[i].hops[hop].out_sum.first20()
+    for k in 0..4u64 { body[5 + k] = digest[k] }
+    t.pass_back(i, hop + 1, body)?
+}
+
+/// Wraps `body` in the layers of the first `count` relays.
+fn CallsTown.pass_back(mut t: CallsTown, i: u64, count: u64, move body: Vec<u8>) fails { Bad } {
+    for k in 0..count { t.circuits[i].hops[count - 1 - k].out.apply(mut body.items.slice_mut(0, CELL_BODY)) }
+    let (end, id) = (t.circuits[i].end, t.circuits[i].id)
+    t.deliver(end, id, 3, body)?
+}
+
+fn CallsTown.last_says(mut t: CallsTown, i: u64, command: u8, stream: u64, data: [u8]) fails { Bad } {
+    t.say(i, t.circuits[i].hops.len() - 1, command, stream, data)?
+}
+
+/// The relays forget circuit `uid`. `tell`: its client hears of it. The other half of a joined pair always does.
+fn CallsTown.cut(mut t: CallsTown, uid: u64, tell: bool) fails { Bad } {
+    let i = t.circuits.find_index({ x => x.uid == uid }) ?? return
+    let gone = t.circuits.try_remove(i) ?? return
+    if gone.role is .Joined(other) { t.cut(other, true)? }
+    if tell { t.deliver(gone.end, gone.id, 4, [0u8])? }
+}
+
+/// The relay stops for good, and every circuit through it breaks.
+fn CallsTown.kill(mut t: CallsTown, n: u64) fails { Bad } {
+    t.relays[n].alive = false
+    loop {
+        let i = t.circuits.find_index({ x => x.at.contains(n) }) ?? break
+        t.cut(t.circuits[i].uid, true)?
+    }
+}
+
+fn CallsTown.relay_at(t: CallsTown, specifiers: [u8]) -> Option<u64> {
+    let named = (try read_specifiers(specifiers)).ok()?
+    t.relays.find_index({ r => r.relay.ed == named.ed && r.relay.rsa == named.rsa && r.relay.addr == named.addr && r.relay.port == named.port })
+}
+
+/// Takes the next cell off the wire and lets the relays act on it. False if nothing is on its way.
+fn CallsTown.step(mut t: CallsTown) -> bool fails { Bad } {
+    if t.wire.is_empty() { t.collect()? }
+    let cell = t.wire.try_remove(0) ?? return false
+    t.act(move cell)?
+    true
+}
+
+/// Puts what the clients want to send on the wire.
+fn CallsTown.collect(mut t: CallsTown) fails { Bad } {
+    for e in 0..t.ends.len() {
+        let bytes = t.ends[e].c.output()?
+        let at = 0u64
+        while at < bytes.len() {
+            let end = at + 5 + be16(bytes, at + 3)
+            let (_, plain) = t.ends[e].sent.open(bytes[at..at + 5], bytes[at + 5..end])?
+            t.wire.push(CallsCell { end: e, id: be32(plain, 0).to_u32(), command: plain[4], body: std.slice.to_vec(plain[5..514]) })
+            at = end
+        }
+    }
+}
+
+fn CallsTown.act(mut t: CallsTown, move cell: CallsCell) fails { Bad } {
+    match cell.command {
+        // A test gives the relay lists itself, so the one-hop directory circuit gets no answer.
+        5 => {}
+        10 => {
+            let n = t.relays.find_index({ r => r.relay.rsa == array20(cell.body[4..24]) }) ?? fail Bad { why: "no such entry relay" }
+            if !t.relays[n].alive { t.deliver(cell.end, cell.id, 4, [0u8])?; return }
+            let (hop, answer) = t.relays[n].shake(cell.body[4..88], calls_key("fresh", t.next))?
+            t.circuits.push(CallsCircuit { uid: t.next, end: cell.end, id: cell.id, hops: [], at: [n], role: .Path, stream: 0, request: [] })
+            let last = t.circuits.len() - 1
+            t.circuits[last].hops.push(move hop)
+            t.next += 1
+            t.deliver(cell.end, cell.id, 11, answer)?
+        }
+        4 => if t.find(cell.end, cell.id) is .Some(i) { t.cut(t.circuits[i].uid, false)? }
+        _ => if t.find(cell.end, cell.id) is .Some(i) { t.forward(i, cell.body.clone())? }
+    }
+}
+
+fn CallsTown.find(t: CallsTown, end: u64, id: u32) -> Option<u64> { t.circuits.find_index({ x => x.end == end && x.id == id }) }
+
+/// A relay cell from the client. The relay whose digest fits acts on it. If none fits, it is for the other client.
+fn CallsTown.forward(mut t: CallsTown, i: u64, move body: Vec<u8>) fails { Bad } {
+    for k in 0..t.circuits[i].hops.len() {
+        t.circuits[i].hops[k].back.apply(mut body.items.slice_mut(0, CELL_BODY))
+        if body[1] != 0 || body[2] != 0 { continue }
+        let plain = body.clone()
+        for j in 5..9u64 { plain[j] = 0 }
+        let sum = t.circuits[i].hops[k].back_sum.with(plain)
+        if sum.first20()[0..4] != body[5..9] { continue }
+        t.circuits[i].hops[k].back_sum = sum
+        t.obey(i, k, body[0], be16(body, 3), body[11..11 + be16(body, 9)])?
+        return
+    }
+    let .Joined(other) = t.circuits[i].role else { fail Bad { why: "a cell for nobody" } }
+    let j = t.circuits.find_index({ x => x.uid == other }) ?? return
+    t.pass_back(j, t.circuits[j].hops.len(), body)?
+}
+
+fn CallsTown.obey(mut t: CallsTown, i: u64, hop: u64, command: u8, stream: u64, data: [u8]) fails { Bad } {
+    let uid = t.circuits[i].uid
+    let end = t.circuits[i].end
+    let here = t.circuits[i].at[hop]
+    match command {
+        14 => {
+            let named = read_specifiers(data[0..data.len - 88])?
+            t.asked.push((end, named.ed))
+            let n = t.relay_at(data[0..data.len - 88]) ?? { t.cut(uid, true)?; return }
+            if !t.relays[n].alive { t.cut(uid, true)?; return }
+            let (next, answer) = t.relays[n].shake(data[data.len - 84..], calls_key("fresh", t.next))?
+            t.next += 1
+            t.say(i, hop, 15, 0, answer)?
+            // The client may have closed it, but only by a cell that is still on the wire.
+            t.circuits[i].hops.push(move next)
+            t.circuits[i].at.push(n)
+        }
+        32 => {
+            // rend-spec, "Registering an introduction point": the MAC is keyed with KH, the signature with the auth key.
+            let key = array32(data[3..35])
+            let fits = data[36..68] == sha3([int8(20), t.circuits[i].hops[hop].nonce, data[0..36]])
+            let signed = std.bytes.of_str("Tor establish-intro cell v1")
+            signed.push_bytes(data[0..68])
+            if !fits || std.crypto.ed25519_verify_bytes(key, signed, data[70..134]) is .Invalid { t.cut(uid, true)?; return }
+            t.circuits[i].role = .Point(key)
+            t.say(i, hop, 38, 0, [0u8])?
+        }
+        33 => {
+            t.circuits[i].role = .Meeting(array20(data[0..20]))
+            t.say(i, hop, 39, 0, [])?
+        }
+        34 => {
+            let key = array32(data[23..55])
+            let fate = t.relays[here].fate
+            let found = t.circuits.find_index({ x => x.role == .Point(key) && x.at[x.at.len() - 1] == here })
+            if fate is .Refuses || found.is_none() { t.say(i, hop, 40, 0, [0u8, 1, 0])?; return }
+            t.last_says(found ?? 0, 35, 0, data)?
+            if fate is .LosesAck { t.cut(uid, true)?; return }
+            if t.circuits.find_index({ x => x.uid == uid }) is .Some(same) { t.say(same, hop, 40, 0, [0u8, 0, 0])? }
+        }
+        36 => {
+            let cookie = array20(data[0..20])
+            let other = t.circuits.find_index({ x => x.role == .Meeting(cookie) && x.at[x.at.len() - 1] == here }) ?? { t.cut(uid, true)?; return }
+            t.circuits[i].role = .Joined(t.circuits[other].uid)
+            t.circuits[other].role = .Joined(uid)
+            if t.ends[t.circuits[other].end].deaf { t.unheard = std.slice.to_vec(data[20..]); return }
+            t.last_says(other, 37, 0, data[20..])?
+        }
+        13 => t.say(i, hop, 4, stream, [])?
+        2 => {
+            t.circuits[i].request.push_bytes(data)
+            let answer = t.relays[here].directory(t.circuits[i].request) ?? return
+            let at = 0u64
+            while at < answer.len() {
+                let end_at = std.num.min(at + RELAY_DATA, answer.len())
+                t.say(i, hop, 2, stream, answer[at..end_at])?
+                at = end_at
+            }
+            t.say(i, hop, 3, stream, [6u8])?
+        }
+        _ => {}
+    }
+}
+
+/// Answers a whole request (rend-spec, "Uploading" and "Downloading" descriptors), or waits for the rest of it.
+fn CallsRelay.directory(mut r: CallsRelay, request: Vec<u8>) -> Option<Vec<u8>> {
+    let head = 0u64
+    while head + 4 <= request.len() && request[head..head + 4] != b"\r\n\r\n" { head += 1 }
+    if head + 4 > request.len() { return .None }
+    let lines = (try std.text.from_utf8_slice(request[0..head])).ok()?.lines()
+    let no = std.bytes.of_str("HTTP/1.0 404 Not found\r\n\r\n")
+    if lines[0].starts_with("GET /tor/hs/3/") {
+        let wanted = lines[0].split(" ")[1]["/tor/hs/3/".len()..].clone()
+        for page in r.pages {
+            if std.enc.base64_str(page.blinded, .StandardNoPad) == wanted {
+                let yes = std.bytes.of_str("HTTP/1.0 200 OK\r\n\r\n")
+                yes.push_bytes(page.document)
+                return .Some(yes)
+            }
+        }
+        return .Some(no)
+    }
+    if lines[0] != "POST /tor/hs/3/publish HTTP/1.0" { return .Some(no) }
+    let size = 0u64
+    for line in lines { if line.starts_with("Content-Length: ") { size = (try std.num.parse_u64(line[16..].trim())).ok() ?? 0 } }
+    if request.len() < head + 4 + size { return .None }
+    let document = std.slice.to_vec(request[head + 4..])
+    let refused = std.bytes.of_str("HTTP/1.0 400 Invalid HS descriptor. Rejected.\r\n\r\n")
+    // The key it is stored under comes from the certificate, and the revision must rise.
+    let (blinded, revision) = calls_named(document) ?? return .Some(refused)
+    if r.pages.find_index({ p => p.blinded == blinded }) is .Some(old) {
+        if r.pages[old].revision >= revision { return .Some(refused) }
+        let _ = r.pages.try_remove(old)
+    }
+    r.pages.push(CallsPage { blinded, revision, document })
+    .Some(std.bytes.of_str("HTTP/1.0 200 HS descriptor stored successfully.\r\n\r\n"))
+}
+
+fn calls_named(document: [u8]) -> Option<([u8; 32], u64)> {
+    let lines = (try std.text.from_utf8_slice(document)).ok()?.lines()
+    let at = lines.find_index({ l => l == "descriptor-signing-key-cert" })?
+    let cert = (try object(lines, at)).ok()?
+    let line = lines.find_index({ l => l.starts_with("revision-counter ") })?
+    .Some((array32(cert[44..76]), (try std.num.parse_u64(lines[line][17..])).ok()?))
+}
+
+// What the tests do with the town.
+
+/// Everything that is on its way arrives.
+fn CallsTown.settle(mut t: CallsTown) fails { Bad } {
+    let steps = 0u64
+    while t.step()? {
+        steps += 1
+        if steps > 200_000 { fail Bad { why: "the town never comes to rest" } }
+    }
+}
+
+fn CallsTown.wait(mut t: CallsTown, seconds: u64) fails { Bad } {
+    t.settle()?
+    for _ in 0..seconds {
+        t.now += 1000
+        for e in 0..t.ends.len() {
+            t.ends[e].c.tick(t.now)?
+            t.ends[e].heard.append_move(t.ends[e].c.take_events())
+        }
+        t.settle()?
+    }
+}
+
+fn CallsTown.host(mut t: CallsTown, members: Vec<[u8; 32]>) -> u64 fails { Bad } {
+    let e = t.enter()
+    t.ends[e].c.host(OnionKey.of_seed(calls_key("address", 0)), CALLS_PORT, .Listed(members.clone()))
+    t.list(e, CALLS_LIST, [])?
+    t.wait(1)?
+    e
+}
+
+fn calls_onion() -> Onion { OnionKey.of_seed(calls_key("address", 0)).onion() }
+
+fn calls_member(n: u64) -> [u8; 32] { std.crypto.ed25519_public(calls_key("member", n)) }
+
+fn calls_pass(n: u64) -> Option<Pass> {
+    let signed = std.bytes.of_str("arterial call v1")
+    signed.push_bytes(calls_onion().key)
+    .Some(Pass { key: calls_member(n), sign: std.crypto.ed25519_sign_bytes(calls_key("member", n), signed) })
+}
+
+/// All bytes that client `e` got on `conn`.
+fn CallsTown.got(t: CallsTown, e: u64, conn: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for event in t.ends[e].heard { if event is .Data { conn: at, bytes } && at == conn { out.push_bytes(bytes) } }
+    out
+}
+
+/// The calls that client `e` heard of: connection and caller.
+fn CallsTown.incoming(t: CallsTown, e: u64) -> Vec<(u64, [u8; 32])> {
+    let out: Vec<(u64, [u8; 32])> = []
+    for event in t.ends[e].heard { if event is .Incoming { conn, caller } { out.push((conn, caller)) } }
+    out
+}
+
+/// Open circuits of client `e` that belong to a call.
+fn CallsTown.of_calls(t: CallsTown, e: u64) -> u64 {
+    t.ends[e].c.circuits.filter({ x => !x.dead && x.goal is .Descriptor(_) | .Meeting(_) | .Introduction(_) | .Answer(_) }).len()
+}
+
+fn CallsTown.call(mut t: CallsTown, e: u64, member: u64, port: u16, tries: u64) -> u64 fails { Bad } {
+    let conn = t.ends[e].c.connect(calls_onion(), port, t.now, tries, calls_pass(member))
+    t.settle()?
+    conn
+}
+
+test "a member calls, and both sides send more than their windows hold" {
+    let t = calls_town(8)
+    let h = t.host([calls_member(1)])?
+    assert t.ends[h].heard.contains(.Found(true))
+    let e = t.enter()
+    t.list(e, CALLS_LIST, [])?
+    let conn = t.call(e, 1, CALLS_PORT, 1)?
+    assert t.ends[e].heard.contains(.Connected(conn))
+    let calls = t.incoming(h)
+    assert calls.len() == 1 && calls[0].1 == calls_member(1)
+
+    let (down, up) = (std.rand.stream_bytes(1, 700_000), std.rand.stream_bytes(2, 700_000))
+    assert t.ends[h].c.send(calls[0].0, down) && t.ends[e].c.send(conn, up)
+    // More than one window: without answers from the far side, this much could not leave.
+    assert t.ends[h].c.waiting(calls[0].0) > 400_000 && t.ends[e].c.waiting(conn) > 400_000
+    t.settle()?
+    assert t.got(e, conn) == down && t.got(h, calls[0].0) == up
+
+    // Either end may close, and then neither keeps anything of the call.
+    t.ends[e].c.close(conn)
+    t.settle()?
+    assert t.ends[h].heard.contains(.Closed(calls[0].0))
+    assert !t.ends[h].c.send(calls[0].0, "late")
+    assert t.ends[h].c.service[0].calls.is_empty() && t.of_calls(h) == 0 && t.of_calls(e) == 0
+}
+
+test "a caller who ends the stream, as standard Tor does, leaves no circuit behind" {
+    let t = calls_town(8)
+    let h = t.host([calls_member(1)])?
+    let e = t.enter()
+    t.list(e, CALLS_LIST, [])?
+    let conn = t.call(e, 1, CALLS_PORT, 1)?
+    let i = t.ends[e].c.circuits.find_index({ x => x.goal == .Meeting(conn) }) ?? 99
+    let _ = t.ends[e].c.relay_send(i, 3, 1, [6u8])
+    t.settle()?
+    assert t.ends[h].heard.contains(.Closed(t.incoming(h)[0].0))
+    assert t.of_calls(h) == 0 && t.of_calls(e) == 0
+}
+
+test "a call still connects when its only point passes it on and loses the acknowledgment" {
+    let t = calls_town(8)
+    let h = t.host([calls_member(1)])?
+    for r in mut t.relays { r.fate = .LosesAck }
+    // One point is left. The service answers it, and the caller has no other to try.
+    t.ends[h].c.service[0].host.want = 1
+    for _ in 0..2u64 { let n = t.ends[h].c.service[0].points[0].id; t.ends[h].c.drop_point(n); t.ends[h].c.hosted(.Down(n)) }
+    t.ends[h].c.hosted(.Tick)
+    t.wait(20)?
+    assert t.ends[h].c.service[0].points.len() == 1
+    let e = t.enter()
+    t.list(e, CALLS_LIST, [])?
+    let conn = t.call(e, 1, CALLS_PORT, 1)?
+    assert t.ends[e].heard.contains(.Connected(conn))
+}
+
+// --- Which relay command does something, on which circuit, and when ---
+
+@derive(Copy, Eq, Hash, Show)
+enum CallsKind { Descriptor, Meeting, Introduction, Point, Upload, Answer }
+
+/// `Growing`: one relay of several is on. `Ready`: all are, and our first message has no answer yet. `Called`: the caller
+/// asked a point to pass its call on. `Joined`: the layer between caller and service is on. `Open`: in full use.
+@derive(Copy, Eq, Hash, Show)
+enum CallsStage { Growing, Ready, Called, Joined, Open }
+
+/// `relay`: the meeting relay speaks, although the far client is behind it by now.
+@derive(Copy, Eq, Hash, Show)
+struct CallsCase { kind: CallsKind, stage: CallsStage, relay: bool, command: u8 }
+
+/// `Gone`: the circuit is closed, and nothing new was heard but its end. `Quiet`: nothing happened.
+@derive(Copy, Eq, Hash, Show)
+enum CallsOutcome { Unasked, Quiet, Gone, Acts }
+
+@derive(Copy, Eq, Hash, Show)
+struct CallsSeen { asked: Option<CallsCase>, outcome: CallsOutcome }
+
+const CALLS_COMMANDS: [u8; 18] = [1, 2, 3, 4, 5, 9, 13, 14, 15, 32, 33, 34, 35, 36, 37, 38, 39, 40]
+const CALLS_STAGES: [(CallsKind, CallsStage, bool); 23] = [
+    (.Descriptor, .Growing, false), (.Descriptor, .Ready, false), (.Descriptor, .Open, false),
+    (.Upload, .Growing, false), (.Upload, .Ready, false), (.Upload, .Open, false),
+    (.Introduction, .Growing, false), (.Introduction, .Ready, false),
+    (.Point, .Growing, false), (.Point, .Ready, false), (.Point, .Open, false),
+    (.Meeting, .Growing, false), (.Meeting, .Ready, false), (.Meeting, .Called, false),
+    (.Meeting, .Joined, false), (.Meeting, .Joined, true), (.Meeting, .Open, false), (.Meeting, .Open, true),
+    (.Answer, .Growing, false), (.Answer, .Joined, false), (.Answer, .Joined, true), (.Answer, .Open, false), (.Answer, .Open, true),
+]
+
+/// What tor-spec and rend-spec permit. One relay cell of each command, with a body that would be right somewhere.
+fn calls_permitted(a: CallsCase) -> CallsOutcome {
+    // A relay on an unfinished circuit has one thing to say. A relay that hides behind the far client has nothing.
+    if a.stage is .Growing { return if a.command == 15 { .Acts } else { .Gone } }
+    if a.relay { return .Gone }
+    // No circuit here asked for a window update or for another relay, and TRUNCATED always ends it.
+    if a.command == 5 || a.command == 9 || a.command == 15 { return .Gone }
+    match (a.kind, a.stage, a.command) {
+        // The stream to a relay's directory, and between two clients: opened, then data, then its end. Data in a
+        // directory answer waits for the rest.
+        (.Descriptor | .Upload, .Ready, 4) => .Acts
+        (.Descriptor | .Upload, .Ready, 2 | 3) => .Gone
+        (.Descriptor | .Upload, .Open, 3 | 4) => .Gone
+        (.Meeting, .Joined, 4) => .Acts
+        (.Meeting, .Joined, 2 | 3) => .Gone
+        (.Meeting | .Answer, .Open, 2) => .Acts
+        (.Meeting | .Answer, .Open, 3 | 4) => .Gone
+        // Only a caller who got our answer may open a stream, and only one.
+        (.Answer, .Joined, 1) => .Acts
+        (.Answer, .Open, 1) => .Gone
+        (.Point, .Ready, 38) => .Acts
+        (.Point, .Open, 35) => .Acts
+        (.Introduction, .Ready, 40) => .Gone
+        (.Meeting, .Ready, 39) => .Acts
+        (.Meeting, .Ready, 37) => .Gone
+        (.Meeting, .Called, 37) => .Acts
+        (.Meeting, .Joined | .Open, 37) => .Gone
+        _ => .Quiet
+    }
+}
+
+@derive(Copy)
+struct CallsTable {}
+
+impl verify.Named<CallsCase> for CallsTable { fn action_name(_m: Self, a: CallsCase) -> str { "$a" } }
+
+impl verify.Model<CallsSeen, CallsCase> for CallsTable {
+    fn init(_m: Self, mut out: Vec<CallsSeen>) { out.push(CallsSeen { asked: .None, outcome: .Unasked }) }
+    fn actions(_m: Self, s: CallsSeen, mut out: Vec<CallsCase>) {
+        if s.asked.is_some() { return }
+        for (kind, stage, relay) in CALLS_STAGES { for command in CALLS_COMMANDS { out.push(CallsCase { kind, stage, relay, command }) } }
+    }
+    fn step(_m: Self, _s: CallsSeen, a: CallsCase) -> Option<CallsSeen> { .Some(CallsSeen { asked: .Some(a), outcome: calls_permitted(a) }) }
+}
+
+/// How a test breaks the client, by changing its state just before the cell arrives.
+@derive(Copy, Eq)
+enum CallsSlip { Nothing, AnyRelayCalls, OpensAgain, IntroducesAgain }
+
+/// A town that stands still, the client and circuit that a case is about, and what was held back.
+struct CallsScene { t: CallsTown, who: u64, id: u32, held: Option<CallsCell> }
+
+struct CallsDesk { slip: CallsSlip, seen: CallsSeen, scenes: Vec<CallsScene> }
+
+fn calls_desk() -> CallsDesk fails { Bad } {
+    let d = CallsDesk { slip: .Nothing, seen: CallsSeen { asked: .None, outcome: .Unasked }, scenes: [] }
+    for (kind, stage, _) in CALLS_STAGES {
+        let t = calls_town(8)
+        let (who, id, held) = calls_reach(mut t, kind, stage)?
+        d.scenes.push(CallsScene { t, who, id, held })
+    }
+    d
+}
+
+fn CallsKind.fits(k: CallsKind, goal: Goal) -> bool {
+    match (k, goal) {
+        (.Descriptor, .Descriptor(_)) | (.Meeting, .Meeting(_)) | (.Introduction, .Introduction(_)) => true
+        (.Point, .Point(_)) | (.Upload, .Upload(_)) | (.Answer, .Answer(_)) => true
+        _ => false
+    }
+}
+
+/// Whether what the client just sent on `x` must not arrive, so that `x` stays at `stage`.
+fn calls_holds(x: Circuit, stage: CallsStage) -> bool {
+    match stage {
+        .Growing => x.hops.len() == 1 && x.path.len() > 1
+        .Ready => x.hops.len() == x.path.len()
+        .Joined => x.hops.len() > x.path.len()
+        .Open => x.goal is .Descriptor(_) | .Upload(_) && x.streams.len() > 0 && x.streams[0].is_open
+        .Called => false
+    }
+}
+
+/// Brings one circuit of `kind` to `stage` and leaves it there. Returns its client, its number, and the held cell.
+fn calls_reach(mut t: CallsTown, kind: CallsKind, stage: CallsStage) -> (u64, u32, Option<CallsCell>) fails { Bad } {
+    let hosting = kind is .Point | .Upload
+    let (h, e) = (t.enter(), t.enter())
+    t.ends[h].c.host(OnionKey.of_seed(calls_key("address", 0)), CALLS_PORT, .Listed([calls_member(1)]))
+    t.ends[h].c.service[0].host.want = 1
+    t.ends[e].deaf = stage is .Called || kind is .Answer && stage is .Joined
+    t.list(h, CALLS_LIST, [])?
+    if !hosting {
+        t.wait(1)?
+        t.list(e, CALLS_LIST, [])?
+        let _ = t.ends[e].c.connect(calls_onion(), CALLS_PORT, t.now, 1, calls_pass(1))
+    }
+    let who = if hosting || kind is .Answer { h } else { e }
+    let held: Option<CallsCell> = .None
+    let id: Option<u32> = .None
+    // For an answer that has joined, nothing is held: its caller is deaf and stays silent.
+    let holds = !(kind is .Answer && stage is .Joined) && !(kind is .Point && stage is .Open)
+    loop {
+        if t.wire.is_empty() { t.collect()? }
+        let cell = t.wire.try_remove(0) ?? break
+        if cell.end == who && cell.command != 4 {
+            if t.ends[who].c.circuits.find_index({ x => x.id == cell.id && !x.dead }) is .Some(i) {
+                let held_now = holds && kind.fits(t.ends[who].c.circuits[i].goal) && calls_holds(t.ends[who].c.circuits[i], stage)
+                if held_now && (id.is_none() || id == .Some(cell.id)) {
+                    id = .Some(cell.id)
+                    if held.is_none() { held = .Some(move cell) }
+                    continue
+                }
+            }
+        }
+        t.act(move cell)?
+    }
+    if id.is_none() { for x in t.ends[who].c.circuits { if !x.dead && kind.fits(x.goal) { id = .Some(x.id) } } }
+    t.ends[who].heard = []
+    (who, id ?? fail Bad { why: "no such circuit" }, held)
+}
+
+/// A real introduction for the point of client `h`, as its relay passes it on.
+fn calls_introduction(t: CallsTown, h: u64) -> Vec<u8> fails { Bad } {
+    let keys = t.ends[h].c.service[0].points[0].keys
+    let intro = Intro { relay: t.ends[h].c.service[0].points[0].relay, auth: keys.auth, enc: keys.enc }
+    introduce(intro, calls_key("one time", 9), t.ends[h].c.service[0].subs[0], [9; 20], t.relays[3].relay, calls_pass(1))?
+}
+
+fn CallsDesk.ask(d: CallsDesk, a: CallsCase) -> CallsOutcome fails { Bad } {
+    let at = 0u64
+    while CALLS_STAGES[at].0 != a.kind || CALLS_STAGES[at].1 != a.stage || CALLS_STAGES[at].2 != a.relay { at += 1 }
+    let scene = d.scenes[at].clone()
+    let (t, who, id) = (scene.t, scene.who, scene.id)
+    let mine = t.ends[who].c.circuits.find_index({ x => x.id == id }) ?? fail Bad { why: "the circuit went" }
+    if a.kind is .Answer && !t.ends[who].c.service[0].calls.is_empty() {
+        if d.slip is .AnyRelayCalls { t.ends[who].c.circuits[mine].path = [] }
+        if d.slip is .OpensAgain { t.ends[who].c.service[0].calls[0].is_open = false }
+    }
+    if d.slip is .IntroducesAgain { for x in mut t.ends[who].c.conns { x.meeting_ready = false } }
+    let i = t.find(who, id) ?? fail Bad { why: "the relays do not know the circuit" }
+    let far = t.circuits[i].role is .Joined(_) && !a.relay && t.circuits[i].hops.len() > 0
+    let body: Vec<u8> = match a.command {
+        1 => std.bytes.of_str(":80\0")
+        2 => [120]
+        3 => [6]
+        4 | 5 | 39 => []
+        35 if a.kind is .Point => calls_introduction(t, who)?
+        37 if !t.unheard.is_empty() => t.unheard.clone()
+        38 => [0]
+        40 => [0, 0, 0]
+        _ => Vec.filled<u8>(168, 0)
+    }
+    let stream = if a.command <= 4 { 1u64 } else { 0 }
+    if a.stage is .Growing && a.command == 15 {
+        if scene.held is .Some(cell) { t.forward(i, cell.body.clone())? }
+    } else if far && a.stage is .Joined | .Open && a.kind is .Meeting | .Answer {
+        t.far_says(i, a.command, stream, body)?
+    } else { t.last_says(i, a.command, stream, body)? }
+
+    t.wire = []
+    t.collect()?
+    let gone = t.wire.any({ x => x.end == who && x.id == id && x.command == 4 })
+    let news = t.ends[who].heard.any({ x => !(x is .Closed(_) | .Failed { .. } | .Found(_)) })
+    let sent = t.wire.any({ x => x.end == who && x.command != 4 })
+    if news { return .Acts }
+    if gone { return .Gone }
+    if sent { .Acts } else { .Quiet }
+}
+
+/// The client behind the meeting relay says something it would never say on its own.
+fn CallsTown.far_says(mut t: CallsTown, i: u64, command: u8, stream: u64, data: [u8]) fails { Bad } {
+    let .Joined(other) = t.circuits[i].role else { fail Bad { why: "nobody is behind this relay" } }
+    let j = t.circuits.find_index({ x => x.uid == other }) ?? fail Bad { why: "the far client left" }
+    let (end, id) = (t.circuits[j].end, t.circuits[j].id)
+    let k = t.ends[end].c.circuits.find_index({ x => x.id == id }) ?? fail Bad { why: "the far client left" }
+    // The deaf caller never put its layer on.
+    if t.ends[end].c.circuits[k].hops.len() == t.ends[end].c.circuits[k].path.len() {
+        let conn = t.ends[end].c.conns[0]
+        t.ends[end].c.circuits[k].hops.push(met(conn.tried, conn.secret, t.unheard)?)
+    }
+    let _ = t.ends[end].c.relay_send(k, command, stream, data)
+    t.collect()?
+    while t.wire.try_remove(0) is .Some(cell) { t.act(move cell)? }
+}
+
+impl verify.Sut<CallsSeen, CallsCase> for CallsDesk {
+    fn reset(mut d: Self) { d.seen = CallsSeen { asked: .None, outcome: .Unasked } }
+    fn apply(mut d: Self, a: CallsCase) fails { verify.Refused } {
+        d.seen = CallsSeen { asked: .Some(a), outcome: (try d.ask(a)).ok() ?? fail verify.Refused {} }
+    }
+    fn observe(d: Self) -> CallsSeen { d.seen }
+}
+
+test "a relay command acts only on the circuit and at the stage where Tor permits it" {
+    let spec = verify.spec<CallsTable, CallsSeen, CallsCase>(CallsTable {})
+    let space = spec.explore(.{ name: "commands", deadlock: false })
+    assert space.states_len() == 1 + 23 * 18
+    let d = calls_desk()?
+    // Say every difference at once.
+    let wrong = ""
+    for (kind, stage, relay) in CALLS_STAGES { for command in CALLS_COMMANDS {
+        let a = CallsCase { kind, stage, relay, command }
+        match try d.ask(a) {
+            .Ok(o) => if o != calls_permitted(a) { wrong.push("\n$kind $stage $relay $command: $o, not ${calls_permitted(a)}") }
+            .Err(e) => { wrong.push("\n$kind $stage $relay $command: ${e.why}") }
+        }
+    } }
+    assert wrong == ""
+    spec.try_conform(space, mut d, .{ name: "commands" }).assert_proved()
+    for (what, slip) in [("a relay on the way opens the port", CallsSlip.AnyRelayCalls), ("a second stream opens", .OpensAgain),
+        ("a second word from the meeting relay starts a second call", .IntroducesAgain)] {
+        d.slip = slip
+        verify.breaks(what, spec.try_conform(space, mut d, .{ name: "commands" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+// --- One attempt to call, whatever the three introduction points do ---
+
+@derive(Copy, Eq, Hash, Show)
+struct CallsTry { points: [CallsFate; 3], port: u16, member: bool }
+
+/// `answered`: the service went to the meeting relay. `strangers`: the caller asked for a relay that its list does not have.
+@derive(Copy, Eq, Hash, Show)
+struct CallsEnding { tried: Option<CallsTry>, answered: bool, connected: bool, told: bool, strangers: bool }
+
+const CALLS_BEFORE: CallsEnding = CallsEnding { tried: .None, answered: false, connected: false, told: false, strangers: false }
+const CALLS_FATES: [CallsFate; 4] = [.Works, .LosesAck, .Refuses, .Unlisted]
+
+@derive(Copy)
+struct CallsAttempt {}
+
+impl verify.Named<CallsTry> for CallsAttempt { fn action_name(_m: Self, a: CallsTry) -> str { "$a" } }
+
+impl verify.Model<CallsEnding, CallsTry> for CallsAttempt {
+    fn init(_m: Self, mut out: Vec<CallsEnding>) { out.push(CALLS_BEFORE) }
+    fn actions(_m: Self, s: CallsEnding, mut out: Vec<CallsTry>) {
+        if s.tried.is_some() { return }
+        for a in CALLS_FATES { for b in CALLS_FATES { for c in CALLS_FATES {
+            for port in [80u16, 81] { for member in [true, false] { out.push(CallsTry { points: [a, b, c], port, member }) } }
+        } } }
+    }
+    fn step(_m: Self, _s: CallsEnding, a: CallsTry) -> Option<CallsEnding> {
+        // One point that passes the call on is enough, whether or not the caller hears of it.
+        let arrives = false
+        for p in a.points { if a.member && p is .Works | .LosesAck { arrives = true } }
+        let opens = arrives && a.port == CALLS_PORT
+        .Some(CallsEnding { tried: .Some(a), answered: arrives, connected: opens, told: opens, strangers: false })
+    }
+}
+
+@derive(Copy, Eq)
+enum CallsFault { Nothing, UnlistedUsed, NewKeys, OnlyLastPoint, AnyPort }
+
+/// A service that stands still with three points, and a caller who has no relay list yet.
+struct CallsPhone { t: CallsTown, fault: CallsFault, seen: CallsEnding }
+
+fn CallsPhone.dial(p: CallsPhone, a: CallsTry) -> CallsEnding fails { Bad } {
+    let t = p.t.clone()
+    let hidden: Vec<[u8; 32]> = []
+    for n in 0..3u64 {
+        let ed = t.ends[0].c.service[0].points[n].relay.ed
+        let at = t.relays.find_index({ r => r.relay.ed == ed }) ?? 0
+        t.relays[at].fate = a.points[n]
+        if a.points[n] is .Unlisted { hidden.push(ed) }
+    }
+    t.list(1, CALLS_LIST, hidden)?
+    if p.fault is .UnlistedUsed { for r in t.relays { if hidden.contains(r.relay.ed) { t.ends[1].c.relays.push(Relay { weight: 0, ..r.relay }) } } }
+    if p.fault is .AnyPort { t.ends[0].c.service[0].port = a.port }
+    t.settle()?
+    t.asked = []
+    let conn = t.ends[1].c.connect(calls_onion(), a.port, t.now, 1, if a.member { calls_pass(1) } else { .None })
+    let tried = 0u64
+    while t.step()? {
+        for x in mut t.ends[1].c.conns {
+            if p.fault is .NewKeys && x.tried.len() > tried && tried > 0 { x.secret = calls_key("another", x.tried.len()) }
+            tried = x.tried.len()
+            if p.fault is .OnlyLastPoint && tried > 1 { x.tried = [x.tried[tried - 1]]; tried = 1 }
+        }
+    }
+    CallsEnding {
+        tried: .Some(a), answered: t.asked.any({ x => x.0 == 0 }), connected: t.ends[1].heard.contains(.Connected(conn))
+        told: !t.incoming(0).is_empty(), strangers: t.asked.any({ x => x.0 == 1 && hidden.contains(x.1) })
+    }
+}
+
+impl verify.Sut<CallsEnding, CallsTry> for CallsPhone {
+    fn reset(mut p: Self) { p.seen = CALLS_BEFORE }
+    fn apply(mut p: Self, a: CallsTry) fails { verify.Refused } { p.seen = (try p.dial(a)).ok() ?? fail verify.Refused {} }
+    fn observe(p: Self) -> CallsEnding { p.seen }
+}
+
+test "a member gets through if any listed point passes the call on, and nobody else gets anything" {
+    let spec = verify.spec<CallsAttempt, CallsEnding, CallsTry>(CallsAttempt {})
+    let space = spec.explore(.{ name: "attempt", deadlock: false })
+    assert space.states_len() == 1 + 64 * 4
+    let t = calls_town(8)
+    let _ = t.host([calls_member(1)])?
+    let _ = t.enter()
+    let p = CallsPhone { t, fault: .Nothing, seen: CALLS_BEFORE }
+    spec.try_conform(space, mut p, .{ name: "attempt" }).assert_proved()
+    for (what, fault) in [("a point that the relay list does not have is used", CallsFault.UnlistedUsed), ("every introduction has a new key", .NewKeys),
+        ("only the last tried point is checked", .OnlyLastPoint), ("a wrong port opens", .AnyPort)] {
+        p.fault = fault
+        verify.breaks(what, spec.try_conform(space, mut p, .{ name: "attempt" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+// --- Whole stories ---
+
+test "a member who calls without end does not keep another out, and a caller without a pass is not answered" {
+    let t = calls_town(8)
+    let h = t.host([calls_member(1), calls_member(2)])?
+    let (busy, other, stranger) = (t.enter(), t.enter(), t.enter())
+    for e in [busy, other, stranger] { t.list(e, CALLS_LIST, [])? }
+    // This one never joins, so each of its calls stays unfinished at the service.
+    t.ends[busy].deaf = true
+    for n in 0..20u64 {
+        let _ = t.call(busy, 1, CALLS_PORT, 1)?
+        assert t.ends[h].c.service[0].calls.len() == std.num.min(n + 1, 3)
+        assert t.of_calls(h) == std.num.min(n + 1, 3)
+    }
+    let before = t.asked.filter({ x => x.0 == h }).len()
+    let _ = t.ends[stranger].c.connect(calls_onion(), CALLS_PORT, t.now, 1, .None)
+    t.settle()?
+    assert t.asked.filter({ x => x.0 == h }).len() == before
+    let conn = t.call(other, 2, CALLS_PORT, 1)?
+    assert t.ends[other].heard.contains(.Connected(conn))
+    assert t.incoming(h).len() == 1 && t.incoming(h)[0].1 == calls_member(2)
+    // Calls that never join end on their own.
+    t.wait(31)?
+    assert t.ends[h].c.service[0].calls.len() == 1 && t.of_calls(h) == 1
+}
+
+test "two of eight relays die, callers still get through, and lost points are replaced" (seed: u64) {
+    let dice = std.rand.seeded(seed)
+    let t = calls_town(8)
+    let h = t.host([calls_member(1), calls_member(2)])?
+    let e = t.enter()
+    t.list(e, CALLS_LIST, [])?
+    // One holds an introduction point. Neither is the first relay, which both clients are bound to.
+    let point = t.ends[h].c.service[0].points[dice.below(3)].relay.ed
+    let one = t.relays.find_index({ r => r.relay.ed == point }) ?? 0
+    let two = 1 + (one + dice.below(6)) % 7
+    assert one > 0 && two > 0 && one != two
+    let newest = t.relays.map({ r => r.pages.map({ p => p.revision }) })
+    t.kill(one)?
+    t.kill(two)?
+    let conn = t.call(e, 1, CALLS_PORT, MAX_TRIES)?
+    t.wait(60)?
+    assert t.ends[e].heard.contains(.Connected(conn))
+
+    // Both lists still name the dead relays. All points are at relays that live, and every living holder has a newer page.
+    let points = t.ends[h].c.service[0].points.map({ p => p.relay.ed })
+    assert points.len() == 3 && t.ends[h].c.service[0].host.listed().len() == 3
+    for n in [one, two] { assert !points.contains(t.relays[n].relay.ed) }
+    for n in 0..8u64 {
+        if n == one || n == two { continue }
+        assert t.relays[n].pages.len() == 2 && t.relays[n].pages.all({ p => newest[n].all({ old => p.revision > old }) })
+    }
+    let again = t.call(e, 2, CALLS_PORT, MAX_TRIES)?
+    t.wait(60)?
+    assert t.ends[e].heard.contains(.Connected(again))
+}
+
+test "a point whose relay leaves the list is given up, and callers follow" {
+    let t = calls_town(8)
+    let h = t.host([calls_member(1)])?
+    let gone = t.ends[h].c.service[0].points[1].relay.ed
+    let e = t.enter()
+    t.now += 3600_000
+    for x in [h, e] { t.list(x, CALLS_LIST + 3600, [gone])? }
+    t.wait(5)?
+    let points = t.ends[h].c.service[0].points
+    assert points.len() == 3 && !points.any({ p => p.relay.ed == gone })
+    let conn = t.call(e, 1, CALLS_PORT, 1)?
+    assert t.ends[e].heard.contains(.Connected(conn))
+}
+
+test "after the period changes, callers with the new relay list and with the last one both get through" {
+    let t = calls_town(8)
+    let h = t.host([calls_member(1), calls_member(2)])?
+    let old = t.ends[h].c.service[0].periods[1].number
+    let turn = (CALLS_LIST / CALLS_RUN + 1) * CALLS_RUN
+    t.now = (turn + 30) * 1000
+    let (new, late) = (t.enter(), t.enter())
+    t.list(h, turn, [])?
+    t.wait(5)?
+    // The period that was next is the present one, and it was not published again.
+    assert t.ends[h].c.service[0].periods[0].number == old && t.ends[h].c.service[0].periods[1].number == old + 1
+    assert t.relays.all({ r => r.pages.len() == 3 })
+    t.list(new, turn, [])?
+    t.list(late, turn - 3600, [])?
+    for (e, member) in [(new, 1u64), (late, 2)] {
+        let conn = t.call(e, member, CALLS_PORT, 1)?
+        assert t.ends[e].heard.contains(.Connected(conn))
+    }
+    // In the second half of the run, callers look for the page that was new at the turn.
+    t.now = (turn + CALLS_RUN / 2 + 30) * 1000
+    t.list(h, turn + CALLS_RUN / 2, [])?
+    let e = t.enter()
+    t.list(e, turn + CALLS_RUN / 2, [])?
+    let conn = t.call(e, 1, CALLS_PORT, 1)?
+    assert t.ends[e].heard.contains(.Connected(conn))
+}
+
+/// The seconds in which each of `count` callers built circuits, which it does when an attempt begins. The first `slow` seconds of calls get no answer at all, and
+/// every later one is refused at once.
+fn calls_attempts(count: u64, slow: u64) -> Vec<Vec<u64>> fails { Bad } {
+    let t = calls_town(8)
+    let h = t.host([calls_member(1)])?
+    let out: Vec<Vec<u64>> = []
+    for e in 1..count + 1 {
+        let _ = t.enter()
+        t.ends[e].deaf = true
+        t.list(e, CALLS_LIST, [])?
+        let _ = t.ends[e].c.connect(calls_onion(), CALLS_PORT, t.now, MAX_TRIES, calls_pass(1))
+        out.push([])
+    }
+    for second in 0..70u64 {
+        if second == slow { for r in mut t.relays { r.fate = .Refuses } }
+        t.asked = []
+        t.wait(1)?
+        for e in 1..count + 1 { if t.asked.any({ x => x.0 == e }) { out[e - 1].push(second) } }
+    }
+    for e in 1..count + 1 { assert t.ends[e].heard.any({ x => x is .Failed { .. } }) }
+    assert t.incoming(h).is_empty()
+    out
+}
+
+test "a call is tried more than three times, and no attempt begins after 45 seconds" {
+    for times in calls_attempts(6, 0)? { assert times.len() > 3 && times.len() <= 8 }
+    for times in calls_attempts(12, 20)? { assert times.len() > 3 && times[times.len() - 1] <= 45 }
+}
+
+test "nobody can call the service to its own bridge" {
+    let t = calls_town(8)
+    let h = t.host([calls_member(1)])?
+    let bridge = t.relays[0].relay
+    let keys = t.ends[h].c.service[0].points[0].keys
+    let intro = Intro { relay: t.ends[h].c.service[0].points[0].relay, auth: keys.auth, enc: keys.enc }
+    let i = t.circuits.find_index({ x => x.role == .Point(keys.auth) }) ?? 99
+    t.ends[h].c.config.bridge = .Some(bridge.rsa)
+    let probe = introduce(intro, calls_key("one time", 1), t.ends[h].c.service[0].subs[0], [1; 20], bridge, calls_pass(1))?
+    t.last_says(i, 35, 0, probe)?
+    // Only a bridge keeps the client from answering here: the same call to a listed relay is answered.
+    assert t.of_calls(h) == 0
+    let call = introduce(intro, calls_key("one time", 2), t.ends[h].c.service[0].subs[0], [2; 20], t.relays[3].relay, calls_pass(1))?
+    t.last_says(i, 35, 0, call)?
+    assert t.of_calls(h) == 1
+}
