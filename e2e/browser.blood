@@ -1,4 +1,6 @@
-/// One Chrome process with its own profile directory, driven through `--remote-debugging-pipe`.
+/// One browser process with its own profile directory. Chrome speaks its DevTools protocol through
+/// `--remote-debugging-pipe`. Firefox speaks WebDriver BiDi through `e2e/firefox`, which gives it the same pipe.
+/// A program with `firefox` in its file name is Firefox.
 namespace arterial.e2e
 
 @derive(Eq, Show)
@@ -7,10 +9,12 @@ pub struct Problem { pub what: str }
 pub linear struct Browser {
     child: std.sys.IoChild
     pub name: str
+    firefox: bool
     rx: std.bytes.Bytes
     /// How much of `rx` is known to hold no message end.
     scanned: u64
     next_id: u64
+    /// The tab the commands go to.
     session: str
     /// Every URL the page asked for.
     pub requested: Vec<str>
@@ -22,28 +26,51 @@ priv const STEP_MS: u64 = 30_000
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
-/// Starts Chrome on an empty page. End it with `quit`.
-pub fn Browser.start(chrome: str, profile: str, name: str) -> Browser
+priv fn is_firefox(program: str) -> bool {
+    let path = program.split("/")
+    path[path.len() - 1].contains("firefox")
+}
+
+/// Starts the browser on an empty page. End it with `quit`.
+pub fn Browser.start(program: str, profile: str, name: str) -> Browser
     needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(profile)?
     let cmd = std.sys.command("sh")
+    let firefox = is_firefox(program)
+    // Firefox may outlive its socket while it saves the profile. The shell waits for it, so a restart finds everything.
+    if firefox { cmd.args = [
+        "-c", r#"profile=$1; shift; rm -f "$profile/WebDriverBiDiServer.json"; "$@" >/dev/null 2>&1 </dev/null & build/firefox-pipe "$profile"; wait"#,
+        "sh", profile.clone(), program.clone(), "--headless", "--no-remote", "--remote-debugging-port=0", "--profile", profile.clone(), "about:blank",
+    ] }
     // Chrome reads commands on fd 3 and writes answers on fd 4.
-    cmd.args = [
-        "-c", r#"exec "$@" 3<&0 4>&1 >/dev/null 2>/dev/null"#, "sh", chrome.clone(), "--headless=new",
+    else { cmd.args = [
+        "-c", r#"exec "$@" 3<&0 4>&1 >/dev/null 2>/dev/null"#, "sh", program.clone(), "--headless=new",
         "--no-sandbox", "--no-first-run", "--disable-background-networking", "--disable-component-update",
         "--remote-debugging-pipe", "--user-data-dir=$profile", "about:blank",
-    ]
+    ] }
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
     })?
     Browser {
-        child, name: name.clone(), rx: std.bytes.Bytes.new(), scanned: 0, next_id: 1, session: "",
+        child, name: name.clone(), firefox, rx: std.bytes.Bytes.new(), scanned: 0, next_id: 1, session: "",
         requested: [], errors: [],
     }
 }
 
 /// Attaches to the page and opens `url`.
 pub fn Browser.visit(mut b: Browser, url: str) needs { std.sys.Clock } fails { Problem } {
+    if b.firefox {
+        if b.session.is_empty() {
+            let _ = b.call("session.new", "{\"capabilities\":{}}")?
+            let _ = b.call("session.subscribe", "{\"events\":[\"log.entryAdded\",\"network.beforeRequestSent\"]}")?
+            let tree = b.call("browsingContext.getTree", "{\"maxDepth\":0}")?
+            let .Some(tabs) = tree.get_view("contexts") else { fail Problem { what: "Firefox listed no tabs" } }
+            let .Some(first) = tabs.at_view(0) else { fail Problem { what: "Firefox has no page" } }
+            b.session = text_at(first, "context")?
+        }
+        let _ = b.call("browsingContext.navigate", "{\"context\":${quote(b.session)},\"url\":${quote(url)},\"wait\":\"interactive\"}")?
+        return
+    }
     if b.session.is_empty() {
         let targets = b.call("Target.getTargets", "{}")?
         let page = page_target(targets)?
@@ -57,10 +84,10 @@ pub fn Browser.visit(mut b: Browser, url: str) needs { std.sys.Clock } fails { P
     let _ = b.call("Page.navigate", "{\"url\":${quote(url)}}")?
 }
 
-/// Closes Chrome the way a person would, then makes sure it is gone.
+/// Closes the browser the way a person would, then makes sure it is gone.
 pub fn Browser.quit(move b: Browser) needs { std.sys.Process, std.sys.Clock } {
     b.session = ""
-    let asked = try b.call("Browser.close", "{}")
+    let asked = try b.call(if b.firefox { "browser.close" } else { "Browser.close" }, "{}")
     let gone = (try b.child.wait_within(10_000_000_000)).ok() ?? .None
     let Browser { child, .. } = move b
     let _ = asked.is_ok() && gone.is_some()
@@ -71,7 +98,7 @@ pub fn quote(text: str) -> str { std.json.encode(text) }
 
 priv fn text_at(v: std.json.Value, key: str) -> str fails { Problem } {
     if v.get_view(key) is .Some(found) && found.as_str() is .Some(text) { return text }
-    fail Problem { what: "Chrome's answer has no text field $key: ${v.encode()}" }
+    fail Problem { what: "The browser's answer has no text field $key: ${v.encode()}" }
 }
 
 priv fn page_target(targets: std.json.Value) -> str fails { Problem } {
@@ -82,7 +109,7 @@ priv fn page_target(targets: std.json.Value) -> str fails { Problem } {
     fail Problem { what: "Chrome has no page" }
 }
 
-/// Runs one DevTools command and returns its result.
+/// Runs one command of the browser's own protocol and returns its result.
 pub fn Browser.call(mut b: Browser, method: str, params: str) -> std.json.Value
     needs { std.sys.Clock } fails { Problem } {
     let id = b.post(method, params)?
@@ -101,10 +128,10 @@ pub fn Browser.call(mut b: Browser, method: str, params: str) -> std.json.Value
 priv fn Browser.post(mut b: Browser, method: str, params: str) -> u64 fails { Problem } {
     let id = b.next_id
     b.next_id += 1
-    let session = if b.session.is_empty() { "" } else { ",\"sessionId\":${quote(b.session)}" }
+    let session = if b.firefox || b.session.is_empty() { "" } else { ",\"sessionId\":${quote(b.session)}" }
     let line = std.bytes.of_str("{\"id\":$id,\"method\":\"$method\",\"params\":$params$session}")
     line.push(0)
-    try { b.child.write_all(line)? } catch { std.sys.IoError { .. } => fail Problem { what: "${b.name}: Chrome is gone" } }
+    try { b.child.write_all(line)? } catch { std.sys.IoError { .. } => fail Problem { what: "${b.name}: the browser is gone" } }
     id
 }
 
@@ -115,13 +142,13 @@ priv fn Browser.next_message(mut b: Browser, wait_ms: u64) -> Option<std.json.Va
         b.scanned = end
         let got = try { b.child.read_stdout_within(mut b.rx, wait_ms * 1_000_000)? } catch {
             std.sys.IoError { kind: .TimedOut, .. } => return .None
-            std.sys.IoError { .. } => fail Problem { what: "${b.name}: lost Chrome" }
+            std.sys.IoError { .. } => fail Problem { what: "${b.name}: lost the browser" }
         }
-        if got == 0 { fail Problem { what: "${b.name}: Chrome exited" } }
+        if got == 0 { fail Problem { what: "${b.name}: the browser exited" } }
         return .None
     }
     let parsed = try { std.json.Value.parse_bytes(b.rx.view_range(0, end))? } catch {
-        _ => fail Problem { what: "${b.name}: Chrome sent bad JSON" }
+        _ => fail Problem { what: "${b.name}: the browser sent bad JSON" }
     }
     b.rx.consume(end + 1)
     b.scanned = 0
@@ -133,17 +160,26 @@ priv fn Browser.on_event(mut b: Browser, message: std.json.Value) fails { Proble
     let .Some(name) = message.get_view("method") else { return }
     let .Some(params) = message.get_view("params") else { return }
     match name.as_str() ?? "" {
-        "Network.requestWillBeSent" => {
+        "Network.requestWillBeSent" | "network.beforeRequestSent" => {
             if params.get_view("request") is .Some(r) { b.requested.push(text_at(r, "url")?) }
         }
         "Runtime.exceptionThrown" => b.errors.push(params.encode())
         "Runtime.consoleAPICalled" => if text_at(params, "type")? == "error" { b.errors.push(params.encode()) }
+        "log.entryAdded" => if text_at(params, "level")? == "error" { b.errors.push(params.encode()) }
         _ => {}
     }
 }
 
-/// The value of a JavaScript expression in the page.
+/// Runs `js` in Firefox's page and returns its description of the value.
+priv fn Browser.evaluate(mut b: Browser, js: str) -> std.json.Value needs { std.sys.Clock } fails { Problem } {
+    let out = b.call("script.evaluate", "{\"expression\":${quote(js)},\"target\":{\"context\":${quote(b.session)}},\"awaitPromise\":true,\"userActivation\":true}")?
+    if out.get_view("exceptionDetails") is .Some(e) { fail Problem { what: "${b.name}: $js threw ${e.encode()}" } }
+    out.get("result") ?? fail Problem { what: "${b.name}: $js gave no result" }
+}
+
+/// The value of a JavaScript expression in the page: text, a number, true or false.
 pub fn Browser.eval(mut b: Browser, js: str) -> std.json.Value needs { std.sys.Clock } fails { Problem } {
+    if b.firefox { return b.evaluate(js)?.get("value") ?? std.json.Value.Null }
     let out = b.call("Runtime.evaluate", "{\"expression\":${quote(js)},\"awaitPromise\":true,\"returnByValue\":true,\"userGesture\":true}")?
     if out.get_view("exceptionDetails") is .Some(e) { fail Problem { what: "${b.name}: $js threw ${e.encode()}" } }
     let .Some(result) = out.get_view("result") else { fail Problem { what: "${b.name}: $js gave no result" } }
@@ -165,7 +201,7 @@ pub fn Browser.wait_for(mut b: Browser, what: str, js: str, timeout_ms: u64 = ST
     fail Problem { what: "${b.name}: waited for $what. The page says:\n$page" }
 }
 
-/// Lets `ms` pass while still answering Chrome's events.
+/// Lets `ms` pass while still answering the browser's events.
 pub fn Browser.idle(mut b: Browser, ms: u64) needs { std.sys.Clock } fails { Problem } {
     let until = now_ms() + ms
     while now_ms() < until { let _ = b.next_message(std.num.max(1u64, until - std.num.min(until, now_ms())))? }
@@ -180,10 +216,21 @@ pub fn Browser.click(mut b: Browser, css: str) needs { std.sys.Clock } fails { P
 pub fn Browser.type_into(mut b: Browser, css: str, text: str) needs { std.sys.Clock } fails { Problem } {
     b.wait_for(css, "document.querySelector(${quote(css)})")?
     let _ = b.eval("document.querySelector(${quote(css)}).focus()")?
+    if b.firefox {
+        if !(b.eval("document.execCommand('insertText', false, ${quote(text)})")?.as_bool() ?? false) {
+            fail Problem { what: "${b.name}: $css took no text" }
+        }
+        return
+    }
     let _ = b.call("Input.insertText", "{\"text\":${quote(text)}}")?
 }
 
 pub fn Browser.choose_file(mut b: Browser, css: str, path: str) needs { std.sys.Clock } fails { Problem } {
+    if b.firefox {
+        let input = quote(text_at(b.evaluate("document.querySelector(${quote(css)})")?, "sharedId")?)
+        let _ = b.call("input.setFiles", "{\"context\":${quote(b.session)},\"element\":{\"sharedId\":$input},\"files\":[${quote(path)}]}")?
+        return
+    }
     let found = b.call("Runtime.evaluate", "{\"expression\":${quote("document.querySelector(${quote(css)})")}}")?
     let .Some(result) = found.get_view("result") else { fail Problem { what: "no $css" } }
     let object = quote(text_at(result, "objectId")?)
@@ -192,6 +239,10 @@ pub fn Browser.choose_file(mut b: Browser, css: str, path: str) needs { std.sys.
 
 /// Saves downloads into `dir`.
 pub fn Browser.download_to(mut b: Browser, dir: str) needs { std.sys.Clock } fails { Problem } {
+    if b.firefox {
+        let _ = b.call("browser.setDownloadBehavior", "{\"downloadBehavior\":{\"type\":\"allowed\",\"destinationFolder\":${quote(dir)}}}")?
+        return
+    }
     let session = std.mem.take(mut b.session)
     let _ = b.call("Browser.setDownloadBehavior", "{\"behavior\":\"allow\",\"downloadPath\":${quote(dir)}}")?
     b.session = session
@@ -199,9 +250,10 @@ pub fn Browser.download_to(mut b: Browser, dir: str) needs { std.sys.Clock } fai
 
 /// Writes a PNG of the page to `path`.
 pub fn Browser.screenshot(mut b: Browser, path: str) needs { std.sys.Clock, std.sys.Fs } fails { Problem, std.sys.IoError } {
-    let shot = b.call("Page.captureScreenshot", "{\"format\":\"png\"}")?
+    let shot = if b.firefox { b.call("browsingContext.captureScreenshot", "{\"context\":${quote(b.session)}}")? }
+        else { b.call("Page.captureScreenshot", "{\"format\":\"png\"}")? }
     let bytes = try { std.enc.base64_decode_vec(text_at(shot, "data")?, .Standard)? } catch {
-        std.Malformed { .. } => fail Problem { what: "Chrome sent a bad picture" }
+        std.Malformed { .. } => fail Problem { what: "the browser sent a bad picture" }
         Problem { what } => fail Problem { what }
     }
     std.sys.Fs.write(path, bytes)?
@@ -210,6 +262,10 @@ pub fn Browser.screenshot(mut b: Browser, path: str) needs { std.sys.Clock, std.
 /// Open another tab in the same profile and return the previous session.
 pub fn Browser.new_tab(mut b: Browser) -> str needs { std.sys.Clock } fails { Problem } {
     let previous = b.session.clone()
+    if b.firefox {
+        b.session = text_at(b.call("browsingContext.create", "{\"type\":\"tab\"}")?, "context")?
+        return previous
+    }
     b.session = ""
     let created = b.call("Target.createTarget", "{\"url\":\"about:blank\"}")?
     let page = text_at(created, "targetId")?

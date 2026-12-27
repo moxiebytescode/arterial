@@ -1,6 +1,6 @@
 # Verification and browser tests
 
-These results come from one Linux x86-64 virtual machine with 8 cores, Blood 0.0.24, and Chrome for Testing 159.0.8154.112 in headless mode.
+These results come from one Linux x86-64 virtual machine with 8 cores, Blood 0.0.24, Chrome for Testing 159.0.8154.112 and Firefox 162.0.2, both in headless mode.
 
 See [the experimental baseline](baseline.md) for the newer encrypted stores, browser peers, app permissions and Tor communities.
 
@@ -113,9 +113,15 @@ name with `--replay TOKEN` instead of `--fuzz 256`. For an in-process
 tokens are scoped to the driver. Keep the test name and generator unchanged
 when replaying.
 
-## Real Chrome
+## Real browsers
 
-`./check` ends with `web/check peers`, which drives the desktop in separate Chrome profiles. `web/check tor` does the same for a Tor community. [Verification](baseline.md#verification) lists what each one covers.
+`./check` ends with `web/check peers`, which drives the desktop in separate Chrome profiles. `web/check firefox` runs the
+same checks in Firefox, apart from passkeys, because only Chrome can simulate a security key. `web/check tor` drives a Tor
+community in Chrome. [Verification](baseline.md#verification) lists what each one covers.
+
+Firefox takes commands on a WebSocket, and Chrome on a pipe. `e2e/firefox` joins the two, so both browsers run the same test
+code. `FIREFOX` names the program if `firefox` is not on the path. Firefox hides local addresses behind `.local` names, so the
+direct links need multicast DNS (UDP port 5353) on this computer. A firewall that drops it makes that part fail.
 
 `e2e/rules.blood`, part of `web/check peers`, checks three rules that live in the page's JavaScript, where
 no Blood test sees them. It runs the real page, then copies with one rule taken out. The run fails unless
@@ -146,7 +152,7 @@ The last check uses a stand-in for Tor and the exchange. The page code, the link
 On GitHub two more things apply. A release uses neither and runs everything from scratch.
 
 - **A job that passed is not run again while its inputs are the same.** The inputs are every tracked file except
-  Markdown, and the runner image, which supplies Clang, LLD, Chrome and FUSE. The compiler, the packages and the other
+  Markdown, and the runner image, which supplies Clang, LLD, the browsers and FUSE. The compiler, the packages and the other
   downloads are pinned in those files. `Secrets and scripts` always runs.
 - **Blood's build cache is kept between runs.** Blood names each entry by the hash of the sources, compiler and flags
   that made it, and rebuilds whatever changed. Main saves the cache after a merge. Pull requests read it and cannot
@@ -156,7 +162,8 @@ On GitHub two more things apply. A release uses neither and runs everything from
 
 - Two physical computers in one community.
 - Delivery speed. The earlier measurements used the native node, which has been removed.
-- Chrome with a visible window, and any browser other than Chrome.
+- A browser with a visible window, and any browser other than Chrome and Firefox. Safari is one.
+- In Firefox: passkeys, Tor communities, and the `interop` check.
 - macOS and Linux arm64. The launcher pins their compilers, but nobody has run them.
 - A single 100 MB file, sustained load for hours, many members, and slow or lossy real networks.
 - Failing disks, and a power loss while IndexedDB writes.

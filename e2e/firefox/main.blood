@@ -1,0 +1,102 @@
+/// Gives Firefox the same kind of pipe Chrome has: messages on stdin and stdout, each ending in a zero byte.
+namespace arterial.e2e.firefox
+
+@derive(Eq, Show)
+struct Problem { what: str }
+
+const START_MS: u64 = 30_000
+/// A screenshot is the largest message.
+const MOST: u64 = 67_108_864
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let a = std.os.args()
+            if a.len() != 1 { fail Problem { what: "expected PROFILE" } }
+            carry(port(a[0])?)?
+            0
+        } catch {
+            Problem { what } => { std.sys.Stdio.eprintln("firefox: $what"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("firefox: $kind $path"); 1 }
+            _ => { std.sys.Stdio.eprintln("firefox: broken socket"); 1 }
+        }
+    }
+}
+
+/// Firefox writes the port it chose into its profile once it listens.
+fn port(profile: str) -> u16 needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let deadline = std.sys.Clock.now() + START_MS * 1_000_000
+    while std.sys.Clock.now() < deadline {
+        if (try std.sys.Fs.read("$profile/WebDriverBiDiServer.json")).ok() is .Some(bytes)
+            && (try std.json.Value.parse_bytes(bytes)).ok() is .Some(told)
+            && told.get_view("ws_port") is .Some(v) && v.as_u64() is .Some(n) { return n.to_u16() }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail Problem { what: "Firefox never opened its test port" }
+}
+
+fn mask() -> [u8; 4] needs { std.sys.Random } fails { Problem } {
+    let b = (try std.sys.Random.bytes(4)).ok() ?? fail Problem { what: "no randomness" }
+    [b[0], b[1], b[2], b[3]]
+}
+
+/// Passes messages both ways until either side closes.
+fn carry(port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio }
+    fails { Problem, http.WsError, std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let raw = (try std.sys.Random.bytes(16)).ok() ?? fail Problem { what: "no randomness" }
+    let nonce: [u8; 16] = [0; 16]
+    for i in 0..16u64 { nonce[i] = raw[i] }
+    let ws = http.WsClient.connect("127.0.0.1:$port", "/session", nonce, [], .None,
+        http.WsClientConfig { max_frame_bytes: MOST, max_message_bytes: MOST })?
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let commands = std.bytes.Bytes.new()
+    let into = std.bytes.Bytes.new()
+    std.sys.Net.send(fd, ws.tx_view())?
+    ws.consume_tx(ws.tx_view().len)
+    while !std.text.from_utf8_lossy(into).ends_with("\r\n\r\n") {
+        if std.sys.Net.recv_upto(fd, mut into, 1)? == 0 { fail Problem { what: "Firefox refused the connection" } }
+    }
+    // Firefox states a length for the empty answer. The WebSocket rules leave it out, and Blood's client insists.
+    let welcome = std.text.from_utf8_lossy(into).replace("Content-Length: 0\r\n", "")
+    let none: Vec<http.WsEvent> = []
+    ws.receive(std.bytes.of_str(welcome), mut none)?
+    let polled: Vec<std.sys.PollEvent> = []
+    loop {
+        while ws.has_pending_reply() { let _ = ws.encode_next_reply(mask()?) }
+        if ws.has_tx() {
+            std.sys.Net.send(fd, ws.tx_view())?
+            ws.consume_tx(ws.tx_view().len)
+        }
+        polled.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut polled, .None)?
+        for event in polled {
+            into.clear()
+            if event.token.raw == 0 {
+                if std.sys.Stdio.read_in(mut into)? == 0 { return }
+                commands.push_bytes(into)
+                loop {
+                    let end = commands.view_of().find_byte(0, commands.len(), 0)
+                    if end == commands.len() { break }
+                    ws.send_text(std.text.from_utf8_lossy(commands.view_range(0, end)), mask()?)?
+                    commands.consume(end + 1)
+                }
+                continue
+            }
+            if std.sys.Net.recv_upto(fd, mut into, 65536)? == 0 { return }
+            let events: Vec<http.WsEvent> = []
+            ws.receive(into, mut events)?
+            for got in events {
+                match got {
+                    .Message(.Text(text)) => { std.sys.Stdio.write_out(std.bytes.of_str(text))?; std.sys.Stdio.write_out([0])? }
+                    .Closed(_) => return
+                    _ => {}
+                }
+            }
+        }
+    }
+}
