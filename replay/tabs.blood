@@ -1,0 +1,216 @@
+/// Three open tabs: Ada the creator, Grace and Dee. Each has the real client, the real `Delivery` and
+/// its own disks. This file is the page and the link between them: see web/static/portal.js.
+namespace arterial.replay
+
+/// What a test breaks between the tabs, around the unchanged code.
+@derive(Copy, Eq, Show)
+pub enum Mistake {
+    Nothing
+    OnlyCreatorHolds
+    HearsItself
+    DamagedOnTheWay
+    HelperRefuses
+    /// Tabs keep mail without what its sender signed around it, as builds before the signatures did.
+    NoOriginal
+    /// Tabs go on with the rooms they opened with.
+    OldRooms
+    /// Clients never hear one kind of news.
+    NoAnswer
+    NoLost
+    NoKnown
+    NoLetters
+    NoFile
+    NoChoice
+}
+
+pub struct Tabs {
+    pub w: World
+    priv start: World
+    pub tabs: Vec<arterial.mailbox.Delivery>
+    /// The mailbox of each tab. Its client's disk is in `w`.
+    pub disks: Vec<Disk>
+    pub up: [bool; 3]
+    pub slip: Mistake
+    pub next_tag: u64
+    /// Another tab has answered this one since it opened.
+    pub met: [bool; 3]
+    /// Something came from another tab without its sender's signature.
+    pub bare: bool
+}
+
+/// Stands for the post-quantum signature. It fits one signer and one frame.
+priv fn mark(signer: u32, frame: [u8]) -> Vec<u8> {
+    let hash = std.crypto.Sha256.new()
+    hash.update("test signature of $signer: ")
+    hash.update(frame)
+    let row = hash.finish()
+    let out = Vec.filled<u8>(arterial.mailbox.HEAD - 1, 0)
+    for i in 0..out.len() { out[i] = row[i % 32] }
+    out
+}
+
+pub layer Marks: arterial.mailbox.Signatures {
+    fn good(signer: u32, frame: [u8], sign: [u8]) -> bool { sign == mark(signer, frame) }
+}
+
+/// Puts the signature of member `signer`, counted from 1, in front of `frame`.
+pub fn wrap(signer: u32, frame: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [signer.to_u8()]
+    out.push_bytes(mark(signer, frame))
+    out.push_bytes(frame)
+    out
+}
+
+/// `epochs` are those of one private room, or empty for a community without rooms.
+pub fn Tabs.open(epochs: Vec<u32>, slip: Mistake = .Nothing) -> Tabs {
+    let w = World.gather(3, .Standard, .Nothing)
+    if epochs.len() > 0 {
+        w.board = .Some(arterial.Board { members: w.roster.members.clone(), rooms: [
+            arterial.Room { id: seed(80).to_id(), name: "lab", private_room: true, epochs: epochs.clone() }
+        ] })
+    }
+    for i in 0..3u64 { w.close(i); w.open(i) }
+    let t = Tabs { start: w.clone(), w, tabs: [], disks: [], up: [true; 3], slip, next_tag: 1, met: [false; 3], bare: false }
+    t.fresh()
+    t
+}
+
+pub fn Tabs.fresh(mut t: Tabs) {
+    t.w = t.start.clone()
+    t.tabs = [t.delivery(i) for i in 0..3u64]
+    t.disks = [Disk.empty(), Disk.empty(), Disk.empty()]
+    t.up = [true; 3]
+    t.next_tag = 1
+    t.met = [false; 3]
+    t.bare = false
+}
+
+priv fn Tabs.delivery(t: Tabs, i: u64) -> arterial.mailbox.Delivery {
+    let .Some(d) = arterial.mailbox.Delivery.open(t.w.roster.clone(), t.w.board.clone(), i.to_u32() + 1) else { assert false; return t.tabs[i].clone() }
+    d
+}
+
+/// Member `i` closes the tab and unlocks it again. The connection has to be made anew.
+pub fn Tabs.reopen(mut t: Tabs, i: u64) {
+    t.tabs[i] = t.delivery(i)
+    t.met[i] = false
+    t.w.close(i)
+    t.w.open(i)
+    if std.mem.replace(mut t.w.people[i].app, .None) is .Some(app) {
+        app.joined = false
+        t.w.people[i].app = .Some(app)
+    }
+}
+
+/// The owner changes who is in the room, and every tab learns it.
+pub fn Tabs.let_in(mut t: Tabs, mask: u32) {
+    let .Some(board) = t.w.board.clone() else { assert false; return }
+    let counter = std.hot.box_new<u64>(0)
+    provide { CountingEntropy(counter) } { assert board.edit(t.w.people[0].me.id, .Some(board.rooms[0].id), "", mask) }
+    let _ = std.hot.box_into_inner<u64>(counter)
+    t.w.board = .Some(board.clone())
+    for i in 0..3u64 {
+        t.w.install(i)
+        if !(t.slip is .OldRooms) { assert t.tabs[i].admit(t.w.roster.clone(), .Some(board.clone())) }
+    }
+}
+
+/// What member `by` puts on the link for one request.
+pub fn Tabs.packet(t: Tabs, by: u64, move op: arterial.Op, age_ms: u64 = 0) -> Vec<u8> {
+    let me = t.w.people[by].me
+    wrap(by.to_u32() + 1, arterial.Call { workspace: t.w.roster.workspace, from_id: me.id, at_ms: t.w.node_now_ms - age_ms, op }.sign(me))
+}
+
+pub fn Tabs.serve(mut t: Tabs, i: u64, packet: [u8]) -> Option<Vec<u8>> {
+    let disk = std.hot.box_new<Disk>(std.mem.replace(mut t.disks[i], Disk.empty()))
+    let said = provide { DiskStore(disk, .Nothing), SetClock(t.w.node_now_ms), Marks } { t.tabs[i].serve(packet) }
+    t.disks[i] = std.hot.box_into_inner<Disk>(disk)
+    t.forget(i)
+    said
+}
+
+/// Starts a request under a new tag.
+pub fn Tabs.start(mut t: Tabs, by: u64, packet: [u8]) -> (u64, Vec<arterial.mailbox.News>) {
+    let tag = t.next_tag
+    t.next_tag += 1
+    (tag, t.ask(by, tag, packet))
+}
+
+priv fn Tabs.ask(mut t: Tabs, by: u64, tag: u64, packet: [u8]) -> Vec<arterial.mailbox.News> {
+    let disk = std.hot.box_new<Disk>(std.mem.replace(mut t.disks[by], Disk.empty()))
+    let news = provide { DiskStore(disk, .Nothing), SetClock(t.w.node_now_ms) } { t.tabs[by].ask(tag, packet) }
+    t.disks[by] = std.hot.box_into_inner<Disk>(disk)
+    t.forget(by)
+    news
+}
+
+pub fn Tabs.hear(mut t: Tabs, by: u64, tag: u64, bytes: [u8]) -> Vec<arterial.mailbox.News> {
+    let disk = std.hot.box_new<Disk>(std.mem.replace(mut t.disks[by], Disk.empty()))
+    let news = provide { DiskStore(disk, .Nothing), SetClock(t.w.node_now_ms), Marks } { t.tabs[by].hear(tag, bytes) }
+    t.disks[by] = std.hot.box_into_inner<Disk>(disk)
+    t.met[by] = true
+    if news.any({ n => n is .Letters(_) | .File { .. } }) { t.bare = true }
+    news
+}
+
+/// What the page repeats once a minute.
+pub fn Tabs.announce(mut t: Tabs, by: u64) {
+    let disk = std.hot.box_new<Disk>(std.mem.replace(mut t.disks[by], Disk.empty()))
+    let choice = provide { DiskStore(disk, .Nothing) } { t.tabs[by].choice() }
+    t.disks[by] = std.hot.box_into_inner<Disk>(disk)
+    if choice is .Some(listed) { t.pass(by, 0, [.Choice(listed)]) }
+}
+
+priv fn Tabs.forget(mut t: Tabs, i: u64) {
+    if !(t.slip is .NoOriginal) { return }
+    for key in t.disks[i].files.keys().filter({ k => k.starts_with("proof/") }) { let _ = t.disks[i].files.shift_remove(key) }
+}
+
+/// Twenty seconds later, longer than any pause between tries, member `by` does what is due.
+pub fn Tabs.later(mut t: Tabs, by: u64) {
+    for i in 0..3u64 { t.w.pass(i, 20_000) }
+    t.w.run(by, .Tick)
+    t.carry(by)
+}
+
+/// Carries what `by`'s client sends, until it has nothing left to ask.
+pub fn Tabs.carry(mut t: Tabs, by: u64) {
+    let left: u64 = 100
+    while t.w.people[by].flying.len() > 0 {
+        assert left > 0
+        left -= 1
+        let sent = t.w.people[by].flying.remove(0) ?? return
+        let packet = wrap(by.to_u32() + 1, sent.frame)
+        let news = t.ask(by, sent.tag, packet)
+        t.pass(by, sent.tag, news)
+        for i in 0..3u64 {
+            if (i == by && !(t.slip is .HearsItself)) || !t.up[i] || (t.slip is .OnlyCreatorHolds && i != 0) { continue }
+            let .Some(said) = t.serve(i, packet) else { assert false; continue }
+            if t.slip is .HelperRefuses { said = arterial.pack(arterial.Answer.Refused(.Conflict)) }
+            // Only the seals and signatures show damage inside a packet.
+            if t.slip is .DamagedOnTheWay && said.len() > arterial.mailbox.HEAD { said[said.len() - 1] = said[said.len() - 1] ^ 1 }
+            let heard = t.hear(by, sent.tag, said)
+            t.pass(by, sent.tag, heard)
+        }
+        let over = t.tabs[by].end(sent.tag)
+        t.pass(by, sent.tag, over)
+    }
+}
+
+/// Tells the client the news, and gives it the answer afterwards.
+priv fn Tabs.pass(mut t: Tabs, by: u64, tag: u64, move news: Vec<arterial.mailbox.News>) {
+    let slip = t.slip
+    news.retain({ n => !misses(slip, n) })
+    if t.w.tell(by, news) is .Some(answer) { t.w.run(by, .Reply { tag, answer: arterial.pack(answer) }) }
+}
+
+priv fn misses(slip: Mistake, news: arterial.mailbox.News) -> bool {
+    match news {
+        .Answer { .. } => slip is .NoAnswer
+        .Lost(_) => slip is .NoLost
+        .Known(_) => slip is .NoKnown
+        .Letters(_) => slip is .NoLetters
+        .File { .. } => slip is .NoFile
+        .Choice(_) => slip is .NoChoice
+    }
+}

@@ -1,0 +1,612 @@
+/// The promise, written without the mailbox's own types: Grace writes to Dee. Whoever was here took a
+/// copy, and Dee reads it as soon as she and anyone with a copy are here together. Ada is the creator
+/// and is no different from the others.
+namespace arterial.replay
+
+@derive(Copy, Eq, Hash, Show)
+struct Spread {
+    up: [bool; 3], holds: [bool; 3], done: [bool; 3], sent: bool, got: bool
+    /// Dee was handed something without its sender's signature.
+    bare: bool
+    /// Dee was taken out of the room and let back in, which makes a new epoch.
+    moved: bool
+}
+
+const NOBODY_YET: Spread = Spread { up: [true; 3], holds: [false; 3], done: [false; 3], sent: false, got: false, bare: false, moved: false }
+
+@derive(Copy, Eq, Show)
+enum Visit { ComeOrGo(u64), GraceSends, DeeReads, DeeRejoins }
+
+/// What Grace writes. In a room she also writes to Ada, and here only the copy for Dee counts.
+@derive(Copy)
+struct Helping {
+    room: bool
+    file: bool
+    /// The tabs keep mail as builds before the signatures did.
+    old: bool
+}
+
+impl verify.Named<Visit> for Helping { fn action_name(_m: Self, a: Visit) -> str { "$a" } }
+
+impl verify.Model<Spread, Visit> for Helping {
+    fn init(_m: Self, mut out: Vec<Spread>) { out.push(NOBODY_YET) }
+    fn actions(m: Self, s: Spread, mut out: Vec<Visit>) {
+        for i in 0..3u64 { out.push(.ComeOrGo(i)) }
+        if s.up[1] && !s.sent { out.push(.GraceSends) }
+        if s.up[2] { out.push(.DeeReads) }
+        if m.room && !s.moved { out.push(.DeeRejoins) }
+    }
+    fn step(m: Self, s: Spread, a: Visit) -> Option<Spread> {
+        let n = s
+        match a {
+            .ComeOrGo(i) => n.up[i] = !s.up[i]
+            .GraceSends => {
+                if !s.up[1] || s.sent { return .None }
+                n.sent = s.up[0] || s.up[2]
+                // With nobody here she does not get past the first of several uploads.
+                if n.sent || !(m.room || m.file) {
+                    for i in 0..3u64 { if s.up[i] && !s.done[i] { n.holds[i] = true } }
+                }
+            }
+            .DeeReads => {
+                if !s.up[2] { return .None }
+                let near = false
+                for i in 0..3u64 {
+                    if s.up[i] && s.holds[i] {
+                        near = true
+                        if m.old && i != 2 { n.bare = true }
+                    }
+                }
+                if near {
+                    n.got = true
+                    // Her confirmation reaches whoever is here, and they drop their copies.
+                    for i in 0..3u64 { if s.up[i] { n.holds[i] = false; n.done[i] = true } }
+                }
+            }
+            // It takes nothing away from what was already sent to her.
+            .DeeRejoins => {
+                if !m.room || s.moved { return .None }
+                n.moved = true
+            }
+        }
+        .Some(n)
+    }
+}
+
+/// `reached` remembers the tabs after each history. The check starts every step from the beginning, and the
+/// signatures in the histories they share would take most of its time.
+struct Post { t: Tabs, what: Helping, moved: bool, history: str, reached: Map<str, Tabs> }
+
+fn post(what: Helping, slip: Mistake) -> Post {
+    let epochs: Vec<u32> = if what.room { [7] } else { [] }
+    Post { t: Tabs.open(epochs, slip), what, moved: false, history: "", reached: Map.new() }
+}
+
+/// The newest item on the screen of member `whose` that Grace wrote.
+fn Post.newest(p: Post, whose: u64) -> Option<arterial.Item> {
+    let items = p.t.w.items(whose)
+    items.retain({ i => i.key.from_id == p.t.w.people[1].me.id })
+    if items.len() == 0 { .None } else { .Some(items[items.len() - 1].clone()) }
+}
+
+fn Post.carry_out(mut p: Post, a: Visit) {
+    match a {
+        .ComeOrGo(i) => p.t.up[i] = !p.t.up[i]
+        .GraceSends => {
+            let mine = p.newest(1)
+            // An unsent message from before a change of members is refused, so she writes it again.
+            if mine is .None || (mine is .Some(i) && i.state is .Refused(_)) {
+                let to = if p.t.w.board is .Some(b) { b.rooms[0].id } else { p.t.w.people[2].me.id }
+                let file: Option<(str, Vec<u8>)> = if p.what.file { .Some(("note.bin", [1, 2, 3])) } else { .None }
+                p.t.w.run(1, .Compose { to, text: "hello Dee", file })
+            }
+            p.t.carry(1)
+            p.t.later(1)
+        }
+        // The first tab to answer ends a request. What a slower one brings is on screen after the next.
+        .DeeReads => for _ in 0..2u64 { p.t.later(2) }
+        .DeeRejoins => { p.t.let_in(3); p.t.let_in(7) }
+    }
+}
+
+impl verify.Sut<Spread, Visit> for Post {
+    fn reset(mut p: Self) { p.t.fresh(); p.moved = false; p.history = "" }
+    fn apply(mut p: Self, a: Visit) fails { verify.Refused } {
+        let sent = p.newest(1) is .Some(i) && i.state is .Sent
+        match a {
+            .ComeOrGo(_) => {}
+            .GraceSends => if !p.t.up[1] || sent { fail verify.Refused {} }
+            .DeeReads => if !p.t.up[2] { fail verify.Refused {} }
+            .DeeRejoins => {
+                if !p.what.room || p.moved { fail verify.Refused {} }
+                p.moved = true
+            }
+        }
+        p.history = "${p.history} $a"
+        if p.reached.lookup(p.history) is .Some(then) {
+            p.t = then
+            return
+        }
+        p.carry_out(a)
+        p.reached.insert(p.history.clone(), p.t.clone())
+    }
+    fn observe(p: Self) -> Spread {
+        let s = NOBODY_YET
+        s.up = p.t.up
+        s.moved = p.moved
+        s.bare = p.t.bare
+        s.sent = p.newest(1) is .Some(i) && i.state is .Sent
+        s.got = p.newest(2) is .Some(i) && i.state is .Received && i.text == "hello Dee"
+        let dee = p.t.w.people[2].me.id.hex()
+        for i in 0..3u64 {
+            let d = p.t.disks[i]
+            s.holds[i] = d.count("mail/$dee/") == 1 && (!p.what.file || d.count("blob/$dee/") == 1)
+            s.done[i] = d.count("done/mail/$dee/") == 1 && (!p.what.file || d.count("done/blob/$dee/") == 1)
+        }
+        s
+    }
+}
+
+/// Requires the real tabs to follow the model, and every named slip to be noticed.
+fn holds_for(what: Helping, slips: Vec<(str, Mistake)>) needs { std.test.Asserts } {
+    let spec = verify.spec<Helping, Spread, Visit>(what)
+    let space = spec.explore(.{ name: "helpers", deadlock: true })
+    let p = post(what, if what.old { .NoOriginal } else { .Nothing })
+    spec.try_conform(space, mut p, .{ name: "helpers" }).assert_proved()
+    for (name, slip) in slips {
+        let broken = post(what, slip)
+        verify.breaks(name, spec.try_conform(space, mut broken, .{ name: "helpers" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "a message arrives when its reader meets anyone who holds it" {
+    holds_for(Helping { room: false, file: false, old: false }, [
+        ("only the creator holds mail", .OnlyCreatorHolds), ("a tab counts its own echo as another's", .HearsItself)
+        ("packets change on the way", .DamagedOnTheWay), ("helpers refuse everything", .HelperRefuses)
+        ("helpers lose the signed original", .NoOriginal), ("a client never gets its answer", .NoAnswer)
+        ("a client never learns that nobody was there", .NoLost), ("a late helper is not told again", .NoKnown)
+    ])
+}
+
+test "a room's message arrives the same way, also after its reader left the room and came back" {
+    holds_for(Helping { room: true, file: false, old: false }, [
+        ("helpers lose the signed original", .NoOriginal), ("tabs keep the rooms they opened with", .OldRooms)
+        ("packets change on the way", .DamagedOnTheWay), ("a late helper is not told again", .NoKnown)
+    ])
+}
+
+test "a room's attachment arrives with its message" {
+    holds_for(Helping { room: true, file: true, old: false }, [
+        ("helpers lose the signed original", .NoOriginal), ("tabs keep the rooms they opened with", .OldRooms)
+    ])
+}
+
+test "mail kept by builds before the signatures still arrives" {
+    holds_for(Helping { room: false, file: true, old: true }, [
+        ("unsigned mail is ignored", .NoLetters), ("unsigned files are ignored", .NoFile)
+    ])
+}
+
+/// Who knows Ada's or Grace's choice about the directory. Dee is the other one, and may be away.
+@derive(Copy, Eq, Hash, Show)
+struct Told { near: bool, joined: bool, met: bool, chose: Option<bool>, knows: Option<bool> }
+
+@derive(Copy, Eq, Show)
+enum Word { DeeComesOrGoes, Choose(bool), Reopen, Later, Minute }
+
+@derive(Copy)
+struct Telling { creator: bool }
+
+impl verify.Named<Word> for Telling { fn action_name(_m: Self, a: Word) -> str { "$a" } }
+
+impl verify.Model<Told, Word> for Telling {
+    fn init(_m: Self, mut out: Vec<Told>) { out.push(Told { near: true, joined: true, met: false, chose: .None, knows: .None }) }
+    fn actions(_m: Self, s: Told, mut out: Vec<Word>) {
+        for a in [Word.DeeComesOrGoes, .Reopen, .Later, .Minute] { out.push(a) }
+        if s.joined { out.push(.Choose(true)); out.push(.Choose(false)) }
+    }
+    fn step(m: Self, s: Told, a: Word) -> Option<Told> {
+        let n = s
+        match a {
+            .DeeComesOrGoes => n.near = !s.near
+            .Reopen => { n.joined = false; n.met = false }
+            .Choose(listed) => {
+                if !s.joined { return .None }
+                n.chose = .Some(listed)
+                if s.near { n.knows = n.chose; n.met = true }
+            }
+            // The first meeting tells her. Someone who has not joined yet stays silent until the minute is
+            // over. The creator joins alone, so that is never the creator.
+            .Later => {
+                n.joined = s.joined || s.near || m.creator
+                if s.near && !s.met && s.chose.is_some() && (s.joined || m.creator) { n.knows = s.chose }
+                n.met = s.met || s.near
+            }
+            .Minute => if s.near && s.joined && s.chose.is_some() { n.knows = s.chose; n.met = true }
+        }
+        .Some(n)
+    }
+}
+
+struct Chooser { t: Tabs, by: u64 }
+
+fn standing_of(disk: Disk, of: arterial.Id) -> Option<bool> {
+    match (disk.count("listed/${of.hex()}"), disk.count("unlisted/${of.hex()}")) { (1, 0) => .Some(true), (0, 1) => .Some(false), _ => .None }
+}
+
+impl verify.Sut<Told, Word> for Chooser {
+    fn reset(mut c: Self) { c.t.fresh(); c.t.up[1 - c.by] = false }
+    fn apply(mut c: Self, a: Word) fails { verify.Refused } {
+        let joined = c.observe().joined
+        match a {
+            .DeeComesOrGoes => c.t.up[2] = !c.t.up[2]
+            .Reopen => c.t.reopen(c.by)
+            .Choose(listed) => {
+                if !joined { fail verify.Refused {} }
+                c.t.w.run(c.by, .Publish(listed))
+                c.t.carry(c.by)
+            }
+            .Later => c.t.later(c.by)
+            .Minute => { c.t.announce(c.by); c.t.carry(c.by) }
+        }
+    }
+    fn observe(c: Self) -> Told {
+        let me = c.t.w.people[c.by].me.id
+        Told {
+            near: c.t.up[2], joined: c.t.w.people[c.by].app is .Some(app) && app.joined, met: c.t.met[c.by]
+            chose: standing_of(c.t.disks[c.by], me), knows: standing_of(c.t.disks[2], me)
+        }
+    }
+}
+
+test "a member who was away learns a directory choice at the first meeting or within a minute" {
+    for by in 0..2u64 {
+        let spec = verify.spec<Telling, Told, Word>(Telling { creator: by == 0 })
+        let space = spec.explore(.{ name: "directory choice", deadlock: true })
+        let c = Chooser { t: Tabs.open([]), by }
+        spec.try_conform(space, mut c, .{ name: "directory choice" }).assert_proved()
+        c.t.slip = .NoChoice
+        verify.breaks("a choice is not passed on", spec.try_conform(space, mut c, .{ name: "directory choice" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+/// The promise about one request: whatever comes back, and whenever the wait ends, it gets one result.
+/// `junk` changes nothing. It is here so that every later step is also checked after junk.
+@derive(Copy, Eq, Hash, Show)
+struct Waited { asked: bool, over: bool, met: bool, junk: bool, result: Result, results: u8 }
+
+@derive(Copy, Eq, Hash, Show)
+enum Result { None, Yes, Later, Lost }
+
+@derive(Copy, Eq, Show)
+enum Event { Ask, Junk, Refused, Done, End }
+
+@derive(Copy, Eq, Show)
+enum Want { Upload, Tell, Mail, File }
+
+@derive(Copy)
+struct Waiting { want: Want, creator: bool }
+
+impl verify.Named<Event> for Waiting { fn action_name(_m: Self, e: Event) -> str { "$e" } }
+
+impl verify.Model<Waited, Event> for Waiting {
+    fn init(_m: Self, mut out: Vec<Waited>) { out.push(Waited { asked: false, over: false, met: false, junk: false, result: .None, results: 0 }) }
+    fn actions(_m: Self, s: Waited, mut out: Vec<Event>) {
+        if !s.over { out.push(.Ask) }
+        for e in [Event.Junk, .Refused, .Done, .End] { out.push(e) }
+    }
+    fn step(m: Self, s: Waited, e: Event) -> Option<Waited> {
+        let n = s
+        let result = Result.None
+        match e {
+            // Asking again with the same tag changes nothing.
+            .Ask => {
+                n.asked = true
+                if m.creator && m.want != .File { result = .Yes }
+            }
+            .Junk => n.junk = true
+            .Refused | .Done => {
+                if !s.asked || s.over { return .Some(s) }
+                n.met = true
+                if m.want is .Tell | .Mail || (m.want is .Upload && e is .Done) { result = .Yes }
+            }
+            .End => {
+                if !s.asked || s.over { return .Some(s) }
+                n.over = true
+                result = if s.met { .Later } else { .Lost }
+            }
+        }
+        if s.result is .None && result != .None {
+            n.result = result
+            n.results = 1
+        }
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq)
+enum Fumble { Nothing, JunkCounts, NeverEnds, PassedOnTwice }
+
+struct OneRequest { t: Tabs, want: Want, by: u64, seen: Waited, fumble: Fumble }
+
+fn OneRequest.note(mut o: OneRequest, news: Vec<arterial.mailbox.News>) {
+    // The broken page hands the same news on once more.
+    if o.fumble is .PassedOnTwice { o.count(news) }
+    o.count(news)
+}
+
+fn OneRequest.count(mut o: OneRequest, news: Vec<arterial.mailbox.News>) {
+    for n in news {
+        let got: Result = match n {
+            .Lost(_) => .Lost
+            .Answer { answer, .. } => match answer { .Done | .Mail(_) => .Yes, .Refused(.Unavailable) => .Later, _ => .None }
+            _ => continue
+        }
+        o.seen.result = got
+        o.seen.results += 1
+    }
+}
+
+impl verify.Sut<Waited, Event> for OneRequest {
+    fn reset(mut o: Self) {
+        o.t.fresh()
+        o.t.next_tag = 1
+        o.seen = Waited { asked: false, over: false, met: false, junk: false, result: .None, results: 0 }
+    }
+    fn apply(mut o: Self, e: Event) fails { verify.Refused } {
+        let open = o.seen.asked && !o.seen.over
+        match e {
+            .Ask => {
+                if o.seen.over { fail verify.Refused {} }
+                let grace = who(o.t.w, 1).id
+                let op: arterial.Op = match o.want {
+                    .Upload => .Put { to: who(o.t.w, 2).id, id: arterial.Id { raw: [9; 16] }, kind: .Message, sealed: [1] }
+                    .Tell => .Publish(true)
+                    .Mail => .List
+                    .File => .Fetch { from_id: grace, id: arterial.Id { raw: [8; 16] } }
+                }
+                let packet = o.t.packet(o.by, op)
+                o.t.next_tag = 1
+                let (_, news) = o.t.start(o.by, packet)
+                o.seen.asked = true
+                o.note(news)
+            }
+            .Junk => {
+                o.seen.junk = true
+                let bytes: Vec<u8> = if o.fumble is .JunkCounts { arterial.pack(arterial.Answer.Done) } else { [255, 255, 255] }
+                let news = o.t.hear(o.by, 1, bytes)
+                o.note(news)
+                // Nothing for another request counts either.
+                let other = o.t.hear(o.by, 2, arterial.pack(arterial.Answer.Done))
+                o.note(other)
+            }
+            .Refused | .Done => {
+                let news = o.t.hear(o.by, 1, arterial.pack(if e is .Done { arterial.Answer.Done } else { arterial.Answer.Refused(.Conflict) }))
+                if open { o.seen.met = true }
+                o.note(news)
+            }
+            .End => {
+                if !(o.fumble is .NeverEnds) {
+                    let news = o.t.tabs[o.by].end(1)
+                    o.note(news)
+                }
+                if open { o.seen.over = true }
+            }
+        }
+    }
+    fn observe(o: Self) -> Waited { o.seen }
+}
+
+test "every request gets one result whatever comes back" {
+    for want in [Want.Upload, .Tell, .Mail, .File] {
+        for creator in [false, true] {
+            let spec = verify.spec<Waiting, Waited, Event>(Waiting { want, creator })
+            let space = spec.explore(.{ name: "one request", deadlock: true })
+            let o = OneRequest { t: Tabs.open([]), want, by: if creator { 0 } else { 1 }, seen: Waited { asked: false, over: false, met: false, junk: false, result: .None, results: 0 }, fumble: .Nothing }
+            spec.try_conform(space, mut o, .{ name: "one request" }).assert_proved()
+            if creator { continue }
+            for (what, fumble) in [("junk counts as an answer", Fumble.JunkCounts), ("the wait never ends", .NeverEnds), ("a result is passed on twice", .PassedOnTwice)] {
+                o.fumble = fumble
+                verify.breaks(what, spec.try_conform(space, mut o, .{ name: "one request" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+            }
+        }
+    }
+}
+
+/// Hands `packet` to member `by` as if another tab had held it. Returns how much mail they then hold.
+fn Tabs.given(mut t: Tabs, by: u64, move packet: Vec<u8>) -> u64 {
+    let (tag, _) = t.start(by, t.packet(by, .List))
+    let _ = t.hear(by, tag, arterial.pack(arterial.Answer.Packets([packet])))
+    let _ = t.tabs[by].end(tag)
+    t.disks[by].count("mail/")
+}
+
+test "a helper cannot change, invent or misdirect a packet" {
+    let t = Tabs.open([])
+    let stranger = arterial.Identity.from_seed(seed(55))
+    let op = arterial.Op.Put { to: who(t.w, 2).id, id: arterial.Id { raw: [3; 16] }, kind: .Message, sealed: [1, 2, 3] }
+    let packet = t.packet(1, op.clone(), 90 * 86_400_000)
+    // Every changed byte is refused, wherever it is. One comparison covers the whole test signature, so its ends stand for it.
+    let places: Vec<u64> = [0, 1, arterial.mailbox.HEAD - 1]
+    for i in arterial.mailbox.HEAD..packet.len() { places.push(i) }
+    for i in places {
+        let bad = packet.clone()
+        bad[i] = bad[i] ^ 1
+        assert t.given(2, bad) == 0
+    }
+    let forged = std.slice.to_vec(packet[..arterial.mailbox.HEAD])
+    forged.push_bytes(arterial.Call { workspace: t.w.roster.workspace, from_id: who(t.w, 1).id, at_ms: t.w.node_now_ms, op: op.clone() }.sign(stranger))
+    assert t.given(2, forged) == 0
+    // A signature is worth nothing in front of another member's packet, another packet, or as another member's.
+    let grace = packet[arterial.mailbox.HEAD..]
+    let other = t.packet(1, .List)
+    let ada = wrap(1, grace)
+    ada[0] = 2
+    let swapped = std.slice.to_vec(other[..arterial.mailbox.HEAD])
+    swapped.push_bytes(grace)
+    for bad in [wrap(1, grace), ada, swapped] { assert t.given(2, bad.clone()) == 0 }
+    // Each of these has a post-quantum signature that fits, so only one other thing is wrong with it.
+    let me = t.w.people[1].me
+    let call = arterial.Call { workspace: t.w.roster.workspace, from_id: me.id, at_ms: t.w.node_now_ms, op: op.clone() }
+    let elsewhere = arterial.Call { workspace: seed(56), from_id: me.id, at_ms: call.at_ms, op: op.clone() }
+    let early = arterial.Call { workspace: call.workspace, from_id: me.id, at_ms: call.at_ms + arterial.MAX_SKEW_MS + 1, op }
+    for frame in [call.sign(stranger), elsewhere.sign(me), early.sign(me)] { assert t.given(2, wrap(2, frame)) == 0 }
+    // Dee's tab knows that Grace was taken out of the community.
+    let revoked = "revoked/${me.id.hex()}"
+    t.disks[2].files.insert(revoked.clone(), [1])
+    assert t.given(2, packet.clone()) == 0
+    let _ = t.disks[2].files.shift_remove(revoked)
+    // It is Dee's, so Ada does not take it as her own.
+    assert t.given(0, packet.clone()) == 0
+    // Age alone does not spoil it: Dee may have been away for months.
+    assert t.given(2, packet.clone()) == 1
+    assert t.given(2, packet) == 1
+}
+
+test "a packet for a room is kept only from someone who was in the room with its reader" {
+    // Dee was in the room at first and is not now. Grace always was.
+    let t = Tabs.open([7, 3])
+    let .Some(board) = t.w.board.clone() else { assert false; return }
+    let lab = board.rooms[0].id
+    let grace = t.w.people[1].me.id
+    let n: u8 = 0
+    for (from, room, epoch, kept) in [
+        (2u64, lab, 2u64, false), // Dee writes to a room she is not in.
+        (0u64, lab, 0u64, false), (0u64, lab, 3u64, false), // There is no such epoch.
+        (0u64, seed(81).to_id(), 1u64, false), // Nobody here knows that room.
+        (0u64, lab, 2u64, true), (0u64, lab, 1u64, true), (2u64, lab, 1u64, true) // Mail from before a change still counts.
+    ] {
+        n += 1
+        let op = arterial.Op.RoomPut { room, epoch, build: .None, to: grace, id: arterial.Id { raw: [n; 16] }, kind: .Message, sealed: [n] }
+        let before = t.disks[1].count("mail/")
+        assert t.given(1, t.packet(from, op)) == before + if kept { 1u64 } else { 0u64 }
+    }
+    // Ada wrote to the room, but this copy names a reader who is no longer in it.
+    let late = arterial.Op.RoomPut { room: lab, epoch: 2, build: .None, to: t.w.people[2].me.id, id: arterial.Id { raw: [90; 16] }, kind: .Message, sealed: [1] }
+    assert t.given(2, t.packet(0, late)) == 0
+    // A tab without rooms takes none.
+    let plain = Tabs.open([])
+    let op = arterial.Op.RoomPut { room: lab, epoch: 1, build: .None, to: grace, id: arterial.Id { raw: [91; 16] }, kind: .Message, sealed: [1] }
+    assert plain.given(1, plain.packet(0, op)) == 0
+}
+
+test "a helper hands over an attachment as its sender signed it" {
+    for epochs in [Vec<u32>.new(), [7]] {
+        let t = Tabs.open(epochs)
+        let (from_id, to, id) = (t.w.people[1].me.id, t.w.people[2].me.id, arterial.Id { raw: [8; 16] })
+        let sealed: Vec<u8> = [4, 5, 6]
+        let op: arterial.Op = if t.w.board is .Some(b) {
+            .RoomPut { room: b.rooms[0].id, epoch: 1, build: .None, to, id, kind: .Blob, sealed: sealed.clone() }
+        } else { .Put { to, id, kind: .Blob, sealed: sealed.clone() } }
+        let sent = t.packet(1, op)
+        assert t.serve(0, sent) == .Some(arterial.pack(arterial.Answer.Done))
+        let ask = t.packet(2, .Fetch { from_id, id })
+        let .Some(said) = t.serve(0, ask) else { assert false; return }
+        assert said == arterial.pack(arterial.Answer.Packets([sent]))
+        let (tag, _) = t.start(2, ask)
+        let news = t.hear(2, tag, said)
+        assert news.len() == 1 && news[0] is .Answer { answer: .Blob(bytes), .. } && bytes == sealed
+    }
+}
+
+/// A disk that can be read and takes nothing new.
+layer FullDisk(files: Disk): arterial.port.Store {
+    fn get(key: str) -> Option<Vec<u8>> { files.files.lookup(key) }
+    fn put(_key: str, _value: [u8]) fails { arterial.port.Unavailable } { fail arterial.port.Unavailable {} }
+    fn remove(_key: str) fails { arterial.port.Unavailable } { fail arterial.port.Unavailable {} }
+    fn keys(prefix: str) -> Vec<str> { files.files.keys().filter({ k => k.starts_with(prefix) }) }
+}
+
+test "a helper that cannot save a packet does not say it has it" {
+    let t = Tabs.open([])
+    let packet = t.packet(0, blob(t, 1, 1))
+    let said = provide { FullDisk(Disk.empty()), SetClock(t.w.node_now_ms), Marks } { t.tabs[2].serve(packet) }
+    assert said == .Some(arterial.pack(arterial.Answer.Refused(.Unavailable)))
+    assert t.serve(2, packet) == .Some(arterial.pack(arterial.Answer.Done))
+}
+
+fn blob(t: Tabs, n: u8, to: u64) -> arterial.Op {
+    arterial.Op.Put { to: who(t.w, to).id, id: arterial.Id { raw: [n; 16] }, kind: .Blob, sealed: [n] }
+}
+
+test "a helper holds a bounded amount for others and always takes its own" {
+    let t = Tabs.open([])
+    let packets = [t.packet(0, blob(t, n.to_u8(), 1)) for n in 1..arterial.mailbox.MAX_HELD_BLOBS + 2]
+    let own = t.packet(0, blob(t, 100, 2))
+    let done: Option<Vec<u8>> = .Some(arterial.pack(arterial.Answer.Done))
+    for i in 0..arterial.mailbox.MAX_HELD_BLOBS { assert t.serve(2, packets[i]) == done }
+    assert t.serve(2, packets[arterial.mailbox.MAX_HELD_BLOBS]) == .Some(arterial.pack(arterial.Answer.Refused(.Full)))
+    // A repeat is still confirmed, Dee's own mail still fits, and the creator holds more.
+    assert t.serve(2, packets[0]) == done
+    assert t.serve(2, own) == done
+    for p in packets { assert t.serve(0, p) == done }
+    // Nobody answers a packet that no member signed.
+    let unsigned = packets[0].clone()
+    unsigned[5] = unsigned[5] ^ 1
+    assert t.serve(0, unsigned) is .None
+}
+
+test "a rule ends a request at once and only this member's own mailbox applies it" {
+    let t = Tabs.open([])
+    let nobody = arterial.Identity.from_seed(seed(55)).id
+    let (_, news) = t.start(1, t.packet(1, .Put { to: nobody, id: arterial.Id { raw: [4; 16] }, kind: .Message, sealed: [1] }))
+    assert news.len() == 1 && news[0] is .Answer { answer: .Refused(.NoRecipient), .. }
+}
+
+test "unsigned mail from another tab is taken only if it opens" {
+    let w = World.start(.Standard, .Nothing)
+    w.run(0, .Compose { to: who(w, 1).id, text: "kept from before", file: .None })
+    let call = w.people[0].flying[0].call()
+    let .Put { id, sealed, .. } = call.op else { assert false; return }
+    let sender = w.roster.members[0]
+    let junk: Vec<u8> = [1, 2, 3]
+    for (body, taken) in [(junk, false), (sealed.clone(), true)] {
+        let letter = arterial.Letter { sender: sender.clone(), id, sealed: body.clone() }
+        w.run(1, .News([.Letters([letter])]))
+        // A forgery leaves no trace, so it cannot hide the real message that comes after it.
+        assert w.items(1).len() == if taken { 1 } else { 0 }
+    }
+    assert w.items(1)[0].text == "kept from before"
+}
+
+test "what cannot be checked is passed on as unsigned, and a file only to who asked for it" {
+    let t = Tabs.open([])
+    let grace = who(t.w, 1)
+    let id = arterial.Id { raw: [6; 16] }
+    let (tag, _) = t.start(2, t.packet(2, .Fetch { from_id: grace.id, id }))
+    let news = t.hear(2, tag, arterial.pack(arterial.Answer.Blob([1, 2])))
+    assert news.any({ n => n is .File { from_id, id: which, sealed } && from_id == grace.id && which == id && sealed == [1, 2] })
+    // It is not in her mailbox, so it is not an answer.
+    assert !news.any({ n => n is .Answer { .. } }) && t.disks[2].files.len() == 0
+    let (next, _) = t.start(2, t.packet(2, .List))
+    assert !t.hear(2, next, arterial.pack(arterial.Answer.Blob([1, 2]))).any({ n => n is .File { .. } })
+    let letter = arterial.Letter { sender: t.w.roster.members[1].clone(), id, sealed: [1, 2] }
+    assert t.hear(2, next, arterial.pack(arterial.Answer.Mail([letter]))).any({ n => n is .Letters(all) && all.len() == 1 })
+    assert t.disks[2].count("mail/") == 0
+}
+
+test "a request in progress survives a change of members, and a tab must still be one" {
+    let t = Tabs.open([])
+    let (tag, _) = t.start(1, t.packet(1, .Publish(true)))
+    assert t.tabs[1].admit(t.w.roster.clone(), .None)
+    assert t.hear(1, tag, arterial.pack(arterial.Answer.Done)).any({ n => n is .Answer { answer: .Done, .. } })
+    let fewer = t.w.roster.clone()
+    let _ = fewer.members.pop()?
+    assert !t.tabs[2].admit(fewer.clone(), .None)
+    assert arterial.mailbox.Delivery.open(fewer.clone(), .None, 3) is .None
+    // Someone who is not a member yet gets no answer.
+    let packet = t.packet(2, .List)
+    assert t.tabs[0].admit(fewer, .None)
+    assert t.serve(0, packet) is .None
+    assert t.tabs[0].admit(t.w.roster.clone(), .None)
+    assert t.serve(0, packet).is_some()
+}
+
+test "mail that comes with the first answer is in that answer" {
+    let t = Tabs.open([])
+    let (tag, before) = t.start(2, t.packet(2, .List))
+    assert before.len() == 0
+    let mail = t.packet(1, .Put { to: who(t.w, 2).id, id: arterial.Id { raw: [6; 16] }, kind: .Message, sealed: [1, 2] })
+    let news = t.hear(2, tag, arterial.pack(arterial.Answer.Packets([mail])))
+    assert news.any({ n => n is .Answer { answer: .Mail(letters), .. } && letters.len() == 1 && letters[0].sealed == [1, 2] })
+}
