@@ -1,0 +1,1130 @@
+/// The promises of `Host`, stated without its rules: relays, holders and callers around the real value,
+/// small models of what they may see, and long random runs. The models use two introduction points and one
+/// holder, which keeps the highest revision as a real one does. The random runs use three points and up
+/// to eight holders.
+namespace tor
+
+const HOST_SIP: [u8; 16] = [9; 16]
+const HOST_START_MS: u64 = 1_800_000_000_000
+const HOST_MINUTE_MS: u64 = 61_000
+const HOST_HOURS_MS: u64 = 121 * 60_000
+
+/// What a holder has.
+struct HostSheet { period: u64, holder: [u8; 32], revision: u64, points: Vec<u64>, at: u64 }
+
+/// An upload on its way. `stored`: it arrived, and the answer was lost.
+struct HostPost { period: u64, holder: [u8; 32], revision: u64, points: Vec<u64>, at: u64, stored: bool }
+
+/// How a test breaks the real rule, by changing the host's own state or inputs between its steps.
+@derive(Copy, Eq)
+enum HostSlip {
+    Nothing, NeverRenewed, ChangeIgnored, RevisionFromStart, NoPatience, PublishedAtOnce,
+    DroppedEarly, AllTogether, NeverReplaced,
+}
+
+/// The network around the real host. It knows only the orders it got and the answers it gave.
+struct HostTown {
+    h: Host
+    slip: HostSlip
+    now: u64
+    born: u64
+    /// The host's number of circuits for points, and how many uploads at once.
+    want: u64
+    count: u64
+    periods: [u64; 2]
+    holders: Vec<[u8; 32]>
+    asked: Vec<(u64, u64)>
+    up: Vec<(u64, u64)>
+    /// Points whose life is over, oldest first, and when the last replacement came up.
+    worn: Vec<u64>
+    swapped: u64
+    first_up: u64
+    newest: u64
+    posts: Vec<HostPost>
+    /// What holders have, and what they told the host.
+    truth: Vec<HostSheet>
+    told: Vec<HostSheet>
+    failed: Vec<(u64, [u8; 32], u64)>
+    found: bool
+    /// The host broke a promise.
+    wrong: str
+}
+
+fn host_town(slip: HostSlip, want: u64, move holders: Vec<[u8; 32]>) -> HostTown {
+    let h = Host.open(.Anyone, std.crypto.SipKey.from_bytes(HOST_SIP), HOST_START_MS)
+    h.want = want
+    HostTown {
+        h, slip, now: HOST_START_MS, born: HOST_START_MS, want, count: 0, periods: [100, 101], holders, asked: [], up: [], worn: [],
+        swapped: 0, first_up: 0, newest: 0, posts: [], truth: [], told: [], failed: [], found: false, wrong: "",
+    }
+}
+
+fn HostTown.blame(mut t: HostTown, what: str) { if t.wrong.is_empty() { t.wrong = what.clone() } }
+
+/// The points a caller should be told about: all that are up, without the one being replaced.
+fn HostTown.live(t: HostTown) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let leaving = if t.up.len() > t.want && !t.worn.is_empty() { t.worn[0] } else { 0 }
+    for p in t.up { if p.0 != leaving { out.push(p.0) } }
+    out.sort()
+    out
+}
+
+fn HostTown.is_up(t: HostTown, n: u64) -> bool { t.up.any({ p => p.0 == n }) }
+
+fn HostTown.held(t: HostTown, sheets: Vec<HostSheet>, period: u64, holder: [u8; 32]) -> Option<u64> {
+    sheets.find_index({ s => s.period == period && s.holder == holder && t.now < s.at + 180 * 60_000 })
+}
+
+fn HostTown.wanted(t: HostTown, period: u64, holder: [u8; 32]) -> bool {
+    (period == t.periods[0] || period == t.periods[1]) && t.holders.contains(holder)
+}
+
+fn HostTown.pass(mut t: HostTown, move input: HostInput) {
+    // The computer remembers Unix time. A page that counts from its own start does not.
+    let clock = if t.slip is .RevisionFromStart { t.now - t.born + 1000 } else { t.now }
+    t.count += 1
+    let orders = t.h.step(move input, clock, t.count * 7919 + t.born)
+    if t.slip is .NeverRenewed { for c in mut t.h.copies { c.renew_ms = std.u64.MAX } }
+    if t.slip is .ChangeIgnored {
+        let set = t.h.listed()
+        for c in mut t.h.copies { if !c.kept.is_empty() { c.kept = set.clone() } }
+    }
+    if t.slip is .NoPatience { for c in mut t.h.copies { c.retry_ms = 0 } }
+    if t.slip is .PublishedAtOnce && t.h.first_up_ms.is_some() { t.h.first_up_ms = .Some(0) }
+    if t.slip is .DroppedEarly { for p in mut t.h.points { if p.stage is .Leaving { p.until_ms = 0 } } }
+    if t.slip is .AllTogether && t.up.len() > t.want {
+        for p in mut t.h.points { if p.stage is .Up && p.is_worn(t.h.clock_ms) { p.stage = .Leaving; p.until_ms += 600_000 } }
+    }
+    if t.slip is .NeverReplaced { for p in mut t.h.points { if p.stage is .Up { p.until_ms = std.u64.MAX } } }
+    for order in orders { t.obey(order) }
+    t.judge()
+}
+
+fn HostTown.obey(mut t: HostTown, order: HostOrder) {
+    match order {
+        .Ask(n) => {
+            if n <= t.newest { t.blame("a point number came back") }
+            t.newest = n
+            t.asked.push((n, t.now))
+        }
+        .Drop(n) => {
+            if t.is_up(n) {
+                // Callers may still read about this point, so it stays until nobody can, or ten minutes.
+                let everywhere = true
+                for period in t.periods { for holder in t.holders {
+                    match t.held(t.truth, period, holder) {
+                        .Some(i) => { if t.truth[i].points.contains(n) { everywhere = false } }
+                        .None => everywhere = false
+                    }
+                } }
+                if !t.worn.contains(n) && !t.up.any({ p => p.0 == n && t.now >= p.1 + 18 * 3_600_000 }) { t.blame("a good point was dropped") }
+                if !everywhere && t.now < t.swapped + 600_000 { t.blame("a point was dropped while it is still listed") }
+                t.up.retain({ p => p.0 != n })
+                t.worn.retain({ w => w != n })
+            } else if t.asked.any({ p => p.0 == n }) {
+                t.asked.retain({ p => p.0 != n })
+            } else { t.blame("an unknown point was dropped") }
+        }
+        .Upload { period, holder, revision, points } => {
+            if points.is_empty() || points.any({ p => !t.is_up(p) }) { t.blame("a listed point was not up") }
+            if !t.wanted(period, holder) { t.blame("a relay that is no holder got a descriptor") }
+            if t.posts.any({ p => p.period == period && p.holder == holder }) { t.blame("two uploads to one holder") }
+            t.posts.push(HostPost { period, holder, revision, points: points.clone(), at: t.now, stored: false })
+        }
+        .Found(yes) => {
+            if yes == t.found { t.blame("the same news twice") }
+            t.found = yes
+        }
+    }
+}
+
+fn HostTown.judge(mut t: HostTown) {
+    if t.asked.len() + t.up.len() > t.want + 1 { t.blame("too many circuits for points") }
+    if t.posts.len() > 4 { t.blame("too many uploads at once") }
+    let found = true
+    for period in t.periods {
+        let here = false
+        for holder in t.holders {
+            if t.held(t.told, period, holder) is .Some(i) && t.told[i].points.any({ p => t.is_up(p) }) { here = true }
+        }
+        if !here { found = false }
+    }
+    if found != t.found { t.blame("the wrong news about being found") }
+}
+
+fn HostTown.pages(mut t: HostTown) {
+    // A host forgets a holder that is no longer one.
+    let (periods, holders) = (t.periods, t.holders.clone())
+    t.told.retain({ s => (s.period == periods[0] || s.period == periods[1]) && holders.contains(s.holder) })
+    t.pass(.Pages([Spread { period: t.periods[0], holders: t.holders.clone() }, Spread { period: t.periods[1], holders: t.holders.clone() }]))
+}
+
+fn HostTown.arrive(mut t: HostTown, n: u64) {
+    t.asked.retain({ p => p.0 != n })
+    if t.up.is_empty() { t.first_up = t.now }
+    t.up.push((n, t.now))
+    if t.up.len() > t.want { t.swapped = t.now }
+    t.pass(.Up(n))
+}
+
+fn HostTown.fall(mut t: HostTown, n: u64) {
+    t.asked.retain({ p => p.0 != n })
+    t.up.retain({ p => p.0 != n })
+    t.worn.retain({ w => w != n })
+    t.pass(.Down(n))
+}
+
+fn HostTown.fail_post(mut t: HostTown, period: u64, holder: [u8; 32]) {
+    t.failed.retain({ f => f.0 != period || f.1 != holder })
+    t.failed.push((period, holder, t.now))
+}
+
+/// The holder decides as a real one does: only a higher revision is stored.
+fn HostTown.store(mut t: HostTown, i: u64) -> bool {
+    let p = t.posts[i]
+    let (period, holder, revision, at) = (p.period, p.holder, p.revision, t.now)
+    let points = p.points.clone()
+    if t.held(t.truth, period, holder) is .Some(s) && t.truth[s].revision >= revision { return false }
+    t.truth.retain({ s => s.period != period || s.holder != holder })
+    t.truth.push(HostSheet { period, holder, revision, points, at })
+    true
+}
+
+fn HostTown.answer(mut t: HostTown, i: u64, willing: bool) {
+    let kept = willing && t.store(i)
+    let p = t.posts.try_remove(i) ?? return
+    if !kept {
+        t.fail_post(p.period, p.holder)
+        t.pass(.Refused { period: p.period, holder: p.holder, revision: p.revision })
+        return
+    }
+    t.told.retain({ s => s.period != p.period || s.holder != p.holder })
+    t.told.push(HostSheet { period: p.period, holder: p.holder, revision: p.revision, points: p.points, at: t.now })
+    t.pass(.Kept { period: p.period, holder: p.holder, revision: p.revision })
+}
+
+/// Time passes, and what took longer than 15 seconds has failed.
+fn HostTown.wait(mut t: HostTown, ms: u64) {
+    t.now += ms
+    let late: Vec<(u64, [u8; 32])> = []
+    for p in t.posts { if t.now >= p.at + 15_000 { late.push((p.period, p.holder)) } }
+    for l in late {
+        t.posts.retain({ p => p.period != l.0 || p.holder != l.1 })
+        t.fail_post(l.0, l.1)
+    }
+    t.pass(.Tick)
+    if t.asked.any({ p => t.now >= p.1 + 15_000 }) { t.blame("a point is asked for without end") }
+}
+
+/// The tab closes and opens again, with the same address and nothing remembered.
+fn HostTown.reopen(mut t: HostTown) {
+    t.h = Host.open(.Anyone, std.crypto.SipKey.from_bytes(HOST_SIP), t.now)
+    t.h.want = t.want
+    t.born = t.now
+    t.asked = []
+    t.up = []
+    t.worn = []
+    t.posts = []
+    t.told = []
+    t.failed = []
+    t.newest = 0
+    t.found = false
+    t.pages()
+}
+
+const HOST_HOLDER: [u8; 32] = [1; 32]
+
+// --- Being found: two points, two periods, one holder ---
+
+@derive(Copy, Eq, Hash, Show)
+enum HostHeld { None, Old, Current }
+
+/// `Lost`: the holder stored it, and its answer never comes.
+@derive(Copy, Eq, Hash, Show)
+enum HostSending { Idle, Waiting, Sent { current: bool, lost: bool } }
+
+@derive(Copy, Eq, Hash, Show)
+struct HostShelf { sheet: HostHeld, aged: bool, post: HostSending }
+
+@derive(Copy, Eq, Hash, Show)
+struct HostBoard { up: u64, asked: u64, settled: bool, now: HostShelf, next: HostShelf, honest: bool }
+
+/// `true` is the period that comes next.
+@derive(Copy, Eq, Show)
+enum HostBoardAct { PointUp, PointLost, PointRefused, Answer(bool), LoseAnswer(bool), Refuse(bool), Minute, Hours, Turn }
+
+@derive(Copy)
+struct HostBoards { ignores_change: bool, never_retries: bool }
+
+const HOST_EMPTY_SHELF: HostShelf = HostShelf { sheet: .None, aged: false, post: .Idle }
+const HOST_FIRST_BOARD: HostBoard = HostBoard { up: 0, asked: 2, settled: false, now: HOST_EMPTY_SHELF, next: HOST_EMPTY_SHELF, honest: true }
+
+fn HostShelf.changed(s: HostShelf) -> HostShelf {
+    let n = s
+    if s.sheet is .Current { n.sheet = .Old }
+    if s.post is .Sent { lost, .. } { n.post = .Sent { current: false, lost } }
+    n
+}
+
+fn HostShelf.publish(s: HostShelf, m: HostBoards) -> HostShelf {
+    let n = s
+    let stale = s.sheet is .None || s.sheet is .Old && !m.ignores_change || s.aged
+    if s.post is .Idle && stale { n.post = .Sent { current: true, lost: false } }
+    n
+}
+
+fn HostShelf.later(s: HostShelf, m: HostBoards, hours: bool) -> HostShelf {
+    let n = s
+    match s.post {
+        .Sent { .. } => n.post = .Waiting
+        .Waiting if !m.never_retries => n.post = .Idle
+        _ => {}
+    }
+    if hours && !(s.sheet is .None) {
+        if s.aged { n.sheet = .None; n.aged = false } else { n.aged = true }
+    }
+    n
+}
+
+impl verify.Named<HostBoardAct> for HostBoards { fn action_name(_m: Self, a: HostBoardAct) -> str { "$a" } }
+
+fn HostBoards.next(m: HostBoards, s: HostBoard, a: HostBoardAct) -> Option<HostBoard> {
+    let n = s
+    match a {
+        .PointUp => {
+            if s.asked == 0 { return .None }
+            n.asked -= 1
+            n.up += 1
+            n.now = s.now.changed()
+            n.next = s.next.changed()
+        }
+        .PointLost => {
+            if s.up == 0 { return .None }
+            n.up -= 1
+            n.now = s.now.changed()
+            n.next = s.next.changed()
+            if n.up == 0 { n.settled = false }
+        }
+        .PointRefused => {
+            if s.asked == 0 { return .None }
+            n.asked -= 1
+        }
+        .Answer(later) | .LoseAnswer(later) | .Refuse(later) => {
+            let shelf = if later { s.next } else { s.now }
+            let .Sent { current, lost } = shelf.post else { return .None }
+            if lost { return .None }
+            match a {
+                .Answer(_) => shelf = HostShelf { sheet: if current { .Current } else { .Old }, aged: false, post: .Idle }
+                .LoseAnswer(_) => shelf.post = .Sent { current, lost: true }
+                _ => shelf.post = .Waiting
+            }
+            if later { n.next = shelf } else { n.now = shelf }
+        }
+        .Minute | .Hours => {
+            n.asked = 2 - s.up - s.asked
+            n.settled = s.up > 0
+            n.now = s.now.later(m, a is .Hours)
+            n.next = s.next.later(m, a is .Hours)
+        }
+        .Turn => { n.now = s.next; n.next = HOST_EMPTY_SHELF }
+    }
+    if n.up == 2 || n.up == 1 && n.settled {
+        n.now = n.now.publish(m)
+        n.next = n.next.publish(m)
+    }
+    .Some(n)
+}
+
+const HOST_BOARD_ACTS: [HostBoardAct; 12] = [
+    .PointUp, .PointLost, .PointRefused, .Answer(false), .Answer(true), .LoseAnswer(false), .LoseAnswer(true), .Refuse(false), .Refuse(true),
+    .Minute, .Hours, .Turn,
+]
+
+impl verify.Model<HostBoard, HostBoardAct> for HostBoards {
+    fn init(_m: Self, mut out: Vec<HostBoard>) { out.push(HOST_FIRST_BOARD) }
+    fn actions(_m: Self, _s: HostBoard, mut out: Vec<HostBoardAct>) { for a in HOST_BOARD_ACTS { out.push(a) } }
+    fn step(m: Self, s: HostBoard, a: HostBoardAct) -> Option<HostBoard> { m.next(s, a) }
+}
+
+struct HostBoardTown { t: HostTown }
+
+fn HostTown.shelf(t: HostTown, period: u64) -> HostShelf {
+    let s = HOST_EMPTY_SHELF
+    let live = t.live()
+    if t.held(t.told, period, HOST_HOLDER) is .Some(i) {
+        s.sheet = if t.told[i].points == live { .Current } else { .Old }
+        s.aged = t.now >= t.told[i].at + 120 * 60_000
+    }
+    if t.failed.any({ f => f.0 == period && t.now < f.2 + HOST_MINUTE_MS }) { s.post = .Waiting }
+    if t.posts.find_index({ p => p.period == period }) is .Some(i) {
+        s.post = .Sent { current: t.posts[i].points == live, lost: t.posts[i].stored }
+    }
+    s
+}
+
+impl verify.Sut<HostBoard, HostBoardAct> for HostBoardTown {
+    fn reset(mut b: Self) {
+        // The tab was open before: it published both descriptors and closed a second ago.
+        b.t = host_town(b.t.slip, 2, [HOST_HOLDER])
+        b.t.pages()
+        for n in 1..3u64 { b.t.arrive(n) }
+        while !b.t.posts.is_empty() { b.t.answer(0, true) }
+        b.t.now += 1000
+        b.t.reopen()
+    }
+    fn apply(mut b: Self, a: HostBoardAct) fails { verify.Refused } {
+        match a {
+            .PointUp => {
+                if b.t.asked.is_empty() { fail verify.Refused {} }
+                b.t.arrive(b.t.asked[0].0)
+            }
+            .PointLost => {
+                if b.t.up.is_empty() { fail verify.Refused {} }
+                b.t.fall(b.t.up[0].0)
+            }
+            .PointRefused => {
+                if b.t.asked.is_empty() { fail verify.Refused {} }
+                b.t.fall(b.t.asked[0].0)
+            }
+            .Answer(later) | .LoseAnswer(later) | .Refuse(later) => {
+                let period = b.t.periods[if later { 1u64 } else { 0 }]
+                let i = b.t.posts.find_index({ p => p.period == period && !p.stored }) ?? fail verify.Refused {}
+                match a {
+                    .Answer(_) => b.t.answer(i, true)
+                    .LoseAnswer(_) => {
+                        if !b.t.store(i) { b.t.blame("a revision did not rise") }
+                        b.t.posts[i].stored = true
+                    }
+                    _ => b.t.answer(i, false)
+                }
+            }
+            .Minute => b.t.wait(HOST_MINUTE_MS)
+            .Hours => b.t.wait(HOST_HOURS_MS)
+            .Turn => {
+                let gone = b.t.periods[0]
+                b.t.periods = [gone + 1, gone + 2]
+                let old = b.t.posts.find_index({ p => p.period == gone })
+                if old is .Some(i) && b.t.posts.try_remove(i) is .Some(p) {
+                    b.t.pages()
+                    // Its answer comes after it stopped to matter.
+                    b.t.pass(.Kept { period: p.period, holder: p.holder, revision: p.revision })
+                } else { b.t.pages() }
+            }
+        }
+    }
+    fn observe(b: Self) -> HostBoard {
+        let t = b.t
+        HostBoard {
+            up: t.up.len(), asked: t.asked.len(), settled: !t.up.is_empty() && t.now >= t.first_up + 10_000,
+            now: t.shelf(t.periods[0]), next: t.shelf(t.periods[1]), honest: t.wrong.is_empty(),
+        }
+    }
+}
+
+test "every holder gets the present points, again and again, with rising revisions" {
+    let spec = verify.spec<HostBoards, HostBoard, HostBoardAct>(HostBoards { ignores_change: false, never_retries: false })
+    let space = spec.explore(.{ name: "board", deadlock: true })
+    assert space.states_len() == 1243
+    let b = HostBoardTown { t: host_town(.Nothing, 2, [HOST_HOLDER]) }
+    spec.try_conform(space, mut b, .{ name: "board" }).assert_proved()
+    for (what, slip) in [("a descriptor is never renewed", HostSlip.NeverRenewed), ("a changed set of points is not published", .ChangeIgnored),
+        ("revisions start again after a reload", .RevisionFromStart), ("a refusal is retried at once", .NoPatience),
+        ("the first point is published alone", .PublishedAtOnce)] {
+        b.t.slip = slip
+        verify.breaks(what, spec.try_conform(space, mut b, .{ name: "board" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+// After any faults, relays answer in time and nothing more is lost. Then both descriptors reach the holder.
+
+@derive(Copy, Eq, Hash)
+struct HostCalm { board: HostBoard, calm: bool }
+
+@derive(Copy, Eq, Show)
+enum HostCalmAct { Before(HostBoardAct), Settle, After(HostBoardAct) }
+
+@derive(Copy, Eq)
+enum HostCalmLaw { Settle, Point, Now, Next, Time }
+
+@derive(Copy)
+struct HostCalms { boards: HostBoards }
+
+impl verify.Named<HostCalmAct> for HostCalms { fn action_name(_m: Self, a: HostCalmAct) -> str { "$a" } }
+
+impl verify.Model<HostCalm, HostCalmAct> for HostCalms {
+    fn init(_m: Self, mut out: Vec<HostCalm>) { out.push(HostCalm { board: HOST_FIRST_BOARD, calm: false }) }
+    fn actions(_m: Self, s: HostCalm, mut out: Vec<HostCalmAct>) {
+        if s.calm {
+            for a in [HostBoardAct.PointUp, .Answer(false), .Answer(true), .Minute] { out.push(.After(a)) }
+        } else {
+            out.push(.Settle)
+            for a in HOST_BOARD_ACTS { out.push(.Before(a)) }
+        }
+    }
+    fn step(m: Self, s: HostCalm, a: HostCalmAct) -> Option<HostCalm> {
+        match a {
+            .Settle => .Some(HostCalm { board: s.board, calm: true })
+            .Before(op) => .Some(HostCalm { board: m.boards.next(s.board, op) ?? return .None, calm: false })
+            .After(op) => {
+                let asks = s.board.asked > 0 || s.board.now.post is .Sent { lost: false, .. } || s.board.next.post is .Sent { lost: false, .. }
+                if op is .Minute && asks { return .None }
+                .Some(HostCalm { board: m.boards.next(s.board, op) ?? return .None, calm: true })
+            }
+        }
+    }
+}
+
+@derive(Copy)
+enum HostCalmGoal { Found }
+
+impl verify.Temporal<HostCalm, HostCalmAct, HostCalmGoal, HostCalmLaw> for HostCalms {
+    fn law(_m: Self, a: HostCalmAct) -> Option<HostCalmLaw> {
+        match a {
+            .Settle => .Some(.Settle)
+            .After(.PointUp) => .Some(.Point)
+            .After(.Answer(false)) => .Some(.Now)
+            .After(.Answer(true)) => .Some(.Next)
+            .After(.Minute) => .Some(.Time)
+            _ => .None
+        }
+    }
+    fn law_bit(_m: Self, law: HostCalmLaw) -> u8 { match law { .Settle => 0, .Point => 1, .Now => 2, .Next => 3, .Time => 4 } }
+    fn properties(_m: Self, mut props: Vec<verify.Property<HostCalmGoal>>, mut fair: Vec<verify.Fairness<HostCalmLaw>>) {
+        props.push(.EventuallyAlways { pred: .Found })
+        for law in [HostCalmLaw.Settle, .Point, .Now, .Next, .Time] { fair.push(.Weak { law }) }
+    }
+    fn holds(_m: Self, _goal: HostCalmGoal, s: HostCalm) -> bool {
+        s.calm && s.board.up == 2 && s.board.now.sheet is .Current && s.board.next.sheet is .Current
+    }
+}
+
+fn host_calm_proof(boards: HostBoards) -> verify.Proof<HostCalmAct> needs { std.test.Asserts } {
+    let spec = verify.spec<HostCalms, HostCalm, HostCalmAct>(HostCalms { boards })
+    let space = spec.explore(.{ name: "calm", deadlock: true })
+    spec.try_liveness(space, .{ name: "calm" })
+}
+
+test "when faults stop, both periods are kept with the present points" {
+    host_calm_proof(HostBoards { ignores_change: false, never_retries: false }).assert_proved()
+    verify.breaks("changes ignored", host_calm_proof(HostBoards { ignores_change: true, never_retries: false }), .{ kind: .Some(.Liveness) }).assert_caught()
+    verify.breaks("no retry", host_calm_proof(HostBoards { ignores_change: false, never_retries: true }), .{ kind: .Some(.Liveness) }).assert_caught()
+}
+
+// --- Replacing worn points: two points and a spare, both descriptors stored ---
+
+@derive(Copy, Eq, Hash, Show)
+enum HostSpare { None, Asked, Resting, Swapped }
+
+@derive(Copy, Eq, Hash, Show)
+struct HostPage { fresh: bool, post: HostSending }
+
+/// `Swapped`: the spare took over, and the worn point is still open.
+@derive(Copy, Eq, Hash, Show)
+struct HostSwap { worn: u64, spare: HostSpare, now: HostPage, next: HostPage, honest: bool }
+
+@derive(Copy, Eq, Show)
+enum HostSwapAct { Wear, SpareUp, SpareFails, Answer(bool), Refuse(bool), Minute, TenMinutes }
+
+@derive(Copy)
+struct HostSwaps {}
+
+const HOST_KEPT_PAGE: HostPage = HostPage { fresh: true, post: .Idle }
+
+fn HostPage.publish(p: HostPage) -> HostPage { if !p.fresh && p.post is .Idle { HostPage { fresh: false, post: .Sent { current: true, lost: false } } } else { p } }
+
+fn HostPage.later(p: HostPage) -> HostPage {
+    HostPage { fresh: p.fresh, post: match p.post { .Sent { .. } => .Waiting, _ => .Idle } }
+}
+
+impl verify.Named<HostSwapAct> for HostSwaps { fn action_name(_m: Self, a: HostSwapAct) -> str { "$a" } }
+
+impl verify.Model<HostSwap, HostSwapAct> for HostSwaps {
+    fn init(_m: Self, mut out: Vec<HostSwap>) { out.push(HostSwap { worn: 0, spare: .None, now: HOST_KEPT_PAGE, next: HOST_KEPT_PAGE, honest: true }) }
+    fn actions(_m: Self, _s: HostSwap, mut out: Vec<HostSwapAct>) {
+        for a in [HostSwapAct.Wear, .SpareUp, .SpareFails, .Answer(false), .Answer(true), .Refuse(false), .Refuse(true), .Minute, .TenMinutes] { out.push(a) }
+    }
+    fn step(_m: Self, s: HostSwap, a: HostSwapAct) -> Option<HostSwap> {
+        let n = s
+        match a {
+            // The point that leaves is worn too, and it is not counted here.
+            .Wear => { if s.worn == 2 { return .None }; n.worn += 1 }
+            .SpareUp => {
+                if !(s.spare is .Asked) { return .None }
+                n.spare = .Swapped
+                n.worn -= 1
+                n.now.fresh = false
+                n.next.fresh = false
+                if s.now.post is .Sent { .. } { n.now.post = .Sent { current: false, lost: false } }
+                if s.next.post is .Sent { .. } { n.next.post = .Sent { current: false, lost: false } }
+            }
+            .SpareFails => { if !(s.spare is .Asked) { return .None }; n.spare = .Resting }
+            .Answer(later) | .Refuse(later) => {
+                let page = if later { s.next } else { s.now }
+                let .Sent { current, .. } = page.post else { return .None }
+                page = if a is .Answer(_) { HostPage { fresh: current, post: .Idle } } else { HostPage { fresh: page.fresh, post: .Waiting } }
+                if later { n.next = page } else { n.now = page }
+            }
+            .Minute | .TenMinutes => {
+                match s.spare {
+                    .Asked => n.spare = .Resting
+                    .Resting => n.spare = .Asked
+                    .Swapped if a is .TenMinutes => n.spare = .None
+                    _ => {}
+                }
+                n.now = s.now.later()
+                n.next = s.next.later()
+            }
+        }
+        // Only when no caller can still read about the worn point does it close, and only then comes the next.
+        if n.spare is .Swapped && n.now.fresh && n.next.fresh { n.spare = .None }
+        if n.spare is .None && n.worn > 0 { n.spare = .Asked }
+        n.now = n.now.publish()
+        n.next = n.next.publish()
+        .Some(n)
+    }
+}
+
+struct HostSwapTown { t: HostTown }
+
+fn HostTown.page(t: HostTown, period: u64) -> HostPage {
+    let s = t.shelf(period)
+    HostPage { fresh: s.sheet is .Current, post: s.post }
+}
+
+impl verify.Sut<HostSwap, HostSwapAct> for HostSwapTown {
+    fn reset(mut b: Self) {
+        b.t = host_town(b.t.slip, 2, [HOST_HOLDER])
+        b.t.pages()
+        for n in 1..3u64 { b.t.arrive(n) }
+        while !b.t.posts.is_empty() { b.t.answer(0, true) }
+    }
+    fn apply(mut b: Self, a: HostSwapAct) fails { verify.Refused } {
+        match a {
+            .Wear => {
+                // A point's life ends here. The random runs below show when that happens by itself.
+                let n = 0u64
+                for p in b.t.up { if n == 0 && !b.t.worn.contains(p.0) { n = p.0 } }
+                if n == 0 || b.t.worn.len() >= if b.t.up.len() > 2 { 3u64 } else { 2 } { fail verify.Refused {} }
+                b.t.worn.push(n)
+                for p in mut b.t.h.points { if p.id == n { p.until_ms = b.t.h.clock_ms } }
+                b.t.pass(.Tick)
+            }
+            .SpareUp => {
+                if b.t.asked.is_empty() { fail verify.Refused {} }
+                b.t.arrive(b.t.asked[0].0)
+            }
+            .SpareFails => {
+                if b.t.asked.is_empty() { fail verify.Refused {} }
+                b.t.fall(b.t.asked[0].0)
+            }
+            .Answer(later) | .Refuse(later) => {
+                let period = b.t.periods[if later { 1u64 } else { 0 }]
+                let i = b.t.posts.find_index({ p => p.period == period }) ?? fail verify.Refused {}
+                b.t.answer(i, a is .Answer(_))
+            }
+            .Minute => b.t.wait(HOST_MINUTE_MS)
+            .TenMinutes => b.t.wait(601_000)
+        }
+    }
+    fn observe(b: Self) -> HostSwap {
+        let t = b.t
+        let leaving = t.up.len() > 2
+        let worn = t.worn.len() - if leaving && !t.worn.is_empty() { 1 } else { 0 }
+        HostSwap {
+            worn, spare: if leaving { .Swapped } else if !t.asked.is_empty() { .Asked } else if worn > 0 { .Resting } else { .None },
+            now: t.page(t.periods[0]), next: t.page(t.periods[1]), honest: t.wrong.is_empty(),
+        }
+    }
+}
+
+test "a worn point stays until no caller can read about it, and only one is replaced at a time" {
+    let spec = verify.spec<HostSwaps, HostSwap, HostSwapAct>(HostSwaps {})
+    let space = spec.explore(.{ name: "swap", deadlock: true })
+    assert space.states_len() == 90
+    let b = HostSwapTown { t: host_town(.Nothing, 2, [HOST_HOLDER]) }
+    spec.try_conform(space, mut b, .{ name: "swap" }).assert_proved()
+    for (what, slip) in [("the old point goes before the new set is kept", HostSlip.DroppedEarly), ("all worn points go together", .AllTogether),
+        ("a worn point is never replaced", .NeverReplaced)] {
+        b.t.slip = slip
+        verify.breaks(what, spec.try_conform(space, mut b, .{ name: "swap" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+// --- One call, one meeting: two cookies, each sent through two points ---
+
+/// Bit `2 * cookie + point` of `heard`: that call arrived before. Bit `cookie` of `known`: in the last five minutes.
+@derive(Copy, Eq, Hash, Show)
+struct HostHeard { heard: u64, known: u64, met: bool, honest: bool }
+
+@derive(Copy, Eq, Show)
+enum HostHeardAct { Call(u64, u64), FiveMinutes }
+
+@derive(Copy)
+struct HostHearing {}
+
+impl verify.Named<HostHeardAct> for HostHearing { fn action_name(_m: Self, a: HostHeardAct) -> str { "$a" } }
+
+impl verify.Model<HostHeard, HostHeardAct> for HostHearing {
+    fn init(_m: Self, mut out: Vec<HostHeard>) { out.push(HostHeard { heard: 0, known: 0, met: false, honest: true }) }
+    fn actions(_m: Self, _s: HostHeard, mut out: Vec<HostHeardAct>) {
+        for c in 0..2u64 { for p in 0..2u64 { out.push(.Call(c, p)) } }
+        out.push(.FiveMinutes)
+    }
+    fn step(_m: Self, s: HostHeard, a: HostHeardAct) -> Option<HostHeard> {
+        let n = s
+        n.met = false
+        match a {
+            .Call(c, p) => {
+                let call = 1u64 << (2 * c + p)
+                n.met = s.heard & call == 0 && s.known & (1u64 << c) == 0
+                n.heard = s.heard | call
+                if s.heard & call == 0 { n.known = s.known | (1u64 << c) }
+            }
+            .FiveMinutes => n.known = 0
+        }
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq)
+enum HostHeardSlip { Nothing, RepeatAccepted, OnePointOnly, SecondCopyForgotten }
+
+struct HostDoorman { h: Host, now: u64, slip: HostHeardSlip, seen: HostHeard, meetings: Vec<u64> }
+
+fn host_with_points(move callers: Callers) -> Host {
+    let h = Host.open(move callers, std.crypto.SipKey.from_bytes(HOST_SIP), HOST_START_MS)
+    let _ = h.step(.Pages([Spread { period: 1, holders: [HOST_HOLDER] }, Spread { period: 2, holders: [HOST_HOLDER] }]), HOST_START_MS, 1)
+    for n in 1..4u64 { let _ = h.step(.Up(n), HOST_START_MS, n) }
+    h
+}
+
+fn host_numbered20(n: u64) -> [u8; 20] {
+    let out: [u8; 20] = [0; 20]
+    std.bytes.store_u64_be_slice(mut out, 0, n)
+    out
+}
+
+fn host_numbered32(n: u64) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    std.bytes.store_u64_be_slice(mut out, 0, n)
+    out
+}
+
+impl verify.Sut<HostHeard, HostHeardAct> for HostDoorman {
+    fn reset(mut t: Self) {
+        t.h = host_with_points(.Anyone)
+        t.now = HOST_START_MS
+        t.seen = HostHeard { heard: 0, known: 0, met: false, honest: true }
+        t.meetings = []
+    }
+    fn apply(mut t: Self, a: HostHeardAct) fails { verify.Refused } {
+        t.seen.met = false
+        match a {
+            .Call(c, p) => {
+                let call = 2 * c + p
+                let first = t.seen.heard & (1u64 << call) == 0
+                let answer = t.h.admits(p + 1, host_numbered32(call + 1), host_numbered20(c + 1), .None, t.now)
+                t.h.settled(host_numbered20(c + 1))
+                if t.slip is .RepeatAccepted { for x in mut t.h.points { x.seen.clear() }; if !first { t.h.cookies.clear() } }
+                if t.slip is .OnePointOnly { t.h.cookies.clear() }
+                if t.slip is .SecondCopyForgotten && first && answer is .No { let _ = t.h.points[p].seen.remove(CallMark.of(host_numbered32(call + 1))) }
+                t.seen.met = answer is .Yes
+                if first { t.seen.known |= 1u64 << c }
+                t.seen.heard |= 1u64 << call
+                if answer is .Yes {
+                    if t.meetings.contains(call) { t.seen.honest = false }
+                    t.meetings.push(call)
+                }
+            }
+            .FiveMinutes => { t.now += 300_000; t.seen.known = 0 }
+        }
+    }
+    fn observe(t: Self) -> HostHeard { t.seen }
+}
+
+test "one call gives at most one meeting, whatever is repeated and wherever" {
+    let spec = verify.spec<HostHearing, HostHeard, HostHeardAct>(HostHearing {})
+    let space = spec.explore(.{ name: "calls", deadlock: true })
+    assert space.states_len() == 82
+    let t = HostDoorman { h: host_with_points(.Anyone), now: 0, slip: .Nothing, seen: HostHeard { heard: 0, known: 0, met: false, honest: true }, meetings: [] }
+    spec.try_conform(space, mut t, .{ name: "calls" }).assert_proved()
+    for (what, slip) in [("a repeat is accepted", HostHeardSlip.RepeatAccepted), ("the cookie is checked at one point only", .OnePointOnly),
+        ("a second copy is not remembered", .SecondCopyForgotten)] {
+        t.slip = slip
+        verify.breaks(what, spec.try_conform(space, mut t, .{ name: "calls" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+// --- Shares: two listed members, two keys that are not listed, and a call without a key ---
+
+@derive(Copy, Eq, Hash, Show)
+enum HostReply { None, Ignored, Admitted, OwnOldest, Another }
+
+@derive(Copy, Eq, Hash, Show)
+struct HostQueue { ada: u64, grace: u64, strangers: u64, reply: HostReply }
+
+@derive(Copy, Eq, Show)
+enum HostWho { Ada, Grace, Newcomer, Stranger, Nobody }
+
+@derive(Copy, Eq, Show)
+enum HostQueueAct { Call(HostWho), Joined(HostWho) }
+
+@derive(Copy)
+struct HostQueues {}
+
+impl verify.Named<HostQueueAct> for HostQueues { fn action_name(_m: Self, a: HostQueueAct) -> str { "$a" } }
+
+impl verify.Model<HostQueue, HostQueueAct> for HostQueues {
+    fn init(_m: Self, mut out: Vec<HostQueue>) { out.push(HostQueue { ada: 0, grace: 0, strangers: 0, reply: .None }) }
+    fn actions(_m: Self, _s: HostQueue, mut out: Vec<HostQueueAct>) {
+        for w in [HostWho.Ada, .Grace, .Newcomer, .Stranger, .Nobody] { out.push(.Call(w)) }
+        for w in [HostWho.Ada, .Grace, .Newcomer] { out.push(.Joined(w)) }
+    }
+    fn step(_m: Self, s: HostQueue, a: HostQueueAct) -> Option<HostQueue> {
+        let n = s
+        let who = match a { .Call(w) => w, .Joined(w) => w }
+        let count = match who { .Ada => s.ada, .Grace => s.grace, .Newcomer | .Stranger => s.strangers, .Nobody => 0 }
+        let most: u64 = if who is .Ada | .Grace { 3 } else { 2 }
+        if a is .Joined(_) {
+            if count == 0 { return .None }
+            count -= 1
+            n.reply = .None
+        } else if who is .Nobody {
+            n.reply = .Ignored
+        } else if count == most {
+            n.reply = .OwnOldest
+        } else {
+            count += 1
+            n.reply = .Admitted
+        }
+        match who { .Ada => n.ada = count, .Grace => n.grace = count, .Newcomer | .Stranger => n.strangers = count, .Nobody => {} }
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq)
+enum HostQueueSlip { Nothing, NeverFrees, OneShare, NewestRefused, AnyoneIn }
+
+struct HostDesk { h: Host, slip: HostQueueSlip, calls: u64, waiting: Vec<(u64, u64)>, reply: HostReply }
+
+fn HostWho.key(w: HostWho) -> Option<[u8; 32]> {
+    match w { .Ada => .Some([11; 32]), .Grace => .Some([12; 32]), .Newcomer => .Some([13; 32]), .Stranger => .Some([14; 32]), .Nobody => .None }
+}
+
+/// 0 Ada, 1 Grace, 2 everybody else.
+fn HostWho.line(w: HostWho) -> u64 { match w { .Ada => 0, .Grace => 1, _ => 2 } }
+
+fn HostDesk.of(t: HostDesk, line: u64) -> u64 { t.waiting.filter({ w => w.1 == line }).len() }
+
+fn host_desk() -> Host { host_with_points(.Listed([[11; 32], [12; 32]])) }
+
+impl verify.Sut<HostQueue, HostQueueAct> for HostDesk {
+    fn reset(mut t: Self) { t.h = host_desk(); t.calls = 0; t.waiting = []; t.reply = .None }
+    fn apply(mut t: Self, a: HostQueueAct) fails { verify.Refused } {
+        match a {
+            .Joined(who) => {
+                let i = t.waiting.find_index({ w => w.1 == who.line() }) ?? fail verify.Refused {}
+                let cookie = t.waiting[i].0
+                let _ = t.waiting.try_remove(i)
+                if !(t.slip is .NeverFrees) { t.h.settled(host_numbered20(cookie)) }
+                t.reply = .None
+            }
+            .Call(who) => {
+                t.calls += 1
+                let key = if t.slip is .OneShare || t.slip is .AnyoneIn && who is .Nobody { HostWho.Ada.key() } else { who.key() }
+                let answer: Admit = if t.slip is .NewestRefused && t.waiting.len() >= 3 { .No } else {
+                    t.h.admits(1, host_numbered32(t.calls), host_numbered20(t.calls), key, HOST_START_MS)
+                }
+                match answer {
+                    .No => t.reply = .Ignored
+                    .Yes => { t.reply = .Admitted; t.waiting.push((t.calls, who.line())) }
+                    .Instead(cookie) => {
+                        let mine = t.waiting.find_index({ w => w.1 == who.line() })
+                        t.reply = if mine is .Some(i) && host_numbered20(t.waiting[i].0) == cookie { .OwnOldest } else { .Another }
+                        t.waiting.retain({ w => host_numbered20(w.0) != cookie })
+                        t.waiting.push((t.calls, who.line()))
+                    }
+                }
+            }
+        }
+    }
+    fn observe(t: Self) -> HostQueue { HostQueue { ada: t.of(0), grace: t.of(1), strangers: t.of(2), reply: t.reply } }
+}
+
+test "a caller who calls without end takes nobody else's place" {
+    let spec = verify.spec<HostQueues, HostQueue, HostQueueAct>(HostQueues {})
+    let space = spec.explore(.{ name: "shares", deadlock: true })
+    assert space.states_len() == 172
+    let t = HostDesk { h: host_desk(), slip: .Nothing, calls: 0, waiting: [], reply: .None }
+    spec.try_conform(space, mut t, .{ name: "shares" }).assert_proved()
+    for (what, slip) in [("a share never frees", HostQueueSlip.NeverFrees), ("one share for all", .OneShare), ("the newest call is refused", .NewestRefused),
+        ("a call without a key gets in", .AnyoneIn)] {
+        t.slip = slip
+        verify.breaks(what, spec.try_conform(space, mut t, .{ name: "shares" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "a newcomer gets a share of their own when the roster names them" {
+    let h = host_desk()
+    let now = HOST_START_MS
+    for n in 1..3u64 { assert h.admits(1, host_numbered32(n), host_numbered20(n), HostWho.Stranger.key(), now) == .Yes }
+    assert h.admits(1, host_numbered32(3), host_numbered20(3), HostWho.Newcomer.key(), now) == .Instead(host_numbered20(1))
+    h.callers(.Listed([[11; 32], [12; 32], [13; 32]]))
+    for n in 4..6u64 { assert h.admits(1, host_numbered32(n), host_numbered20(n), HostWho.Newcomer.key(), now) == .Yes }
+    assert h.admits(1, host_numbered32(6), host_numbered20(6), HostWho.Newcomer.key(), now) == .Instead(host_numbered20(3))
+}
+
+// --- Limits and times ---
+
+test "a point takes a limited number of calls, and a call elsewhere is ignored" {
+    let h = host_with_points(.Anyone)
+    let now = HOST_START_MS
+    for point in [0u64, 4, std.u64.MAX] { assert h.admits(point, [1; 32], [1; 20], .None, now) == .No }
+    for n in 1..32_769u64 {
+        assert h.admits(1, host_numbered32(n), host_numbered20(n), .None, now) == .Yes
+        h.settled(host_numbered20(n))
+        if n == 16_383 { assert h.step(.Tick, now, n) == [] }
+        // Its place is filled once, and it goes on until the new one is up.
+        if n == 16_384 { assert h.step(.Tick, now, n) == [.Ask(4)] }
+    }
+    assert h.admits(1, host_numbered32(40_000), host_numbered20(40_000), .None, now) == .No
+    assert h.admits(2, host_numbered32(40_000), host_numbered20(40_000), .None, now) == .Yes
+    // Cookies are forgotten, so they do not fill the memory.
+    assert h.admits(2, host_numbered32(40_001), host_numbered20(40_001), .None, now + 300_000) == .Yes
+    assert h.cookies.len() == 1 && h.cookie_times.len() == 1
+}
+
+test "the first descriptors wait for all points or ten seconds, and four leave at a time" {
+    let now = HOST_START_MS
+    let holders: Vec<[u8; 32]> = [[1; 32], [2; 32], [3; 32]]
+    for all in [true, false] {
+        let h = Host.open(.Anyone, std.crypto.SipKey.from_bytes(HOST_SIP), now)
+        assert h.step(.Tick, now, 0) == []
+        assert h.step(.Pages([Spread { period: 8, holders: holders.clone() }, Spread { period: 7, holders: holders.clone() }]), now, 1) == [.Ask(1), .Ask(2), .Ask(3)]
+        assert h.step(.Up(2), now, 2) == []
+        assert h.step(.Up(1), now + 1000, 3) == []
+        let out = if all { h.step(.Up(3), now + 2000, 4) } else {
+            assert h.step(.Tick, now + 9_999, 4) == []
+            h.step(.Tick, now + 10_000, 5)
+        }
+        let points: Vec<u64> = if all { [1, 2, 3] } else { [1, 2] }
+        let revision = (now + if all { 2000 } else { 10_000 }) / 1000
+        // The first period in the list goes first, whatever its number.
+        assert out == [
+            .Upload { period: 8, holder: [1; 32], revision, points: points.clone() }, .Upload { period: 8, holder: [2; 32], revision, points: points.clone() },
+            .Upload { period: 8, holder: [3; 32], revision, points: points.clone() }, .Upload { period: 7, holder: [1; 32], revision, points: points.clone() },
+        ]
+        assert h.step(.Kept { period: 7, holder: [1; 32], revision }, now + 10_000, 6) == [.Upload { period: 7, holder: [2; 32], revision: (now + 10_000) / 1000, points: points.clone() }]
+        let next = h.step(.Kept { period: 8, holder: [2; 32], revision }, now + 10_000, 7)
+        assert next == [.Upload { period: 7, holder: [3; 32], revision: (now + 10_000) / 1000, points: points.clone() }, .Found(true)]
+        // An answer to something else changes nothing.
+        assert h.step(.Kept { period: 7, holder: [2; 32], revision: 5 }, now + 10_000, 8) == []
+        assert h.step(.Kept { period: 9, holder: [2; 32], revision }, now + 10_000, 8) == []
+        assert h.step(.Down(9), now + 10_000, 8) == [] && h.step(.Up(9), now + 10_000, 8) == [] && h.step(.Down(0), now + 10_000, 8) == []
+    }
+}
+
+test "a reload within the same second is refused once and then accepted" {
+    let t = host_town(.Nothing, 3, [HOST_HOLDER])
+    t.pages()
+    for n in 1..4u64 { t.arrive(n) }
+    while !t.posts.is_empty() { t.answer(0, true) }
+    t.reopen()
+    for n in 1..4u64 { t.arrive(n) }
+    while !t.posts.is_empty() { t.answer(0, true) }
+    assert t.failed.len() == 2 && !t.found
+    for _ in 0..3u64 { t.wait(1000); while !t.posts.is_empty() { t.answer(0, true) } }
+    assert t.found && t.wrong == ""
+}
+
+test "a clock that goes back stops no wait and lowers no revision" {
+    let t = host_town(.Nothing, 3, [HOST_HOLDER])
+    t.pages()
+    let start = t.now
+    for n in 1..4u64 { let _ = t.h.step(.Up(n), start, n) }
+    let hour = 3_600_000u64
+    let last = start / 1000
+    let refused = t.h.step(.Refused { period: 100, holder: HOST_HOLDER, revision: last }, start - hour, 9)
+    assert refused == []
+    let again = t.h.step(.Tick, start - hour + 2_000, 10)
+    assert again == [.Upload { period: 100, holder: HOST_HOLDER, revision: last + 1, points: [1, 2, 3] }]
+}
+
+/// Three points up, both descriptors kept, and the first point worn: a fourth was asked for.
+fn host_worn_town() -> HostTown {
+    let t = host_town(.Nothing, 3, [HOST_HOLDER])
+    t.pages()
+    for n in 1..4u64 { t.arrive(n) }
+    while !t.posts.is_empty() { t.answer(0, true) }
+    t.worn.push(1)
+    for p in mut t.h.points { if p.id == 1 { p.until_ms = 0 } }
+    t.now += 1000
+    t.pass(.Tick)
+    t
+}
+
+test "the point that leaves takes calls until it is gone, and a new one from the moment it is up" {
+    let t = host_worn_town()
+    let now = t.now
+    assert t.asked[0].0 == 4
+    assert t.h.admits(4, host_numbered32(1), host_numbered20(1), .None, now) == .No
+    t.arrive(4)
+    assert t.h.admits(4, host_numbered32(1), host_numbered20(1), .None, now) == .Yes
+    assert t.h.admits(1, host_numbered32(2), host_numbered20(2), .None, now) == .Yes
+    while !t.posts.is_empty() { t.answer(0, true) }
+    assert t.up.len() == 3 && !t.is_up(1) && t.wrong == ""
+    assert t.h.admits(1, host_numbered32(3), host_numbered20(3), .None, now) == .No
+}
+
+test "a spare on its way takes the place of a point that is lost" {
+    for lost in [1u64, 2] {
+        let t = host_worn_town()
+        t.fall(lost)
+        t.arrive(4)
+        for _ in 0..60u64 { t.wait(1000); while !t.asked.is_empty() { t.arrive(t.asked[0].0) }; while !t.posts.is_empty() { t.answer(0, true) } }
+        // If the worn point itself was lost, the spare is all it takes. If not, it is replaced after that.
+        assert t.up.len() == 3 && !t.is_up(1) && t.wrong == ""
+        assert t.newest == if lost == 1 { 4 } else { 5 }
+    }
+}
+
+/// Seconds from each failure to the next try. The bounds are written out here, not computed.
+fn host_check_waits(waits: Vec<u64>, most: [u64; 8]) needs { std.test.Asserts } {
+    assert waits.len() == 8
+    for i in 0..8u64 { assert waits[i] * 2 >= most[i] && waits[i] <= most[i] }
+}
+
+test "waits after failures grow to a limit, differ between hosts, and start again after a good time" {
+    let seen: Vec<Vec<u64>> = []
+    for luck in 0..20u64 {
+        let now = HOST_START_MS
+        let h = Host.open(.Anyone, std.crypto.SipKey.from_bytes(HOST_SIP), now)
+        let _ = h.step(.Pages([Spread { period: 1, holders: [HOST_HOLDER] }, Spread { period: 2, holders: [] }]), now, luck)
+        for n in 2..4u64 { let _ = h.step(.Up(n), now, luck) }
+        let n = 1u64
+        let waits: Vec<u64> = []
+        for i in 0..8u64 {
+            let _ = h.step(.Down(n), now, luck * 100 + i)
+            let from = now
+            loop {
+                now += 10
+                let asked: Option<u64> = .None
+                for order in h.step(.Tick, now, 0) { if order is .Ask(m) { asked = .Some(m) } }
+                if asked is .Some(m) { n = m; break }
+            }
+            waits.push((now - from + 9) / 10 * 10)
+        }
+        host_check_waits(waits, [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000])
+        seen.push(waits)
+        // It goes down at once: still a failure. It lasted a minute: a good one.
+        let _ = h.step(.Up(n), now, 0)
+        let _ = h.step(.Down(n), now, 1)
+        assert !h.step(.Tick, now + 14_000, 1).contains(.Ask(n + 1))
+        now += 30_000
+        let again = h.step(.Tick, now, 1)
+        assert again.contains(.Ask(n + 1))
+        let _ = h.step(.Up(n + 1), now, 0)
+        let _ = h.step(.Down(n + 1), now + 60_000, 1)
+        assert h.step(.Tick, now + 61_000, 1).contains(.Ask(n + 2))
+    }
+    assert seen.any({ w => w != seen[0] })
+
+    let now = HOST_START_MS
+    let h = host_with_points(.Anyone)
+    let revision = now / 1000
+    let waits: Vec<u64> = []
+    for i in 0..8u64 {
+        let _ = h.step(.Refused { period: 1, holder: HOST_HOLDER, revision }, now, i)
+        let from = now
+        let sent = 0u64
+        while sent == 0 {
+            now += 10
+            for order in h.step(.Tick, now, 0) { if order is .Upload { period: 1, revision: r, .. } { sent = r } }
+        }
+        assert sent > revision
+        revision = sent
+        waits.push(now - from)
+    }
+    host_check_waits(waits, [2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000, 60_000])
+}
+
+// --- Long random runs with three points ---
+
+fn HostTown.shuffle(mut t: HostTown, mut dice: std.rand.Rng) {
+    let some: Vec<[u8; 32]> = []
+    for n in 1..9u64 { if dice.below(3) != 0 { some.push([n.to_u8(); 32]) } }
+    t.posts.retain({ p => some.contains(p.holder) })
+    t.holders = some
+    t.pages()
+}
+
+fn HostTown.fault(mut t: HostTown, mut dice: std.rand.Rng) {
+    match dice.below(16) {
+        0 | 1 | 2 => { if !t.asked.is_empty() { t.arrive(t.asked[dice.below(t.asked.len())].0) } }
+        3 => { if !t.asked.is_empty() { t.fall(t.asked[dice.below(t.asked.len())].0) } }
+        4 => { if !t.up.is_empty() { t.fall(t.up[dice.below(t.up.len())].0) } }
+        5 | 6 | 7 | 8 => { if !t.posts.is_empty() { t.answer(dice.below(t.posts.len()), dice.below(4) != 0) } }
+        // It is stored, and the answer is late or never comes.
+        9 => { if !t.posts.is_empty() { let _ = t.store(dice.below(t.posts.len())) } }
+        10 => {
+            let first = t.periods[0] + 1
+            t.periods = [first, first + 1]
+            t.posts.retain({ p => p.period >= first })
+            t.pages()
+        }
+        11 => {
+            // Answers nobody asked for.
+            t.pass(.Kept { period: t.periods[0], holder: [1; 32], revision: dice.below(9) })
+            t.pass(.Refused { period: dice.next(), holder: [2; 32], revision: dice.next() })
+            t.pass(.Up(dice.next()))
+            t.pass(.Down(t.newest + 1 + dice.below(9)))
+        }
+        12 => { if dice.below(8) == 0 { t.now += 1000; t.reopen() } }
+        13 => t.shuffle(mut dice)
+        14 => t.wait(dice.below(1_800_000))
+        _ => t.wait(1000 + dice.below(5000))
+    }
+}
+
+/// Everybody answers at once.
+fn HostTown.serve(mut t: HostTown) {
+    while !t.asked.is_empty() { t.arrive(t.asked[0].0) }
+    while !t.posts.is_empty() { t.answer(0, true) }
+}
+
+test "after any faults the host is found again, and stays found for days" (seed: u64) {
+    let dice = std.rand.seeded(seed)
+    let t = host_town(.Nothing, 3, [HOST_HOLDER])
+    t.pages()
+    for _ in 0..3000u64 {
+        t.fault(mut dice)
+        assert t.wrong == ""
+    }
+    t.holders = [[1; 32], [5; 32]]
+    t.posts = []
+    t.pages()
+    for _ in 0..120u64 { t.wait(1000); t.serve() }
+    assert t.found && t.up.len() >= 3
+
+    let before = t.newest
+    let day = 86_400_000u64
+    let start = t.now
+    while t.now < start + 3 * day {
+        t.wait(30_000)
+        if dice.below(120) == 0 { t.shuffle(mut dice); if t.holders.is_empty() { t.holders.push(HOST_HOLDER); t.pages() } }
+        if t.now % day < 30_000 { t.periods = [t.periods[1], t.periods[1] + 1]; t.pages() }
+        t.serve()
+        assert t.wrong == ""
+        assert t.found && t.up.len() >= 3
+        for period in t.periods { for holder in t.holders {
+            let i = t.held(t.truth, period, holder) ?? std.u64.MAX
+            assert t.truth[i].points.len() == 3 && t.truth[i].points.all({ p => t.is_up(p) })
+            assert t.now <= t.truth[i].at + 120 * 60_000 + 30_000
+        } }
+        if t.now > start + day { for p in t.up { assert t.now <= p.1 + day + 660_000 } }
+    }
+    // Three points in three days, each for 18 to 24 hours.
+    let asked = t.newest - before
+    assert asked >= 9 && asked <= 13
+}

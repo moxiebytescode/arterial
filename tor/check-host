@@ -1,0 +1,295 @@
+#!/bin/sh
+# Checks hosting on private networks from tor/testnet. The peers and the callers are the standard Tor program.
+#   tor/check-host network    the networks themselves: a standard caller reaches a standard service, and on
+#                             the strict network (one replica, one holder) exactly one relay, the one the
+#                             specification names, has each descriptor
+# Nothing of our own client runs in `network`. If it fails, no later result about our host means anything.
+# Also runs a copy of tor/testnet that ignores VOTE and PARAMS, and puts one descriptor on a wrong relay.
+# Both must be caught. Needs the standard Tor program (TOR and TOR_GENCERT), curl, nc, openssl
+# and xxd.
+# Uses ports TESTNET_BASE+1 to +203, +900, and +1001 to +1203. Takes about two minutes.
+set -eu
+export LC_ALL=C
+cd "$(dirname "$0")/.."
+[ $# = 1 ] && [ "$1" = network ] || { echo "usage: tor/check-host network" >&2; exit 2; }
+for need in curl nc openssl xxd pgrep "${TOR:-tor}" "${TOR_GENCERT:-tor-gencert}"; do
+    command -v "$need" >/dev/null || { echo "tor/check-host: needs $need" >&2; exit 1; }
+done
+base=${TESTNET_BASE:-23000}
+site=127.0.0.1:$((base + 900))
+work=$(mktemp -d)
+passed=
+cleanup() {
+    trap '' INT TERM HUP
+    for file in "$work"/*.job; do [ ! -f "$file" ] || kill "$(cat "$file")" 2>/dev/null || true; done
+    # A program that was starting just now writes its number a moment later.
+    tries=0
+    while [ $tries -lt 20 ]; do
+        for net in "$work"/net-*; do [ ! -d "$net" ] || tor/testnet stop "$net"; done
+        pgrep -f -- "-f $work/net-" >/dev/null || break
+        tries=$((tries + 1))
+        sleep 0.5
+    done
+    if [ -n "$passed" ]; then rm -rf "$work"; else echo "tor/check-host: logs are in $work" >&2; fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+fail() { echo "FAIL $name: $*" >&2; exit 1; }
+ok() { echo "ok   $name: $*"; }
+until_true() { # SECONDS WHAT COMMAND...
+    left=$(($1 * 5)) what=$2
+    shift 2
+    until "$@"; do
+        left=$((left - 1))
+        [ $left -gt 0 ] || fail "$what did not happen in time"
+        sleep 0.2
+    done
+}
+
+# --- Control ports. A session is one nc that writes everything the port says to a file. fd 3 leads to the
+# caller and fd 4 to the service.
+session() { # TOR INDEX
+    mkfifo "$net/$1.in"
+    nc 127.0.0.1 "$((port + $2))" <"$net/$1.in" >"$net/$1.raw" 3>&- 4>&- &
+    echo $! >"$work/$name-$1.job"
+}
+login() { printf 'AUTHENTICATE %s\r\nSETEVENTS %s\r\n' "$(xxd -p -c64 "$net/$1/cookie")" "$2"; }
+said() { tr -d '\r' <"$net/$1.raw"; }
+said_since() { said "$1" | tail -n "+$(($2 + 1))"; }
+lines() { said "$1" | wc -l; }
+versions() { said caller | grep -c '^250-version=' || true; }
+version_after() { [ "$(versions)" -gt "$1" ]; }
+caught_up() { # The port answers in order, so after this reply the file holds every earlier event.
+    versions=$(versions)
+    printf 'GETINFO version\r\n' >&3
+    until_true 10 "an answer from the caller's control port" version_after "$versions"
+}
+mark_caller() { caught_up; mark=$(lines caller); }
+accepted() { [ "$(said "$1" | grep -c '^250 OK')" -ge "$2" ]; }
+
+# --- What the specification says (rend-spec, "Deriving blinded keys and subcredentials" and "Where to publish
+# a hidden service descriptor"), worked out again here with openssl. It shares nothing with tor/onion.blood.
+hash() { printf %s "$1" | xxd -r -p | openssl dgst -sha3-256 -r | cut -d' ' -f1; }
+text() { printf %s "$1" | xxd -p; }
+int8() { printf %016x "$1"; }
+base64_hex() { printf '%s=' "${1%=}" | base64 -d | xxd -p -c64; }
+seconds() { date -u -d "$(sed -n "s/^$2 //p" "$1/cached-microdesc-consensus")" +%s; }
+list() { # TOR: reads the relay list that this program uses
+    after=$(seconds "$net/$1" valid-after)
+    interval=$(($(seconds "$net/$1" fresh-until) - after))
+    # Randomness changes every 24 votes and periods start halfway. A test network ignores hsdir_interval.
+    half=$((12 * interval)) minutes=$((24 * interval / 60)) turn=$((after / (24 * interval)))
+}
+holder() { # first|second BLINDED: the relay index and name of the only holder
+    case $1 in
+        first) number=$((turn - 1)) which=previous ;;
+        second) number=$turn which=current ;;
+    esac
+    random=$(sed -n "s/^shared-rand-$which-value [0-9]* //p" "$net/onion/cached-microdesc-consensus")
+    if [ -n "$random" ]; then random=$(base64_hex "$random")
+    else random=$(hash "$(text shared-random-disaster)$(int8 $minutes)$(int8 $number)"); fi
+    start=$(hash "$(text store-at-idx)$2$(int8 1)$(int8 $minutes)$(int8 $number)")
+    for relay in $relays; do
+        key=$(base64_hex "$(cut -d' ' -f2 "$net/$relay/fingerprint-ed25519")")
+        echo "$(hash "$(text node-idx)$key$random$(int8 $number)$(int8 $minutes)") $relay"
+    done | sort | awk -v start="$start" 'NR == 1 { found = $0 } $1 "" >= start "" { found = $0; exit } END { print found }'
+}
+relays="auth1 auth2 auth3 relay4 relay5 relay6 relay7 relay8"
+
+# --- Observations.
+get() { # USER ADDRESS PATH [CURL OPTIONS]: a new user name gets a new circuit
+    user=$1 url=http://$2$3
+    shift 3
+    curl -sf -m 60 --proxy "socks5h://$user:x@127.0.0.1:$((port + 201))" "$@" "$url"
+}
+greeted() { [ "$(get "$1" "$2" / 2>/dev/null)" = "$(cat "$work/greeting")" ]; }
+fetched() { caught_up; said_since caller "$1" | grep -q "^650 HS_DESC RECEIVED ${2%.onion} "; }
+answers() { said_since caller "$1" | grep "^650 HS_DESC \(RECEIVED\|FAILED\) $2 "; }
+eight_answers() { [ "$(answers "$1" "$2" | wc -l)" -ge 8 ]; }
+relays_with() { # ADDRESS: asks every relay and names those that have the current descriptor
+    mark_caller
+    for relay in $relays; do
+        printf 'HSFETCH %s SERVER=%s\r\n' "$1" "$(cut -d' ' -f2 "$net/$relay/fingerprint")" >&3
+    done
+    until_true 60 "an answer from all eight relays" eight_answers "$mark" "$1"
+    # Only a relay that says it does not know the descriptor counts as one without it.
+    [ -z "$(answers "$mark" "$1" | grep FAILED | grep -v 'REASON=NOT_FOUND')" ] || fail "a relay gave no usable answer"
+    answers "$mark" "$1" | sed -n 's/.* RECEIVED .*~\([a-z0-9]*\) .*/\1/p' | sort
+}
+stored() { # RELAY: how many descriptors this relay says it stored
+    grep -c 'Publish request for HS descriptor handled successfully' "$net/$1/log" || true
+}
+all_stored() { for relay in $relays; do echo "$relay $(stored "$relay")"; done; }
+new_since() { all_stored | diff "$1" - | sed -n 's/^> \([a-z0-9]*\) .*/\1/p' | sort; }
+
+settled() { # Near a turn, the programs disagree for a moment about which descriptor is the current one.
+    list caller; mine=$((after / half))
+    list onion
+    now=$(($(date +%s) % half))
+    [ $((after / half)) = $mine ] && [ $now -ge 30 ] && [ $now -lt $((half - 30)) ]
+}
+uploads() { said_since onion "$1" | sed -n "s/^650 HS_DESC UPLOAD $2 [A-Z_]* .*~\([a-z0-9]*\) \([^ ]*\) HSDIR_INDEX=\(.*\)/\2 \1 \3/p"; }
+published() { # Both descriptors went out, and every relay that was asked has answered 200.
+    [ "$(uploads "$1" "$2" | cut -d' ' -f1 | sort -u | wc -l)" = 2 ] &&
+        [ "$(said_since onion "$1" | grep -c "^650 HS_DESC UPLOADED $2 ")" -ge "$(uploads "$1" "$2" | wc -l)" ]
+}
+new_service() { [ "$(said onion | grep -c '^250-ServiceID=')" -gt "$1" ]; }
+
+one_copy() { # USER: hosts a fresh address and requires one holder for each descriptor. Sets address and has.
+    until_true 200 "a quiet moment between two turns" settled
+    half_was=$((after / half)) half_length=$half
+    all_stored >"$net/before"
+    from=$(lines onion)
+    services=$(said onion | grep -c '^250-ServiceID=' || true)
+    printf 'ADD_ONION NEW:ED25519-V3 Flags=DiscardPK Port=80,%s\r\n' "$site" >&4
+    until_true 10 "a new address" new_service "$services"
+    address=$(said onion | sed -n 's/^250-ServiceID=//p' | tail -1)
+    until_true 40 "storing both descriptors" published "$from" "$address"
+
+    mark_caller
+    greeted "$1" "$address.onion" || fail "the standard caller did not reach a fresh address"
+    fetched "$mark" "$address" || fail "the caller answered from a saved descriptor"
+    has=$(relays_with "$address")
+    [ "$(echo "$has" | wc -w)" = 1 ] || fail "$(echo "$has" | wc -w) relays have the descriptor, not 1"
+
+    uploads "$from" "$address" | sort -u >"$net/uploads"
+    [ "$(wc -l <"$net/uploads")" = 2 ] || fail "two descriptors went to $(wc -l <"$net/uploads") places"
+    : >"$net/expected"
+    while read -r id relay index; do
+        blinded=$(base64_hex "$id") index=$(echo "$index" | tr A-F a-f)
+        first=$(holder first "$blinded") second=$(holder second "$blinded")
+        case "$index $relay" in
+            "$first") echo "first $relay" ;;
+            "$second") echo "second $relay" ;;
+            *) fail "$relay got a descriptor that belongs on ${first#* } or ${second#* }" ;;
+        esac >>"$net/expected"
+    done <"$net/uploads"
+    [ "$(cut -d' ' -f1 "$net/expected" | sort | xargs)" = "first second" ] || fail "both descriptors are for one period"
+    # What the relays themselves say, for both descriptors.
+    said_by_relays=$(new_since "$net/before" | xargs)
+    named=$(cut -d' ' -f2 "$net/expected" | sort -u | xargs)
+    [ "$said_by_relays" = "$named" ] || fail "relays $said_by_relays stored something, not $named"
+    # Callers use the first in the first half of a run, the second in the other half.
+    if [ $((half_was % 2)) = 0 ]; then now_used=first; else now_used=second; fi
+    grep -qx "$now_used $has" "$net/expected" || fail "$has has the current descriptor, against the specification"
+    settled_half=$(($(date +%s) / half_length))
+    [ "$settled_half" = "$half_was" ] || fail "the check took longer than the quiet moment"
+    ok "a fresh address has one copy of each descriptor, on $(cut -d' ' -f2 "$net/expected" | xargs), where the specification says"
+}
+
+begin() { # NAME PORT: sessions with a running network
+    name=$1 net=$work/net-$1 port=$2
+    session caller 202
+    exec 3>"$net/caller.in"
+    session onion 203
+    exec 4>"$net/onion.in"
+    login caller 'HS_DESC HS_DESC_CONTENT' >&3
+    login onion HS_DESC >&4
+    until_true 10 "opening the caller's control port" accepted caller 2
+    until_true 10 "opening the service's control port" accepted onion 2
+}
+standard() { # OTHER: the standard caller and the standard service
+    address=$(cat "$net/onion/service/hostname")
+    mark_caller
+    greeted greeting "$address" || fail "the standard caller did not reach the standard service"
+    fetched "$mark" "$address" || fail "the caller answered without asking a relay for the descriptor"
+    # The evidence above must be able to fail: a second request uses the saved descriptor.
+    mark_caller
+    greeted again "$address" || fail "the standard caller did not reach the standard service twice"
+    ! fetched "$mark" "$address" || fail "a saved descriptor looks like a fetched one"
+    ok "a standard caller reached the standard service with a descriptor from a relay"
+    get large "$address" /large -o "$net/large" & large=$!
+    get sum "$address" /sum -H 'Expect:' --data-binary "@$work/upload" -o "$net/sum" & sum=$!
+    wait $large && cmp -s "$net/large" "$work/large" || fail "3 MB did not arrive intact"
+    wait $sum && [ "$(cat "$net/sum")" = "$(openssl dgst -sha256 -r "$work/upload" | cut -d' ' -f1)" ] || fail "1.5 MB was not delivered intact"
+    ok "3 MB down and 1.5 MB up at once arrived intact"
+    # The other network's address is a good address that nobody serves here.
+    other=$(cat "$work/net-$1/onion/service/hostname")
+    mark_caller
+    ! get nobody "$other" / >/dev/null 2>&1 || fail "an address of another network answered"
+    caught_up
+    said_since caller "$mark" | grep "^650 HS_DESC FAILED ${other%.onion} " | grep -q 'REASON=NOT_FOUND' ||
+        fail "no relay said that it does not know an address nobody serves"
+    ok "an address nobody serves is reported as unknown"
+}
+settings() { # The relay list has the interval and the parameters that were asked for.
+    list caller
+    [ $interval = 10 ] || fail "the relay list changes every $interval s, not 10"
+    [ "$(sed -n 's/^params //p' "$net/caller/cached-microdesc-consensus" | tr ' ' '\n' | grep -c '^hsdir_\(n_replicas\|spread_store\|spread_fetch\)=1$')" = 3 ] ||
+        fail "the relay list does not carry PARAMS"
+    ok "the relay list changes every 10 s and carries PARAMS"
+}
+strict() {
+    begin strict $((base + 1000))
+    settings
+    standard ignores
+    # From here on only fresh addresses store anything.
+    printf 'RESETCONF HiddenServiceDir\r\n' >&4
+    until_true 10 "removing the first service" accepted onion 3
+    # A wrong place looks right once in eight tries, so three addresses let it through once in 512.
+    for user in one two three; do one_copy $user; done
+    # The mistake this network is for: a descriptor on a relay that should not have it.
+    for wrong in $relays; do [ "$wrong" = "$has" ] || break; done
+    all_stored >"$net/before"
+    {
+        printf '+HSPOST SERVER=%s HSADDRESS=%s\r\n' "$(cut -d' ' -f2 "$net/$wrong/fingerprint")" "$address"
+        said caller | awk -v start="650+HS_DESC_CONTENT $address " '
+            index($0, start) == 1 { inside = 1; next } inside && $0 == "." { exit } inside { printf "%s\r\n", $0 }'
+        printf '.\r\n'
+    } >&3
+    until_true 30 "storing a second copy" wrong_stored
+    both=$(relays_with "$address" | xargs)
+    [ "$both" = "$(printf '%s\n' "$has" "$wrong" | sort | xargs)" ] || fail "a copy on the wrong relay was not caught: $both"
+    ok "a second copy on a wrong relay is caught"
+}
+wrong_stored() { [ "$(new_since "$net/before")" = "$wrong" ]; }
+caught() { # REASON COMMAND...: the command must fail with exactly this reason
+    reason=$1
+    shift
+    if ("$@") >"$net/caught" 2>&1; then fail "not caught: $reason"; fi
+    [ "$(tail -1 "$net/caught")" = "FAIL $name: $reason" ] || { cat "$net/caught" >&2; fail "caught for another reason than: $reason"; }
+    ok "caught: $reason"
+}
+ignores() { # The same questions to a network whose script ignores VOTE and PARAMS. It is today's network.
+    begin ignores "$base"
+    standard strict
+    caught "the relay list changes every 20 s, not 10" settings
+    caught "8 relays have the descriptor, not 1" one_copy one
+}
+
+name=setup
+./setup
+mkdir -p build
+.toolchain/blood-0.0.24/blood build tor.site.main -o build/tor-site
+build/tor-site "${site#*:}" 2>"$work/site.log" &
+echo $! >"$work/site.job"
+until_true 10 "starting the site" curl -sf "http://$site/" -o "$work/greeting"
+kill -0 "$(cat "$work/site.job")" 2>/dev/null || fail "another program uses $site"
+curl -sf "http://$site/large" -o "$work/large"
+[ "$(wc -c <"$work/large")" = 3000000 ] || fail "the site does not serve 3 MB"
+head -c 1500000 /dev/urandom >"$work/upload"
+sed -e 's/^\( *\)\[ -z "$params" \] || /\1: /' -e 's/vote=${VOTE:-20}/vote=20/' tor/testnet >"$work/ignores"
+chmod +x "$work/ignores"
+[ "$(diff tor/testnet "$work/ignores" | grep -c '^>')" = 2 ] || fail "the broken copy of tor/testnet is not broken"
+
+export CALLER=1 VOTE=10 PARAMS="hsdir_n_replicas=1 hsdir_spread_store=1 hsdir_spread_fetch=1"
+started=$(date +%s)
+TESTNET_BASE=$base "$work/ignores" start "$work/net-ignores" "${site#*:}" >/dev/null & one=$!
+echo $one >"$work/one.job"
+TESTNET_BASE=$((base + 1000)) tor/testnet start "$work/net-strict" "${site#*:}" >/dev/null & two=$!
+echo $two >"$work/two.job"
+wait $one || fail "the network with default settings did not start"
+wait $two || fail "the strict network did not start"
+rm "$work/one.job" "$work/two.job"
+echo "both networks were ready after $(($(date +%s) - started)) s"
+(ignores) & one=$!
+(strict) & two=$!
+result=0
+wait $one || result=1
+wait $two || result=1
+[ $result = 0 ] || { echo "FAIL network" >&2; exit 1; }
+passed=1
+echo "PASS network in $(($(date +%s) - started)) s"

@@ -6,6 +6,12 @@
 #   tor/testnet stop DIR
 #   tor/testnet resume DIR                 starts a stopped network with its keys and address
 # TOR and TOR_GENCERT name the programs. The defaults are the ones on PATH.
+# start also reads these. Without them nothing changes. resume keeps what start wrote.
+#   CALLER=1      a tenth tor, DIR/caller, that opens onion services as a standard client. Its SocksPort is
+#                 TESTNET_BASE+201 and its ControlPort +202. The service gets ControlPort +203. Each control
+#                 port wants the cookie in its own directory. Relays also log every descriptor they store.
+#   VOTE=SECONDS  time between relay lists, 20 without it and at least 10. A time period lasts 24 of them.
+#   PARAMS="NAME=NUMBER ..."  what the authorities vote as parameters of the relay list
 set -eu
 
 tor=${TOR:-tor}
@@ -41,6 +47,18 @@ SocksPort 0
 NumCPUs 1
 EOF
 }
+caller_ready() {
+    [ ! -d "$dir/caller" ] ||
+        { [ "$(grep -c '^r ' "$dir/caller/cached-microdesc-consensus" 2>/dev/null)" = 8 ] &&
+            grep -q 'Bootstrapped 100%' "$dir/caller/log" 2>/dev/null; }
+}
+control() { # NAME INDEX
+    cat <<EOF
+ControlPort 127.0.0.1:$((base + $2))
+CookieAuthentication 1
+CookieAuthFile $dir/$1/cookie
+EOF
+}
 # The entry relay first learns which relays exist, and up to a minute later the details a client asks it for.
 known_relays() { cat "$dir/relay4/cached-microdescs" "$dir/relay4/cached-microdescs.new" 2>/dev/null | grep '^id ed25519 ' | sort -u | wc -l; }
 wait_ready() {
@@ -48,7 +66,7 @@ wait_ready() {
     # The first relay list leaves out relays that joined late, and the service publishes itself after that.
     until [ "$(grep -c '^r ' "$dir/relay4/cached-microdesc-consensus" 2>/dev/null)" = 8 ] &&
         [ "$(known_relays)" -ge 8 ] &&
-        grep -q 'Uploaded hidden service descriptor (status 200' "$dir/onion/log" 2>/dev/null; do
+        grep -q 'Uploaded hidden service descriptor (status 200' "$dir/onion/log" 2>/dev/null && caller_ready; do
         tries=$((tries + 1))
         [ $tries -lt 120 ] || { stop "$dir"; die "the network did not start; see $dir/*/log"; }
         sleep 1
@@ -63,6 +81,7 @@ ORPort 127.0.0.1:$((base + $2))
 ExitRelay 0
 ContactInfo none
 EOF
+    [ -z "$caller" ] || echo "Log [rend]info notice file $dir/$1/log"
 }
 
 case "${1:-}" in
@@ -83,6 +102,13 @@ case "${1:-}" in
     start) dir=$2; service=$3 ;;
     *) die "usage: testnet start DIR SERVICE_PORT | resume DIR | stop DIR" ;;
 esac
+caller=${CALLER:-} vote=${VOTE:-20} params=${PARAMS:-}
+case $caller in ''|1) ;; *) die "CALLER is 1 or not set" ;; esac
+# Tor's own limits for a test network: a vote every 10 seconds, and a whole number of votes in 30 minutes.
+case $vote in *[!0-9]* | 0* | ?????*) die "VOTE is a number of seconds" ;; esac
+[ "$vote" -ge 10 ] && [ $((1800 % vote)) = 0 ] || die "VOTE must be at least 10 and divide 1800"
+# These words go into a configuration file, so a line break must not add another setting.
+case $params in *[!a-zA-Z0-9_=\ -]*) die "PARAMS is NAME=NUMBER, separated by spaces" ;; esac
 [ ! -e "$dir" ] || die "$dir already exists"
 command -v "$tor" >/dev/null || die "needs the standard Tor program; set TOR"
 umask 077
@@ -99,16 +125,17 @@ for i in 1 2 3; do
 DirPort 127.0.0.1:$((base + 100 + i))
 AuthoritativeDirectory 1
 V3AuthoritativeDirectory 1
-TestingV3AuthInitialVotingInterval 20
-TestingV3AuthInitialVoteDelay 4
-TestingV3AuthInitialDistDelay 4
-V3AuthVotingInterval 20
-V3AuthVoteDelay 4
-V3AuthDistDelay 4
+TestingV3AuthInitialVotingInterval $vote
+TestingV3AuthInitialVoteDelay $((vote / 5))
+TestingV3AuthInitialDistDelay $((vote / 5))
+V3AuthVotingInterval $vote
+V3AuthVoteDelay $((vote / 5))
+V3AuthDistDelay $((vote / 5))
 TestingDirAuthVoteGuard *
 TestingDirAuthVoteHSDir *
 TestingMinExitFlagThreshold 0
 EOF
+    [ -z "$params" ] || echo "ConsensusParams $params" >>"$dir/$name/torrc"
     v3=$(sed -n 's/^fingerprint //p' "$dir/$name/keys/authority_certificate")
     fp=$("$tor" -f "$dir/$name/torrc" --DirAuthority "x v3ident=$v3 127.0.0.1:1 0000000000000000000000000000000000000001" --list-fingerprint --quiet | tail -1 | cut -d' ' -f2- | tr -d ' ')
     [ ${#fp} = 40 ] || die "no fingerprint for $name"
@@ -127,6 +154,11 @@ HiddenServiceDir $dir/onion/service
 HiddenServicePort 80 127.0.0.1:$service
 Log [rend]info notice file $dir/onion/log
 EOF
+if [ -n "$caller" ]; then
+    control onion 203 >>"$dir/onion/torrc"
+    mkdir -p "$dir/caller"
+    { common caller | sed "s/^SocksPort 0$/SocksPort 127.0.0.1:$((base + 201))/"; control caller 202; } >"$dir/caller/torrc"
+fi
 for torrc in "$dir"/*/torrc; do
     echo "$authorities" >>"$torrc"
     "$tor" -f "$torrc" --quiet

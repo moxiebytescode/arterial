@@ -1,0 +1,383 @@
+/// The rules for being found at an onion address and for letting callers in: which introduction points
+/// to hold, when to publish which descriptor where, and which calls to answer. It is a plain value. The
+/// client does what the orders say and reports what happened.
+namespace tor
+
+/// Whose calls a host answers. `Anyone` is for tests and the probe.
+pub enum Callers { Anyone, Listed(Vec<[u8; 32]>) }
+
+/// The relays that must hold the descriptor for one period.
+struct Spread { period: u64, holders: Vec<[u8; 32]> }
+
+enum HostInput {
+    /// A new relay list: the two periods and their holders. The period that callers use now comes first.
+    Pages([Spread; 2])
+    /// Introduction point `n` is established.
+    Up(u64)
+    /// It could not be made, or it is gone.
+    Down(u64)
+    /// The holder's answer to the upload with this revision.
+    Kept { period: u64, holder: [u8; 32], revision: u64 }
+    Refused { period: u64, holder: [u8; 32], revision: u64 }
+    /// Time passed. Once a second is enough.
+    Tick
+}
+
+@derive(Eq, Show)
+enum HostOrder {
+    /// Make introduction point `n` at a relay that no other point uses. `Up` or `Down` follows.
+    Ask(u64)
+    /// Close the circuit of point `n` and forget its keys.
+    Drop(u64)
+    /// Publish a descriptor that lists exactly these points. `Kept` or `Refused` follows.
+    Upload { period: u64, holder: [u8; 32], revision: u64, points: Vec<u64> }
+    /// Whether callers can find this host. It cannot be found until the first `Found(true)`.
+    Found(bool)
+}
+
+/// `Instead` answers this call and gives up the call with that older cookie.
+@derive(Copy, Eq, Show)
+enum Admit { No, Yes, Instead([u8; 20]) }
+
+const HOST_POINTS: u64 = 3
+const POINT_ASK_MS: u64 = 15_000
+const POINT_RETRY_MS: u64 = 1_000
+const POINT_RETRY_MOST_MS: u64 = 30_000
+/// A point that lasted this long was a good one, so the wait after it starts from the beginning.
+const POINT_STEADY_MS: u64 = 60_000
+const POINT_LIFE_MS: u64 = 18 * 3_600_000
+const POINT_LIFE_SPREAD_MS: u64 = 6 * 3_600_000
+/// After this many calls a point is replaced. After twice as many it takes no more, so its memory is bounded.
+const POINT_CALLS: u64 = 16_384
+const POINT_LEAVE_MS: u64 = 600_000
+
+const FIRST_UPLOAD_MS: u64 = 10_000
+const UPLOADS_AT_ONCE: u64 = 4
+const UPLOAD_MS: u64 = 15_000
+const UPLOAD_RETRY_MS: u64 = 2_000
+const UPLOAD_RETRY_MOST_MS: u64 = 60_000
+const RENEW_MS: u64 = 3_600_000
+const RENEW_SPREAD_MS: u64 = 3_600_000
+/// The lifetime written in the descriptor.
+const COPY_LIFE_MS: u64 = 180 * 60_000
+
+const COOKIE_MS: u64 = 300_000
+const CALLS_EACH: u64 = 3
+/// All callers who are not listed share these.
+const CALLS_UNLISTED: u64 = 2
+const CALLS_ANYONE: u64 = 16
+
+/// Something a caller chose, remembered to refuse a repeat.
+@derive(Copy, Eq)
+struct CallMark { bytes: [u8; 32] }
+
+fn CallMark.of(bytes: [u8]) -> CallMark requires bytes.len <= 32 {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..bytes.len { out[i] = bytes[i] }
+    CallMark { bytes: out }
+}
+
+impl std.SipHash for CallMark {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { key.hash13(x.bytes) }
+}
+
+@derive(Copy, Eq, Show)
+enum PointStage { Resting, Asked, Up, Leaving }
+
+struct HostPoint {
+    /// Never used again for another point.
+    id: u64
+    stage: PointStage
+    /// Resting: when to ask again. Asked: when to give up. Up: when to replace it. Leaving: when to drop it.
+    until_ms: u64
+    up_ms: u64
+    /// Failures in a row.
+    tries: u64
+    /// The sealed part of every call it took. A repeat has the same one.
+    seen: std.SecureMap<CallMark, bool>
+}
+
+/// The descriptor for one period at one holder.
+struct HostCopy {
+    period: u64
+    holder: [u8; 32]
+    /// The points that the stored descriptor lists. Empty if none is stored.
+    kept: Vec<u64>
+    renew_ms: u64
+    lost_ms: u64
+    /// The last one sent.
+    revision: u64
+    tries: u64
+    retry_ms: u64
+}
+
+struct HostUpload { period: u64, holder: [u8; 32], revision: u64, points: Vec<u64>, until_ms: u64 }
+
+@derive(Copy)
+struct HostCall { cookie: [u8; 20], caller: Option<[u8; 32]> }
+
+struct Host {
+    callers: Callers
+    want: u64
+    /// The computer's clock. It can go back, so only revisions use it.
+    now_ms: u64
+    /// Time that passed since the start. Every wait uses it.
+    clock_ms: u64
+    entropy: u64
+    drawn: u64
+    next_point: u64
+    points: Vec<HostPoint>
+    /// Since when at least one point is up.
+    first_up_ms: Option<u64>
+    /// Empty until the first relay list.
+    periods: Vec<u64>
+    copies: Vec<HostCopy>
+    uploads: Vec<HostUpload>
+    found: bool
+    sip: std.crypto.SipKey
+    cookies: std.SecureMap<CallMark, bool>
+    cookie_times: std.VecDeque<(u64, CallMark)>
+    /// Admitted calls that have not joined yet, oldest first.
+    waiting: Vec<HostCall>
+}
+
+/// `sip` must be random, so that callers cannot choose seals and cookies that slow the lookup.
+fn Host.open(move callers: Callers, sip: std.crypto.SipKey, now_ms: u64) -> Host {
+    Host {
+        callers, want: HOST_POINTS, now_ms, clock_ms: 0, entropy: 0, drawn: 0, next_point: 1, points: [], first_up_ms: .None,
+        periods: [], copies: [], uploads: [], found: false, sip,
+        cookies: std.SecureMap.with_key(sip), cookie_times: std.VecDeque.new(), waiting: [],
+    }
+}
+
+/// The roster changed.
+fn Host.callers(mut h: Host, move callers: Callers) { h.callers = move callers }
+
+/// `now_ms` is Unix time in milliseconds. `entropy` must be fresh, or every host retries and renews in step.
+fn Host.step(mut h: Host, move input: HostInput, now_ms: u64, entropy: u64) -> Vec<HostOrder> {
+    h.pass(now_ms)
+    h.entropy = entropy
+    h.drawn = 0
+    let out: Vec<HostOrder> = []
+    match move input {
+        .Pages(spreads) => h.place(spreads)
+        .Up(n) => h.establish(n)
+        .Down(n) => {
+            if n != 0 && h.points.find_index({ p => p.id == n && !(p.stage is .Resting) }) is .Some(i) { h.lose(i) }
+        }
+        .Kept { period, holder, revision } => h.answered(period, holder, revision, true)
+        .Refused { period, holder, revision } => h.answered(period, holder, revision, false)
+        .Tick => {}
+    }
+    if h.periods.is_empty() { return out }
+    h.keep_points(mut out)
+    h.publish(mut out)
+    let found = h.can_be_found()
+    if found != h.found { out.push(.Found(found)) }
+    h.found = found
+    out
+}
+
+/// Whether to answer a call that arrived at `point`. Ask only after the call's MAC was checked, or anyone
+/// could fill the memory. `seal` is the hash of its sealed part. `caller` is the key it proved, if any.
+/// After `Yes` or `Instead`, `settled` must follow.
+fn Host.admits(mut h: Host, point: u64, seal: [u8; 32], cookie: [u8; 20], caller: Option<[u8; 32]>, now_ms: u64) -> Admit {
+    h.pass(now_ms)
+    if h.callers is .Listed(_) && caller.is_none() { return .No }
+    let i = h.points.find_index({ p => p.id == point && p.stage is .Up | .Leaving }) ?? return .No
+    if h.points[i].seen.len() >= 2 * POINT_CALLS || h.points[i].seen.contains(CallMark.of(seal)) { return .No }
+    // Also when the cookie is a repeat: the cookie is forgotten after five minutes, and this call must not work then.
+    h.points[i].seen.insert(CallMark.of(seal), true)
+    while h.cookie_times.front() is .Some(oldest) && h.clock_ms >= oldest.0 + COOKIE_MS {
+        if h.cookie_times.pop_front() is .Some(old) { let _ = h.cookies.remove(old.1) }
+    }
+    let mark = CallMark.of(cookie)
+    if h.cookies.contains(mark) { return .No }
+    h.cookies.insert(mark, true)
+    h.cookie_times.push_back((h.clock_ms, mark))
+
+    let (share, most) = h.share(caller)
+    let mine: Vec<u64> = []
+    for w in 0..h.waiting.len() { if h.share(h.waiting[w].caller).0 == share { mine.push(w) } }
+    let answer: Admit = .Yes
+    if mine.len() >= most {
+        // A full share gives way to the newer call, so dead calls never keep their owner out.
+        answer = .Instead(h.waiting[mine[0]].cookie)
+        let _ = h.waiting.try_remove(mine[0])
+    }
+    h.waiting.push(HostCall { cookie, caller })
+    answer
+}
+
+/// The caller joined, or its call was given up. Not needed for a call that `Instead` named.
+fn Host.settled(mut h: Host, cookie: [u8; 20]) { h.waiting.retain({ w => w.cookie != cookie }) }
+
+/// Whose share a call uses, and its size.
+fn Host.share(h: Host, caller: Option<[u8; 32]>) -> (Option<[u8; 32]>, u64) {
+    match h.callers {
+        .Anyone => (.None, CALLS_ANYONE)
+        .Listed(keys) => {
+            if caller is .Some(key) && keys.contains(key) { (caller, CALLS_EACH) } else { (.None, CALLS_UNLISTED) }
+        }
+    }
+}
+
+fn Host.pass(mut h: Host, now_ms: u64) {
+    if now_ms > h.now_ms { h.clock_ms += now_ms - h.now_ms }
+    h.now_ms = now_ms
+}
+
+/// A random number below `n`.
+fn Host.draw(mut h: Host, n: u64) -> u64 {
+    let x = sha3([int8(h.entropy), int8(h.drawn)])
+    h.drawn += 1
+    be64(x, 0) % n
+}
+
+/// Doubles with each failure up to `most`. Between half and all of that, at random.
+fn Host.backoff(mut h: Host, first: u64, tries: u64, most: u64) -> u64 {
+    let full = std.num.min(first << std.num.min(tries - 1, 6), most)
+    full / 2 + h.draw(full / 2 + 1)
+}
+
+fn Host.place(mut h: Host, spreads: [Spread; 2]) {
+    let old = std.mem.take(mut h.copies)
+    h.periods = [spreads[0].period, spreads[1].period]
+    for s in 0..2u64 {
+        let period = spreads[s].period
+        for holder in spreads[s].holders {
+            if h.copies.any({ c => c.period == period && c.holder == holder }) { continue }
+            let known = old.find_index({ c => c.period == period && c.holder == holder }) ?? old.len()
+            h.copies.push(old.try_remove(known) ?? HostCopy {
+                period, holder, kept: [], renew_ms: 0, lost_ms: 0, revision: 0, tries: 0, retry_ms: 0,
+            })
+        }
+    }
+}
+
+/// Points that a new descriptor lists.
+fn Host.listed(h: Host) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in h.points { if p.stage is .Up { out.push(p.id) } }
+    out.sort()
+    out
+}
+
+/// Points and places for points, without the one that is leaving.
+fn Host.serving(h: Host) -> u64 {
+    let n = 0u64
+    for p in h.points { if !(p.stage is .Leaving) { n += 1 } }
+    n
+}
+
+fn HostPoint.is_worn(p: HostPoint, clock_ms: u64) -> bool {
+    p.stage is .Up && (clock_ms >= p.until_ms || p.seen.len() >= POINT_CALLS)
+}
+
+fn Host.establish(mut h: Host, n: u64) {
+    let i = h.points.find_index({ p => p.id == n && p.stage is .Asked }) ?? return
+    let clock = h.clock_ms
+    h.points[i].stage = .Up
+    h.points[i].up_ms = clock
+    h.points[i].until_ms = clock + POINT_LIFE_MS + h.draw(POINT_LIFE_SPREAD_MS)
+    if h.first_up_ms is .None { h.first_up_ms = .Some(clock) }
+    // The replacement for a worn point is up, so that one is no longer listed. It still takes calls.
+    if h.listed().len() > h.want && h.points.find_index({ p => p.is_worn(clock) }) is .Some(worn) {
+        h.points[worn].stage = .Leaving
+        h.points[worn].until_ms = clock + POINT_LEAVE_MS
+    }
+}
+
+fn Host.lose(mut h: Host, i: u64) {
+    let stage = h.points[i].stage
+    // While a spare is on its way, it takes the place of a point that is lost.
+    if stage is .Leaving || stage is .Up && h.serving() > h.want {
+        let _ = h.points.try_remove(i)
+    } else {
+        let steady = stage is .Up && h.clock_ms >= h.points[i].up_ms + POINT_STEADY_MS
+        let tries = if steady { 1 } else { h.points[i].tries + 1 }
+        let wait = h.backoff(POINT_RETRY_MS, tries, POINT_RETRY_MOST_MS)
+        h.points[i] = HostPoint { id: 0, stage: .Resting, until_ms: h.clock_ms + wait, up_ms: 0, tries, seen: std.SecureMap.with_key(h.sip) }
+    }
+    if h.listed().is_empty() { h.first_up_ms = .None }
+}
+
+/// Every holder of both descriptors stores one that does not list this point.
+fn Host.is_unlisted(h: Host, point: u64) -> bool {
+    for period in h.periods { if !h.copies.any({ c => c.period == period }) { return false } }
+    h.copies.all({ c => !c.kept.is_empty() && !c.kept.contains(point) })
+}
+
+fn Host.keep_points(mut h: Host, mut out: Vec<HostOrder>) {
+    let clock = h.clock_ms
+    let ended: Vec<u64> = []
+    for p in h.points {
+        if p.stage is .Asked && clock >= p.until_ms { ended.push(p.id) }
+        if p.stage is .Leaving && (clock >= p.until_ms || h.is_unlisted(p.id)) { ended.push(p.id) }
+    }
+    for id in ended {
+        out.push(.Drop(id))
+        if h.points.find_index({ p => p.id == id }) is .Some(i) { h.lose(i) }
+    }
+    // One worn point at a time, and only while all are up.
+    let replace = h.points.len() == h.want && h.listed().len() == h.want && h.points.any({ p => p.is_worn(clock) })
+    let places = if replace { h.want + 1 } else { h.want }
+    while h.serving() < places {
+        h.points.push(HostPoint { id: 0, stage: .Resting, until_ms: clock, up_ms: 0, tries: 0, seen: std.SecureMap.with_key(h.sip) })
+    }
+    for p in mut h.points {
+        if !(p.stage is .Resting) || clock < p.until_ms { continue }
+        p.id = h.next_point
+        p.stage = .Asked
+        p.until_ms = clock + POINT_ASK_MS
+        h.next_point += 1
+        out.push(.Ask(p.id))
+    }
+}
+
+fn Host.answered(mut h: Host, period: u64, holder: [u8; 32], revision: u64, kept: bool) {
+    let u = h.uploads.find_index({ u => u.period == period && u.holder == holder && u.revision == revision }) ?? return
+    let sent = h.uploads.try_remove(u) ?? return
+    // It may have left the relay list meanwhile.
+    let i = h.copies.find_index({ c => c.period == period && c.holder == holder }) ?? return
+    let clock = h.clock_ms
+    if kept {
+        h.copies[i].kept = sent.points
+        h.copies[i].renew_ms = clock + RENEW_MS + h.draw(RENEW_SPREAD_MS)
+        h.copies[i].lost_ms = clock + COPY_LIFE_MS
+        h.copies[i].tries = 0
+    } else {
+        h.copies[i].tries += 1
+        let tries = h.copies[i].tries
+        h.copies[i].retry_ms = clock + h.backoff(UPLOAD_RETRY_MS, tries, UPLOAD_RETRY_MOST_MS)
+    }
+}
+
+fn Host.publish(mut h: Host, mut out: Vec<HostOrder>) {
+    let clock = h.clock_ms
+    let late: Vec<(u64, [u8; 32], u64)> = []
+    for u in h.uploads { if clock >= u.until_ms { late.push((u.period, u.holder, u.revision)) } }
+    for u in late { h.answered(u.0, u.1, u.2, false) }
+    for c in mut h.copies { if clock >= c.lost_ms { c.kept.clear() } }
+
+    let points = h.listed()
+    let first = h.first_up_ms ?? return
+    // The first points come up within seconds of each other, so wait and publish once.
+    if points.len() < h.want && clock < first + FIRST_UPLOAD_MS { return }
+    for c in mut h.copies {
+        if h.uploads.len() >= UPLOADS_AT_ONCE { break }
+        if clock < c.retry_ms || c.kept == points && clock < c.renew_ms { continue }
+        if h.uploads.any({ u => u.period == c.period && u.holder == c.holder }) { continue }
+        // A holder refuses a revision that is not higher. The clock makes it higher after a reload too.
+        c.revision = std.num.max(h.now_ms / 1000, c.revision + 1)
+        h.uploads.push(HostUpload { period: c.period, holder: c.holder, revision: c.revision, points: points.clone(), until_ms: clock + UPLOAD_MS })
+        out.push(.Upload { period: c.period, holder: c.holder, revision: c.revision, points: points.clone() })
+    }
+}
+
+/// Both descriptors are stored somewhere, and each stored one lists a point that takes calls.
+fn Host.can_be_found(h: Host) -> bool {
+    h.periods.all({ period =>
+        h.copies.any({ c => c.period == period && h.points.any({ p => p.stage is .Up | .Leaving && c.kept.contains(p.id) }) })
+    })
+}
