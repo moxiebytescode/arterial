@@ -127,6 +127,10 @@ every copy is caught.
 | A request needs its post-quantum signature | A real request is sent again with one bit of the ML-DSA signature changed, at the start, middle and end. Only the unchanged one may get an answer | One accepts every signature |
 | A held packet carries the community's revision from when it leaves | A file is held while the creator adds a room. It must leave with the new revision and arrive | One reads the revision when the file is queued |
 
+`web/check peers` also plants an inline script and an `onerror` handler in the finished page. Neither may run, because the
+page's policy names one script by its hash. In a copy without that rule both run, so the rule is what stops them. The edited
+copies above drop the rule too, since a changed script no longer matches the hash.
+
 The last check uses a stand-in for Tor and the exchange. The page code, the link and the core are the real ones.
 
 ## Not covered
