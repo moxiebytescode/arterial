@@ -1,0 +1,161 @@
+/// Many sockets on one thread. Nothing here waits for a slow peer: bytes it cannot take yet are
+/// queued, and the owner decides when a queue is too long.
+namespace tor.pipe
+
+linear struct Socket { id: u64, fd: std.os.Fd, tx: std.bytes.Bytes, sent: u64, connecting: bool, paused: bool, ending: bool }
+
+linear struct Sockets { poller: std.sys.Poller, list: Vec<Socket>, next_id: u64 }
+
+/// The token of the listening socket. Connections count from 2.
+const LISTENER: u64 = 1
+const FIRST_ID: u64 = 2
+
+enum Input { Nothing, Bytes, Ended }
+
+fn Sockets.open(listener: std.os.Fd) -> Sockets needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register(mut poller, listener.borrow().raw_fd(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    Sockets { poller, list: Vec.new_linear<Socket>(), next_id: FIRST_ID }
+}
+
+fn Sockets.index(s: Sockets, id: u64) -> Option<u64> {
+    let all = s.list.view_linear()
+    for i in 0..all.len { if all[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn Sockets.count(s: Sockets) -> u64 { s.list.len_linear() }
+
+/// Bytes every socket still has to take.
+fn Sockets.queued(s: Sockets) -> u64 {
+    let n = 0u64
+    let all = s.list.view_linear()
+    for i in 0..all.len { n += all[i].tx.len() - all[i].sent }
+    n
+}
+
+fn Sockets.add(mut s: Sockets, move fd: std.os.Fd, connecting: bool) -> u64 needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let id = s.next_id
+    s.next_id += 1
+    let first = std.sys.Interest.of(if connecting { .Writable } else { .Readable })
+    let added = try std.sys.Poll.register(mut s.poller, fd.borrow().raw_fd(), std.sys.Token { raw: id }, first)
+    if added is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail std.sys.IoError { kind: e.kind, path: "" }
+    }
+    s.list.push_linear(Socket { id, fd, tx: std.bytes.Bytes.new(), sent: 0, connecting, paused: false, ending: false })
+    id
+}
+
+/// The next waiting connection, or `.None` when there is none.
+fn Sockets.accept(mut s: Sockets, listener: std.os.Fd) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
+    let id = try { s.add(std.sys.Net.accept_nonblocking(listener)?, false)? } catch { std.sys.IoError { .. } => return .None }
+    .Some(id)
+}
+
+/// Starts a connection to `to`. Bytes sent before it opens are queued.
+fn Sockets.dial(mut s: Sockets, to: std.sys.SocketAddr) -> u64 needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    match std.sys.Net.connect_start(to)? {
+        .Connected { fd } => s.add(move fd, false)?
+        .InProgress { fd } => s.add(move fd, true)?
+    }
+}
+
+/// Asks only for what this socket needs next.
+fn Sockets.watch(mut s: Sockets, i: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let x = s.list.view_linear()[i]
+    let raw = x.fd.borrow().raw_fd()
+    let id = x.id
+    let writing = x.connecting || x.tx.len() > x.sent
+    let want = if x.connecting || (x.paused && writing) || x.ending { std.sys.Interest.of(.Writable) }
+        else if writing { std.sys.Interest.of(.Readable).with(.Writable) }
+        else { std.sys.Interest.of(.Readable) }
+    std.sys.Poll.modify(mut s.poller, raw, std.sys.Token { raw: id }, want)?
+}
+
+fn Sockets.waiting(s: Sockets, id: u64) -> u64 {
+    let i = s.index(id) ?? return 0
+    let x = s.list.view_linear()[i]
+    x.tx.len() - x.sent
+}
+
+/// Queues `bytes` and writes what the socket takes now. False if the socket is gone.
+fn Sockets.send(mut s: Sockets, id: u64, bytes: [u8]) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let i = s.index(id) ?? return false
+    if s.list[i].ending { return false }
+    s.list[i].tx.push_bytes(bytes)
+    s.flush(id)
+}
+
+fn Sockets.flush(mut s: Sockets, id: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let i = s.index(id) ?? return false
+    let sound = try {
+        if s.list[i].connecting {
+            false
+        } else {
+            while s.list[i].tx.len() > s.list[i].sent {
+                let n = std.sys.Net.send_from(s.list[i].fd, s.list[i].tx, s.list[i].sent)?
+                s.list[i].sent += n
+            }
+            s.list[i].tx.clear()
+            s.list[i].sent = 0
+            s.list[i].ending
+        }
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => false
+        std.sys.IoError { .. } => true
+    }
+    if sound { s.close(id); return false }
+    // Drop what was written, so a long queue does not keep growing.
+    if s.list[i].sent > 1 << 20 {
+        let n = s.list[i].sent
+        s.list[i].tx.consume(n)
+        s.list[i].sent = 0
+    }
+    if (try s.watch(i)).is_err() { s.close(id); return false }
+    true
+}
+
+/// Finishes a dial. False if it failed and the socket is gone.
+fn Sockets.opened(mut s: Sockets, id: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let i = s.index(id) ?? return false
+    if s.list[i].connecting {
+        if (try std.sys.Net.connect_finish(s.list[i].fd)).is_err() { s.close(id); return false }
+        s.list[i].connecting = false
+    }
+    s.flush(id)
+}
+
+/// Reads once onto the end of `into`.
+fn Sockets.read(mut s: Sockets, id: u64, mut into: std.bytes.Bytes) -> Input needs { std.sys.Net } {
+    let i = s.index(id) ?? return .Nothing
+    let n = try { std.sys.Net.recv_upto(s.list[i].fd, mut into, 65536)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return .Nothing
+        std.sys.IoError { .. } => return .Ended
+    }
+    if n == 0 { .Ended } else { .Bytes }
+}
+
+/// Stops or resumes reading, so a slow far side slows the near side down.
+fn Sockets.pause(mut s: Sockets, id: u64, on: bool) needs { std.sys.Poll, std.sys.Net } {
+    let i = s.index(id) ?? return
+    if s.list[i].paused == on { return }
+    s.list[i].paused = on
+    if (try s.watch(i)).is_err() { s.close(id) }
+}
+
+/// Closes once everything queued is written.
+fn Sockets.finish(mut s: Sockets, id: u64) needs { std.sys.Net, std.sys.Poll } {
+    let i = s.index(id) ?? return
+    s.list[i].ending = true
+    let _ = s.flush(id)
+}
+
+fn Sockets.close(mut s: Sockets, id: u64) needs { std.sys.Net, std.sys.Poll } {
+    let i = s.index(id) ?? return
+    let .Some(x) = s.list.try_remove(i) else { return }
+    let Socket { fd, .. } = move x
+    let _ = try std.sys.Poll.deregister(mut s.poller, fd.borrow().raw_fd())
+    std.sys.Net.close_quiet(move fd)
+}

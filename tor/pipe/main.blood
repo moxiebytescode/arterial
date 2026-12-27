@@ -1,10 +1,18 @@
-/// `tor.pipe CLIENT_CONF PORT`: forwards one browser at a time between a WebSocket on 127.0.0.1 and
-/// the entry relay in the file. The browser cannot name another destination. With TAP set, it also
-/// writes every byte it forwarded to that file, so a test can look for plaintext. With FLIP set, it
-/// behaves like a hostile forwarder and changes one bit after the first 20,000 bytes.
+/// `tor.pipe CLIENT_CONF PORT`: forwards browsers between WebSockets on 127.0.0.1 and the entry relay
+/// in the file. A browser cannot name another destination. With TAP set, it also writes every byte it
+/// forwarded to that file, so a test can look for plaintext. With FLIP set, it behaves like a hostile
+/// forwarder and changes one bit after the first 20,000 bytes.
 namespace tor.pipe
 
 struct Problem { what: str }
+
+/// Browsers served at once. Each has one connection to the relay.
+const MAX_BROWSERS: u64 = 64
+/// Stop reading from one side while the other has this much still to take.
+const HIGH_WATER: u64 = 1024 * 1024
+const MAX_HEAD: u64 = 8192
+
+struct Link { browser: u64, relay: u64 = 0, head: std.bytes.Bytes, frames: Vec<u8> }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
@@ -14,17 +22,12 @@ pub fn main() -> u8 {
             let text = (try std.text.from_utf8(std.sys.Fs.read(args[0])?)).ok() ?? fail Problem { what: "${args[0]} is not text" }
             let config = tor.Config.parse(text)?
             let port: Option<u64> = try std.num.parse_u64(args[1])
-            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost((port ?? 0).to_u16()), std.sys.ListenOptions { backlog: 8 })?
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost((port ?? 0).to_u16()), std.sys.ListenOptions {})?
             defer std.sys.Net.close_quiet(move listener)
             let relay = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(config.entry_addr), config.entry_port)
             std.sys.Stdio.eprintln("tor pipe: ws://127.0.0.1:${args[1]}/ to one relay")
-            loop {
-                let browser = std.sys.Net.accept(listener)?
-                defer std.sys.Net.close_quiet(move browser)
-                // One bad connection must not stop the pipe.
-                let served = try serve(browser, relay)
-                if served is .Err(e) { std.sys.Stdio.eprintln("tor pipe: ${e.what}") }
-            }
+            forward(listener, relay)?
+            0
         } catch {
             Problem { what } => { std.sys.Stdio.eprintln("FAIL $what"); 1 }
             tor.Bad { why } => { std.sys.Stdio.eprintln("FAIL $why"); 1 }
@@ -33,71 +36,105 @@ pub fn main() -> u8 {
     }
 }
 
-fn serve(browser: std.os.Fd, relay: std.sys.SocketAddr)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Fs } fails { Problem } {
+fn forward(listener: std.os.Fd, relay: std.sys.SocketAddr)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let tap = std.sys.Env.var("TAP")
+    let flip = std.sys.Env.var("FLIP").is_some()
     let seen: Vec<u8> = []
-    let outcome = try { forward(browser, relay, std.sys.Env.var("FLIP").is_some(), mut seen)?; "" } catch {
-        std.sys.IoError { kind, .. } => "$kind"
-        Problem { what } => what
-    }
-    if std.sys.Env.var("TAP") is .Some(path) { let _ = try std.sys.Fs.write(path, seen) }
-    if !outcome.is_empty() { fail Problem { what: outcome } }
-}
-
-fn forward(browser: std.os.Fd, relay: std.sys.SocketAddr, flip: bool, mut seen: Vec<u8>)
-    needs { std.sys.Net, std.sys.Poll } fails { Problem, std.sys.IoError } {
-    let rx = std.bytes.Bytes.new()
-    while !std.text.from_utf8_lossy(rx).contains("\r\n\r\n") {
-        if rx.len() > 8192 || std.sys.Net.recv_upto(browser, mut rx, 4096)? == 0 { return }
-    }
-    let key = ""
-    for line in std.text.from_utf8_lossy(rx).lines() {
-        if line.lower().starts_with("sec-websocket-key:") { key = http.websocket_accept_key(line[18..]) }
-    }
-    if key.is_empty() { std.sys.Net.send(browser, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")?; return }
-    let far = std.sys.Net.connect(relay, .None)?
-    defer std.sys.Net.close_quiet(move far)
-    std.sys.Net.send(browser, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $key\r\n\r\n")?
-
-    let poller = std.sys.Poll.open()?
-    defer std.sys.Poll.close(mut poller) ?? ()
-    std.sys.Poll.register(mut poller, browser.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
-    std.sys.Poll.register(mut poller, far.borrow().raw_fd(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
-    let frames: Vec<u8> = []
+    let moved = 0u64
+    let sockets = Sockets.open(listener)?
+    // The process ends with this loop, so a poll failure may leave its sockets to the system.
+    defer leave(move sockets)
+    let links: Vec<Link> = []
     let events: Vec<std.sys.PollEvent> = []
+    let rx = std.bytes.Bytes.new()
     loop {
         events.clear()
-        let _ = std.sys.Poll.wait(mut poller, mut events, .None)?
+        let _ = std.sys.Poll.wait(mut sockets.poller, mut events, .None)?
         for e in events {
-            rx.clear()
-            if e.token.raw == 2 {
-                if std.sys.Net.recv_upto(far, mut rx, 65536)? == 0 { return }
-                if flip && seen.len() > 20_000 {
-                    let changed = std.slice.to_vec(rx)
-                    changed[changed.len() - 1] = changed[changed.len() - 1] ^ 1
-                    rx.clear()
-                    rx.push_bytes(changed)
+            if e.token.raw == LISTENER {
+                if sockets.accept(listener) is .Some(id) {
+                    if links.len() >= MAX_BROWSERS { sockets.close(id) }
+                    else { links.push(Link { browser: id, head: std.bytes.Bytes.new(), frames: [] }) }
                 }
-                seen.push_bytes(rx)
-                std.sys.Net.send(browser, http.ws_encode_frame(true, http.WS_OPCODE_BINARY, rx, .None))?
                 continue
             }
-            if std.sys.Net.recv_upto(browser, mut rx, 65536)? == 0 { return }
-            frames.push_bytes(rx)
-            loop {
-                match http.ws_decode_frame(frames, 1 << 20) {
-                    .Incomplete => break
-                    .Frame { frame, consumed } => {
-                        frames = std.slice.to_vec(frames[consumed..])
-                        if frame.opcode == http.WS_OPCODE_CLOSE { return }
-                        if frame.opcode <= http.WS_OPCODE_BINARY && frame.payload.len() > 0 {
-                            seen.push_bytes(frame.payload)
-                            std.sys.Net.send(far, frame.payload)?
+            let id = e.token.raw
+            let Option.Some(at) = links.find_index({ l => l.browser == id || l.relay == id }) else { continue }
+            let from_relay = links[at].relay == id
+            let open = !e.writable || sockets.opened(id)
+            rx.clear()
+            if open && e.readable {
+                match sockets.read(id, mut rx) {
+                    .Ended => open = false
+                    .Nothing => {}
+                    .Bytes => if from_relay {
+                        moved += rx.len()
+                        if flip && moved > 20_000 {
+                            let changed = std.slice.to_vec(rx)
+                            changed[changed.len() - 1] = changed[changed.len() - 1] ^ 1
+                            rx.clear()
+                            rx.push_bytes(changed)
                         }
+                        if tap.is_some() { seen.push_bytes(rx) }
+                        open = sockets.send(links[at].browser, http.ws_encode_frame(true, http.WS_OPCODE_BINARY, rx, .None))
+                    } else {
+                        let sent = take(mut sockets, mut links[at], rx, relay)
+                        if sent is .Some(bytes) { if tap.is_some() { seen.push_bytes(bytes) } } else { open = false }
                     }
-                    _ => fail Problem { what: "bad WebSocket frame" }
                 }
             }
+            if !open {
+                sockets.close(links[at].browser)
+                sockets.close(links[at].relay)
+                links.remove(at) ?? continue
+                if tap is .Some(path) { let _ = try std.sys.Fs.write(path, seen.clone()) }
+                continue
+            }
+            let (browser, far) = (links[at].browser, links[at].relay)
+            sockets.pause(browser, sockets.waiting(far) > HIGH_WATER)
+            sockets.pause(far, sockets.waiting(browser) > HIGH_WATER)
         }
     }
+}
+
+fn leave(move s: Sockets) needs { std.sys.Net, std.sys.Poll } {
+    let Sockets { poller, list, .. } = move s
+    list.drain_with({ move x => { let Socket { fd, .. } = move x; std.sys.Net.close_quiet(move fd) } })
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+/// Acts on bytes from a browser. Returns what went to the relay, or `.None` to end the link.
+fn take(mut sockets: Sockets, mut link: Link, bytes: [u8], relay: std.sys.SocketAddr) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Poll } {
+    if link.relay == 0 {
+        link.head.push_bytes(bytes)
+        if link.head.len() > MAX_HEAD { return .None }
+        let text = std.text.from_utf8_lossy(link.head)
+        if !text.contains("\r\n\r\n") { return .Some([]) }
+        // A browser says nothing more until it has the answer below.
+        let key = ""
+        for line in text.lines() {
+            if line.lower().starts_with("sec-websocket-key:") { key = http.websocket_accept_key(line[18..]) }
+        }
+        if key.is_empty() { return .None }
+        link.relay = (try sockets.dial(relay)).ok()?
+        if !sockets.send(link.browser, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $key\r\n\r\n") { return .None }
+        return .Some([])
+    }
+    link.frames.push_bytes(bytes)
+    let out: Vec<u8> = []
+    loop {
+        match http.ws_decode_frame(link.frames, 1 << 20) {
+            .Incomplete => break
+            .Frame { frame, consumed } => {
+                link.frames.consume(consumed)
+                if frame.opcode == http.WS_OPCODE_CLOSE { return .None }
+                if frame.opcode <= http.WS_OPCODE_BINARY && frame.payload.len() > 0 { out.push_bytes(frame.payload) }
+            }
+            _ => return .None
+        }
+    }
+    if out.len() > 0 && !sockets.send(link.relay, out) { return .None }
+    .Some(out)
 }

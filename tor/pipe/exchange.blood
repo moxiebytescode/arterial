@@ -1,0 +1,99 @@
+/// Where members of one community meet behind an onion address. Each member dials out, names a room
+/// and passes sealed packets to the others in it. The exchange has no keys and stores nothing: a
+/// packet for someone who is away is dropped, and the sender's core sends it again.
+///
+/// Hello from a member: `arterial-x1 || role || room`, 44 bytes. Role 1 can answer requests.
+/// After that, up: `target u32 || length u32 || packet`. Down: `sender u32 || length u32 || packet`.
+/// An empty packet from sender 0 says the hello was accepted.
+namespace tor.pipe
+
+const HELLO: str = "arterial-x1"
+const HELLO_BYTES: u64 = 44
+/// A largest mailbox request with its signature, header and seal.
+const MAX_PACKET: u64 = 5 * 1024 * 1024
+/// A community has at most eight members, with two connections each, and a few volunteers.
+const MAX_IN_ROOM: u64 = 24
+
+/// Targets that do not name one member. Member numbers start above them.
+const EVERYONE: u64 = 0
+const HOSTS: u64 = 1
+
+@derive(Copy, Eq)
+struct Seat { room: [u8; 32], host: bool }
+
+struct Member { id: u64, seat: Option<Seat>, rx: Vec<u8> }
+
+struct Exchange { members: Vec<Member> }
+
+fn Exchange.join(mut x: Exchange, id: u64) { x.members.push(Member { id, seat: .None, rx: [] }) }
+
+fn Exchange.leave(mut x: Exchange, id: u64) { x.members.retain({ m => m.id != id }) }
+
+fn Exchange.is_seated(x: Exchange, id: u64) -> bool { x.members.any({ m => m.id == id && m.seat.is_some() }) }
+
+/// Bytes held from members whose packets are not complete.
+fn Exchange.held(x: Exchange) -> u64 {
+    let n = 0u64
+    for m in x.members { n += m.rx.len() }
+    n
+}
+
+/// Who receives a packet from `from`: only others in the same room.
+fn Exchange.route(x: Exchange, from: u64, target: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let Option.Some(at) = x.members.find_index({ m => m.id == from }) else { return out }
+    let Option.Some(mine) = x.members[at].seat else { return out }
+    for m in x.members {
+        let Option.Some(seat) = m.seat else { continue }
+        if m.id == from || seat.room != mine.room { continue }
+        if target == EVERYONE || (target == HOSTS && seat.host) || target == m.id { out.push(m.id) }
+    }
+    out
+}
+
+fn be32(b: [u8], at: u64) -> u64 {
+    (b[at].to_u64() << 24) | (b[at + 1].to_u64() << 16) | (b[at + 2].to_u64() << 8) | b[at + 3].to_u64()
+}
+
+fn packet(sender: u64, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(8 + body.len)
+    out.push_u32_be(sender.to_u32())
+    out.push_u32_be(body.len.to_u32())
+    out.push_bytes(body)
+    out
+}
+
+/// Bytes to write, as (member, bytes) in order. `.None` ends a member that breaks the rules.
+fn Exchange.receive(mut x: Exchange, id: u64, bytes: [u8]) -> Option<Vec<(u64, Vec<u8>)>> {
+    let at = x.members.find_index({ m => m.id == id })?
+    x.members[at].rx.push_bytes(bytes)
+    let out: Vec<(u64, Vec<u8>)> = []
+    if x.members[at].seat.is_none() {
+        if x.members[at].rx.len() < HELLO_BYTES { return .Some(out) }
+        let seat = hello(x.members[at].rx)?
+        if x.members.count({ m => m.seat is .Some(s) && s.room == seat.room }) >= MAX_IN_ROOM { return .None }
+        x.members[at].seat = .Some(seat)
+        x.members[at].rx.consume(HELLO_BYTES)
+        out.push((id, packet(0, "")))
+    }
+    let done = 0u64
+    let size = x.members[at].rx.len()
+    while size - done >= 8 {
+        let target = be32(x.members[at].rx, done)
+        let n = be32(x.members[at].rx, done + 4)
+        if n == 0 || n > MAX_PACKET { return .None }
+        if size - done - 8 < n { break }
+        let sealed = packet(id, x.members[at].rx.view_of()[done + 8..done + 8 + n])
+        for to in x.route(id, target) { out.push((to, sealed.clone())) }
+        done += 8 + n
+    }
+    x.members[at].rx.consume(done)
+    .Some(out)
+}
+
+fn hello(b: [u8]) -> Option<Seat> {
+    if b[0..11] != std.bytes.of_str(HELLO) || b[11] > 1 { return .None }
+    let seat = Seat { room: [0; 32], host: b[11] == 1 }
+    for i in 0..32u64 { seat.room[i] = b[12 + i] }
+    .Some(seat)
+}

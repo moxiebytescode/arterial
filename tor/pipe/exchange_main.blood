@@ -1,0 +1,76 @@
+/// `tor.pipe.exchange PORT`: serves the exchange on 127.0.0.1 for a local onion service. With TAP set,
+/// it writes what it received to that file, so a test can look for plaintext.
+namespace tor.pipe.exchange
+
+const MAX_MEMBERS: u64 = 256
+/// A member who takes packets this slowly is dropped and dials again.
+const MAX_BEHIND: u64 = 16 * 1024 * 1024
+/// Incomplete packets and queues together.
+const MAX_TOTAL: u64 = 256 * 1024 * 1024
+/// Time to finish the hello.
+const HELLO_MS: u64 = 30_000
+
+struct Newcomer { id: u64, by_ms: u64 }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            let port = if args.len() == 1 { std.num.parse_u64(args[0]) ?? 0 } else { 0 }
+            if port == 0 || port > 65535 { std.sys.Stdio.eprintln("usage: tor.pipe.exchange PORT"); return 2 }
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Stdio.eprintln("tor exchange: 127.0.0.1:$port")
+            serve(listener)?
+            0
+        } catch { std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("FAIL ${kind.message()} at $path"); 1 } }
+    }
+}
+
+fn serve(listener: std.os.Fd)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let tap = std.sys.Env.var("TAP")
+    let seen: Vec<u8> = []
+    let sockets = tor.pipe.Sockets.open(listener)?
+    defer tor.pipe.leave(move sockets)
+    let x = tor.pipe.Exchange { members: [] }
+    let new: Vec<Newcomer> = []
+    let events: Vec<std.sys.PollEvent> = []
+    let rx = std.bytes.Bytes.new()
+    loop {
+        events.clear()
+        let _ = std.sys.Poll.wait(mut sockets.poller, mut events, .Some(5_000_000_000))?
+        let now = std.sys.Clock.now() / 1_000_000
+        let gone: Vec<u64> = []
+        for e in events {
+            let id = e.token.raw
+            if id == tor.pipe.LISTENER {
+                if sockets.accept(listener) is .Some(member) {
+                    if sockets.count() > MAX_MEMBERS { sockets.close(member) }
+                    else { x.join(member); new.push(Newcomer { id: member, by_ms: now + HELLO_MS }) }
+                }
+                continue
+            }
+            if e.writable && !sockets.opened(id) { gone.push(id); continue }
+            if !e.readable { continue }
+            rx.clear()
+            match sockets.read(id, mut rx) {
+                .Nothing => {}
+                .Ended => gone.push(id)
+                .Bytes => {
+                    if tap.is_some() { seen.push_bytes(rx) }
+                    if x.receive(id, rx) is .Some(packets) {
+                        for (to, bytes) in packets {
+                            if !sockets.send(to, bytes) || sockets.waiting(to) > MAX_BEHIND { gone.push(to) }
+                        }
+                    } else { gone.push(id) }
+                    if x.held() + sockets.queued() > MAX_TOTAL { gone.push(id) }
+                }
+            }
+        }
+        for n in new { if now > n.by_ms && !x.is_seated(n.id) { gone.push(n.id) } }
+        new.retain({ n => now <= n.by_ms })
+        for id in gone { x.leave(id); sockets.close(id) }
+        if tap is .Some(path) && gone.len() > 0 { let _ = try std.sys.Fs.write(path, seen.clone()) }
+    }
+}
