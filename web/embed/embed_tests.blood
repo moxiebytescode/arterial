@@ -1,0 +1,49 @@
+namespace arterial.embed
+
+@derive(Copy, Eq, Show)
+enum ModuleSample { Tiny, Repetitive, Noise }
+
+@derive(Copy)
+struct Bundle {}
+
+impl verify.Named<ModuleSample> for Bundle {
+    fn action_name(_m: Self, a: ModuleSample) -> str { "$a" }
+}
+
+impl verify.Model<bool, ModuleSample> for Bundle {
+    fn init(_m: Self, mut out: Vec<bool>) { out.push(false) }
+    fn actions(_m: Self, _s: bool, mut out: Vec<ModuleSample>) {
+        for a in [ModuleSample.Tiny, .Repetitive, .Noise] { out.push(a) }
+    }
+    fn step(_m: Self, _s: bool, a: ModuleSample) -> Option<bool> { .Some(a is .Repetitive) }
+}
+
+@derive(Copy)
+struct Packer { valid: bool, cut: bool }
+
+impl verify.Sut<bool, ModuleSample> for Packer {
+    fn reset(mut p: Self) { p.valid = false }
+    fn apply(mut p: Self, a: ModuleSample) fails { verify.Refused } {
+        let bytes = match a {
+            .Tiny => Vec.filled<u8>(8, 0)
+            .Repetitive => Vec.filled<u8>(4096, 1)
+            .Noise => std.rand.stream_bytes(55, 4096)
+        }
+        p.valid = false
+        let .Some(text) = encode(bytes) else { return }
+        let .Ok(frame) = try std.enc.base64_decode_vec(text, .Standard) else { return }
+        let end = if p.cut { frame.len() - 1 } else { frame.len() }
+        p.valid = frame.len() < bytes.len() && (try std.compress.gzip.decompress(frame[..end], bytes.len())).ok() == .Some(bytes)
+    }
+    fn observe(p: Self) -> bool { p.valid }
+}
+
+test "embedded Wasm must shrink and survive base64 plus gzip" {
+    let spec = verify.spec<Bundle, bool, ModuleSample>(Bundle {})
+    let space = spec.explore(.{ name: "bundle", deadlock: true })
+    assert space.generated_edges() == 6
+    let p = Packer { valid: false, cut: false }
+    spec.try_conform(space, mut p, .{ name: "bundle" }).assert_proved()
+    p.cut = true
+    verify.breaks("truncate embedded gzip", spec.try_conform(space, mut p, .{ name: "bundle" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}

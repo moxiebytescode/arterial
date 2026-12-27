@@ -13,25 +13,28 @@ extern service Host {
     fn now() -> u64 = "host_now_ms";
     fn random(mut out: [u8]) = "host_random";
     fn send(tag: u64, bulk: u32, frame: [u8]) = "host_send";
+    fn onion(tag: u64, bulk: u32, frame: [u8]) = "host_onion";
     fn paint(pane: u32, html: [u8]) = "host_paint";
+    fn preview(bytes: [u8]) = "host_preview";
+    fn stage(peer: [u8], name: [u8], bytes: [u8]) = "host_stage";
     fn save(name: [u8], bytes: [u8]) = "host_save";
 }
 
-layer arterial.port.Store.Browser: arterial.port.Store needs { Host } {
+layer arterial.port.Store.Browser(space: str): arterial.port.Store needs { Host } {
     fn get(key: str) -> Option<Vec<u8>> {
-        let size = Host.size(key)
+        let size = Host.size("$space$key")
         if size < 0 { return .None }
         let out = Vec.filled<u8>(size.to_u64(), 0)
-        Host.read(key, mut out)
+        Host.read("$space$key", mut out)
         .Some(out)
     }
-    fn put(key: str, value: [u8]) { Host.put(key, value) }
-    fn remove(key: str) { Host.remove(key) }
+    fn put(key: str, value: [u8]) { Host.put("$space$key", value) }
+    fn remove(key: str) { Host.remove("$space$key") }
     fn keys(prefix: str) -> Vec<str> {
         let none: Vec<u8> = []
-        let out = Vec.filled<u8>(Host.keys(prefix, mut none), 0)
-        let _ = Host.keys(prefix, mut out)
-        std.text.from_utf8_lossy(out).lines()
+        let out = Vec.filled<u8>(Host.keys("$space$prefix", mut none), 0)
+        let _ = Host.keys("$space$prefix", mut out)
+        std.text.from_utf8_lossy(out).lines().map({ k => k[space.len()..].clone() })
     }
 }
 
@@ -47,14 +50,15 @@ layer arterial.port.Entropy.Browser: arterial.port.Entropy needs { Host } {
 
 layer arterial.port.Transport.Browser: arterial.port.Transport needs { Host } {
     fn send(tag: u64, lane: arterial.port.Lane, route: arterial.Route, move frame: Vec<u8>) {
-        // A tab has only the gateway. Trapping here stops the app instead of leaking Tor traffic.
-        assert route is .Gateway
-        Host.send(tag, if lane is .Bulk { 1 } else { 0 }, frame)
+        match route {
+            .Gateway => Host.send(tag, if lane is .Bulk { 1 } else { 0 }, frame)
+            .Tor => Host.onion(tag, if lane is .Bulk { 1 } else { 0 }, frame)
+        }
     }
 }
 
 /// One open tab: the workspace and what each pane last showed.
-priv struct Tab { shell: arterial.web.Shell, painted: Vec<str> }
+priv struct Tab { pairs: Option<Vec<(arterial.Key, arterial.Key)>> = .None, kem: Option<arterial.Key>, shell: arterial.web.Shell, painted: Vec<str> }
 
 /// Repaints the panes whose markup changed.
 priv fn Tab.paint(mut t: Tab) needs { Host } {
@@ -71,22 +75,36 @@ priv fn Tab.paint(mut t: Tab) needs { Host } {
 /// Opens this profile's workspace, accepting `invite` first if it is not empty.
 /// Returns a handle for every other export, or 0 if the saved data cannot be read.
 @export("app_open")
-pub fn app_open(invite: [u8]) -> u64 needs { Host } {
-    provide { arterial.port.Store.Browser } {
-        let shell = try { arterial.web.Shell.start(std.text.from_utf8_lossy(invite))? } catch {
+pub fn app_open(invite: [u8], onion: bool, network: [u8], pair: [u8]) -> u64 needs { Host } {
+    provide { arterial.port.Store.Browser("") } {
+        if onion {
+            let .Ok(pin) = try arterial.port.Store.get("onion-network") else { return 0 }
+            if !arterial.web.accepts_network(pin, network, invite.len > 0) { return 0 }
+            let text = std.text.from_utf8_lossy(network)
+            if text.lines().count({ l => l.starts_with("entry ") }) != 1 { return 0 }
+            if invite.len > 0 {
+                let .Some(i) = (try arterial.Invite.from_text(std.text.from_utf8_lossy(invite))).ok() else { return 0 }
+                if !(i.policy is .TorOnly) { return 0 }
+            }
+        }
+        let shell = try { arterial.web.Shell.start(std.text.from_utf8_lossy(invite), onion)? } catch {
             std.Malformed { .. } => return 0
             arterial.port.Unavailable { .. } => return 0
         }
-        let tab = Tab { shell, painted: Vec.filled<str>(arterial.web.PANES.len(), "") }
+        if onion {
+            let .Some(client) = shell.client else { return 0 }
+            if !(client.invite.policy is .TorOnly) { return 0 }
+            if invite.len > 0 && (try arterial.port.Store.put("onion-network", std.crypto.sha256(network))).is_err() { return 0 }
+        }
+        shell.await_connection()
+        let kem: Option<arterial.Key> = if pair.len == 0 { .None } else {
+            let .Ok(key) = try arterial.unpack<arterial.Key>(pair) else { return 0 }
+            .Some(key)
+        }
+        let tab = Tab { kem, shell, painted: Vec.filled<str>(arterial.web.PANES.len(), "") }
         tab.paint()
         std.hot.box_new<Tab>(tab)
     }
-}
-
-/// Whether the invite just opened is now saved, so host.js can drop it from the address bar.
-@export("app_invite_saved")
-pub fn app_invite_saved(tab: u64) -> bool {
-    std.hot.with_box<Tab, bool>(tab, { t => t.shell.arrival is .Saved })
 }
 
 @export("app_tick")
@@ -95,6 +113,11 @@ pub fn app_tick(tab: u64) -> bool needs { Host } { run(tab, .Tick) }
 @export("app_act")
 pub fn app_act(tab: u64, name: [u8], arg: [u8]) -> bool needs { Host } {
     run(tab, .Act { name: std.text.from_utf8_lossy(name), arg: std.text.from_utf8_lossy(arg) })
+}
+
+@export("app_import")
+pub fn app_import(tab: u64, parent: [u8], name: [u8], bytes: [u8]) -> bool needs { Host } {
+    run(tab, .Import { parent: std.text.from_utf8_lossy(parent), name: std.text.from_utf8_lossy(name), bytes: std.slice.to_vec(bytes) })
 }
 
 /// Returns whether the message was saved. A notice says why not.
@@ -110,16 +133,17 @@ pub fn app_reply(tab: u64, tag: u64, bytes: [u8]) -> bool needs { Host } {
     run(tab, .Reply { tag, bytes: std.slice.to_vec(bytes) })
 }
 
+/// Request `tag` never left this tab.
 @export("app_lost")
 pub fn app_lost(tab: u64, tag: u64) -> bool needs { Host } { run(tab, .Lost(tag)) }
 
 /// Handles one event and repaints. True only when a message was composed.
 priv fn run(handle: u64, event: arterial.web.Event) -> bool needs { Host } {
+    let tab = std.hot.box_take<Tab>(handle)
     provide {
-        arterial.port.Store.Browser, arterial.port.Clock.Browser, arterial.port.Entropy.Browser,
-        arterial.port.Transport.Browser, arterial.port.Sealer.Experimental,
+        arterial.port.Store.Browser(""), arterial.port.Clock.Browser, arterial.port.Entropy.Browser,
+        arterial.port.Transport.Browser, arterial.port.Sealer.Workspace(tab.kem, tab.pairs),
     } {
-        let tab = std.hot.box_take<Tab>(handle)
         let outcome = try { tab.shell.handle(event)? } catch {
             // Unreachable: a failed browser store stops the page in host.js.
             arterial.port.Unavailable { .. } => { assert false; arterial.web.Outcome.Nothing }
@@ -128,6 +152,8 @@ priv fn run(handle: u64, event: arterial.web.Event) -> bool needs { Host } {
         std.hot.box_put<Tab>(handle, move tab)
         match outcome {
             .Composed => true
+            .Preview { bytes } => { Host.preview(bytes); false }
+            .Attach { peer, name, bytes } => { Host.stage(peer.hex(), name, bytes); false }
             .Download { name, bytes } => {
                 Host.save(name, bytes)
                 false
@@ -135,4 +161,419 @@ priv fn run(handle: u64, event: arterial.web.Event) -> bool needs { Host } {
             .Nothing => false
         }
     }
+}
+
+extern service Portal {
+    fn emit(field: u32, bytes: [u8]) = "host_emit";
+}
+
+@export("app_create")
+pub fn app_create(name: [u8], owner: [u8]) needs { Host, Portal } {
+    provide { arterial.port.Entropy.Browser } {
+        let secret = arterial.port.Entropy.key()
+        let title = std.text.from_utf8_lossy(name)
+        Portal.emit(7, arterial.mailbox.listing(secret, title))
+        Portal.emit(12, secret.raw)
+        let ticket = arterial.mailbox.solo(title, std.text.from_utf8_lossy(owner), secret, arterial.port.Entropy.key())
+        Portal.emit(0, ticket.text())
+        ticket.seed = .None
+        Portal.emit(2, ticket.text())
+    }
+}
+
+@export("app_add_guest")
+pub fn app_add_guest(token: [u8], authority: [u8], guest: [u8]) -> bool needs { Host, Portal } {
+    let .Ok(secret) = try arterial.unpack<arterial.Key>(authority) else { return false }
+    provide { arterial.port.Entropy.Browser } {
+        let seed = arterial.port.Entropy.key()
+        let .Some(ticket) = arterial.mailbox.add_guest(std.text.from_utf8_lossy(token), secret,
+            std.text.from_utf8_lossy(guest), seed) else { return false }
+        Portal.emit(0, ticket.text())
+        ticket.seed = .Some(seed)
+        Portal.emit(1, ticket.text())
+        ticket.seed = .None
+        Portal.emit(2, ticket.text())
+        true
+    }
+}
+
+@export("app_install_pair")
+pub fn app_install_pair(handle: u64, pair: [u8]) -> bool {
+    let .Ok(key) = try arterial.unpack<arterial.Key>(pair) else { return false }
+    std.hot.with_box_mut<Tab, bool>(handle, { mut t => {
+        if t.kem.is_some() { false } else { t.kem = .Some(key); true }
+    } })
+}
+
+/// Reads a ticket: 0 not a ticket, 1 a member's, 2 a volunteer's.
+@export("app_ticket")
+pub fn app_ticket(text: [u8], tor: bool) -> u32 needs { Portal } {
+    let .Some(t) = (try arterial.mailbox.Ticket.read(std.text.from_utf8_lossy(text))).ok() else { return 0 }
+    Portal.emit(3, std.enc.hex_str(t.roster.workspace.raw))
+    Portal.emit(4, t.roster.name)
+    if t.invite(if tor { .TorOnly } else { .Standard }) is .Some(i) {
+        Portal.emit(13, i.name)
+        Portal.emit(5, i.to_text())
+        return 1
+    }
+    2
+}
+
+/// Whether this copy may open a community with this transport record: 0 refused, 1 Standard, 2 Tor,
+/// 3 Tor on a network this copy was not built with.
+@export("app_plan")
+pub fn app_plan(record: [u8], previous: [u8], known: bool, network: [u8]) -> u32 {
+    let held: Option<Vec<u8>> = if known { .Some(std.slice.to_vec(previous)) } else { .None }
+    match arterial.plan(record, held, network) { .Refused => 0, .Standard => 1, .Tor => 2, .OtherNetwork => 3 }
+}
+
+@export("app_tor_record")
+pub fn app_tor_record(network: [u8]) needs { Host, Portal } {
+    if network.len == 0 { return }
+    provide { arterial.port.Entropy.Browser } { Portal.emit(8, arterial.tor_record(network, arterial.port.Entropy.key())) }
+}
+
+/// The post-quantum provider is a second Wasm module, so this never comes back into this one.
+extern service Signed {
+    fn check(signer: u32, frame: [u8], sign: [u8]) -> bool = "host_signed";
+}
+
+layer arterial.mailbox.Signatures.Browser: arterial.mailbox.Signatures needs { Signed } {
+    fn good(signer: u32, frame: [u8], sign: [u8]) -> bool { Signed.check(signer, frame, sign) }
+}
+
+/// One open `Delivery`. A member keeps its mailbox beside its workspace. A volunteer has only the mailbox.
+priv struct Post { delivery: arterial.mailbox.Delivery, space: str }
+
+priv fn community(ticket: [u8], rooms: [u8]) -> Option<(arterial.mailbox.Roster, Option<arterial.Board>)> {
+    let t = (try arterial.mailbox.Ticket.read(std.text.from_utf8_lossy(ticket))).ok()?
+    if rooms.len == 0 { return .Some((t.roster, .None)) }
+    let board = (try arterial.unpack<arterial.Board>(rooms)).ok()?
+    if !board.valid() { return .None }
+    .Some((t.roster, .Some(board)))
+}
+
+/// Opens this tab's `Delivery` from any ticket of the community. `rooms` is empty in one without rooms.
+/// `slot` is this tab's member, or 0 for a volunteer. Returns a handle, or 0 if the parts do not fit.
+@export("app_delivery")
+pub fn app_delivery(ticket: [u8], rooms: [u8], slot: u32) -> u64 {
+    let .Some((roster, board)) = community(ticket, rooms) else { return 0 }
+    let .Some(delivery) = arterial.mailbox.Delivery.open(roster, board, slot) else { return 0 }
+    std.hot.box_new<Post>(Post { delivery, space: if slot == 0 { "" } else { "mailbox/" } })
+}
+
+/// The community changed.
+@export("app_delivery_admit")
+pub fn app_delivery_admit(post: u64, ticket: [u8], rooms: [u8]) -> bool {
+    let .Some((roster, board)) = community(ticket, rooms) else { return false }
+    let p = std.hot.box_take<Post>(post)
+    let ok = p.delivery.admit(roster, board)
+    std.hot.box_put<Post>(post, move p)
+    ok
+}
+
+/// Starts request `tag`. True if field 6 has its answer, to pass to `app_reply` once writes are durable.
+@export("app_ask")
+pub fn app_ask(tab: u64, post: u64, tag: u64, packet: [u8]) -> bool needs { Host, Portal } {
+    let p = std.hot.box_take<Post>(post)
+    let news = provide { arterial.port.Store.Browser(p.space), arterial.port.Clock.Browser } { p.delivery.ask(tag, packet) }
+    std.hot.box_put<Post>(post, move p)
+    tell(tab, news)
+}
+
+/// Another tab answered request `tag`. Returns the same as `app_ask`.
+@export("app_hear")
+pub fn app_hear(tab: u64, post: u64, tag: u64, bytes: [u8]) -> bool needs { Host, Portal, Signed } {
+    let p = std.hot.box_take<Post>(post)
+    let news = provide { arterial.port.Store.Browser(p.space), arterial.port.Clock.Browser, arterial.mailbox.Signatures.Browser } { p.delivery.hear(tag, bytes) }
+    std.hot.box_put<Post>(post, move p)
+    tell(tab, news)
+}
+
+/// The wait for request `tag` is over. Returns the same as `app_ask`.
+@export("app_end")
+pub fn app_end(tab: u64, post: u64, tag: u64) -> bool needs { Host, Portal } {
+    let p = std.hot.box_take<Post>(post)
+    let news = p.delivery.end(tag)
+    std.hot.box_put<Post>(post, move p)
+    tell(tab, news)
+}
+
+/// Answers another tab's packet into field 6. False if no member signed it.
+@export("app_serve")
+pub fn app_serve(post: u64, packet: [u8]) -> bool needs { Host, Portal, Signed } {
+    let p = std.hot.box_take<Post>(post)
+    let said = provide { arterial.port.Store.Browser(p.space), arterial.port.Clock.Browser, arterial.mailbox.Signatures.Browser } { p.delivery.serve(packet) }
+    std.hot.box_put<Post>(post, move p)
+    let .Some(bytes) = said else { return false }
+    Portal.emit(6, bytes)
+    true
+}
+
+/// Tells the other tabs again what this member chose about the directory.
+@export("app_announce")
+pub fn app_announce(tab: u64, post: u64) needs { Host, Portal } {
+    let p = std.hot.box_take<Post>(post)
+    let choice = provide { arterial.port.Store.Browser(p.space) } { p.delivery.choice() }
+    std.hot.box_put<Post>(post, move p)
+    if choice is .Some(listed) { let _ = tell(tab, [.Choice(listed)]) }
+}
+
+/// Tells this tab's client the news. True if field 6 has the answer to one of its requests.
+priv fn tell(tab: u64, news: Vec<arterial.mailbox.News>) -> bool needs { Host, Portal } {
+    let t = std.hot.box_take<Tab>(tab)
+    let answer: Option<arterial.Answer> = .None
+    if std.mem.replace(mut t.shell.client, .None) is .Some(c) {
+        provide {
+            arterial.port.Store.Browser(""), arterial.port.Clock.Browser, arterial.port.Transport.Browser
+            arterial.port.Entropy.Browser, arterial.port.Sealer.Workspace(t.kem, t.pairs)
+        } {
+            answer = try { arterial.mailbox.tell(mut c, news)? } catch {
+                // Unreachable: a failed browser store stops the page in host.js.
+                arterial.port.Unavailable { .. } => { assert false; Option<arterial.Answer>.None }
+            }
+        }
+        t.shell.client = .Some(c)
+    }
+    if news.any({ n => n is .Lost(_) }) { t.shell.mark_seen() }
+    // An answer changes the screen only when `app_reply` brings it.
+    if news.any({ n => n is .Lost(_) | .Letters(_) | .File { .. } }) { t.paint() }
+    std.hot.box_put<Tab>(tab, move t)
+    let .Some(said) = answer else { return false }
+    Portal.emit(6, arterial.pack(said))
+    true
+}
+
+@export("app_profile_route")
+pub fn app_profile_route(matches: u32) -> u32 {
+    match arterial.web.profile_route(matches) { .Retry => 0, .Open => 1, .Choose => 2 }
+}
+
+@export("app_access")
+pub fn app_access(create: bool, present: bool, verified: bool) -> bool {
+    arterial.web.vault_access(create, if !present { .Absent } else if verified { .Verified } else { .Locked })
+}
+
+@export("app_code_visible")
+pub fn app_code_visible(shown: bool, action: [u8]) -> bool {
+    arterial.web.code_visible(shown, std.text.from_utf8_lossy(action))
+}
+
+@export("app_public_code")
+pub fn app_public_code(token: [u8]) needs { Portal } {
+    Portal.emit(8, arterial.web.public_code(std.text.from_utf8_lossy(token), .Listing))
+}
+
+@export("app_listing")
+pub fn app_listing(token: [u8]) -> bool needs { Portal } {
+    let .Some(listing) = (try arterial.mailbox.Listing.read(std.text.from_utf8_lossy(token))).ok() else { return false }
+    Portal.emit(8, arterial.web.listing_row(listing.name, std.enc.hex_str(listing.workspace.raw)))
+    Portal.emit(9, std.enc.hex_str(listing.workspace.raw))
+    true
+}
+
+/// Milliseconds until the next tick, or -1 for none.
+priv fn wait_ms(next: Option<u64>, now: u64) -> i32 {
+    let .Some(at) = next else { return -1 }
+    if at <= now { 0 } else { std.num.min(at - now, 1_000_000).to_i32() }
+}
+
+/// Opens the link that the community's signed transport record asks for. Field 30 gets its one way:
+/// `local` or `tor`. Returns a handle, or 0 if this copy cannot carry that record.
+@export("app_link_open")
+pub fn app_link_open(record: [u8], network: [u8]) -> u64 needs { Portal } {
+    let .Some(link) = arterial.web.Link.open(record, network) else { return 0 }
+    Portal.emit(30, match link.way() { .Local => "local", .Tor => "tor" })
+    std.hot.box_new<arterial.web.Link>(link)
+}
+
+/// `what` is 0 for a tick, 1 to send packet `id` (`a` large, `b` a request), 2 when the way took it or
+/// not (`a`), and 3 for what the way carries now (`a` small, `b` large). Field 30 gets one order a line.
+/// Returns the wait until the next tick, or -1.
+@export("app_link")
+pub fn app_link(link: u64, what: u32, id: u32, a: bool, b: bool, now: u64) -> i32 needs { Portal } {
+    let input: arterial.web.LinkInput = match what {
+        1 => .Send { id: id.to_u64(), bulk: a, asks: b }
+        2 => .Sent { id: id.to_u64(), left: a }
+        3 => .Route { chat: a, bulk: b }
+        _ => .Tick
+    }
+    let l = std.hot.box_take<arterial.web.Link>(link)
+    let lines = ""
+    for order in l.step(input, now) {
+        lines.push(match order {
+            .Send(which) => "send $which\n"
+            .Over { id: which, left } => "over $which ${if left { 1u32 } else { 0 }}\n"
+            .Show(.Connecting) => "show connecting\n"
+            .Show(.Connected) => "show connected\n"
+            .Show(.Waiting) => "show waiting\n"
+        })
+    }
+    let wait = wait_ms(l.next(), now)
+    std.hot.box_put<arterial.web.Link>(link, move l)
+    Portal.emit(30, lines)
+    wait
+}
+
+@export("app_dialer_open")
+pub fn app_dialer_open() -> u64 { std.hot.box_new<arterial.web.Dialer>(arterial.web.Dialer.open()) }
+
+/// `what` is 0 for a tick, 1 when the carrier of attempt `n` opened, 2 when Tor is ready, 3 when it
+/// failed and 4 to end. Field 30 gets the order, if any. Returns the wait until the next tick, or -1.
+@export("app_dialer")
+pub fn app_dialer(dialer: u64, what: u32, n: u32, now: u64, entropy: u32) -> i32 needs { Portal } {
+    let input: arterial.web.DialInput = match what {
+        1 => .Opened(n.to_u64())
+        2 => .Ready(n.to_u64())
+        3 => .Lost(n.to_u64())
+        4 => .End
+        _ => .Tick
+    }
+    let d = std.hot.box_take<arterial.web.Dialer>(dialer)
+    let order = match d.step(input, now, entropy) {
+        .None => ""
+        .Some(.Dial(which)) => "dial $which"
+        .Some(.Start(which)) => "start $which"
+        .Some(.Up(which)) => "up $which"
+        .Some(.Drop(which)) => "drop $which"
+    }
+    let wait = wait_ms(d.next(), now)
+    std.hot.box_put<arterial.web.Dialer>(dialer, move d)
+    Portal.emit(30, order)
+    wait
+}
+
+@export("app_creator_mailbox")
+pub fn app_creator_mailbox(token: [u8]) -> bool needs { Portal } {
+    let .Some(roster) = arterial.mailbox.creator_roster(std.text.from_utf8_lossy(token)) else { return false }
+    if roster.members.len() == 2 { Portal.emit(10, roster.members[1].name) }
+    true
+}
+
+@export("app_password")
+pub fn app_password() needs { Host, Portal } {
+    let draw = Vec.filled<u8>(32, 0)
+    Host.random(mut draw)
+    if arterial.web.generated_password(draw) is .Some(password) { Portal.emit(11, password) }
+}
+
+/// An owner proposes one change. Only the host's signed result is distributed.
+@export("app_edit_rooms")
+pub fn app_edit_rooms(token: [u8], previous: [u8], room: [u8], name: [u8], mask: u32) -> bool needs { Portal, Host } {
+    let .Some(roster) = arterial.mailbox.creator_roster(std.text.from_utf8_lossy(token)) else { return false }
+    let who = roster.members[0].id
+    provide { arterial.port.Entropy.Browser } {
+        let board = arterial.Board { members: roster.members.clone(), rooms: [] }
+        if previous.len == 0 {
+            for label in ["general", "development", "random"] {
+                if !board.edit(who, .None, label, 0) { return false }
+            }
+        } else {
+            let .Ok(old) = try arterial.unpack<arterial.Board>(previous) else { return false }
+            board.rooms = old.rooms.clone()
+            if board.members.len() > old.members.len() {
+                let mask_all = board.all()
+                for r in mut board.rooms { if !r.private_room { r.epochs.push(mask_all) } }
+            } else {
+                let id: Option<arterial.Id> = .None
+                if room.len > 0 {
+                    let .Ok(value) = try arterial.Id.from_hex(std.text.from_utf8_lossy(room)) else { return false }
+                    id = .Some(value)
+                }
+                if !board.edit(who, id, std.text.from_utf8_lossy(name), mask) { return false }
+            }
+            if !board.extends_board(old) { return false }
+        }
+        if !board.valid() { return false }
+        Portal.emit(14, arterial.pack(board))
+        true
+    }
+}
+
+/// Bind the ML-DSA slot to the exact identity and the workspace-certified roster.
+/// Volunteers can only install a roster with no private seed.
+@export("app_check_rooms")
+pub fn app_check_rooms(token: [u8], host: [u8], data: [u8], slot: u32, count: u32, previous: [u8]) -> bool needs { Portal } {
+    let .Ok(t) = try arterial.mailbox.Ticket.read(std.text.from_utf8_lossy(token)) else { return false }
+    let .Ok(h) = try arterial.mailbox.Ticket.read(std.text.from_utf8_lossy(host)) else { return false }
+    let .Ok(b) = try arterial.unpack<arterial.Board>(data) else { return false }
+    if !b.valid() || b.members != h.roster.members || count.to_u64() != b.members.len() ||
+        t.roster.workspace != h.roster.workspace || t.roster.name != h.roster.name || h.seed.is_some() ||
+        slot > count || t.roster.members.len() > b.members.len() { return false }
+    for i in 0..t.roster.members.len() { if t.roster.members[i] != b.members[i] { return false } }
+    if t.seed is .Some(seed) {
+        if slot == 0 || arterial.Identity.from_seed(seed).id != b.members[slot.to_u64()-1].id { return false }
+    } else if slot != 0 { return false }
+    if previous.len > 0 {
+        let .Ok(old) = try arterial.unpack<arterial.Board>(previous) else { return false }
+        if !b.extends_board(old) { return false }
+    }
+    for i in 0..b.members.len() { Portal.emit(i.to_u32()+16, b.members[i].name) }
+    true
+}
+
+@export("app_rooms")
+pub fn app_rooms(handle: u64, data: [u8], pairs: [u8], slot: u32) -> bool needs { Host } {
+    let .Ok(board) = try arterial.unpack<arterial.Board>(data) else { return false }
+    if !board.valid() || pairs.len != 32 * board.members.len() || slot == 0 || slot.to_u64() > board.members.len() { return false }
+    let keys: Vec<(arterial.Key, arterial.Key)> = []
+    for i in 0..board.members.len() {
+        if i + 1 == slot.to_u64() { continue }
+        let .Ok(key) = try arterial.unpack<arterial.Key>(pairs[i*32..i*32+32]) else { return false }
+        keys.push((board.members[i].box, key))
+    }
+    let t = std.hot.box_take<Tab>(handle)
+    let .Some(c) = std.mem.replace(mut t.shell.client, .None) else { std.hot.box_put<Tab>(handle, move t); return false }
+    let ok = c.me.id == board.members[slot.to_u64()-1].id && board.members.all({ p => p.is_certified_by(c.invite.workspace) })
+    if ok {
+        let initial = c.board.is_none()
+        provide { arterial.port.Store.Browser("") } {
+            assert (try c.install_board(board)).is_ok()
+        }
+        t.pairs = .Some(keys)
+        if initial && c.items.len() == 0 { t.shell.peer = .Some(board.rooms[0].id); t.shell.app = .Chat; t.shell.desk.chat = true }
+        if t.shell.peer is .Some(peer) && c.destination(peer).is_none() { t.shell.peer = .None }
+    }
+    t.shell.client = .Some(c)
+    t.paint()
+    std.hot.box_put<Tab>(handle, move t)
+    ok
+}
+
+@export("app_help")
+pub fn app_help(topic: [u8]) needs { Portal } {
+    Portal.emit(15, arterial.web.help_page(std.text.from_utf8_lossy(topic)))
+}
+
+/// `choice` is 0 for none, 1 for Standard and 2 for Tor. Answers 0 to ask, 1 to wait and 2 to go on.
+@export("app_network")
+pub fn app_network(offered: bool, choice: u32, connected: bool) -> u32 {
+    let picked: arterial.web.Network = match choice { 1 => .Standard, 2 => .Tor, _ => .Unchosen }
+    match arterial.web.network_start(offered, picked, connected) { .Choose => 0, .Wait => 1, .Go => 2 }
+}
+
+@export("app_landing")
+pub fn app_landing(join: bool, saved: bool) needs { Portal } {
+    Portal.emit(15, arterial.web.landing(join, saved))
+}
+
+@export("app_invite_page")
+pub fn app_invite_page(guest: bool, space: bool, share: bool) -> u32 {
+    match arterial.web.invite_page(guest, space, share) { .Closed => 0, .New => 1, .Share => 2 }
+}
+
+/// Preview only the display labels. Joining still checks the whole invite again.
+@export("app_preview_guest")
+pub fn app_preview_guest(bytes: [u8]) -> u32 needs { Portal } {
+    let .Ok(t) = try arterial.mailbox.Ticket.read(std.text.from_utf8_lossy(bytes)) else { return 0 }
+    let .Some(i) = t.invite() else { return 2 }
+    if arterial.Identity.from_seed(i.seed).id == t.roster.members[0].id { return 0 }
+    Portal.emit(4, t.roster.name)
+    Portal.emit(13, i.name)
+    1
+}
+
+@export("app_passkey_ready")
+pub fn app_passkey_ready(flags: u32, secret_bytes: u32, id_bytes: u32) -> bool {
+    arterial.web.passkey_ready(flags, secret_bytes, id_bytes)
 }

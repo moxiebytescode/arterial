@@ -1,9 +1,8 @@
-// The thin browser side of web/wasm/exports.blood. It moves bytes between the Wasm core and IndexedDB,
-// fetch and the DOM, and decides nothing about the workspace.
+// The thin browser side of web/wasm/exports.blood. It moves bytes between the Wasm core, IndexedDB and
+// the DOM, and decides nothing about the workspace.
 
-const PANES = ["status", "nav", "people", "thread", "composer", "notice", "announce"];
+const PANES = ["status", "nav", "people", "thread", "composer", "notice", "announce", "dock", "titlebar", "account", "asking"];
 const TICK_MS = 1000;
-const TIMEOUT_MS = [15_000, 120_000]; // chat, bulk
 
 const $ = (id) => document.getElementById(id);
 const utf8 = new TextEncoder();
@@ -69,67 +68,138 @@ let writes = [];
 let sends = [];
 let durable = Promise.resolve();
 
-function openStore() {
+// Only salt, nonce and authenticated ciphertext cross the storage boundary.
+// One snapshot binds the item index, pending jobs, keys and layout together.
+let vaultKey, salt, slot;
+const random = n => crypto.getRandomValues(new Uint8Array(n));
+const field = id => $(id).value.trim();
+function transaction(snapshot, creating = false, id = slot) {
   return new Promise((resolve, reject) => {
-    const opening = indexedDB.open("arterial", 1);
-    opening.onupgradeneeded = () => opening.result.createObjectStore("kv");
-    opening.onerror = () => reject(opening.error);
-    opening.onsuccess = () => {
-      db = opening.result;
-      const reading = db.transaction("kv").objectStore("kv").openCursor();
-      reading.onerror = () => reject(reading.error);
-      reading.onsuccess = () => {
-        const at = reading.result;
-        if (!at) return resolve();
-        saved.set(at.key, at.value);
-        at.continue();
-      };
-    };
+    const tx = db.transaction("vaults", snapshot ? "readwrite" : "readonly", { durability: "strict" });
+    const kv = tx.objectStore("vaults");
+    const req = snapshot ? (creating ? kv.add(snapshot, slot) : kv.put(snapshot, slot)) : kv.get(id);
+    tx.oncomplete = () => resolve(req.result);
+    tx.onabort = () => reject(tx.error);
   });
 }
 
+async function openDatabase() {
+  if (db) return;
+  db = await new Promise((resolve, reject) => {
+    const req = indexedDB.open("arterial-v2", 1);
+    req.onupgradeneeded = () => req.result.createObjectStore("vaults");
+    req.onerror = () => reject(req.error);
+    req.onsuccess = () => resolve(req.result);
+  });
+}
+
+async function storageKey(password, salt) {
+  if (password instanceof CryptoKey) {
+    return crypto.subtle.deriveKey({name:"HKDF",hash:"SHA-256",salt,info:utf8.encode("Arterial passkey snapshot v1/"+slot)},
+      password,{name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
+  }
+  const material = await crypto.subtle.importKey("raw", utf8.encode(password), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name:"PBKDF2", hash:"SHA-256", salt, iterations:600000 },
+    material, { name:"AES-GCM", length:256 }, false, ["encrypt", "decrypt"]);
+}
+
+async function readSnapshot(id, snapshot, key) {
+  const plain = await crypto.subtle.decrypt({ name:"AES-GCM", iv:snapshot.iv, additionalData:utf8.encode(id) }, key, snapshot.data);
+  return JSON.parse(text.decode(plain));
+}
+
+async function openStore(label, password, creating, profileId) {
+  if (!crypto.subtle || !navigator.locks) throw Error("Use a local file, localhost or HTTPS.");
+  const passkey = profileId?.startsWith("peer-pk1/") ?? false;
+  if (passkey !== (password instanceof CryptoKey)) throw Error("Choose the unlock method used to create this profile.");
+  if (!label || (!passkey && password.length < 12)) throw Error("Enter a password of at least 12 characters.");
+  slot = profileId ?? new Uint8Array(await crypto.subtle.digest("SHA-256", utf8.encode("arterial-v2/" + label))).toHex();
+  await openDatabase();
+  const snapshot = await transaction();
+  if (creating && !call("app_access", 1, Number(snapshot !== undefined), 0)) throw Error("This profile already exists. Unlock it instead.");
+  if (!creating && snapshot === undefined) throw Error(passkey ? "This passkey has no profile here. Use the original browser, address and passkey." : "Profile not found in this browser. Check the original name.");
+  salt = snapshot ? snapshot.salt : random(16);
+  vaultKey = await storageKey(password, salt);
+  if (!creating) {
+    try {
+      const entries = await readSnapshot(slot, snapshot, vaultKey);
+      if (!call("app_access", 0, 1, 1)) throw Error();
+      for (const [k,v] of entries) saved.set(k, Uint8Array.fromBase64(v));
+    } catch {
+      throw Error(passkey ? "This passkey could not decrypt the profile. Nothing was changed." : "Wrong passphrase or damaged profile. Nothing was changed.");
+    }
+  }
+}
+
+function persist(creating = false) {
+  const plain = utf8.encode(JSON.stringify([...saved].map(([k,v]) => [k,v.toBase64()])));
+  durable = durable.then(async () => {
+    const iv = random(12);
+    const data = await crypto.subtle.encrypt({ name:"AES-GCM", iv, additionalData:utf8.encode(slot) }, vaultKey, plain);
+    await transaction({ salt, iv, data }, creating);
+  });
+  durable.catch(() => stop("Could not save profile", "The session stopped. Check available storage before reopening."));
+  return durable;
+}
+
 function commit() {
-  if (writes.length > 0) {
-    const batch = writes;
+  if (writes.length) {
     writes = [];
-    const written = new Promise((resolve, reject) => {
-      const tx = db.transaction("kv", "readwrite", { durability: "strict" });
-      tx.oncomplete = resolve;
-      tx.onabort = () => reject(tx.error);
-      const kv = tx.objectStore("kv");
-      for (const [key, value] of batch) value ? kv.put(value, key) : kv.delete(key);
-    });
-    durable = Promise.all([durable, written]);
-    durable.catch((error) => {
-      console.error(error);
-      stop("This browser could not save", "Chrome refused to store your messages, so nothing more was sent. Free some disk space, then reload.");
-    });
+    persist();
   }
   for (const send of sends) durable.then(send, () => {});
   sends = [];
 }
 
-// Requests. Each ends in exactly one app_reply or app_lost.
+// Requests. Each ends in exactly one app_reply or app_lost. The page installs its one route when a
+// community opens. Until then nothing can leave.
+let transport = tag => call("app_lost", tab, tag);
+let onionSend = transport;
+// Whether a member signed a frame. Nobody has, until a community opens.
+let signed = () => false;
 
-async function send(tag, bulk, frame) {
-  if (stopped) return;
-  let answer;
-  try {
-    const response = await fetch("/v1", {
-      method: "POST",
-      body: frame,
-      headers: { "content-type": "application/octet-stream" },
-      cache: "no-store",
-      credentials: "omit",
-      redirect: "error",
-      signal: AbortSignal.timeout(TIMEOUT_MS[bulk]),
-    });
-    if (response.ok) answer = new Uint8Array(await response.arrayBuffer());
-  } catch {
-    // No answer: the core decides when to try again.
-  }
-  answer ? call("app_reply", tab, tag, answer) : call("app_lost", tab, tag);
+// Window placement is local to this tab. The Blood shell owns which window is visible.
+const frame = $("desktop");
+const titlebar = $("titlebar");
+const clock = $("clock");
+function showTime() {
+  const now = new Date();
+  clock.dateTime = now.toISOString();
+  clock.textContent = now.toLocaleTimeString([], {hour:"numeric",minute:"2-digit"});
 }
+showTime();
+setInterval(showTime, 15000);
+function centerWindow() {
+  frame.style.removeProperty("transform");
+}
+window.addEventListener("resize", centerWindow);
+new ResizeObserver((_, observer) => {
+  if (!frame.isConnected) return observer.disconnect();
+  const rect = frame.getBoundingClientRect();
+  if (rect.top < $("bar").offsetHeight || rect.bottom > $("shelf").offsetTop) centerWindow();
+}).observe(frame);
+let drag;
+titlebar.addEventListener("pointerdown", event => {
+  if (event.button || event.target.closest("button") || !titlebar.querySelector("[data-wide=false]") ||
+      matchMedia("(max-width: 720px)").matches) return;
+  const rect = frame.getBoundingClientRect();
+  const transform = getComputedStyle(frame).transform;
+  const offset = transform === "none" ? new DOMMatrix() : new DOMMatrix(transform);
+  drag = { x: event.clientX - offset.e, y: event.clientY - offset.f,
+    left: rect.left - offset.e, top: rect.top - offset.f };
+  titlebar.setPointerCapture(event.pointerId);
+});
+titlebar.addEventListener("lostpointercapture", () => { drag = null; });
+titlebar.addEventListener("pointermove", event => {
+  if (!drag || !titlebar.hasPointerCapture(event.pointerId)) return;
+  const x = Math.max(6 - drag.left, Math.min(event.clientX - drag.x, innerWidth - frame.offsetWidth - drag.left - 6));
+  const y = Math.max($("bar").offsetHeight - drag.top, Math.min(event.clientY - drag.y,
+    $("shelf").offsetTop - frame.offsetHeight - drag.top));
+  frame.style.transform = "translate(" + x + "px," + y + "px)";
+});
+titlebar.addEventListener("dblclick", event => {
+  if (!event.target.closest("button")) titlebar.querySelector("[data-arg=resize]")?.click();
+});
 
 // Painting.
 
@@ -138,18 +208,62 @@ const drafts = new Map();
 function paint(pane, html) {
   const el = $(PANES[pane]);
   const focused = el.contains(document.activeElement) ? document.activeElement.id : "";
+  // Keep the control under the pointer and let an in-flight beat finish
+  // when several replies arrive together or the chart rolls over.
+  if (el.id === "dock" && el.firstElementChild?.matches(".pulse")) {
+    const fragment = document.createElement("template");
+    fragment.innerHTML = html;
+    const next = fragment.content.querySelector(".pulse");
+    const current = el.firstElementChild;
+    if (next && current.dataset.motion === next.dataset.motion) {
+      for (const selector of ["header div", ".incoming b", ".outgoing b", ".history"]) {
+        current.querySelector(selector).replaceWith(next.querySelector(selector));
+      }
+      const art = current.querySelector(".anatomy");
+      if (current.dataset.replies !== next.dataset.replies && !art.getAnimations({subtree:true}).length) {
+        next.querySelector(".anatomy").classList.add("beat");
+        art.replaceWith(next.querySelector(".anatomy"));
+      }
+      current.dataset.replies = next.dataset.replies;
+      return;
+    }
+  }
+  const previousPreview = el.querySelector("#file-preview");
+  const previousDetails = el.querySelector(".inspector details");
+  const listTop = el.querySelector(".file-items")?.scrollTop;
+  const directory = el.querySelector(".explorer")?.dataset.dir;
+  const editing = el.querySelector("#file-value");
+  const editMode = el.querySelector(".file-editor")?.dataset.mode;
+  const caret = focused === "file-search" ? document.activeElement.selectionStart : null;
   const form = el.querySelector("form");
   if (form) drafts.set(form.dataset.peer, $("text").value);
   const thread = el.id === "thread";
   const peer = thread && el.querySelector("ol")?.dataset.peer;
   const atEnd = thread && el.scrollHeight - el.scrollTop - el.clientHeight < 80;
 
+  if (el === titlebar) centerWindow();
+  const menuOpen = $("me")?.open;
+  for (const box of el.querySelectorAll("[data-draft]")) drafts.set("poll/" + box.dataset.draft, box.value);
   el.innerHTML = html;
+  if (el.id === "account" && $("me")) $("me").open = !!menuOpen;
 
   for (const time of el.querySelectorAll("time")) stamp(time);
   const draft = el.querySelector("form") && drafts.get(el.querySelector("form").dataset.peer);
   if (draft) $("text").value = draft;
-  if (focused) $(focused)?.focus();
+  for (const box of el.querySelectorAll("[data-draft]")) box.value = drafts.get("poll/" + box.dataset.draft) ?? box.value;
+  if (el.id === "dock") {
+    if (previousPreview && previousPreview.dataset.key === $("file-preview")?.dataset.key) {
+      $("file-preview").replaceWith(previousPreview);
+      $("file-info").closest("details").replaceWith(previousDetails);
+    }
+    if (listTop && directory === el.querySelector(".explorer")?.dataset.dir && el.querySelector(".file-items")) {
+      el.querySelector(".file-items").scrollTop = listTop;
+    }
+    if (editing && $("file-value") && editMode === el.querySelector(".file-editor")?.dataset.mode) $("file-value").value = editing.value;
+  }
+  if (el === titlebar || el.id === "dock") wireExplorer();
+  if (focused) $(focused)?.focus({preventScroll:true});
+  if (caret !== null) $("file-search")?.setSelectionRange(caret, caret);
   if (thread && (atEnd || peer !== el.querySelector("ol")?.dataset.peer)) el.scrollTop = el.scrollHeight;
 }
 
@@ -160,13 +274,124 @@ function stamp(time) {
   time.textContent = at.toLocaleString([], today ? { timeStyle: "short" } : { dateStyle: "medium", timeStyle: "short" });
 }
 
-function download(name, bytes) {
-  const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
-  Object.assign(document.createElement("a"), { href: url, download: name || "file" }).click();
-  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+// Authenticated exports can be opened only by this vault. Do not put
+// even the original filename into Chrome's download history.
+const exportContext = utf8.encode("arterial attachment v1");
+async function download(name, bytes) {
+  const iv = random(12);
+  const body = utf8.encode(JSON.stringify([name,bytes.toBase64()]));
+  const data = await crypto.subtle.encrypt({name:"AES-GCM",iv,additionalData:exportContext},vaultKey,body);
+  const url = URL.createObjectURL(new Blob([iv,data], { type:"application/octet-stream" }));
+  Object.assign(document.createElement("a"), { href:url,download:"attachment.arterial" }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
+// Import is the only path from the device into My Files. The active folder
+// must still be the one the user chose when the asynchronous read finishes.
+async function importFile(input, file) {
+  const dir = input.closest(".explorer").dataset.dir;
+  const encrypted = input.id === "open-export";
+  const limit = Number($("local-file").dataset.max);
+  input.value = "";
+  if (file.size > (encrypted ? 6*1024*1024 : limit)) return act("too-large", "");
+  try {
+    let name = file.name;
+    let bytes = new Uint8Array(await file.arrayBuffer());
+    if (encrypted) {
+      const plain = await crypto.subtle.decrypt({name:"AES-GCM",iv:bytes.slice(0,12),additionalData:exportContext},
+        vaultKey,bytes.slice(12));
+      const restored = JSON.parse(text.decode(plain));
+      name = restored[0];
+      bytes = Uint8Array.fromBase64(restored[1]);
+    }
+    if (input.isConnected) call("app_import", tab, utf8.encode(dir), utf8.encode(name), bytes);
+  } catch {
+    if (input.isConnected) act(encrypted ? "invalid-export" : "unreadable-file", "");
+  }
+}
+
+// Only text nodes and raster images are previewed. Never embed a document
+// or interpret file contents as markup. These elements live only in this tab.
+function previewFile(bytes) {
+  const pane = $("file-preview");
+  const info = $("file-info");
+  if (!pane || !info) return;
+  const name = pane.closest(".inspector").querySelector("h2").textContent;
+  crypto.subtle.digest("SHA-256", bytes).then(hash => {
+    info.textContent = name + " · " + bytes.length + " bytes · SHA-256 " + new Uint8Array(hash).toHex();
+  });
+  const signature = bytes.subarray(0,12).toHex();
+  const type = signature.startsWith("89504e470d0a1a0a") ? "png" :
+    signature.startsWith("ffd8ff") ? "jpeg" : signature.startsWith("47494638") ? "gif" :
+    signature.startsWith("52494646") && signature.endsWith("57454250") ? "webp" : "";
+  if (type) {
+    const image = document.createElement("img");
+    image.alt = name;
+    image.onerror = () => { pane.textContent = "Image preview unavailable"; };
+    image.src = "data:image/" + type + ";base64," + bytes.toBase64();
+    pane.replaceChildren(image);
+    return;
+  }
+  if (!bytes.length) { pane.textContent = "Empty file"; return; }
+  const sample = bytes.subarray(0,8192);
+  try {
+    const value = new TextDecoder("utf-8", {fatal:true}).decode(sample, {stream:bytes.length > sample.length});
+    if (sample.includes(0)) throw Error();
+    const pre = document.createElement("pre");
+    pre.textContent = value + (sample.length < bytes.length ? "\n… (preview truncated)" : "");
+    pane.replaceChildren(pre);
+  } catch {
+    pane.textContent = "Preview unavailable for this file type";
+  }
+}
+
+function stageFile(peer, name, bytes) {
+  const input = $("file");
+  if (input?.form?.dataset.peer !== peer) return;
+  const transfer = new DataTransfer();
+  transfer.items.add(new File([bytes], name));
+  input.files = transfer.files;
+  input.dispatchEvent(new Event("change", {bubbles:true}));
+  $("text").focus();
+}
+
+function wireExplorer() {
+  const pane = $("file-preview");
+  if (!pane || pane.dataset.started || !pane.checkVisibility()) return;
+  pane.dataset.started = "true";
+  // Never re-enter Wasm during host_paint.
+  queueMicrotask(() => {
+    if (pane.isConnected && pane.checkVisibility()) act("files-read", pane.dataset.key);
+  });
+}
+
+const outputs = [];
+// Native dialogs keep keyboard focus inside the guide, then return it to the opener.
+const guide = $("guide");
+guide.addEventListener("change", event => {
+  if (event.target.id === "helpTopics") {
+    const index = event.target.selectedIndex;
+    guide.querySelectorAll("nav button")[index].click();
+  }
+});
+$("closeHelp").onclick = () => guide.close();
+document.addEventListener("click", event => {
+  const button = event.target.closest("[data-help]");
+  if (!button || !wasm || stopped) return;
+  const inside = guide.contains(button);
+  call("app_help", utf8.encode(button.dataset.help));
+  $("guideBody").innerHTML = text.decode(outputs[15]);
+  if (!guide.open) guide.showModal();
+  const topic = guide.querySelector("[aria-current]");
+  const mobile = $("helpTopics").checkVisibility();
+  if (!mobile) topic.scrollIntoView({block:"nearest",inline:"nearest"});
+  const focus = inside && button.closest("nav") ? (mobile ? $("helpTopics") : topic) : guide.querySelector("article");
+  focus.focus({preventScroll:true});
+});
+
 const env = {
+  host_signed: (signer, frame, n, sign, sn) => Number(signed(signer, view(frame, n), view(sign, sn))),
+  host_emit: (field, ptr, n) => { outputs[field] = view(ptr, n).slice(); },
   host_store_size: (k, kn) => BigInt(saved.get(string(k, kn))?.length ?? -1),
   host_store_read: (k, kn, out, n) => view(out, n).set(saved.get(string(k, kn))),
   host_store_put(k, kn, v, vn) {
@@ -188,26 +413,87 @@ const env = {
   },
   host_now_ms: () => BigInt(Date.now()),
   host_random: (out, n) => void crypto.getRandomValues(view(out, n)),
+  host_onion(tag, bulk, frame, n) {
+    const bytes = view(frame, n).slice();
+    sends.push(() => onionSend(tag, bulk, bytes));
+  },
   host_send(tag, bulk, frame, n) {
     const bytes = view(frame, n).slice();
-    sends.push(() => send(tag, bulk, bytes));
+    sends.push(() => transport(tag, bulk, bytes));
   },
   host_paint: (pane, html, n) => paint(pane, string(html, n)),
-  host_save: (name, nn, bytes, n) => download(string(name, nn), view(bytes, n).slice()),
+  host_preview: (ptr, n) => previewFile(view(ptr, n)),
+  host_stage: (peer, pn, name, nn, ptr, n) => stageFile(string(peer, pn), string(name, nn), view(ptr, n)),
+  host_save: (name, nn, bytes, n) => download(string(name, nn), view(bytes, n).slice()).catch(crash),
 };
 
 // Input.
 
 const act = (name, arg) => call("app_act", tab, utf8.encode(name), utf8.encode(arg));
 
+const closeMenu = () => { if ($("me")) $("me").open = false; };
+document.addEventListener("pointerdown", event => { if (!event.target.closest("#me")) closeMenu(); });
+
+// A poll in progress is kept for each room until it is sent or cancelled.
+function clearPoll() {
+  for (const box of $("asking").querySelectorAll("[data-draft]")) {
+    box.value = box.defaultValue;
+    drafts.delete("poll/" + box.dataset.draft);
+  }
+}
+function sendPoll() {
+  const [question,...answers] = [...$("asking").querySelectorAll("[data-draft]")].map(box => box.value);
+  // Clear only what was sent. A refused poll stays on the form, under the notice that says why.
+  const keys = [...$("asking").querySelectorAll("[data-draft]")].map(box => "poll/" + box.dataset.draft);
+  if (!act("poll",[$("ask").dataset.room,question,...answers].join("\x1f"))) return;
+  for (const key of keys) drafts.delete(key);
+  $("thread").scrollTop = $("thread").scrollHeight;
+  $("text")?.focus();
+}
+
 document.addEventListener("click", (event) => {
+  const id = event.target.closest("button")?.id;
+  if (event.target.closest("#me .menu button")) closeMenu();
+  if (id === "import-file" || id === "first-import") return $("local-file").click();
+  if (id === "ask") return sendPoll();
+  if (id === "restore-file") return $("open-export").click();
+  if (id === "remove-file") {
+    $("file").value = "";
+    $("file").dispatchEvent(new Event("change", {bubbles:true}));
+    return;
+  }
   const button = event.target.closest("[data-act]");
   if (!button) return;
-  act(button.dataset.act, button.dataset.arg);
+  const before = titlebar.firstElementChild;
+  const action = button.dataset.act;
+  if (action === "poll-close") clearPoll();
+  const arg = id === "file-confirm" ? $("file-value")?.value ?? "" : button.dataset.arg ?? "";
+  act(action, arg);
+  if (action === "files-edit" && arg) {
+    ($("file-value") ?? $("file-confirm"))?.focus();
+    $("file-value")?.select?.();
+  }
+  if (action === "files-select" && arg) document.querySelector(".inspector .primary")?.focus({preventScroll:true});
+  if (action === "files-dir") document.querySelector(".crumbs button:last-child")?.focus();
+  if (action === "answers") $("asking").querySelector(".answer:last-of-type")?.focus();
+  if (action === "poll-open") $("question")?.focus();
+  if (action === "poll-close") $("poll-open")?.focus();
+  if (action === "files-cancel") $("choose-file")?.focus();
+  if (before !== titlebar.firstElementChild) {
+    if (titlebar.firstElementChild) {
+      titlebar.focus({preventScroll:true});
+      if (titlebar.firstElementChild.dataset.app === "Chat") $("thread").scrollTop = $("thread").scrollHeight;
+    } else {
+      const app = before?.dataset.app;
+      const launcher = $("nav-" + ({Chat:"chat",Directory:"directory"}[app] ?? app));
+      (launcher ?? $("nav-chat"))?.focus();
+    }
+  }
   if (button.dataset.act === "talk") $("text")?.focus();
 });
 
 document.addEventListener("change", (event) => {
+  if (["open-export","local-file"].includes(event.target.id) && event.target.files[0]) return importFile(event.target, event.target.files[0]);
   if (event.target.id !== "file") return;
   const file = event.target.files[0];
   if (file && file.size > Number(event.target.dataset.max)) {
@@ -215,9 +501,37 @@ document.addEventListener("change", (event) => {
     act("too-large", "");
   }
   $("picked").textContent = event.target.files[0]?.name ?? "";
+  $("remove-file").hidden = !event.target.files.length;
 });
 
+document.addEventListener("input", event => {
+  if (event.target.id === "file-search" && !event.isComposing) act("files-search", event.target.value);
+});
 document.addEventListener("keydown", (event) => {
+  if (event.target.closest?.(".ask")) {
+    if (event.key === "Escape") $("poll-close").click();
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing && !event.target.closest("button")) {
+      event.preventDefault();
+      $("ask").click();
+    }
+    return;
+  }
+  if (event.key === "Escape" && $("me")?.open) {
+    closeMenu();
+    $("me").querySelector("summary").focus();
+    return;
+  }
+  if (event.target.id === "file-value" && event.key === "Enter" && !event.isComposing) {
+    event.preventDefault();
+    $("file-confirm").click();
+    return;
+  }
+  if (event.key === "Escape" && event.target.closest(".explorer") && event.target.id !== "file-search") {
+    if (document.querySelector(".file-editor")) act("files-edit", "");
+    else if (document.querySelector(".inspector")) act("files-select", "");
+    else if (document.querySelector(".pick-for")) act("files-cancel", "");
+    return;
+  }
   if (event.target.id !== "text" || event.key !== "Enter" || event.shiftKey || event.isComposing) return;
   event.preventDefault();
   event.target.form.requestSubmit();
@@ -238,6 +552,7 @@ document.addEventListener("submit", async (event) => {
     if (form.isConnected && call("app_compose", tab, utf8.encode($("text").value), file ? 1 : 0, utf8.encode(file?.name ?? ""), bytes)) {
       form.reset();
       $("picked").textContent = "";
+      $("remove-file").hidden = true;
       $("thread").scrollTop = $("thread").scrollHeight;
     }
   } catch {
@@ -247,45 +562,56 @@ document.addEventListener("submit", async (event) => {
   }
 });
 
-window.addEventListener("hashchange", () => {
-  if (location.hash.startsWith("#invite=")) location.reload();
-});
-
-// One tab per profile: whoever is already open answers, and the newcomer stops.
-
-function claimProfile() {
-  const channel = new BroadcastChannel("arterial");
-  const born = performance.timeOrigin + Math.random();
-  return new Promise((resolve) => {
-    channel.onmessage = ({ data }) => {
-      if (data.born === born || stopped) return;
-      if (data.born > born) channel.postMessage({ born });
-      else stop("Already open", "This workspace is open in another tab of this Chrome profile. Use that tab, or close it and reload this one.");
-    };
-    channel.postMessage({ born });
-    setTimeout(resolve, 250);
-  });
-}
-
-async function start() {
-  const [module] = await Promise.all([
-    WebAssembly.instantiateStreaming(fetch("/app.wasm"), { env }),
-    openStore(),
-    claimProfile(),
-  ]);
-  if (stopped) return;
-  wasm = module.instance.exports;
-  wasm.__wasm_call_ctors?.();
-  const invite = location.hash.startsWith("#invite=") ? location.hash.slice(8) : "";
-  tab = call("app_open", utf8.encode(invite));
-  if (stopped) return;
-  if (!tab) return stop("Saved data cannot be read", "This profile's saved workspace is damaged. Nothing was changed.");
-  if (call("app_invite_saved", tab)) {
-    await durable;
-    history.replaceState(null, "", location.pathname);
-  }
+// `pair` is this profile's ML-KEM secret, or empty when the community keeps one for each member.
+function launch(invite, onion, network, pair) {
+  tab = call("app_open", utf8.encode(invite), Number(onion), utf8.encode(network), pair);
+  if (!tab) return stop("Cannot open profile", onion ? "Invalid Tor invite or changed or missing network pin. No connection was made." : "Invalid saved workspace.");
   call("app_tick", tab);
   setInterval(() => call("app_tick", tab), TICK_MS);
 }
 
-start().catch(crash);
+// Hold the exclusive lock until this document goes away.
+function unlock(label, password, create, ready, profileId = null) {
+  if (!navigator.locks) return problem("Use a local file, localhost or HTTPS.");
+  return navigator.locks.request(profileId ? "arterial-peer/" + profileId : "arterial-v2/" + label, { ifAvailable:true }, async lock => {
+    if (!lock) return problem("This profile is already open in another tab.");
+    try {
+      await openStore(label, password, create, profileId);
+      await ready();
+      await new Promise(() => {});
+    } catch (error) {
+      saved.clear();
+      vaultKey = null;
+      problem(error.name === "NotSupportedError" && $("gate")
+        ? "This browser lacks a required storage or encryption feature. Try a recent browser over HTTPS or localhost."
+        : error.message);
+    }
+  }).catch(crash);
+}
+function problem(reason) { $("problem").textContent = reason; }
+
+
+// Public values only. Keep each disclosure local to its own row.
+document.addEventListener("click", async event => {
+  const action = event.target.closest(".show-code, .copy-code");
+  if (!action) return;
+  const row = action.closest(".public-code");
+  const field = row.querySelector("textarea");
+  const toggle = row.querySelector(".show-code");
+  const status = row.querySelector("[role=status]");
+  const copy = action !== toggle;
+  let denied = false;
+  status.textContent = "";
+  if (copy) {
+    try { await navigator.clipboard.writeText(field.value); }
+    catch { denied = true; }
+    if (!row.isConnected) return;
+    status.textContent = denied ? "Select Copy in your browser." : "Copied";
+  }
+  const outcome = !copy ? "toggle" : denied ? "denied" : "copied";
+  const visible = !!call("app_code_visible", !field.hidden, utf8.encode(outcome));
+  field.hidden = !visible;
+  toggle.setAttribute("aria-expanded", String(visible));
+  toggle.textContent = (visible ? "Hide " : "Show ") + toggle.dataset.noun;
+  if (denied) { field.focus(); field.select(); }
+});
