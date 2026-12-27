@@ -97,6 +97,8 @@ struct Conn {
     /// The points this attempt has tried, the present one last. All got the same key and cookie, because a point
     /// may pass a call on and lose the acknowledgment. The service then answers the first of them.
     tried: Vec<Intro>
+    /// A point may have passed the call on, though it did not say so. Then the answer is worth waiting for.
+    maybe_called: bool
     secret: [u8; 32]
     cookie: [u8; 20]
     pass: Option<Pass>
@@ -259,7 +261,7 @@ pub fn Client.connect(mut c: Client, onion: Onion, port: u16, now_ms: u64, tries
     let id = c.next_conn
     c.next_conn += 1
     c.conns.push(Conn {
-        id, onion, port, is_open: false, blinded: [0; 32], sub: [0; 32], places: [], intros: [], tried: [],
+        id, onion, port, is_open: false, blinded: [0; 32], sub: [0; 32], places: [], intros: [], tried: [], maybe_called: false,
         secret: [0; 32], cookie: [0; 20], pass, meeting: .None, meeting_ready: false, tries: 0, most: tries, start_ms: now_ms, deadline_ms: 0,
         pause_ms: .None,
     })
@@ -310,7 +312,7 @@ pub fn Client.waiting(c: Client, conn: u64) -> u64 {
 }
 
 pub fn Client.close(mut c: Client, conn: u64) {
-    if !c.broken { c.drop_circuits(conn) }
+    c.drop_circuits(conn)
     c.conns.retain({ x => x.id != conn })
     c.forget_call(conn)
 }
@@ -399,6 +401,8 @@ fn Client.relay_send(mut c: Client, i: u64, command: u8, stream: u64, data: [u8]
 fn Client.relay_cell(mut c: Client, i: u64, cell: RelayCell) fails { Bad } {
     if cell.command == 9 { fail Bad { why: "a relay could not extend the circuit" } }
     if cell.hop + 1 != c.circuits[i].hops.len() { fail Bad { why: "a relay in the middle spoke out of turn" } }
+    // An unfinished circuit only grows. Without this, a relay on the way could speak for the one at its end.
+    if cell.command != 15 && c.circuits[i].hops.len() < c.circuits[i].path.len() { fail Bad { why: "a relay spoke before the circuit was finished" } }
     let goal = c.circuits[i].goal
     match cell.command {
         1 => if goal is .Answer(conn) { c.opened(i, conn, cell)? }
@@ -425,12 +429,14 @@ fn Client.relay_cell(mut c: Client, i: u64, cell: RelayCell) fails { Bad } {
         35 => if goal is .Point(n) { c.called(n, cell.data) }
         38 => if goal is .Point(n) { c.hosted(.Up(n)) }
         39 => if goal is .Meeting(conn) {
-            for x in mut c.conns { if x.id == conn { x.meeting_ready = true } }
+            let Some(x) = c.conns.find_index({ x => x.id == conn }) else { return }
+            if c.conns[x].meeting_ready { return }
+            c.conns[x].meeting_ready = true
             c.introduce_next(conn)
         }
         40 => if goal is .Introduction(conn) {
-            if cell.data.len() < 2 || be16(cell.data, 0) != 0 { fail Bad { why: "the introduction point refused" } }
             c.destroy(i)
+            if cell.data.len() < 2 || be16(cell.data, 0) != 0 { c.introduce_next(conn) }
         }
         37 => if goal is .Meeting(conn) {
             let .Some(at) = c.conns.find_index({ x => x.id == conn }) else { return }
@@ -534,7 +540,10 @@ fn Client.lost(mut c: Client, i: u64, why: str) fails { Bad } {
     match goal {
         .Directory => { c.loading = .None; if c.consensus.is_none() { fail Bad { why: why.clone() } } }
         .Descriptor(conn) => c.find_descriptor(conn, why)
-        .Introduction(conn) => c.introduce_next(conn)
+        .Introduction(conn) => {
+            if !unbuilt { for x in mut c.conns { if x.id == conn { x.maybe_called = true } } }
+            c.introduce_next(conn)
+        }
         .Meeting(conn) => {
             if c.conns.any({ x => x.id == conn && x.is_open }) { c.close(conn); c.events.push(.Closed(conn)) }
             else { c.retry(conn, why) }
@@ -791,6 +800,7 @@ fn Client.attempt(mut c: Client, id: u64) {
     c.conns[x].secret = c.random.next()
     c.conns[x].intros = []
     c.conns[x].tried = []
+    c.conns[x].maybe_called = false
     c.conns[x].pause_ms = .None
     c.conns[x].meeting_ready = false
     let places: Option<Vec<Relay>> = .None
@@ -813,9 +823,10 @@ fn Client.attempt(mut c: Client, id: u64) {
 fn Client.retry(mut c: Client, id: u64, why: str) {
     let .Some(x) = c.conns.find_index({ x => x.id == id }) else { return }
     c.drop_circuits(id)
-    if c.conns[x].tries >= c.conns[x].most || c.now_ms >= c.conns[x].start_ms + TRYING_MS { c.give_up(id, why); return }
     let full = std.num.min(PAUSE_MS << std.num.min(c.conns[x].tries, 8), PAUSE_MOST_MS)
-    c.conns[x].pause_ms = .Some(c.now_ms + full / 2 + be64(c.random.next(), 0) % (full / 2))
+    let next = c.now_ms + full / 2 + be64(c.random.next(), 0) % (full / 2)
+    if c.conns[x].tries >= c.conns[x].most || next >= c.conns[x].start_ms + TRYING_MS { c.give_up(id, why); return }
+    c.conns[x].pause_ms = .Some(next)
 }
 
 fn Client.give_up(mut c: Client, id: u64, why: str) {
@@ -840,7 +851,7 @@ fn Client.introduce_next(mut c: Client, id: u64) {
     let .Some(x) = c.conns.find_index({ x => x.id == id }) else { return }
     if !c.conns[x].meeting_ready { return }
     if c.conns[x].intros.is_empty() {
-        if !c.conns[x].tried.is_empty() { c.retry(id, "no introduction point answered") }
+        if !c.conns[x].tried.is_empty() && !c.conns[x].maybe_called { c.retry(id, "no introduction point answered") }
         return
     }
     let at = be64(c.random.next(), 0) % c.conns[x].intros.len()
