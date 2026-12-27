@@ -133,6 +133,25 @@ copies above drop the rule too, since a changed script no longer matches the has
 
 The last check uses a stand-in for Tor and the exchange. The page code, the link and the core are the real ones.
 
+## How the checks stay fast
+
+`./check` and GitHub run the same commands.
+
+- **The Blood tests run optimized**, as the page itself is built. Overflow, bounds, contracts and assertions are checked
+  as before, and the slow models finish in under a second each. Only Blood's interpreter can hand a test a `std.Tape`,
+  so such a test carries the tag `tape` and runs in a second pass. The optimized pass refuses an untagged one, which
+  fails the run.
+- **`web/check peers` runs its parts at the same time.** Each part has its own directory and its own Chrome profiles.
+
+On GitHub two more things apply. A release uses neither and runs everything from scratch.
+
+- **A job that passed is not run again while its inputs are the same.** The inputs are every tracked file except
+  Markdown, and the runner image, which supplies Clang, LLD, Chrome and FUSE. The compiler, the packages and the other
+  downloads are pinned in those files. `Secrets and scripts` always runs.
+- **Blood's build cache is kept between runs.** Blood names each entry by the hash of the sources, compiler and flags
+  that made it, and rebuilds whatever changed. Main saves the cache after a merge. Pull requests read it and cannot
+  write it.
+
 ## Not covered
 
 - Two physical computers in one community.
