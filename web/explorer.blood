@@ -1,0 +1,286 @@
+namespace arterial.web
+
+/// Special places are projections. Only My Files and its folders have stored entries.
+struct FileRow {
+    file: Document
+    origin: str = ""
+    peer: str = ""
+    unavailable: str = ""
+}
+
+fn fold_name(value: str) -> str {
+    let bytes = std.bytes.of_str(value)
+    for i in 0..bytes.len() {
+        if bytes[i] >= 'A' && bytes[i] <= 'Z' { bytes[i] += 32 }
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+fn folder_path(x: Explorer, key: str) -> Vec<Document> {
+    let result: Vec<Document> = []
+    let cursor = key.clone()
+    for _ in 0..x.entries.len() {
+        let .Some(f) = x.entries.find({ v => v.folder && v.key == cursor }) else { break }
+        cursor = f.parent.clone()
+        result.push(f.clone())
+    }
+    result.reverse()
+    result
+}
+
+fn file_rows(x: Explorer, c: arterial.Client) -> Vec<FileRow> {
+    let rows: Vec<FileRow> = []
+    let q = fold_name(x.query.trim())
+    let recent = x.dir == "recent"
+    let root = x.dir == "rooms"
+    if x.local(x.dir) || recent {
+        for f in x.entries {
+            let inside = f.parent == x.dir || (!q.is_empty() && (x.dir == "my" || folder_path(x, f.parent).any({ p => p.key == x.dir })))
+            if ((recent && !f.folder) || inside) && fold_name(f.name).contains(q) {
+                let origin = if recent || f.parent != x.dir { folder_label(x, f.parent) } else { "" }
+                rows.push(FileRow { file: f.clone(), origin })
+            }
+        }
+    }
+    if root && c.board is .Some(board) {
+        for r in board.rooms {
+            if c.room(r.id).is_none() || !fold_name(r.name).contains(q) { continue }
+            rows.push(FileRow { file: Document { key: "r${r.id.hex()}", name: "# ${r.name}", parent: "rooms", folder: true, size: 0, at: 0 } })
+        }
+    }
+    if !x.local(x.dir) && (!root || !q.is_empty()) {
+        for item in c.items {
+            let .Some(f) = item.file else { continue }
+            let .Some(title) = c.destination(item.peer) else { continue }
+            let incoming = item.key.from_id != c.me.id
+            if !(recent || (x.dir == "shared" && incoming) || (root && c.room(item.peer).is_some()) || x.dir == "r${item.peer.hex()}") { continue }
+            if !fold_name(f.name).contains(q) { continue }
+            let origin = if incoming && c.room(item.peer).is_some() && c.person(item.key.from_id) is .Some(sender) {
+                "${sender.name} · $title"
+            } else { title.clone() }
+            let unavailable = match item.state { .Fetching => "Downloading", .Broken => "Unavailable", _ => "" }
+            rows.push(FileRow {
+                file: Document { key: file_key(item), parent: "", name: f.name.clone(), folder: false, size: f.size, at: item.at_ms },
+                origin, peer: item.peer.hex(), unavailable,
+            })
+        }
+    }
+    rows.sort_by { a, b =>
+        if recent { b.file.at.cmp(a.file.at) }
+        else if a.file.folder != b.file.folder { if a.file.folder { .Less } else { .Greater } }
+        else { fold_name(a.file.name).cmp(fold_name(b.file.name)) }
+    }
+    rows
+}
+
+fn folder_label(x: Explorer, parent: str) -> str {
+    let path = "My Files"
+    for f in folder_path(x, parent) { path.push(" / ${f.name}") }
+    path
+}
+
+fn place(x: Explorer) -> str {
+    if x.local(x.dir) { return "my" }
+    if x.dir == "shared" || x.dir == "recent" { return x.dir.clone() }
+    "rooms"
+}
+
+fn file_icon(f: Document) -> str {
+    if f.folder { return "Files" }
+    let n = fold_name(f.name)
+    for suffix in [".png", ".jpg", ".jpeg", ".gif", ".webp"] { if n.ends_with(suffix) { return "photo" } }
+    if n.ends_with(".pdf") { return "pdf" }
+    if n.ends_with(".zip") || n.ends_with(".gz") { return "archive" }
+    "document"
+}
+
+fn breadcrumb(mut m: Markup, key: str, label: str) {
+    m.raw("<button data-act='files-dir' data-arg='$key'>")
+    m.name(label)
+    m.raw("</button>")
+}
+
+fn location_bar(x: Explorer, c: arterial.Client, mut m: Markup) {
+    let current = place(x)
+    m.raw("<nav class='places' aria-label='File locations'>")
+    for (key, label, glyph) in [("my","My Files","personal"), ("recent","Recent","recent"), ("shared","Shared with Me","shared"), ("rooms","Rooms","rooms")] {
+        let here = if current == key { " aria-current='location'" } else { "" }
+        m.raw("<button data-act='files-dir' data-arg='$key'$here>")
+        icon(mut m, glyph)
+        m.raw("$label</button>")
+    }
+    m.raw("<div class='private-files'>")
+    icon(mut m, "lock")
+    m.raw("Encrypted in this profile</div></nav><section class='browser'><div class='file-bar'><nav class='crumbs' aria-label='Folder path'>")
+    breadcrumb(mut m, current, match current { "my" => "My Files", "shared" => "Shared with Me", "recent" => "Recent", _ => "Rooms" })
+    if current == "my" {
+        for f in folder_path(x, x.dir) { breadcrumb(mut m, f.key, f.name) }
+    } else if current == "rooms" && x.dir != "rooms" && (try arterial.Id.from_hex(x.dir[1..x.dir.len()])).ok() is .Some(id) {
+        breadcrumb(mut m, x.dir, c.destination(id) ?? "Unavailable room")
+    }
+    m.raw("</nav><div class='views'>")
+    for (name,label) in [("grid","Grid view"),("list","List view")] {
+        let pressed = x.grid == (name == "grid")
+        m.raw("<button data-act='files-view' data-arg='$name' title='$label' aria-label='$label' aria-pressed='$pressed'>")
+        icon(mut m, name)
+        m.raw("</button>")
+    }
+    m.raw("</div></div>")
+}
+
+fn file_row(x: Explorer, row: FileRow, mut m: Markup) {
+    let f = row.file
+    let open = if f.folder { "files-dir" } else { "files-select" }
+    let here = x.selected == f.key
+    m.raw("<li data-selected='$here'><button class='entry' data-act='$open' data-arg='${f.key}' title='")
+    m.text(f.name)
+    m.raw("'>")
+    icon(mut m, file_icon(f))
+    m.raw("<span class='file-label'>")
+    m.name(f.name)
+    if !row.origin.is_empty() { m.raw("<small>"); m.name(row.origin); m.raw("</small>") }
+    m.raw("</span><small>")
+    if !row.unavailable.is_empty() { m.raw(row.unavailable) }
+    else if f.folder { m.raw(if f.parent == "rooms" { "Room" } else { "Folder" }) }
+    else { m.raw(size_text(f.size)) }
+    m.raw("</small></button>")
+    if f.folder && f.parent != "rooms" {
+        m.raw("<button class='folder-actions' data-act='files-select' data-arg='${f.key}' aria-label='Manage ")
+        m.text(f.name)
+        m.raw("' title='Folder actions'>")
+        icon(mut m, "more")
+        m.raw("</button>")
+    }
+    m.raw("</li>")
+}
+
+fn choice(mut m: Markup, value: str, label: str) {
+    m.raw("<option value='$value'>")
+    m.text(label)
+    m.raw("</option>")
+}
+
+fn file_editor(s: Shell, c: arterial.Client, mut m: Markup) {
+    let x = s.explorer
+    let verb = x.edit
+    let selected = x.entries.find({ f => f.key == x.selected })
+    let title = match verb { "new" => "New folder", "rename" => "Rename", "delete" => "Delete from My Files?", "move" => "Move to", _ => "Share in Chat" }
+    m.raw("<div class='file-editor' data-mode='$verb'><label for='file-value'>$title</label>")
+    if verb == "new" || verb == "rename" {
+        m.raw("<input id='file-value' autocomplete='off' maxlength='255' placeholder='Name' value='")
+        if verb == "rename" && selected is .Some(f) { m.text(f.name) }
+        m.raw("'>")
+    } else if verb == "delete" {
+        m.raw("<p>This removes the local copy. Messages and previously shared files stay in Chat.</p>")
+    } else {
+        m.raw("<select id='file-value'>")
+        if verb == "move" && selected is .Some(f) {
+            if f.parent != "my" { choice(mut m, "my", "My Files") }
+            for folder in x.entries {
+                if folder.folder && folder.key != f.parent && x.allowed_parent(f.key, folder.key) {
+                    choice(mut m, folder.key, folder_label(x, folder.key))
+                }
+            }
+        } else if verb == "share" {
+            m.raw("<option selected disabled value=''>Choose a conversation</option>")
+            if c.board is .Some(b) {
+                for r in b.rooms { if can_send(c, r.id) { choice(mut m, r.id.hex(), "# ${r.name}") } }
+            }
+            for p in s.contacts() { if can_send(c, p.card.id) { choice(mut m, p.card.id.hex(), p.card.name) } }
+        }
+        m.raw("</select>")
+        if verb == "share" { m.raw("<p>Review the attachment in Chat before sending. Invite someone first if the list is empty.</p>") }
+        else { m.raw("<p>Choose another folder in My Files. Create a folder first if the list is empty.</p>") }
+    }
+    let label = match verb { "new" => "Create folder", "delete" => "Delete", "share" => "Continue to Chat", "move" => "Move here", _ => "Save" }
+    let action = if verb == "share" { "files-share" } else { "files-confirm" }
+    m.raw("<div class='file-actions'><button id='file-confirm' class='primary' data-act='$action'>$label</button><button data-act='files-edit' data-arg=''>Cancel</button></div></div>")
+}
+
+fn file_details(s: Shell, c: arterial.Client, selected: Option<FileRow>, mut m: Markup) {
+    let x = s.explorer
+    if selected.is_none() && x.edit != "new" { return }
+    m.raw("<section class='inspector' aria-label='File details'><button class='close-file' aria-label='Close details' data-act='files-select' data-arg=''>")
+    icon(mut m, "close")
+    m.raw("</button>")
+    if selected is .Some(row) {
+        let f = row.file
+        m.raw("<h2>")
+        m.name(f.name)
+        m.raw("</h2>")
+        if !row.unavailable.is_empty() { m.raw("<p>${row.unavailable}</p></section>"); return }
+        if x.edit.is_empty() {
+            if f.folder {
+                icon(mut m, "Files")
+                m.raw("<button class='primary' data-act='files-dir' data-arg='${f.key}'>Open folder</button>")
+            } else {
+                m.raw("<div id='file-preview' data-key='${f.key}'></div><p>${size_text(f.size)} · <time data-ms='${f.at}'></time></p>")
+                if x.picking is .Some(peer) && can_send(c, peer) {
+                    m.raw("<button class='primary' id='attach-picked' data-act='files-attach'>Attach to ")
+                    m.name(c.destination(peer) ?? "Chat")
+                    m.raw("</button>")
+                } else { m.raw("<button class='primary' data-act='files-edit' data-arg='share'>Share in Chat</button>") }
+                m.raw("<button data-act='files-export'>Save encrypted</button>")
+                if !row.peer.is_empty() {
+                    m.raw("<button data-act='files-copy'>Copy to My Files</button><button data-act='talk' data-arg='${row.peer}'>Open conversation</button>")
+                }
+                m.raw("<details><summary>File details</summary><div id='file-info'></div></details>")
+            }
+            if row.peer.is_empty() {
+                m.raw("<div class='file-actions'>")
+                for (key,label) in [("rename","Rename"),("move","Move"),("delete","Delete")] {
+                    m.raw("<button data-act='files-edit' data-arg='$key'>$label</button>")
+                }
+                m.raw("</div>")
+            }
+        }
+    }
+    if !x.edit.is_empty() { file_editor(s, c, mut m) }
+    m.raw("</section>")
+}
+
+pub fn explorer(s: Shell, c: arterial.Client, mut m: Markup) {
+    let x = s.explorer
+    let rows = file_rows(x, c)
+    let layout = if x.grid { "grid" } else { "list" }
+    m.raw("<div class='explorer' data-dir='${x.dir}'>")
+    if x.picking is .Some(peer) {
+        m.raw("<div class='pick-for'><strong>Attach a file to ")
+        m.name(c.destination(peer) ?? "Chat")
+        m.raw("</strong><button data-act='files-cancel'>Cancel</button></div>")
+    }
+    m.raw("<div class='file-toolbar'><div class='file-search'>")
+    icon(mut m, "search")
+    m.raw("<input id='file-search' type='search' placeholder='Search files' aria-label='Search files' autocomplete='off' value='")
+    m.text(x.query)
+    m.raw("'></div>")
+    if x.local(x.dir) {
+        m.raw("<button data-act='files-edit' data-arg='new'>")
+        icon(mut m, "new-folder")
+        m.raw("New folder</button>")
+    }
+    m.raw("<button id='restore-file' title='Import an encrypted .arterial copy'>Open encrypted</button><input hidden id='open-export' type='file' accept='.arterial'><button class='primary' id='import-file'>")
+    icon(mut m, "import")
+    m.raw("Import</button><input hidden id='local-file' type='file' data-max='${max_file()}'></div>")
+    if !x.error.is_empty() { m.raw("<div class='file-error' role='alert'>"); m.text(x.error); m.raw("</div>") }
+    m.raw("<div class='file-workspace'>")
+    location_bar(x, c, mut m)
+    if rows.is_empty() {
+        m.raw("<div class='file-empty'>")
+        icon(mut m, "Files")
+        if !x.query.trim().is_empty() { m.raw("<h2>No matches</h2><p>Try a different file name.</p>") }
+        else if x.dir == "shared" { m.raw("<h2>No incoming files yet</h2><p>Attachments people send you in Chat will appear here.</p>") }
+        else if x.dir == "recent" { m.raw("<h2>No recent files</h2><p>Imported files and Chat attachments appear here.</p>") }
+        else if place(x) == "rooms" { m.raw("<h2>No room files yet</h2><p>Share a file in a room to see it here.</p>") }
+        else { m.raw("<h2>This folder is empty</h2><p>Import a file from your device or create a folder to get started.</p><button class='primary' id='first-import'>Import a file</button>") }
+        m.raw("</div>")
+    } else {
+        m.raw("<ul class='file-items $layout'>")
+        for row in rows { file_row(x, row, mut m) }
+        m.raw("</ul>")
+    }
+    let count = if rows.len() == 1 { "1 item" } else { "${rows.len()} items" }
+    m.raw("<footer>$count<span>Up to ${size_text(max_file())} per file</span></footer></section>")
+    file_details(s, c, rows.find({ row => row.file.key == x.selected }), mut m)
+    m.raw("</div></div>")
+}

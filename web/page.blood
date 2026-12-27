@@ -3,6 +3,7 @@ namespace arterial.web
 /// Everything the page can tell the workspace.
 pub enum Event {
     Tick
+    Import { parent: str, name: str, bytes: Vec<u8> }
     Act { name: str, arg: str }
     Compose { text: str, file: Option<(str, Vec<u8>)> }
     Reply { tag: u64, bytes: Vec<u8> }
@@ -12,6 +13,8 @@ pub enum Event {
 /// What the page must do beyond repainting.
 pub enum Outcome {
     Nothing
+    Preview { bytes: Vec<u8> }
+    Attach { peer: arterial.Id, name: str, bytes: Vec<u8> }
     /// The message was saved, so the composer can be cleared.
     Composed
     Download { name: str, bytes: Vec<u8> }
@@ -21,12 +24,20 @@ pub enum Outcome {
 pub fn Shell.handle(mut s: Shell, event: Event) -> Outcome
     needs { arterial.port.Store, arterial.port.Clock, arterial.port.Entropy, arterial.port.Sealer, arterial.port.Transport }
     fails { arterial.port.Unavailable } {
+    if !s.is_joined() && (event is .Act { .. } | .Compose { .. } | .Import { .. }) { return .Nothing }
     let taken = std.mem.replace(mut s.client, .None)
     let .Some(c) = taken else { return .Nothing }
     let outcome: Outcome = match event {
-        .Tick => { c.tick(); .Nothing }
+        .Import { parent, name, bytes } => {
+            if s.front is .Utility(.Files) && parent == s.explorer.dir {
+                let dest = if s.explorer.local(parent) { parent.clone() } else { "my" }
+                s.explorer.add(dest, name, bytes, false)?
+            }
+            .Nothing
+        }
+        .Tick => { s.replies.advance(arterial.port.Clock.now_ms(), false); c.tick(); .Nothing }
         .Lost(tag) => { c.lost(tag); .Nothing }
-        .Reply { tag, bytes } => { c.reply(tag, bytes)?; .Nothing }
+        .Reply { tag, bytes } => { s.replies.advance(arterial.port.Clock.now_ms(), true); c.reply(tag, bytes)?; .Nothing }
         .Compose { text, file } => s.compose(mut c, text, file)
         .Act { name, arg } => s.act(mut c, name, arg)?
     }
@@ -50,7 +61,13 @@ priv fn Shell.compose(mut s: Shell, mut c: arterial.Client, text: str, file: Opt
 
 /// A click. `name` and `arg` come from `data-act` and `data-arg` in render.blood.
 priv fn Shell.act(mut s: Shell, mut c: arterial.Client, name: str, arg: str) -> Outcome
-    needs { arterial.port.Store, arterial.port.Clock, arterial.port.Transport } fails { arterial.port.Unavailable } {
+    needs { arterial.port.Store, arterial.port.Clock, arterial.port.Transport, arterial.port.Entropy, arterial.port.Sealer } fails { arterial.port.Unavailable } {
+    let before = s.desk
+    if name.starts_with("files-") {
+        let result = s.file_action(c, name, arg)?
+        if before != s.desk { arterial.port.Store.put("desk", arterial.pack(s.desk))? }
+        return result
+    }
     match name {
         "show" => match arg {
             "directory" => s.show(.Directory)
@@ -58,7 +75,46 @@ priv fn Shell.act(mut s: Shell, mut c: arterial.Client, name: str, arg: str) -> 
             _ => s.show(.Chat)
         }
         "talk" => if (try arterial.Id.from_hex(arg)).ok() is .Some(peer) { s.talk_to(.Some(peer)) }
+        "home" => s.front = .Desktop
+        "window" => {
+            if arg == "resize" { s.desk.change("resize") }
+            else {
+                if arg == "close" && s.front is .Utility(_) { s.desk.change("close") }
+                s.front = .Desktop
+            }
+        }
+        "dock" => {
+            s.desk.change(arg)
+            if arg == "close" { s.front = .Desktop }
+            else if arg == s.desk.tool.label() { s.front = .Utility(s.desk.tool) }
+        }
+        "poll-open" => if s.peer is .Some(room) && c.room(room).is_some() && can_send(c, room) {
+            s.asking = true
+            s.poll_answers = 2
+            s.notice = ""
+        }
+        "poll-close" => s.asking = false
+        "answers" => if s.poll_answers < arterial.MAX_ANSWERS { s.poll_answers += 1 }
+        "poll" => if s.asking && s.peer is .Some(room) {
+            // The room on screen, the question, then the answers.
+            let parts = arg.split("\u{1f}")
+            if parts.len() < 2 || parts[0] != room.hex() { return .Nothing }
+            try { c.ask(.None, room, parts[1], parts[2..])? } catch { why => { s.notice = explain(why); return .Nothing } }
+            s.asking = false
+            s.notice = ""
+            return .Composed
+        }
+        "vote" => for item in c.items.clone() {
+            let path = item.key.path()
+            if !arg.starts_with(path) { continue }
+            for i in 0..arterial.MAX_ANSWERS {
+                if arg != "$path/$i" { continue }
+                try { let _ = c.vote(item.key, i)?; s.notice = "" } catch { why => s.notice = explain(why) }
+            }
+            break
+        }
         "publish" => c.publish(arg == "true")
+        "invalid-export" => s.notice = "Cannot open this encrypted file. Use the profile that saved it."
         "too-large" => s.notice = explain(.FileTooLarge)
         "unreadable-file" => s.notice = "Chrome could not read that file. Choose it again."
         "dismiss" => s.notice = ""
@@ -68,5 +124,7 @@ priv fn Shell.act(mut s: Shell, mut c: arterial.Client, name: str, arg: str) -> 
         }
         _ => {}
     }
+    if !(s.front is .Utility(.Files)) { s.explorer.picking = .None }
+    if before != s.desk { arterial.port.Store.put("desk", arterial.pack(s.desk))? }
     .Nothing
 }

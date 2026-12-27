@@ -1,0 +1,218 @@
+namespace arterial.web
+
+@derive(Copy, Eq, Hash, Show)
+struct Access { exists: bool, opened: bool }
+
+@derive(Copy, Eq, Show)
+enum Attempt { Initialize, Unlock, WrongKey, Corrupt, Close }
+
+@derive(Copy)
+struct Vault {}
+
+impl verify.Named<Attempt> for Vault {
+    fn action_name(_m: Self, a: Attempt) -> str { "$a" }
+}
+
+impl verify.Model<Access, Attempt> for Vault {
+    fn init(_m: Self, mut out: Vec<Access>) { out.push(Access { exists: false, opened: false }) }
+    fn actions(_m: Self, s: Access, mut out: Vec<Attempt>) {
+        if s.opened { out.push(.Close) }
+        else { for a in [Attempt.Initialize, .Unlock, .WrongKey, .Corrupt] { out.push(a) } }
+    }
+    fn step(_m: Self, s: Access, a: Attempt) -> Option<Access> {
+        let opened = match a {
+            .Initialize => !s.exists
+            .Unlock => s.exists
+            _ => false
+        }
+        .Some(Access { exists: s.exists || opened, opened })
+    }
+}
+
+struct Gate { state: Access, overwrite: bool }
+
+impl verify.Sut<Access, Attempt> for Gate {
+    fn reset(mut g: Self) { g.state = Access { exists: false, opened: false } }
+    fn apply(mut g: Self, a: Attempt) fails { verify.Refused } {
+        if a is .Close { g.state.opened = false; return }
+        let record: Record = if !g.state.exists { .Absent } else { match a {
+            .Unlock => .Verified
+            .Corrupt => .Damaged
+            _ => .Locked
+        } }
+        g.state.opened = vault_access(a is .Initialize, record) || (g.overwrite && a is .Initialize)
+        if g.state.opened { g.state.exists = true }
+    }
+    fn observe(g: Self) -> Access { g.state }
+}
+
+test "only an authenticated vault reopens and initialization never overwrites" {
+    let spec = verify.spec<Vault, Access, Attempt>(Vault {})
+    let space = spec.explore(.{ name: "vault", deadlock: true })
+    assert space.states_len() == 3
+    let g = Gate { state: Access { exists: false, opened: false }, overwrite: false }
+    spec.try_conform(space, mut g, .{ name: "vault" }).assert_proved()
+    g.overwrite = true
+    verify.breaks("overwrite a locked vault", spec.try_conform(space, mut g, .{ name: "vault" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+@derive(Copy, Eq, Show)
+enum NetworkAction { First, Original, Replacement, LostPin }
+
+@derive(Copy)
+struct Continuity {}
+
+impl verify.Named<NetworkAction> for Continuity {
+    fn action_name(_m: Self, a: NetworkAction) -> str { "$a" }
+}
+
+impl verify.Model<bool, NetworkAction> for Continuity {
+    fn init(_m: Self, mut out: Vec<bool>) { out.push(false) }
+    fn actions(_m: Self, _s: bool, mut out: Vec<NetworkAction>) {
+        for a in [NetworkAction.First, .Original, .Replacement, .LostPin] { out.push(a) }
+    }
+    fn step(_m: Self, _s: bool, a: NetworkAction) -> Option<bool> { .Some(a is .First | .Original) }
+}
+
+struct GuardCheck { accepted: bool, replace: bool }
+
+impl verify.Sut<bool, NetworkAction> for GuardCheck {
+    fn reset(mut t: Self) { t.accepted = false }
+    fn apply(mut t: Self, a: NetworkAction) fails { verify.Refused } {
+        let pin: Option<Vec<u8>> = if a is .First | .LostPin { .None } else { .Some(std.crypto.sha256("network").to_vec()) }
+        t.accepted = accepts_network(pin, if a is .Replacement && !t.replace { "other" } else { "network" }, a is .First)
+    }
+    fn observe(t: Self) -> bool { t.accepted }
+}
+
+test "the initial network is pinned across vault opens" {
+    let spec = verify.spec<Continuity, bool, NetworkAction>(Continuity {})
+    let space = spec.explore(.{ name: "network", deadlock: true })
+    assert space.generated_edges() == 8
+    let t = GuardCheck { accepted: false, replace: false }
+    spec.try_conform(space, mut t, .{ name: "network" }).assert_proved()
+    t.replace = true
+    verify.breaks("silently replace the guard", spec.try_conform(space, mut t, .{ name: "network" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+@derive(Copy)
+struct Draws {}
+
+impl verify.Named<u64> for Draws {
+    fn action_name(_m: Self, n: u64) -> str { "$n bytes" }
+}
+impl verify.Model<bool, u64> for Draws {
+    fn init(_m: Self, mut out: Vec<bool>) { out.push(false) }
+    fn actions(_m: Self, _s: bool, mut out: Vec<u64>) {
+        for n in [0u64, 31, 32, 33] { out.push(n) }
+    }
+    fn step(_m: Self, _s: bool, n: u64) -> Option<bool> { .Some(n == 32) }
+}
+
+@derive(Copy)
+struct Generator { accepted: bool, cut: bool }
+impl verify.Sut<bool, u64> for Generator {
+    fn reset(mut g: Self) { g.accepted = false }
+    fn apply(mut g: Self, n: u64) fails { verify.Refused } {
+        let bytes = std.rand.stream_bytes(42, n)
+        let .Some(pass) = generated_password(bytes) else { g.accepted = false; return }
+        let length = if g.cut { pass.len() - 1 } else { pass.len() }
+        g.accepted = length == 43 && (try std.enc.base64_decode_vec(pass[..length], .UrlNoPad)).ok() == .Some(bytes)
+    }
+    fn observe(g: Self) -> bool { g.accepted }
+}
+test "generated vault passwords retain the complete random draw" {
+    let spec = verify.spec<Draws, bool, u64>(Draws {})
+    let space = spec.explore(.{ name: "password", deadlock: true })
+    assert space.generated_edges() == 8
+    let g = Generator { accepted: false, cut: false }
+    spec.try_conform(space, mut g, .{ name: "password" }).assert_proved()
+    g.cut = true
+    verify.breaks("truncate password", spec.try_conform(space, mut g, .{ name: "password" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+@derive(Copy, Eq, Show)
+enum Profiles { Empty, WrongPassword, One, OneAndDamaged, Shared, Three }
+
+@derive(Copy)
+struct Selection {}
+
+impl verify.Named<Profiles> for Selection {
+    fn action_name(_m: Self, a: Profiles) -> str { "$a" }
+}
+impl verify.Model<u32, Profiles> for Selection {
+    fn init(_m: Self, mut out: Vec<u32>) { out.push(0) }
+    fn actions(_m: Self, _s: u32, mut out: Vec<Profiles>) {
+        for a in [Profiles.Empty, .WrongPassword, .One, .OneAndDamaged, .Shared, .Three] { out.push(a) }
+    }
+    fn step(_m: Self, _s: u32, a: Profiles) -> Option<u32> {
+        .Some(match a { .Empty | .WrongPassword => 0, .One | .OneAndDamaged => 1, .Shared | .Three => 2 })
+    }
+}
+
+@derive(Copy)
+struct ProfileCheck { result: u32, broken: bool }
+impl verify.Sut<u32, Profiles> for ProfileCheck {
+    fn reset(mut p: Self) { p.result = 0 }
+    fn apply(mut p: Self, a: Profiles) fails { verify.Refused } {
+        let records: Vec<Record> = match a {
+            .Empty => []
+            .WrongPassword => [.Locked, .Damaged]
+            .One => [.Verified]
+            .OneAndDamaged => [.Damaged, .Verified, .Locked]
+            .Shared => [.Verified, .Locked, .Verified]
+            .Three => [.Verified, .Verified, .Verified]
+        }
+        let matches = records.count({ r => vault_access(false, r) }).to_u32()
+        p.result = match profile_route(matches) { .Retry => 0, .Open => 1, .Choose => if p.broken { 1 } else { 2 } }
+    }
+    fn observe(p: Self) -> u32 { p.result }
+}
+
+test "a shared password needs an explicit profile selection" {
+    let spec = verify.spec<Selection, u32, Profiles>(Selection {})
+    let space = spec.explore(.{ name: "profile selection", deadlock: true })
+    assert space.generated_edges() == 18
+    let p = ProfileCheck { result: 0, broken: false }
+    spec.try_conform(space, mut p, .{ name: "profile selection" }).assert_proved()
+    p.broken = true
+    verify.breaks("open the first matching profile", spec.try_conform(space, mut p, .{ name: "profile selection" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+@derive(Copy)
+struct PasskeyRule {}
+
+impl verify.Named<str> for PasskeyRule {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+impl verify.Model<bool, str> for PasskeyRule {
+    fn init(_m: Self, mut out: Vec<bool>) { out.push(false) }
+    fn actions(_m: Self, _ready: bool, mut out: Vec<str>) {
+        for a in ["verified","backup","touch","no presence","cancel","missing PRF","short","long","no ID","oversize ID"] {
+            out.push(a.clone())
+        }
+    }
+    fn step(_m: Self, _ready: bool, a: str) -> Option<bool> { .Some(a == "verified" || a == "backup") }
+}
+
+struct PasskeyCheck { ready: bool = false, broken: bool = false }
+impl verify.Sut<bool, str> for PasskeyCheck {
+    fn reset(mut t: Self) { t.ready = false }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        let flags: u32 = match a { "touch" => 1, "no presence" => 4, "backup" => 29, "cancel" => 0, _ => 5 }
+        let size: u32 = match a { "missing PRF" | "cancel" => 0, "short" => 31, "long" => 33, _ => 32 }
+        let id: u32 = match a { "no ID" => 0, "oversize ID" => 1024, _ => 64 }
+        t.ready = passkey_ready(flags, if t.broken && size == 0 { 32 } else { size }, id)
+    }
+    fn observe(t: Self) -> bool { t.ready }
+}
+
+test "passkeys require user verification and a fresh full PRF result for every attempt" {
+    let spec = verify.spec<PasskeyRule, bool, str>(PasskeyRule {})
+    let space = spec.explore(.{ name: "passkey admission", deadlock: true })
+    assert space.states_len() == 2 && space.generated_edges() == 20
+    let t = PasskeyCheck {}
+    spec.try_conform(space, mut t, .{ name: "passkey admission" }).assert_proved()
+    t.broken = true
+    verify.breaks("accept a credential without a PRF secret", spec.try_conform(space, mut t, .{ name: "passkey admission" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}

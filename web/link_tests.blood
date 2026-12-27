@@ -1,0 +1,220 @@
+/// The promise, without the link's own types: one small and one large request, in steps of 2.5 seconds
+/// on this computer and 15 seconds over Tor. A request that cannot leave is held for up to a minute. When
+/// the route is whole it leaves. When a report says part of the route is missing, every request ends.
+/// `tor` is the way the community was created with, and `onion` is the way its packets go.
+namespace arterial.web
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Stand { Unsent, Held, Leaving, Away, Unheard, Finished }
+
+/// `left` is how many steps remain before the request is given up.
+@derive(Copy, Eq, Hash, Show)
+priv struct Parcel { stand: Stand, left: u64 }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Road { small: Parcel, large: Parcel, chat: bool, bulk: bool, light: LinkState, next: u64, onion: bool }
+
+/// `true` is the large request.
+@derive(Copy, Eq, Show)
+priv enum Turn { Ask(bool), Leaves(bool), Stuck(bool), Route(bool, bool), Step }
+
+@derive(Copy)
+priv struct Roads { tor: bool }
+
+impl verify.Named<Turn> for Roads { fn action_name(_m: Self, a: Turn) -> str { "$a" } }
+
+priv const FRESH: Parcel = Parcel { stand: .Unsent, left: 0 }
+
+priv fn Roads.first(m: Roads) -> Road {
+    Road { small: FRESH, large: FRESH, chat: !m.tor, bulk: !m.tor, light: if m.tor { .Connecting } else { .Connected }, next: 0, onion: m.tor }
+}
+
+priv fn Road.settle(mut s: Road) {
+    s.next = 0
+    for p in [s.small, s.large] {
+        if p.stand is .Held | .Leaving | .Away && (s.next == 0 || p.left < s.next) { s.next = p.left }
+    }
+}
+
+priv fn Parcel.stop(p: Parcel) -> Parcel {
+    match p.stand {
+        .Held | .Leaving => Parcel { stand: .Unheard, left: 0 }
+        .Away => Parcel { stand: .Finished, left: 0 }
+        _ => p
+    }
+}
+
+impl verify.Model<Road, Turn> for Roads {
+    fn init(m: Self, mut out: Vec<Road>) { out.push(m.first()) }
+    fn actions(m: Self, _s: Road, mut out: Vec<Turn>) {
+        for big in [false, true] { out.push(.Ask(big)); out.push(.Leaves(big)); out.push(.Stuck(big)) }
+        if m.tor { for a in [false, true] { for b in [false, true] { out.push(.Route(a, b)) } } }
+        out.push(.Step)
+    }
+    fn step(m: Self, s: Road, a: Turn) -> Option<Road> {
+        let n = s
+        match a {
+            .Ask(big) => {
+                let p = if big { s.large } else { s.small }
+                if !(p.stand is .Unsent) { return .None }
+                // Sixty seconds to leave.
+                let sent = Parcel { stand: if if big { s.bulk } else { s.chat } { .Leaving } else { .Held }, left: if m.tor { 4 } else { 24 } }
+                if big { n.large = sent } else { n.small = sent }
+            }
+            .Leaves(big) | .Stuck(big) => {
+                let p = if big { s.large } else { s.small }
+                if !(p.stand is .Leaving) { return .None }
+                let after = if a is .Stuck(_) { p.stop() } else {
+                    Parcel { stand: .Away, left: match (m.tor, big) { (false, false) => 1, (false, true) => 12, (true, false) => 1, (true, true) => 8 } }
+                }
+                if big { n.large = after } else { n.small = after }
+            }
+            .Route(chat, bulk) => {
+                n.chat = chat
+                n.bulk = bulk
+                if chat && bulk {
+                    n.light = .Connected
+                    if s.small.stand is .Held { n.small.stand = .Leaving }
+                    if s.large.stand is .Held { n.large.stand = .Leaving }
+                } else {
+                    if s.light is .Connected { n.light = .Waiting }
+                    n.small = s.small.stop()
+                    n.large = s.large.stop()
+                }
+            }
+            .Step => {
+                if s.small.stand is .Held | .Leaving | .Away { n.small = if s.small.left == 1 { s.small.stop() } else { Parcel { stand: s.small.stand, left: s.small.left - 1 } } }
+                if s.large.stand is .Held | .Leaving | .Away { n.large = if s.large.left == 1 { s.large.stop() } else { Parcel { stand: s.large.stand, left: s.large.left - 1 } } }
+            }
+        }
+        n.settle()
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum LinkSlip { Nothing, RecordLost, LossUnseen, ClockStands, SaysItLeft }
+
+/// The real `Link`. What happened to each request comes from its orders.
+priv struct Carried { l: Link, tor: bool, now: u64, seen: Road, until: [u64; 2], slip: LinkSlip }
+
+priv fn Carried.start(tor: bool, slip: LinkSlip) -> Carried {
+    let record = if tor && !(slip is .RecordLost) { arterial.tor_record(b"north", arterial.Key { raw: [5; 32] }) } else { [] }
+    let seen = Roads { tor }.first()
+    let .Some(l) = Link.open(record, b"north") else { assert false; return Carried.start(tor, slip) }
+    seen.onion = l.way() is .Tor
+    Carried { l, tor, now: 7, seen, until: [0; 2], slip }
+}
+
+priv fn Carried.step_ms(t: Carried) -> u64 { if t.tor { 15_000 } else { 2_500 } }
+
+priv fn Carried.steps(t: Carried, at: u64) -> u64 { if at > t.now { (at - t.now) / t.step_ms() } else { 0 } }
+
+priv fn Carried.set(mut t: Carried, id: u64, stand: Stand) { if id == 1 { t.seen.large.stand = stand } else { t.seen.small.stand = stand } }
+priv fn Carried.stand(t: Carried, big: bool) -> Stand { if big { t.seen.large.stand } else { t.seen.small.stand } }
+
+priv fn Carried.pass(mut t: Carried, input: LinkInput) {
+    for order in t.l.step(input, t.now) {
+        match order {
+            .Send(id) => {
+                assert t.stand(id == 1) is .Held
+                t.set(id, .Leaving)
+            }
+            .Over { id, left } => {
+                // One end for each request, and it says truly whether the packet left.
+                assert t.stand(id == 1) is .Held | .Leaving | .Away
+                t.set(id, if left { .Finished } else { .Unheard })
+            }
+            .Show(state) => t.seen.light = state
+        }
+    }
+}
+
+impl verify.Sut<Road, Turn> for Carried {
+    fn reset(mut t: Self) { t = Carried.start(t.tor, t.slip) }
+    fn apply(mut t: Self, a: Turn) fails { verify.Refused } {
+        match a {
+            .Ask(big) => {
+                if !(t.stand(big) is .Unsent) { fail verify.Refused {} }
+                t.set(if big { 1 } else { 0 }, .Held)
+                t.until[if big { 1u64 } else { 0 }] = t.now + 60_000
+                t.pass(.Send { id: if big { 1 } else { 0 }, bulk: big, asks: true })
+            }
+            .Leaves(big) | .Stuck(big) => {
+                if !(t.stand(big) is .Leaving) { fail verify.Refused {} }
+                let id: u64 = if big { 1 } else { 0 }
+                let left = a is .Leaves(_) || t.slip is .SaysItLeft
+                if left {
+                    t.set(id, .Away)
+                    t.until[id] = t.now + match (t.tor, big) { (false, false) => 2_500, (false, true) => 30_000, (true, false) => 15_000, (true, true) => 120_000 }
+                }
+                t.pass(.Sent { id, left })
+            }
+            .Route(chat, bulk) => {
+                t.seen.chat = chat
+                t.seen.bulk = bulk
+                if !(t.slip is .LossUnseen) || (chat && bulk) { t.pass(.Route { chat, bulk }) }
+            }
+            .Step => {
+                // Nothing may be given up a millisecond early.
+                let before = t.seen
+                t.now += t.step_ms() - 1
+                t.pass(.Tick)
+                assert t.seen == before
+                t.now += 1
+                if !(t.slip is .ClockStands) { t.pass(.Tick) }
+            }
+        }
+    }
+    fn observe(t: Self) -> Road {
+        let s = t.seen
+        s.small.left = if s.small.stand is .Held | .Leaving | .Away { t.steps(t.until[0]) } else { 0 }
+        s.large.left = if s.large.stand is .Held | .Leaving | .Away { t.steps(t.until[1]) } else { 0 }
+        s.next = if t.l.next() is .Some(at) { t.steps(at) } else { 0 }
+        s
+    }
+}
+
+test "a request goes its community's one way, and its wait ends once and on time" {
+    for tor in [false, true] {
+        let spec = verify.spec<Roads, Road, Turn>(Roads { tor })
+        let space = spec.explore(.{ name: "link", deadlock: true })
+        let t = Carried.start(tor, .Nothing)
+        spec.try_conform(space, mut t, .{ name: "link" }).assert_proved()
+        for (what, slip, only_tor, kind) in [
+            ("a Tor community uses another way", LinkSlip.RecordLost, true, verify.FailureKind.ConformReset),
+            ("a lost route goes unseen", .LossUnseen, true, .ConformDrift),
+            ("nobody watches the clock", .ClockStands, false, .ConformDrift),
+            ("a packet that stayed counts as sent", .SaysItLeft, false, .ConformDrift)] {
+            if only_tor && !tor { continue }
+            t = Carried.start(tor, slip)
+            verify.breaks(what, spec.try_conform(space, mut t, .{ name: "link" }), .{ kind: .Some(kind.clone()) }).assert_caught()
+        }
+    }
+}
+
+test "a packet that needs no answer leaves at once or not at all" {
+    let l = Link.open(arterial.tor_record(b"north", arterial.Key { raw: [5; 32] }), b"north") ?? { assert false; return }
+    assert l.step(.Send { id: 1, bulk: false, asks: false }, 0) == [.Over { id: 1, left: false }]
+    let _ = l.step(.Route { chat: true, bulk: false }, 0)
+    assert l.step(.Send { id: 2, bulk: false, asks: false }, 0) == [.Send(2)]
+    assert l.step(.Sent { id: 2, left: true }, 0) == [.Over { id: 2, left: true }]
+    assert l.next() is .None
+}
+
+test "a request held when part of the route is missing ends at the next such report" {
+    let l = Link.open(arterial.tor_record(b"north", arterial.Key { raw: [5; 32] }), b"north") ?? { assert false; return }
+    assert l.step(.Send { id: 1, bulk: false, asks: true }, 0) == []
+    assert l.step(.Route { chat: true, bulk: false }, 0) == [.Over { id: 1, left: false }]
+    assert l.step(.Send { id: 2, bulk: true, asks: true }, 0) == []
+    assert l.step(.Route { chat: true, bulk: true }, 0) == [.Show(.Connected), .Send(2)]
+}
+
+test "a link opens only the way its signed record names, and never Standard instead" {
+    let north = arterial.tor_record(b"north", arterial.Key { raw: [5; 32] })
+    assert Link.open([], b"") is .Some(l) && l.way() is .Local
+    assert Link.open([], b"north") is .Some(l) && l.way() is .Local
+    assert Link.open(north, b"north") is .Some(l) && l.way() is .Tor
+    for network in ["", "south"] { assert Link.open(north, std.bytes.of_str(network)) is .None }
+    assert Link.open(north[..63], b"north") is .None
+}
