@@ -8,8 +8,43 @@ fn person(n: u8) -> arterial.Identity { arterial.Identity.from_seed(arterial.Key
 
 const SECRET: str = "synthetic plaintext"
 
+/// The box an old page made, from X25519 alone. Production code can no longer make or open one.
+fn classical_key(a: arterial.Key, a_peer: arterial.Key, b: arterial.Key, b_peer: arterial.Key, ephemeral: [u8], sender: arterial.Key, recipient: arterial.Key, context: [u8]) -> Option<[u8; 32]> {
+    let shared = std.bytes.Bytes.new()
+    shared.push_bytes((try std.crypto.x25519_shared(a.raw, a_peer.raw)).ok()?)
+    shared.push_bytes((try std.crypto.x25519_shared(b.raw, b_peer.raw)).ok()?)
+    let info = std.bytes.Bytes.new()
+    info.push_str("arterial experimental box v1")
+    info.push_bytes(ephemeral)
+    info.push_bytes(sender.raw)
+    info.push_bytes(recipient.raw)
+    info.push_bytes(context)
+    let key: [u8; 32] = [0; 32]
+    if (try std.crypto.hkdf_sha256_expand_into(std.crypto.hkdf_sha256_extract("", shared), info, mut key)).is_err() { return .None }
+    .Some(key)
+}
+
+fn classical_seal(from: arterial.Identity, to: arterial.Key, context: [u8], plain: [u8]) -> Option<Vec<u8>> {
+    let once = arterial.Key { raw: [55; 32] }
+    let ephemeral = std.crypto.x25519_public(once.raw)
+    let key = classical_key(once, to, from.box_secret, to, ephemeral, from.box, to, context)?
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(ephemeral)
+    if (try std.crypto.chacha20_poly1305_seal(key, [0; 12], context, plain, mut out)).is_err() { return .None }
+    .Some(out.into_vec())
+}
+
+fn classical_open(to: arterial.Identity, from: arterial.Key, context: [u8], sealed: [u8]) -> Option<Vec<u8>> {
+    let ephemeral = arterial.Key { raw: [0; 32] }
+    for i in 0..32u64 { ephemeral.raw[i] = sealed[i] }
+    let key = classical_key(to.box_secret, ephemeral, to.box_secret, from, ephemeral.raw, from, to.box, context)?
+    let out = std.bytes.Bytes.new()
+    if (try std.crypto.chacha20_poly1305_open(key, [0; 12], context, sealed[32..], mut out)).is_err() { return .None }
+    .Some(out.into_vec())
+}
+
 test "only the recipient opens a box, and only as sent" {
-    provide { FixedEntropy, Sealer.Experimental } {
+    provide { FixedEntropy, Sealer.Experimental(arterial.Key { raw: [7; 32] }) } {
         let .Some(sealed) = Sealer.seal(person(1), person(2).box, "context", SECRET) else { return std.test.fail_msg("no box") }
         assert sealed.len() == SECRET.len() + SEAL_OVERHEAD
         assert Sealer.open(person(2), person(1).box, "context", sealed) == .Some(std.bytes.of_str(SECRET))
@@ -26,7 +61,82 @@ test "only the recipient opens a box, and only as sent" {
 }
 
 test "a low-order public key gets no box" {
-    provide { FixedEntropy, Sealer.Experimental } {
+    provide { FixedEntropy, Sealer.Experimental(arterial.Key { raw: [7; 32] }) } {
         assert Sealer.seal(person(1), arterial.Key { raw: [0; 32] }, "", SECRET).is_none()
     }
+}
+
+test "the pair secret is required in addition to both classical keys" {
+    let secret = arterial.Key { raw: [7;32] }
+    let box = provide { FixedEntropy, Sealer.Experimental(secret) } {
+        Sealer.seal(person(1), person(2).box, "pair", SECRET)
+    }
+    let .Some(sealed) = box else { return std.test.fail_msg("no pair box") }
+    provide { FixedEntropy, Sealer.Experimental(secret) } {
+        assert Sealer.open(person(2), person(1).box, "pair", sealed) == .Some(std.bytes.of_str(SECRET))
+    }
+    assert classical_open(person(2), person(1).box, "pair", sealed).is_none()
+    provide { FixedEntropy, Sealer.Experimental(arterial.Key { raw: [8;32] }) } {
+        assert Sealer.open(person(2), person(1).box, "pair", sealed).is_none()
+    }
+}
+
+/// Which ML-KEM secrets a page holds for the member it writes to.
+@derive(Copy, Eq, Show)
+enum Holds { Nothing, Pair, Member, OtherMember }
+
+@derive(Copy)
+struct QuantumSafe {}
+
+impl verify.Named<Holds> for QuantumSafe {
+    fn action_name(_m: Self, a: Holds) -> str { "$a" }
+}
+/// The state is whether the last message was sealed, and whether someone who has both members'
+/// X25519 keys, as a quantum computer would, can read it.
+impl verify.Model<(bool, bool), Holds> for QuantumSafe {
+    fn init(_m: Self, mut out: Vec<(bool, bool)>) { out.push((false, false)) }
+    fn actions(_m: Self, _s: (bool, bool), mut out: Vec<Holds>) {
+        for a in [Holds.Nothing, .Pair, .Member, .OtherMember] { out.push(a) }
+    }
+    fn step(_m: Self, _s: (bool, bool), a: Holds) -> Option<(bool, bool)> { .Some((a is .Pair | .Member, false)) }
+}
+
+@derive(Copy)
+struct SealCheck { seen: (bool, bool), strict: bool }
+impl verify.Sut<(bool, bool), Holds> for SealCheck {
+    fn reset(mut t: Self) { t.seen = (false, false) }
+    fn apply(mut t: Self, a: Holds) fails { verify.Refused } {
+        let secret = arterial.Key { raw: [7; 32] }
+        let fallback: Option<arterial.Key> = if a is .Pair { .Some(secret) } else { .None }
+        let pairs: Option<Vec<(arterial.Key, arterial.Key)>> = match a {
+            .Member => .Some([(person(1).box, secret), (person(2).box, secret)])
+            .OtherMember => .Some([(person(3).box, secret)])
+            _ => .None
+        }
+        provide { FixedEntropy } {
+            let old = classical_seal(person(1), person(2).box, "context", SECRET)
+            assert old is .Some(b) && classical_open(person(2), person(1).box, "context", b) == .Some(std.bytes.of_str(SECRET))
+            let sealed = provide { Sealer.Workspace(fallback, pairs) } {
+                let box = Sealer.seal(person(1), person(2).box, "context", SECRET)
+                if box is .Some(b) { assert Sealer.open(person(2), person(1).box, "context", b) == .Some(std.bytes.of_str(SECRET)) }
+                // A classical box from an old page must not open here either.
+                if old is .Some(b) { assert Sealer.open(person(2), person(1).box, "context", b).is_none() }
+                // The planted mistake: an old page's box when there is no ML-KEM secret.
+                if box.is_none() && !t.strict { old } else { box }
+            }
+            let read = if sealed is .Some(b) { classical_open(person(2), person(1).box, "context", b).is_some() } else { false }
+            t.seen = (sealed.is_some(), read)
+        }
+    }
+    fn observe(t: Self) -> (bool, bool) { t.seen }
+}
+
+test "a page seals nothing that X25519 keys alone can open" {
+    let spec = verify.spec<QuantumSafe, (bool, bool), Holds>(QuantumSafe {})
+    let space = spec.explore(.{ name: "post-quantum only", deadlock: true })
+    assert space.states_len() == 2 && space.generated_edges() == 8
+    let t = SealCheck { seen: (false, false), strict: true }
+    spec.try_conform(space, mut t, .{ name: "post-quantum only" }).assert_proved()
+    t.strict = false
+    verify.breaks("fall back to X25519 alone", spec.try_conform(space, mut t, .{ name: "post-quantum only" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
 }

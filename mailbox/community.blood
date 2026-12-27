@@ -1,0 +1,99 @@
+namespace arterial.mailbox
+
+/// A private roster for volunteers. Only member tickets contain a signing seed.
+@derive(bind.Pack)
+pub struct Ticket { pub roster: Roster, pub signature: Vec<u8>, pub seed: Option<arterial.Key> }
+
+fn manifest(r: Roster) -> Vec<u8> {
+    let bytes = std.bytes.of_str("arterial private roster v1")
+    r.pack(mut bytes.items)
+    bytes
+}
+
+pub fn provision(name: str, owner: str, guest: str, secret: arterial.Key, first: arterial.Key, second: arterial.Key) -> Ticket {
+    let members: Vec<arterial.Entry> = [arterial.Entry.certify(arterial.Identity.from_seed(first), owner, secret),
+        arterial.Entry.certify(arterial.Identity.from_seed(second), guest, secret)]
+    let roster = Roster { workspace: arterial.Key { raw: std.crypto.ed25519_public(secret.raw) }, name: name.clone(), members }
+    let signature = std.crypto.ed25519_sign_bytes(secret.raw, manifest(roster)).to_vec()
+    Ticket { roster, signature, seed: .Some(first) }
+}
+
+pub fn Ticket.text(t: Ticket) -> str { std.enc.base64_str(arterial.pack(t), .UrlNoPad) }
+
+pub fn Ticket.read(text: str) -> Ticket fails { std.Malformed } {
+    if text.len() > 8192 { fail std.Malformed { at: 0 } }
+    let t = arterial.unpack<Ticket>(std.enc.base64_decode_vec(text, .UrlNoPad)?)?
+    let r = t.roster
+    if r.members.len() == 0 || r.members.len() > arterial.MAX_MEMBERS ||
+        r.members.any({ a => r.members.count({ b => a.id == b.id }) != 1 }) ||
+        !(std.crypto.ed25519_verify_bytes(r.workspace.raw, manifest(r), t.signature) is .Valid) ||
+        !r.members.all({ m => m.is_certified_by(r.workspace) }) ||
+        (t.seed.is_some() && !t.invite().is_some()) { fail std.Malformed { at: 0 } }
+    t
+}
+
+/// The invite for this ticket's member. `policy` comes from the community's signed transport record.
+pub fn Ticket.invite(t: Ticket, policy: arterial.Policy = .Standard) -> Option<arterial.Invite> {
+    let .Some(seed) = t.seed else { return .None }
+    let id = arterial.Identity.from_seed(seed).id
+    let .Some(card) = t.roster.members.find({ m => m.id == id }) else { return .None }
+    .Some(arterial.Invite { workspace: t.roster.workspace, workspace_name: t.roster.name.clone(),
+        policy, name: card.name.clone(), seed })
+}
+
+/// A directory may mirror these self-contained listings. The public format
+/// deliberately has no fields for the membership list or either invitation.
+@derive(bind.Pack)
+pub struct Listing { pub workspace: arterial.Key, pub name: str, pub signature: Vec<u8> }
+
+pub fn listing(secret: arterial.Key, name: str) -> str {
+    let workspace = arterial.Key { raw: std.crypto.ed25519_public(secret.raw) }
+    let signature = std.crypto.ed25519_sign_bytes(secret.raw, "arterial listing v1/$name").to_vec()
+    std.enc.base64_str(arterial.pack(Listing { workspace, name: name.clone(), signature }), .UrlNoPad)
+}
+
+pub fn Listing.read(token: str) -> Listing fails { std.Malformed } {
+    if token.len() > 2048 { fail std.Malformed { at: 0 } }
+    let l = arterial.unpack<Listing>(std.enc.base64_decode_vec(token, .UrlNoPad)?)?
+    if !(std.crypto.ed25519_verify_bytes(l.workspace.raw, "arterial listing v1/${l.name}", l.signature) is .Valid) {
+        fail std.Malformed { at: 0 }
+    }
+    l
+}
+
+/// The signed demo roster puts the creator first. Only that member's
+/// saved vault may automatically run the colocated mailbox.
+pub fn creator_roster(token: str) -> Option<Roster> {
+    let ticket = (try Ticket.read(token)).ok()?
+    let seed = ticket.seed?
+    if arterial.Identity.from_seed(seed).id != ticket.roster.members[0].id { return .None }
+    .Some(ticket.roster)
+}
+
+/// The embedded provider verifies the signature for this one-based slot. Match that position to the signed Blood call as well.
+pub fn admits_request(roster: Roster, frame: [u8], signer: u32, required: bool) -> bool {
+    if !required { return signer == 0 }
+    if signer < 1 || signer.to_u64() > roster.members.len() { return false }
+    let .Ok(call) = try arterial.Call.read_unverified(frame) else { return false }
+    call.workspace == roster.workspace && roster.members[signer.to_u64() - 1].id == call.from_id
+}
+
+/// Start with one certified creator.
+pub fn solo(name: str, owner: str, secret: arterial.Key, first: arterial.Key) -> Ticket {
+    let roster = Roster { workspace: arterial.Key { raw: std.crypto.ed25519_public(secret.raw) },
+        name: name.clone(), members: [arterial.Entry.certify(arterial.Identity.from_seed(first), owner, secret)] }
+    Ticket { roster, signature: std.crypto.ed25519_sign_bytes(secret.raw, manifest(roster)).to_vec(), seed: .Some(first) }
+}
+
+pub fn add_guest(token: str, secret: arterial.Key, guest: str, second: arterial.Key) -> Option<Ticket> {
+    let ticket = (try Ticket.read(token)).ok()?
+    let r = ticket.roster
+    if r.members.len() >= arterial.MAX_MEMBERS || r.workspace.raw != std.crypto.ed25519_public(secret.raw) ||
+        guest.trim().len() == 0 || guest.len() > 128 || r.members.any({ p => p.name == guest.trim() }) { return .None }
+    let first = ticket.seed?
+    let identity = arterial.Identity.from_seed(second)
+    if arterial.Identity.from_seed(first).id != r.members[0].id || r.members.any({ p => p.id == identity.id }) { return .None }
+    r.members.push(arterial.Entry.certify(identity, guest.trim(), secret))
+    let signature = std.crypto.ed25519_sign_bytes(secret.raw, manifest(r)).to_vec()
+    .Some(Ticket { roster: r, signature, seed: .Some(first) })
+}

@@ -1,0 +1,153 @@
+namespace arterial.replay
+
+@derive(Copy, Eq, Hash, Show)
+struct AccessState { in_room: bool, accepted: bool }
+
+@derive(Copy, Eq, Show)
+enum RoomAction { Include, Exclude, SelfInvite, Post, Deliver, Other, Earlier, UngrantedPoll }
+
+@derive(Copy)
+struct RoomPolicy {}
+
+impl verify.Named<RoomAction> for RoomPolicy {
+    fn action_name(_m: Self, a: RoomAction) -> str { "$a" }
+}
+
+impl verify.Model<AccessState, RoomAction> for RoomPolicy {
+    fn init(_m: Self, mut out: Vec<AccessState>) { out.push(AccessState { in_room: false, accepted: false }) }
+    fn actions(_m: Self, _s: AccessState, mut out: Vec<RoomAction>) {
+        for a in [RoomAction.Include, .Exclude, .SelfInvite, .Post, .Deliver, .Other, .Earlier, .UngrantedPoll] { out.push(a) }
+    }
+    fn step(_m: Self, s: AccessState, a: RoomAction) -> Option<AccessState> {
+        let included = match a { .Include => true, .Exclude => false, _ => s.in_room }
+        let accepted = match a { .Include | .Exclude => true, .Post | .Deliver => s.in_room, _ => false }
+        .Some(AccessState { in_room: included, accepted })
+    }
+}
+
+struct RoomCheck { board: arterial.Board, ok: bool, broken: bool }
+
+fn room_board() -> arterial.Board {
+    let people: Vec<arterial.Entry> = []
+    for i in 0..3u64 { people.push(arterial.Entry.certify(arterial.Identity.from_seed(seed(i)), "Member $i", seed(100))) }
+    arterial.Board { members: people, rooms: [
+        arterial.Room { id: seed(80).to_id(), name: "lab", private_room: true, epochs: [3, 1] }
+        arterial.Room { id: seed(81).to_id(), name: "general", private_room: false, epochs: [7] }
+    ] }
+}
+
+fn room_answer(board: arterial.Board, disk: u64, i: u64, move op: arterial.Op) -> arterial.Answer {
+    let roster = arterial.mailbox.Roster { members: board.members.clone(), name: "Demo",
+        workspace: arterial.Key { raw: std.crypto.ed25519_public(seed(100).raw) } }
+    let caller = arterial.Identity.from_seed(seed(i))
+    let frame = arterial.Call { workspace: roster.workspace, from_id: caller.id, at_ms: 0, op }.sign(caller)
+    let bytes = provide { DiskStore(disk, .Nothing), SetClock(0) } { arterial.mailbox.handle(roster, frame, .Some(board.clone())) }
+    (try arterial.unpack<arterial.Answer>(bytes)).ok() ?? .Refused(.Malformed)
+}
+
+impl verify.Sut<AccessState, RoomAction> for RoomCheck {
+    fn reset(mut t: Self) { t.board = room_board(); t.ok = false }
+    fn apply(mut t: Self, a: RoomAction) fails { verify.Refused } {
+        let room = t.board.rooms[0].id
+        if a is .Include | .Exclude | .SelfInvite {
+            let actor = if a is .SelfInvite && !t.broken { t.board.members[1].id } else { t.board.members[0].id }
+            let mask: u32 = if a is .Exclude { 1 } else { 3 }
+            t.ok = provide { CountingEntropy(0) } { t.board.edit(actor, .Some(room), "", mask) }
+            return
+        }
+        let from: u64 = if a is .Post { 1 } else { 0 }
+        let target: u64 = match a { .Other => 2, .Post => 0, _ => 1 }
+        let epoch = if a is .Earlier { 1u64 } else { t.board.rooms[0].epochs.len() }
+        let build: Option<arterial.Key> = if a is .UngrantedPoll { .Some(seed(99)) } else { .None }
+        let disk = std.hot.box_new<Disk>(Disk.empty())
+        t.ok = room_answer(t.board, disk, from, .RoomPut { room, epoch, build, to: t.board.members[target].id,
+            id: seed(70).to_id(), kind: .Message, sealed: b"sealed" }) == .Done
+        let _ = std.hot.box_into_inner<Disk>(disk)
+    }
+    fn observe(t: Self) -> AccessState {
+        AccessState { in_room: t.board.visible(t.board.rooms[0].id, t.board.members[1].id).is_some(), accepted: t.ok }
+    }
+}
+
+test "room access checks both ends, old epochs, owner edits and ungranted apps" {
+    let spec = verify.spec<RoomPolicy, AccessState, RoomAction>(RoomPolicy {})
+    let space = spec.explore(.{ name: "private room", deadlock: true })
+    assert space.generated_edges() == 32
+    let t = RoomCheck { board: room_board(), ok: false, broken: false }
+    spec.try_conform(space, mut t, .{ name: "room" }).assert_proved()
+    t.broken = true
+    verify.breaks("a guest can add themselves", spec.try_conform(space, mut t, .{ name: "room" }),
+        .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "a Polls grant covers the allowed room and repeated delivery is idempotent" {
+    let board = room_board()
+    let disk = std.hot.box_new<Disk>(Disk.empty())
+    let key = seed(91)
+    let room = board.rooms[1].id
+    assert room_answer(board,disk,0,.Permission { build: key, room: .Some(room) }) == .Done
+    for _ in 0..2 {
+        assert room_answer(board,disk,0,.RoomPut { room, epoch: 1, build: .Some(key), to: board.members[1].id,
+            id: seed(97).to_id(), kind: .Message, sealed: b"same" }) == .Done
+    }
+    let .Mail(letters) = room_answer(board,disk,1,.List) else { assert false; return }
+    assert letters.len() == 1
+    let .Mail(other) = room_answer(board,disk,2,.List) else { assert false; return }
+    assert other.len() == 0
+    assert room_answer(board,disk,0,.Permission { build: key, room: .None }) == .Done
+    assert room_answer(board,disk,0,.RoomPut { room, epoch: 1, build: .Some(key), to: board.members[1].id,
+        id: seed(98).to_id(), kind: .Message, sealed: b"again" }) == .Refused(.Conflict)
+    let _ = std.hot.box_into_inner<Disk>(disk)
+}
+
+test "membership is append-only through eight distinct invites and a public listing grants no slot" {
+    let secret = seed(100)
+    let ticket = arterial.mailbox.solo("Demo", "Owner", secret, seed(0))
+    for i in 1..8u64 {
+        let .Some(next) = arterial.mailbox.add_guest(ticket.text(),secret,"Guest $i",seed(i)) else { assert false; return }
+        assert next.roster.members.len() == i+1
+        for j in 0..i { assert next.roster.members[j] == ticket.roster.members[j] }
+        assert arterial.mailbox.add_guest(next.text(),secret,"Guest $i",seed(32)).is_none()
+        let who = arterial.Identity.from_seed(seed(i))
+        let frame = arterial.Call { workspace: next.roster.workspace, from_id: who.id, at_ms: 0, op: .Join }.sign(who)
+        assert arterial.mailbox.admits_request(next.roster,frame,i.to_u32()+1,true)
+        assert !arterial.mailbox.admits_request(next.roster,frame,1,true)
+        ticket = next
+    }
+    assert arterial.mailbox.add_guest(ticket.text(),secret,"Overflow",seed(8)).is_none()
+    assert (try arterial.mailbox.Ticket.read(arterial.mailbox.listing(secret,"Demo"))).is_err()
+}
+
+test "room uploads survive a dropped reply and restart without premature confirmation" {
+    let w = World.start(.Standard,.Nothing)
+    let board = room_board()
+    let .Some(sender) = std.mem.replace(mut w.people[0].app, .None) else { assert false; return }
+    sender.board = .Some(board.clone())
+    w.people[0].app = .Some(sender)
+    w.run(0,.Compose { to: board.rooms[1].id, text: "room retry", file: .None })
+    assert w.items(0).len() == 1 && w.items(0)[0].state is .Queued
+    let first = w.people[0].flying[0].call().op
+    let disk = std.hot.box_new<Disk>(Disk.empty())
+    assert room_answer(board,disk,0,first.clone()) == .Done
+    w.close(0)
+    w.open(0)
+    let .Some(again) = std.mem.replace(mut w.people[0].app, .None) else { assert false; return }
+    again.board = .Some(board.clone())
+    w.people[0].app = .Some(again)
+    w.run(0,.Tick)
+    assert w.people[0].flying[0].call().op == first
+    for i in 0..2u64 {
+        let at = w.people[0].flying.find_index({ p => p.call().op is .RoomPut { .. } }) ?? 99
+        let packet = w.people[0].flying.remove(at)?
+        let answer = room_answer(board,disk,0,packet.call().op.clone())
+        assert answer == .Done
+        w.run(0,.Reply { tag: packet.tag, answer: arterial.pack(answer) })
+        if i == 0 { assert w.items(0)[0].state is .Queued }
+    }
+    assert w.items(0).len() == 1 && w.items(0)[0].state is .Sent
+    for i in 1..3u64 {
+        let .Mail(letters) = room_answer(board,disk,i,.List) else { assert false; return }
+        assert letters.len() == 1
+    }
+    let _ = std.hot.box_into_inner<Disk>(disk)
+}

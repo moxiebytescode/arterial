@@ -1,0 +1,121 @@
+/// Inside `Delivery`: how a tab holds packets for others. It passes them on exactly as their senders
+/// signed them, so a helper can withhold a message but cannot invent, change or refuse one.
+namespace arterial.mailbox
+
+/// A helper holds this much for other people, so a full community cannot fill its browser storage.
+pub const MAX_HELD_BLOBS: u64 = 8
+pub const MAX_HELD_MESSAGES: u64 = 512
+
+/// What the sender signed around `sealed`. With it, a helper can hand on the original packet.
+@derive(bind.Pack)
+priv struct Proof { head: Vec<u8>, sign: Vec<u8>, at_ms: u64, target: Option<Target> }
+@derive(bind.Pack)
+priv struct Target { room: arterial.Id, epoch: u64, build: Option<arterial.Key> }
+
+priv fn proof(key: str) -> str { "proof/$key" }
+
+/// Answers one frame. `head` is the post-quantum signature in front of it. `me` limits a helper, and
+/// `.None` is the creator or a volunteer, who keep what the mailbox itself allows.
+priv fn answer(roster: Roster, frame: [u8], head: [u8], board: Option<arterial.Board>, me: Option<arterial.Id>) -> arterial.Answer
+    needs { arterial.port.Store, arterial.port.Clock } {
+    try {
+        let said = decide(roster, frame, board, me)?
+        if said is .Done && head.len > 0 { remember(frame, head)? }
+        said
+    } catch {
+        std.Malformed { .. } => arterial.Answer.Refused(.Malformed)
+        arterial.port.Unavailable { .. } => arterial.Answer.Refused(.Unavailable)
+    }
+}
+
+/// The same for another member's tab, which gets its mail as signed packets.
+priv fn answer_other(roster: Roster, frame: [u8], head: [u8], board: Option<arterial.Board>, me: Option<arterial.Id>) -> arterial.Answer
+    needs { arterial.port.Store, arterial.port.Clock } {
+    let said = answer(roster, frame, head, board, me)
+    let .Ok(call) = try arterial.Call.read_unverified(frame) else { return said }
+    try {
+        match said {
+            .Mail(letters) => {
+                let out: Vec<Vec<u8>> = []
+                let bare: Vec<arterial.Letter> = []
+                for l in letters {
+                    if original(roster, .Message, call.from_id, l.sender.id, l.id, l.sealed)? is .Some(p) { out.push(p) } else { bare.push(l.clone()) }
+                }
+                // Mail from before mailboxes kept signatures. Its reader checks the seal: see `Client.offer`.
+                if bare.len() > 0 { .Mail(bare) } else { .Packets(out) }
+            }
+            .Blob(sealed) => {
+                let .Fetch { from_id, id } = call.op else { return .Refused(.Missing) }
+                if original(roster, .Blob, call.from_id, from_id, id, sealed)? is .Some(p) { .Packets([p]) } else { .Blob(sealed.clone()) }
+            }
+            _ => said
+        }
+    } catch {
+        std.Malformed { .. } => arterial.Answer.Refused(.Malformed)
+        arterial.port.Unavailable { .. } => arterial.Answer.Refused(.Unavailable)
+    }
+}
+
+priv fn remember(frame: [u8], head: [u8]) needs { arterial.port.Store } fails { std.Malformed, arterial.port.Unavailable } {
+    let call = arterial.Call.read_unverified(frame)?
+    let target: Option<Target> = .None
+    let key = match call.op {
+        .Put { to, id, kind, .. } => slot(kind, to, call.from_id, id)
+        .RoomPut { room, epoch, build, to, id, kind, .. } => {
+            target = .Some(Target { room, epoch, build })
+            slot(kind, to, call.from_id, id)
+        }
+        _ => return
+    }
+    if arterial.port.Store.get(key)?.is_none() || arterial.port.Store.get(proof(key))?.is_some() { return }
+    arterial.port.Store.put(proof(key), arterial.pack(Proof {
+        head: std.slice.to_vec(head), sign: std.slice.to_vec(frame[..64]), at_ms: call.at_ms, target,
+    }))?
+}
+
+/// The packet as its sender signed it: the post-quantum signature, then the frame.
+priv fn original(roster: Roster, kind: arterial.Kind, to: arterial.Id, from: arterial.Id, id: arterial.Id, sealed: Vec<u8>) -> Option<Vec<u8>>
+    needs { arterial.port.Store } fails { std.Malformed, arterial.port.Unavailable } {
+    let .Some(held) = arterial.port.Store.get(proof(slot(kind, to, from, id)))? else { return .None }
+    let p = arterial.unpack<Proof>(held)?
+    let op: arterial.Op = if p.target is .Some(t) {
+        .RoomPut { room: t.room, epoch: t.epoch, build: t.build, to, id, kind, sealed: sealed.clone() }
+    } else { .Put { to, id, kind, sealed: sealed.clone() } }
+    let out = p.head.clone()
+    out.push_bytes(p.sign)
+    out.push_bytes(arterial.pack(arterial.Call { workspace: roster.workspace, from_id: from, at_ms: p.at_ms, op }))
+    .Some(out)
+}
+
+@derive(Copy, Eq, Show)
+priv enum Kept {
+    No
+    Stored
+    /// This member already has it. The helper missed the confirmation.
+    Known
+}
+
+/// Takes a packet a helper held for `me`. The sender's signature stands however old it is: ids and
+/// finished deliveries stop a repeat. `admits_request` has already matched the community and the sender.
+priv fn keep(roster: Roster, frame: [u8], board: Option<arterial.Board>, me: arterial.Id) -> Kept
+    needs { arterial.port.Store, arterial.port.Clock } {
+    try {
+        let call = arterial.Call.read_unverified(frame)?
+        let .Some(sender) = roster.members.find({ m => m.id == call.from_id }) else { return .No }
+        let now = arterial.port.Clock.now_ms()
+        if !arterial.is_signed_by(frame, sender.sign) ||
+            call.at_ms > now + arterial.MAX_SKEW_MS || is_marked("revoked", sender.id)? { return .No }
+        let (to, id, kind, sealed) = match call.op {
+            .Put { to, id, kind, sealed } => (to, id, kind, sealed.clone())
+            .RoomPut { room, epoch, to, id, kind, sealed, .. } => {
+                let .Some(b) = board else { return .No }
+                if !b.admits(room, epoch, sender.id, to, false) { return .No }
+                (to, id, kind, sealed.clone())
+            }
+            _ => return .No
+        }
+        if to != me { return .No }
+        if arterial.port.Store.get(tombstone(kind, to, sender.id, id))?.is_some() { return .Known }
+        if put(roster, sender.id, to, id, kind, sealed, now, .None)? is .Done { .Stored } else { .No }
+    } catch { std.Malformed { .. } => Kept.No, arterial.port.Unavailable { .. } => Kept.No }
+}

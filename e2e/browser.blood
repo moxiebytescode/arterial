@@ -12,9 +12,6 @@ pub linear struct Browser {
     scanned: u64
     next_id: u64
     session: str
-    /// While set, answers from the node are thrown away before the page sees them.
-    pub drop_answers: bool
-    pub dropped: u64
     /// Every URL the page asked for.
     pub requested: Vec<str>
     /// Console errors and uncaught exceptions.
@@ -40,8 +37,8 @@ pub fn Browser.start(chrome: str, profile: str, name: str) -> Browser
         stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true,
     })?
     Browser {
-        child, name: name.clone(), rx: std.bytes.Bytes.new(), scanned: 0, next_id: 1, session: "", drop_answers: false,
-        dropped: 0, requested: [], errors: [],
+        child, name: name.clone(), rx: std.bytes.Bytes.new(), scanned: 0, next_id: 1, session: "",
+        requested: [], errors: [],
     }
 }
 
@@ -141,26 +138,7 @@ priv fn Browser.on_event(mut b: Browser, message: std.json.Value) fails { Proble
         }
         "Runtime.exceptionThrown" => b.errors.push(params.encode())
         "Runtime.consoleAPICalled" => if text_at(params, "type")? == "error" { b.errors.push(params.encode()) }
-        "Fetch.requestPaused" => {
-            let id = quote(text_at(params, "requestId")?)
-            if b.drop_answers {
-                b.dropped += 1
-                let _ = b.post("Fetch.failRequest", "{\"requestId\":$id,\"errorReason\":\"ConnectionReset\"}")?
-            } else {
-                let _ = b.post("Fetch.continueRequest", "{\"requestId\":$id}")?
-            }
-        }
         _ => {}
-    }
-}
-
-/// Starts or stops losing answers. The node still receives and acts on every request.
-pub fn Browser.lose_answers(mut b: Browser, on: bool) needs { std.sys.Clock } fails { Problem } {
-    b.drop_answers = on
-    if on {
-        let _ = b.call("Fetch.enable", "{\"patterns\":[{\"urlPattern\":\"*/v1\",\"requestStage\":\"Response\"}]}")?
-    } else {
-        let _ = b.call("Fetch.disable", "{}")?
     }
 }
 
@@ -177,8 +155,8 @@ pub fn Browser.text(mut b: Browser, js: str) -> str needs { std.sys.Clock } fail
 pub fn Browser.count(mut b: Browser, js: str) -> u64 needs { std.sys.Clock } fails { Problem } { b.eval(js)?.as_u64() ?? 0 }
 
 /// Waits until `js` is true, and says what it was waiting for when it never is.
-pub fn Browser.wait_for(mut b: Browser, what: str, js: str) needs { std.sys.Clock } fails { Problem } {
-    let deadline = now_ms() + STEP_MS
+pub fn Browser.wait_for(mut b: Browser, what: str, js: str, timeout_ms: u64 = STEP_MS) needs { std.sys.Clock } fails { Problem } {
+    let deadline = now_ms() + timeout_ms
     while now_ms() < deadline {
         if b.eval("Boolean($js)")?.as_bool() ?? false { return }
         b.idle(50)?
@@ -227,4 +205,20 @@ pub fn Browser.screenshot(mut b: Browser, path: str) needs { std.sys.Clock, std.
         Problem { what } => fail Problem { what }
     }
     std.sys.Fs.write(path, bytes)?
+}
+
+/// Open another tab in the same profile and return the previous session.
+pub fn Browser.new_tab(mut b: Browser) -> str needs { std.sys.Clock } fails { Problem } {
+    let previous = b.session.clone()
+    b.session = ""
+    let created = b.call("Target.createTarget", "{\"url\":\"about:blank\"}")?
+    let page = text_at(created, "targetId")?
+    let attached = b.call("Target.attachToTarget", "{\"targetId\":${quote(page)},\"flatten\":true}")?
+    b.session = text_at(attached, "sessionId")?
+    let _ = b.call("Runtime.enable", "{}")?
+    previous
+}
+
+pub fn Browser.switch_tab(mut b: Browser, session: str) {
+    b.session = session.clone()
 }

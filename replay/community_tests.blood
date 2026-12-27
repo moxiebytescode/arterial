@@ -1,0 +1,195 @@
+namespace arterial.replay
+
+@derive(Copy, Eq, Hash, Show)
+enum Role { Invalid, Public, Member, Volunteer }
+
+@derive(Copy, Eq, Show)
+enum Source { Signed, Renamed, UnknownKey, WithoutSeed, Listing, ChangedListing }
+
+@derive(Copy)
+struct Admission {}
+
+impl verify.Named<Source> for Admission {
+    fn action_name(_m: Self, a: Source) -> str { "$a" }
+}
+
+impl verify.Model<Role, Source> for Admission {
+    fn init(_m: Self, mut out: Vec<Role>) { out.push(.Invalid) }
+    fn actions(_m: Self, _s: Role, mut out: Vec<Source>) {
+        for a in [Source.Signed, .Renamed, .UnknownKey, .WithoutSeed, .Listing, .ChangedListing] { out.push(a) }
+    }
+    fn step(_m: Self, _s: Role, a: Source) -> Option<Role> {
+        .Some(match a { .Signed => .Member, .WithoutSeed => .Volunteer, .Listing => .Public, _ => .Invalid })
+    }
+}
+
+struct Tickets { observed: Role, broken: bool }
+
+impl verify.Sut<Role, Source> for Tickets {
+    fn reset(mut t: Self) { t.observed = .Invalid }
+    fn apply(mut t: Self, a: Source) fails { verify.Refused } {
+        let key = arterial.Key { raw: [1;32] }
+        let ticket = arterial.mailbox.provision("Room", "A", "B", key, arterial.Key { raw: [2;32] }, arterial.Key { raw: [3;32] })
+        if a is .Renamed { ticket.roster.name = "Other" }
+        if a is .UnknownKey { ticket.seed = .Some(key) }
+        if a is .WithoutSeed { ticket.seed = .None }
+        let text = if a is .Listing | .ChangedListing {
+            let token = arterial.mailbox.listing(key, "Room")
+            if a is .ChangedListing { token.push("AA") }
+            token
+        } else { ticket.text() }
+        t.observed = if (try arterial.mailbox.Ticket.read(text)).ok() is .Some(r) {
+            if r.invite().is_some() || t.broken { .Member } else { .Volunteer }
+        } else if (try arterial.mailbox.Listing.read(text)).ok().is_some() { .Public } else { .Invalid }
+    }
+    fn observe(t: Self) -> Role { t.observed }
+}
+
+test "a listing, hosting ticket and member seed convey distinct authority" {
+    let spec = verify.spec<Admission, Role, Source>(Admission {})
+    let space = spec.explore(.{ name: "tickets", deadlock: true })
+    assert space.states_len() == 4
+    let t = Tickets { observed: .Invalid, broken: false }
+    spec.try_conform(space, mut t, .{ name: "tickets" }).assert_proved()
+    t.broken = true
+    verify.breaks("volunteer becomes member", spec.try_conform(space, mut t, .{ name: "tickets" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+@derive(Copy, Eq, Show)
+enum LocalRole { Create, Reopen, Guest, Volunteer, Changed }
+
+@derive(Copy)
+struct AutoHost {}
+
+impl verify.Named<LocalRole> for AutoHost {
+    fn action_name(_m: Self, a: LocalRole) -> str { "$a" }
+}
+
+impl verify.Model<bool, LocalRole> for AutoHost {
+    fn init(_m: Self, mut out: Vec<bool>) { out.push(false) }
+    fn actions(_m: Self, _s: bool, mut out: Vec<LocalRole>) {
+        for a in [LocalRole.Create, .Reopen, .Guest, .Volunteer, .Changed] { out.push(a) }
+    }
+    fn step(_m: Self, _s: bool, a: LocalRole) -> Option<bool> { .Some(a is .Create | .Reopen) }
+}
+
+@derive(Copy)
+struct Hosting { active: bool, broken: bool }
+
+impl verify.Sut<bool, LocalRole> for Hosting {
+    fn reset(mut h: Self) { h.active = false }
+    fn apply(mut h: Self, a: LocalRole) fails { verify.Refused } {
+        let second = arterial.Key { raw: [3;32] }
+        let t = arterial.mailbox.provision("Lab", "Ada", "Grace", arterial.Key { raw: [1;32] }, arterial.Key { raw: [2;32] }, second)
+        if a is .Guest { t.seed = .Some(second) }
+        if a is .Volunteer { t.seed = .None }
+        if a is .Changed { t.roster.name = "changed" }
+        h.active = arterial.mailbox.creator_roster(t.text()).is_some() || (h.broken && a is .Guest)
+    }
+    fn observe(h: Self) -> bool { h.active }
+}
+
+test "only the creator automatically hosts on create and reopen" {
+    let spec = verify.spec<AutoHost, bool, LocalRole>(AutoHost {})
+    let space = spec.explore(.{ name: "automatic mailbox", deadlock: true })
+    assert space.generated_edges() == 10
+    let h = Hosting { active: false, broken: false }
+    spec.try_conform(space, mut h, .{ name: "automatic mailbox" }).assert_proved()
+    h.broken = true
+    verify.breaks("guest hosts automatically", spec.try_conform(space, mut h, .{ name: "automatic mailbox" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+@derive(Copy, Eq, Show)
+enum Proof { Owner, Guest, Missing, Swapped, Classical, WrongWorkspace }
+
+@derive(Copy)
+struct PairRules {}
+
+impl verify.Named<Proof> for PairRules {
+    fn action_name(_m: Self, a: Proof) -> str { "$a" }
+}
+impl verify.Model<bool, Proof> for PairRules {
+    fn init(_m: Self, mut out: Vec<bool>) { out.push(false) }
+    fn actions(_m: Self, _s: bool, mut out: Vec<Proof>) {
+        for a in [Proof.Owner, .Guest, .Missing, .Swapped, .Classical, .WrongWorkspace] { out.push(a) }
+    }
+    fn step(_m: Self, _s: bool, a: Proof) -> Option<bool> { .Some(a is .Owner | .Guest | .Classical) }
+}
+@derive(Copy)
+struct PairCheck { accepted: bool, downgrade: bool }
+impl verify.Sut<bool, Proof> for PairCheck {
+    fn reset(mut t: Self) { t.accepted = false }
+    fn apply(mut t: Self, a: Proof) fails { verify.Refused } {
+        let first = arterial.Key { raw: [2;32] }
+        let second = arterial.Key { raw: [3;32] }
+        let roster = arterial.mailbox.provision("Lab", "Ada", "Grace", arterial.Key { raw: [1;32] }, first, second).roster
+        let who = arterial.Identity.from_seed(if a is .Guest { second } else { first })
+        let workspace = if a is .WrongWorkspace { first } else { roster.workspace }
+        let frame = arterial.Call { workspace, from_id: who.id, at_ms: 1, op: .Join }.sign(who)
+        let signer: u32 = match a { .Guest | .Swapped => 2, .Missing | .Classical => 0, _ => 1 }
+        let required = !(a is .Classical) && !(t.downgrade && signer == 0)
+        t.accepted = arterial.mailbox.admits_request(roster, frame, signer, required)
+    }
+    fn observe(t: Self) -> bool { t.accepted }
+}
+test "a paired mailbox requires the pinned signature for the exact caller" {
+    let spec = verify.spec<PairRules, bool, Proof>(PairRules {})
+    let space = spec.explore(.{ name: "pair admission", deadlock: true })
+    assert space.generated_edges() == 12
+    let t = PairCheck { accepted: false, downgrade: false }
+    spec.try_conform(space, mut t, .{ name: "pair admission" }).assert_proved()
+    t.downgrade = true
+    verify.breaks("allow a missing outer signature", spec.try_conform(space, mut t, .{ name: "pair admission" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+@derive(Copy, Eq, Show)
+enum InviteStep { Issue, Reopen, DuplicateName, WrongAuthority, Empty }
+
+@derive(Copy)
+struct InvitationRule {}
+
+impl verify.Named<InviteStep> for InvitationRule {
+    fn action_name(_m: Self, a: InviteStep) -> str { "$a" }
+}
+
+impl verify.Model<bool, InviteStep> for InvitationRule {
+    fn init(_m: Self, mut out: Vec<bool>) { out.push(false) }
+    fn actions(_m: Self, _s: bool, mut out: Vec<InviteStep>) {
+        for a in [InviteStep.Issue, .Reopen, .DuplicateName, .WrongAuthority, .Empty] { out.push(a) }
+    }
+    fn step(_m: Self, paired: bool, a: InviteStep) -> Option<bool> { .Some(paired || a is .Issue) }
+}
+
+struct InvitationCheck { token: str, broken: bool }
+
+impl verify.Sut<bool, InviteStep> for InvitationCheck {
+    fn reset(mut t: Self) {
+        t.token = arterial.mailbox.solo("Lab","Ada",arterial.Key { raw: [1;32] },arterial.Key { raw: [2;32] }).text()
+    }
+    fn apply(mut t: Self, a: InviteStep) fails { verify.Refused } {
+        let .Ok(before) = try arterial.mailbox.Ticket.read(t.token) else { assert false; return }
+        if a is .Reopen { t.token = before.text(); return }
+        let secret = if a is .WrongAuthority && !t.broken { arterial.Key { raw: [9;32] } } else { arterial.Key { raw: [1;32] } }
+        let name = match a { .DuplicateName => "Ada", .Empty => "  ", _ => "Grace" }
+        if arterial.mailbox.add_guest(t.token,secret,name,arterial.Key { raw: [3;32] }) is .Some(after) {
+            assert before.roster.members.len() == 1
+            assert after.roster.workspace == before.roster.workspace
+            assert after.roster.members[0] == before.roster.members[0]
+            assert after.seed == before.seed
+            t.token = after.text()
+        }
+    }
+    fn observe(t: Self) -> bool {
+        let .Some(r) = arterial.mailbox.creator_roster(t.token) else { assert false; return false }
+        r.members.len() == 2
+    }
+}
+test "solo survives reopen and a single authorized invite preserves the creator" {
+    let spec = verify.spec<InvitationRule, bool, InviteStep>(InvitationRule {})
+    let space = spec.explore(.{ name: "invite later", deadlock: true })
+    assert space.generated_edges() == 10
+    let t = InvitationCheck { token: "", broken: false }
+    spec.try_conform(space, mut t, .{ name: "invite later" }).assert_proved()
+    t.broken = true
+    verify.breaks("ignore wrong invite authority", spec.try_conform(space, mut t, .{ name: "invite later" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}

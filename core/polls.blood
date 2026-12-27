@@ -1,0 +1,110 @@
+/// Questions put to a room, and the votes that answer them. Both travel as ordinary room
+/// messages, so the mailbox cannot tell a vote from a note. Each device counts for itself.
+namespace arterial
+
+pub const MAX_QUESTION: u64 = 240
+pub const MAX_ANSWER: u64 = 80
+pub const MAX_ANSWERS: u64 = 6
+
+/// The sender picks `id`. Item ids will not do: every recipient's copy has its own.
+@derive(Eq, bind.Pack)
+pub struct Poll { pub id: Id, pub question: str, pub answers: Vec<str> }
+
+/// `turn` rises with each change of mind, so late or repeated copies never undo a newer vote.
+@derive(Copy, Eq, bind.Pack)
+pub struct Vote { pub author: Id, pub poll: Id, pub choice: u64, pub turn: u64 }
+
+/// What a room message does besides carry text.
+@derive(Eq, bind.Pack)
+pub enum Act { Poll(Poll), Vote(Vote) }
+
+/// One member's current vote, as this device knows it.
+@derive(Copy, Eq)
+pub struct Ballot { pub voter: Id, pub choice: u64, pub turn: u64, pub state: ItemState }
+
+pub fn Poll.valid(p: Poll) -> bool {
+    p.question.trim().len() > 0 && p.question.len() <= MAX_QUESTION &&
+        p.answers.len() >= 2 && p.answers.len() <= MAX_ANSWERS &&
+        p.answers.all({ a => a.trim().len() > 0 && a.len() <= MAX_ANSWER && p.answers.count({ b => b == a }) == 1 })
+}
+
+pub fn Client.poll(c: Client, item: Item) -> Option<Poll> {
+    if c.acts.lookup(item.key) is .Some(.Poll(p)) { .Some(p) } else { .None }
+}
+
+/// Votes are kept as items, for their retries and receipts, but no conversation shows them.
+pub fn Client.is_vote(c: Client, item: Item) -> bool { c.acts.lookup(item.key) is .Some(.Vote(_)) }
+
+/// The newest vote of each member on the poll `item`. The signed sender is the voter.
+pub fn Client.ballots(c: Client, item: Item) -> Vec<Ballot> {
+    let found: Vec<Ballot> = []
+    let .Some(poll) = c.poll(item) else { return found }
+    for i in c.items {
+        if i.peer != item.peer { continue }
+        let .Some(.Vote(v)) = c.acts.lookup(i.key) else { continue }
+        if v.author != item.key.from_id || v.poll != poll.id || v.choice >= poll.answers.len() { continue }
+        let b = Ballot { voter: i.key.from_id, choice: v.choice, turn: v.turn, state: i.state }
+        if found.find_index({ f => f.voter == b.voter }) is .Some(at) {
+            let old = found[at]
+            // One member never reuses a turn. If one did, every device must still pick the same vote.
+            if b.turn > old.turn || (b.turn == old.turn && b.choice > old.choice) { found[at] = b }
+        } else { found.push(b) }
+    }
+    found
+}
+
+/// Whether this member let `build` post in `room`. The mailbox keeps its own record.
+pub fn Client.may_post(c: Client, build: Key, room: Id) -> bool { c.allowed.contains((build, room)) }
+
+priv fn allowance(build: Key, room: Id) -> str { "poll-room/${std.enc.hex_str(build.raw)}/${room.hex()}" }
+
+/// Remembers the member's approval of one room. The mailbox hears of it before the next poll.
+pub fn Client.allow(mut c: Client, build: Key, room: Id) needs { port.Store } fails { port.Unavailable } {
+    if c.may_post(build, room) || c.room(room).is_none() || port.Store.get("revoked/${std.enc.hex_str(build.raw)}")?.is_some() { return }
+    port.Store.put(allowance(build, room), pack(room))?
+    c.allowed.push((build, room))
+}
+
+/// Reads back the rooms approved for `build`, and drops posts another build left in the queue.
+pub fn Client.use_build(mut c: Client, build: Key) needs { port.Store } fails { port.Unavailable } {
+    c.allowed = []
+    if port.Store.get("revoked/${std.enc.hex_str(build.raw)}")?.is_none() {
+        for key in port.Store.keys("poll-room/${std.enc.hex_str(build.raw)}/")? {
+            if port.Store.get(key)? is .Some(bytes) && (try unpack<Id>(bytes)).ok() is .Some(room) { c.allowed.push((build, room)) }
+        }
+    }
+    c.drop_posts({ b, _ => b != build }, .Conflict)?
+}
+
+pub fn Client.forbid(mut c: Client, build: Key, room: Id) needs { port.Store } fails { port.Unavailable } {
+    port.Store.remove(allowance(build, room))?
+    c.allowed.retain({ a => a != (build, room) })
+    c.confirmed.retain({ a => a != (build, room) })
+}
+
+/// Asks `room` a question, for the member or on behalf of the package `build`.
+pub fn Client.ask(mut c: Client, build: Option<Key>, room: Id, question: str, answers: [str])
+    needs { port.Store, port.Clock, port.Entropy, port.Sealer, port.Transport } fails { ComposeError } {
+    let kept: Vec<str> = []
+    for a in answers { if a.trim().len() > 0 { kept.push(a.trim().clone()) } }
+    let poll = Poll { id: port.Entropy.key().to_id(), question: question.trim().clone(), answers: kept }
+    if !poll.valid() { fail .BadPoll }
+    // Every poll repeats the approval first. A mailbox that missed it before would refuse the post.
+    if build is .Some(key) { c.confirmed.retain({ a => a != (key, room) }) }
+    c.post(room, poll.question.clone(), .None, build, .Some(.Poll(poll)))?
+}
+
+/// Casts or changes this member's vote. Returns false if it already stands.
+pub fn Client.vote(mut c: Client, on: ItemKey, choice: u64) -> bool
+    needs { port.Store, port.Clock, port.Entropy, port.Sealer, port.Transport } fails { ComposeError } {
+    let .Some(item) = c.items.find({ i => i.key == on }) else { fail .NoSuchPerson }
+    let .Some(poll) = c.poll(item) else { fail .NoSuchPerson }
+    if choice >= poll.answers.len() { fail .BadPoll }
+    let turn: u64 = 1
+    if c.ballots(item).find({ b => b.voter == c.me.id }) is .Some(mine) {
+        if mine.choice == choice && !(mine.state is .Refused(_)) { return false }
+        turn = mine.turn + 1
+    }
+    c.post(item.peer, "", .None, .None, .Some(.Vote(Vote { author: on.from_id, poll: poll.id, choice, turn })))?
+    true
+}

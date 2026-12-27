@@ -88,6 +88,8 @@ pub struct World {
     pub node: Disk
     pub node_now_ms: u64
     pub people: Vec<Device>
+    /// Set for a community with rooms.
+    pub board: Option<arterial.Board> = .None
     pub fault: Fault
     pub drawn: u64 = 0
     /// A TorOnly workspace's request left by another route.
@@ -103,18 +105,25 @@ pub enum Input {
     Tick
     Publish(bool)
     Compose { to: arterial.Id, text: str, file: Option<(str, Vec<u8>)> }
+    Allow { build: arterial.Key, room: arterial.Id }
+    Ask { build: Option<arterial.Key>, room: arterial.Id, question: str, answers: Vec<str> }
+    Vote { on: arterial.ItemKey, choice: u64 }
+    Withdraw(arterial.Key)
     Reply { tag: u64, answer: Vec<u8> }
     Lost(u64)
 }
 
 /// Two members who joined, are listed, and know each other's cards. Both apps are open.
-pub fn World.start(policy: arterial.Policy, fault: Fault) -> World {
+pub fn World.start(policy: arterial.Policy, fault: Fault) -> World { World.gather(2, policy, fault) }
+
+/// The same with `count` members, up to three.
+pub fn World.gather(count: u64, policy: arterial.Policy, fault: Fault) -> World {
     let owner = seed(100)
     let workspace = arterial.Key { raw: std.crypto.ed25519_public(owner.raw) }
     let members: Vec<arterial.Entry> = []
     let people: Vec<Device> = []
-    for i in 0..2u64 {
-        let name = if i == 0 { "Ada" } else { "Grace" }
+    for i in 0..count {
+        let name = match i { 0 => "Ada", 1 => "Grace", _ => "Dee" }
         let me = arterial.Identity.from_seed(seed(i))
         members.push(arterial.Entry.certify(me, name, owner))
         people.push(Device {
@@ -126,7 +135,7 @@ pub fn World.start(policy: arterial.Policy, fault: Fault) -> World {
         roster: arterial.mailbox.Roster { workspace, name: "Replay", members }
         node: Disk.empty(), node_now_ms: START_MS, people, fault: .Nothing,
     }
-    for i in 0..2u64 {
+    for i in 0..count {
         w.accept(i)
         w.open(i)
         w.run(i, .Tick)
@@ -134,7 +143,7 @@ pub fn World.start(policy: arterial.Policy, fault: Fault) -> World {
         w.run(i, .Publish(true))
         w.serve_all(i)
     }
-    for i in 0..2u64 {
+    for i in 0..count {
         w.pass(i, 6_000)
         w.run(i, .Tick)
         w.serve_all(i)
@@ -159,6 +168,17 @@ pub fn World.open(mut w: World, i: u64) {
     }
     assert w.people[i].app.is_some()
     w.people[i].disk = std.hot.box_into_inner<Disk>(disk)
+    w.install(i)
+}
+
+/// Gives `i`'s open app the rooms as they are now.
+pub fn World.install(mut w: World, i: u64) {
+    if w.board is .Some(b) && std.mem.replace(mut w.people[i].app, .None) is .Some(app) {
+        let disk = std.hot.box_new<Disk>(std.mem.replace(mut w.people[i].disk, Disk.empty()))
+        provide { DiskStore(disk, .Nothing) } { assert (try app.install_board(b)).is_ok() }
+        w.people[i].disk = std.hot.box_into_inner<Disk>(disk)
+        w.people[i].app = .Some(app)
+    }
 }
 
 /// Closes the app: answers still on their way are lost with it.
@@ -173,15 +193,17 @@ pub fn World.pass(mut w: World, i: u64, ms: u64) {
 }
 
 /// Makes one call into the real client and collects what it sent.
-pub fn World.run(mut w: World, i: u64, move input: Input) {
+pub fn World.run(mut w: World, i: u64, move input: Input) { let _ = w.call(i, input) }
+
+priv fn World.call(mut w: World, i: u64, move input: Input) -> Option<arterial.Answer> {
     let app = std.mem.replace(mut w.people[i].app, .None)
-    let .Some(client) = move app else { return }
+    let .Some(client) = move app else { return .None }
     let disk = std.hot.box_new<Disk>(std.mem.replace(mut w.people[i].disk, Disk.empty()))
     let sent = std.hot.box_new<Vec<Packet>>([])
     let counter = std.hot.box_new<u64>(w.drawn)
-    provide {
+    let answer = provide {
         DiskStore(disk, w.fault), SetClock(w.people[i].now_ms), CountingEntropy(counter)
-        CapturingTransport(sent, w.fault), arterial.port.Sealer.Experimental
+        CapturingTransport(sent, w.fault), arterial.port.Sealer.Experimental(arterial.Key { raw: [42; 32] })
     } { feed(mut client, input) }
     w.people[i].disk = std.hot.box_into_inner<Disk>(disk)
     w.drawn = std.hot.box_into_inner<u64>(counter)
@@ -192,18 +214,24 @@ pub fn World.run(mut w: World, i: u64, move input: Input) {
         w.people[i].flying.push(move packet)
     }
     w.people[i].app = .Some(move client)
+    answer
 }
 
-priv fn feed(mut client: arterial.Client, input: Input) needs {
+priv fn feed(mut client: arterial.Client, input: Input) -> Option<arterial.Answer> needs {
     arterial.port.Store, arterial.port.Clock, arterial.port.Entropy, arterial.port.Transport, arterial.port.Sealer
 } {
     match input {
         .Tick => client.tick()
         .Publish(listed) => client.publish(listed)
         .Compose { to, text, file } => assert (try client.compose(to, text, file)).is_ok()
+        .Allow { build, room } => assert (try client.allow(build, room)).is_ok()
+        .Ask { build, room, question, answers } => assert (try client.ask(build, room, question, answers)).is_ok()
+        .Vote { on, choice } => assert (try client.vote(on, choice)).is_ok()
+        .Withdraw(build) => assert (try client.revoke(build)).is_ok()
         .Reply { tag, answer } => assert (try client.reply(tag, answer)).is_ok()
         .Lost(tag) => client.lost(tag)
     }
+    .None
 }
 
 /// Gives a message a new id and seals it again for that id. Only a test can: it holds both
@@ -213,7 +241,7 @@ priv fn World.rename(mut w: World, mut packet: Packet, me: arterial.Identity) {
     if call.op is .Put { to, id, kind, sealed } && kind is .Message {
         let .Some(reader) = w.people.find({ p => p.me.id == to }) else { return }
         let counter = std.hot.box_new<u64>(w.drawn)
-        provide { CountingEntropy(counter), arterial.port.Sealer.Experimental } {
+        provide { CountingEntropy(counter), arterial.port.Sealer.Experimental(arterial.Key { raw: [42; 32] }) } {
             let fresh = arterial.port.Entropy.key().to_id()
             let old = arterial.seal_context(call.workspace, me.id, to, id, kind)
             let new = arterial.seal_context(call.workspace, me.id, to, fresh, kind)
@@ -231,7 +259,7 @@ priv fn World.rename(mut w: World, mut packet: Packet, me: arterial.Identity) {
 /// Lets the real mailbox answer `frame`.
 pub fn World.serve(mut w: World, frame: [u8]) -> Vec<u8> {
     let disk = std.hot.box_new<Disk>(std.mem.replace(mut w.node, Disk.empty()))
-    let answer = provide { DiskStore(disk, w.fault), SetClock(w.node_now_ms) } { arterial.mailbox.handle(w.roster, frame) }
+    let answer = provide { DiskStore(disk, w.fault), SetClock(w.node_now_ms) } { arterial.mailbox.handle(w.roster, frame, w.board) }
     w.node = std.hot.box_into_inner<Disk>(disk)
     answer
 }

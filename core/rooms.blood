@@ -1,0 +1,88 @@
+namespace arterial
+
+/// Slot zero is the creator. Slots are appended, never reassigned.
+pub const MAX_MEMBERS: u64 = 8
+pub const MAX_ROOMS: u64 = 24
+
+@derive(Eq, bind.Pack)
+pub struct Room {
+    pub id: Id
+    pub name: str
+    pub private_room: bool
+    /// One bit per member. Old epochs let offline recipients read prior mail.
+    pub epochs: Vec<u32>
+}
+
+@derive(Eq, bind.Pack)
+pub struct Board { pub members: Vec<Entry>, pub rooms: Vec<Room> }
+
+pub fn Room.has(r: Room, slot: u64, epoch: u64) -> bool {
+    epoch > 0 && epoch <= r.epochs.len() && slot < MAX_MEMBERS && (r.epochs[epoch - 1] & (1u32 << slot.to_u32())) != 0
+}
+
+pub fn Board.includes(b: Board, r: Room, who: Id, epoch: u64) -> bool {
+    let .Some(i) = b.members.find_index({ p => p.id == who }) else { return false }
+    r.has(i, epoch)
+}
+
+pub fn Board.admits(b: Board, room: Id, epoch: u64, sender: Id, recipient: Id, current: bool) -> bool {
+    let .Some(r) = b.rooms.find({ v => v.id == room }) else { return false }
+    sender != recipient && (!current || epoch == r.epochs.len()) &&
+        b.includes(r, sender, epoch) && b.includes(r, recipient, epoch)
+}
+
+pub fn Board.visible(b: Board, id: Id, who: Id) -> Option<Room> {
+    b.rooms.find({ r => r.id == id && b.includes(r, who, r.epochs.len()) })
+}
+
+pub fn Board.all(b: Board) -> u32 { (1u32 << b.members.len().to_u32()) - 1 }
+
+pub fn Board.valid(b: Board) -> bool {
+    if b.members.len() == 0 || b.members.len() > MAX_MEMBERS || b.rooms.len() == 0 || b.rooms.len() > MAX_ROOMS { return false }
+    for r in b.rooms {
+        if r.name.trim().len() == 0 || r.name.len() > 64 || r.epochs.len() == 0 || r.epochs.len() > 256 ||
+            b.members.any({ m => m.id == r.id }) || b.rooms.count({ a => a.id == r.id || a.name == r.name }) != 1 ||
+            !r.epochs.all({ mask => mask <= b.all() && (mask & 1) == 1 }) ||
+            (!r.private_room && r.epochs[r.epochs.len()-1] != b.all()) { return false }
+    }
+    true
+}
+
+/// A signed update can append members and epochs, never rewrite history.
+pub fn Board.extends_board(b: Board, old: Board) -> bool {
+    if old.rooms.len() > b.rooms.len() || old.members.len() > b.members.len() { return false }
+    for i in 0..old.members.len() { if old.members[i] != b.members[i] { return false } }
+    for i in 0..old.rooms.len() {
+        let a = old.rooms[i]
+        let r = b.rooms[i]
+        if a.id != r.id || a.name != r.name || a.private_room != r.private_room || a.epochs.len() > r.epochs.len() { return false }
+        for j in 0..a.epochs.len() { if a.epochs[j] != r.epochs[j] { return false } }
+    }
+    true
+}
+
+pub fn Board.edit(mut b: Board, actor: Id, room: Option<Id>, name: str, mask: u32) -> bool needs { port.Entropy } {
+    if b.members.len() == 0 || b.members[0].id != actor || mask > b.all() || (mask != 0 && (mask & 1) == 0) { return false }
+    if room is .Some(id) {
+        let .Some(i) = b.rooms.find_index({ r => r.id == id }) else { return false }
+        if !b.rooms[i].private_room || mask == 0 || b.rooms[i].epochs.len() >= 256 { return false }
+        if b.rooms[i].epochs[b.rooms[i].epochs.len()-1] != mask { b.rooms[i].epochs.push(mask) }
+    } else {
+        let title = name.trim()
+        if title.len() == 0 || title.len() > 64 || b.rooms.len() >= MAX_ROOMS || b.rooms.any({ r => r.name == title }) { return false }
+        let group = if mask == 0 { b.all() } else { mask }
+        b.rooms.push(Room { id: port.Entropy.key().to_id(), name: title.clone(), private_room: mask != 0, epochs: [group] })
+    }
+    true
+}
+
+pub fn Client.room(c: Client, id: Id) -> Option<Room> {
+    let .Some(board) = c.board else { return .None }
+    board.visible(id, c.me.id)
+}
+
+pub fn Client.destination(c: Client, id: Id) -> Option<str> {
+    if c.room(id) is .Some(r) { return .Some("# ${r.name}") }
+    if c.person(id) is .Some(p) { return .Some(p.name) }
+    .None
+}

@@ -1,0 +1,73 @@
+namespace arterial.replay
+
+@derive(Copy, Eq, Hash, Show)
+struct Copies { online: [bool;2], stored: [bool;2] }
+
+@derive(Copy, Eq, Show)
+enum Fanout { Toggle(u64), Put }
+
+@derive(Copy)
+struct Replicas {}
+
+impl verify.Named<Fanout> for Replicas {
+    fn action_name(_m: Self, a: Fanout) -> str { "$a" }
+}
+
+impl verify.Model<Copies, Fanout> for Replicas {
+    fn init(_m: Self, mut out: Vec<Copies>) { out.push(Copies { online: [true;2], stored: [false;2] }) }
+    fn actions(_m: Self, _s: Copies, mut out: Vec<Fanout>) {
+        out.push(.Toggle(0))
+        out.push(.Toggle(1))
+        out.push(.Put)
+    }
+    fn step(_m: Self, s: Copies, a: Fanout) -> Option<Copies> {
+        let n = s
+        match a {
+            .Toggle(i) => n.online[i] = !s.online[i]
+            .Put => for i in 0..2u64 { n.stored[i] = s.online[i] || s.stored[i] }
+        }
+        .Some(n)
+    }
+}
+
+struct Hosts { peers: Vec<World>, up: [bool;2], stop_first: bool }
+
+impl verify.Sut<Copies, Fanout> for Hosts {
+    fn reset(mut h: Self) {
+        for peer in mut h.peers { peer.node = Disk.empty() }
+        h.up = [true;2]
+    }
+    fn apply(mut h: Self, a: Fanout) fails { verify.Refused } {
+        match a {
+            .Toggle(i) => h.up[i] = !h.up[i]
+            .Put => {
+                let op = letter(h.peers[0], 1, b"sealed")
+                for i in 0..2u64 {
+                    if h.up[i] {
+                        let _ = ask(mut h.peers[i], 0, op.clone())
+                        if h.stop_first { break }
+                    }
+                }
+            }
+        }
+    }
+    fn observe(h: Self) -> Copies {
+        let c = Copies { online: h.up, stored: [false;2] }
+        for i in 0..2u64 {
+            let w = h.peers[i].clone()
+            if ask(mut w, 1, .List) is .Mail(letters) { c.stored[i] = letters.len() == 1 && letters[0].sealed == b"sealed" }
+        }
+        c
+    }
+}
+
+test "each available mailbox keeps one durable copy after retries and disconnections" {
+    let spec = verify.spec<Replicas, Copies, Fanout>(Replicas {})
+    let space = spec.explore(.{ name: "replicas", deadlock: true })
+    assert space.states_len() == 16
+    let w = World.start(.Standard, .Nothing)
+    let h = Hosts { peers: [w.clone(), w], up: [true;2], stop_first: false }
+    spec.try_conform(space, mut h, .{ name: "replicas" }).assert_proved()
+    h.stop_first = true
+    verify.breaks("stop at first replica", spec.try_conform(space, mut h, .{ name: "replicas" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
