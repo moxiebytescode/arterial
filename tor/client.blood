@@ -12,13 +12,26 @@ pub enum Event {
     /// The far side closed the connection.
     Closed(u64)
     Failed { conn: u64, why: str }
+    /// A caller opened a connection to the address this client hosts. It works like one from `connect`.
+    /// `caller` is the member key the caller proved to have, or zero.
+    Incoming { conn: u64, caller: [u8; 32] }
+    /// Whether callers can find the hosted address: both descriptors are stored and name a working point.
+    Found(bool)
 }
 
-const MAX_TRIES: u64 = 3
+/// The most attempts for one connection, and how long after its start another one may begin. An attempt that
+/// fails at once is followed by a pause, so that a service which lost its relays has time to find others.
+const MAX_TRIES: u64 = 8
+const TRYING_MS: u64 = 45_000
+const PAUSE_MS: u64 = 500
+const PAUSE_MOST_MS: u64 = 8_000
 /// New paths tried for one unfinished step before it counts as failed.
 const MAX_REBUILDS: u64 = 4
 const ATTEMPT_MS: u64 = 15_000
 const START_MS: u64 = 60_000
+/// A relay that neither answers nor refuses holds nothing up for longer than this.
+const HOP_MS: u64 = 15_000
+const DIRECTORY_MS: u64 = 60_000
 const DIRECTORY_RETRY_MS: u64 = 3_000
 const MAX_DOCUMENT: u64 = 16 * 1024 * 1024
 /// Microdescriptors asked for in one request. Public relays close a circuit that sends more than 60
@@ -35,10 +48,10 @@ fn Random.next(mut r: Random) -> [u8; 32] {
 enum LinkStage { Tls, Versions, Certificates, Open }
 
 @derive(Copy, Eq)
-enum Goal { Directory, Descriptor(u64), Meeting(u64), Introduction(u64) }
+enum Goal { Directory, Descriptor(u64), Meeting(u64), Introduction(u64), Point(u64), Upload(u64), Answer(u64) }
 
 @derive(Copy, Eq)
-enum Job { Bridge, Authorities, Consensus, Relays, Descriptor(u64), Connection(u64) }
+enum Job { Bridge, Authorities, Consensus, Relays, Descriptor(u64), Connection(u64), Upload(u64) }
 
 struct Stream {
     id: u64
@@ -67,6 +80,7 @@ struct Circuit {
     received: u64
     /// How many circuits for the same step failed before this one.
     again: u64
+    since_ms: u64
     dead: bool
 }
 
@@ -80,13 +94,20 @@ struct Conn {
     /// Relays still to ask for the descriptor, then introduction points still to try.
     places: Vec<Relay>
     intros: Vec<Intro>
-    intro: Option<Intro>
+    /// The points this attempt has tried, the present one last. All got the same key and cookie, because a point
+    /// may pass a call on and lose the acknowledgment. The service then answers the first of them.
+    tried: Vec<Intro>
     secret: [u8; 32]
     cookie: [u8; 20]
+    pass: Option<Pass>
     meeting: Option<Relay>
     meeting_ready: bool
     tries: u64
+    most: u64
+    start_ms: u64
     deadline_ms: u64
+    /// Between two attempts: when the next one starts.
+    pause_ms: Option<u64>
 }
 
 pub struct Client {
@@ -117,6 +138,8 @@ pub struct Client {
     priv relays: Vec<Relay>
     priv bridge: Option<Relay>
     priv tunnel: Option<Tunnel>
+    /// What this client hosts: nothing, or one address.
+    priv service: Vec<Service>
 }
 
 /// Starts a client. `seed` must be 32 fresh bytes from a cryptographic random source.
@@ -131,7 +154,7 @@ pub fn Client.start(move config: Config, seed: [u8; 32], now_ms: u64) -> Client 
     Client {
         tunnel, config, broken: false, random, now_ms, start_deadline_ms: now_ms + START_MS, directory_ms: 0, tls: link, tx, cells: [], link: .Tls,
         link_checked: false, circuits: [], next_circuit: 0x80000001, conns: [], next_conn: 1, events: [],
-        authorities: [], consensus: .None, loading: .None, known: Map.new(), relays: [], bridge: .None,
+        authorities: [], consensus: .None, loading: .None, known: Map.new(), relays: [], bridge: .None, service: [],
     }
 }
 
@@ -212,20 +235,33 @@ pub fn Client.tick(mut c: Client, now_ms: u64) fails { Bad } {
         .Some(d) => due = now_ms / 1000 > d.valid_after + d.interval * 3 / 2
     }
     if due && now_ms >= c.directory_ms && !c.circuits.any({ x => x.goal is .Directory }) { c.load_directory() }
+    for i in 0..c.circuits.len() {
+        if c.circuits[i].dead { continue }
+        if c.circuits[i].goal is .Directory { if now_ms > c.circuits[i].since_ms + DIRECTORY_MS { c.directory_later(i) } }
+        else if c.circuits[i].hops.len() < c.circuits[i].path.len() && now_ms > c.circuits[i].since_ms + HOP_MS { c.lost(i, "a relay did not answer in time")? }
+    }
     let late: Vec<u64> = []
-    for conn in c.conns { if !conn.is_open && now_ms > conn.deadline_ms { late.push(conn.id) } }
+    let rested: Vec<u64> = []
+    for conn in c.conns {
+        if conn.pause_ms is .Some(until) { if now_ms >= until { rested.push(conn.id) } }
+        else if !conn.is_open && now_ms > conn.deadline_ms { late.push(conn.id) }
+    }
     for id in late { c.retry(id, "the onion service did not answer in time") }
+    for id in rested { c.attempt(id) }
+    c.host_tick()
     c.circuits.retain({ x => !x.dead })
 }
 
-/// Starts a connection to an onion service. `Connected` or `Failed` follows.
-pub fn Client.connect(mut c: Client, onion: Onion, port: u16, now_ms: u64) -> u64 requires c.is_ready() {
+/// Starts a connection to an onion service. `Connected` or `Failed` follows. `pass` tells the service, and
+/// nobody else, who is calling.
+pub fn Client.connect(mut c: Client, onion: Onion, port: u16, now_ms: u64, tries: u64 = MAX_TRIES, pass: Option<Pass> = .None) -> u64 requires c.is_ready() && tries > 0 {
     if (try c.check_time(now_ms)).is_err() { return 0 }
     let id = c.next_conn
     c.next_conn += 1
     c.conns.push(Conn {
-        id, onion, port, is_open: false, blinded: [0; 32], sub: [0; 32], places: [], intros: [], intro: .None,
-        secret: [0; 32], cookie: [0; 20], meeting: .None, meeting_ready: false, tries: 0, deadline_ms: 0,
+        id, onion, port, is_open: false, blinded: [0; 32], sub: [0; 32], places: [], intros: [], tried: [],
+        secret: [0; 32], cookie: [0; 20], pass, meeting: .None, meeting_ready: false, tries: 0, most: tries, start_ms: now_ms, deadline_ms: 0,
+        pause_ms: .None,
     })
     c.attempt(id)
     id
@@ -248,11 +284,14 @@ fn authenticated_update(data: [u8], proof: [u8;20]) -> bool {
     data.len >= 23 && data[0] == 1 && be16(data, 1) == data.len - 3 && std.crypto.ct_eq(data[3..23], proof)
 }
 
+/// Whether this circuit is the one that connection `conn` runs on.
+fn Goal.carries(g: Goal, conn: u64) -> bool { g == .Meeting(conn) || g == .Answer(conn) }
+
 /// False if the connection is closed or the stream needs backpressure.
 pub fn Client.send(mut c: Client, conn: u64, bytes: [u8]) -> bool {
     if c.broken { return false }
     for i in 0..c.circuits.len() {
-        if c.circuits[i].dead || c.circuits[i].goal != .Meeting(conn) { continue }
+        if c.circuits[i].dead || !c.circuits[i].goal.carries(conn) { continue }
         for s in 0..c.circuits[i].streams.len() {
             if !c.circuits[i].streams[s].is_open { continue }
             if !c.circuits[i].streams[s].enqueue(bytes) { return false }
@@ -266,13 +305,14 @@ pub fn Client.send(mut c: Client, conn: u64, bytes: [u8]) -> bool {
 /// Bytes accepted by `send` that the far side's window does not allow yet.
 pub fn Client.waiting(c: Client, conn: u64) -> u64 {
     let n = 0u64
-    for x in c.circuits { if x.goal == .Meeting(conn) { for s in x.streams { n += s.outbox.len() - s.sent } } }
+    for x in c.circuits { if x.goal.carries(conn) { for s in x.streams { n += s.outbox.len() - s.sent } } }
     n
 }
 
 pub fn Client.close(mut c: Client, conn: u64) {
     if !c.broken { c.drop_circuits(conn) }
     c.conns.retain({ x => x.id != conn })
+    c.forget_call(conn)
 }
 
 // Cells.
@@ -361,6 +401,7 @@ fn Client.relay_cell(mut c: Client, i: u64, cell: RelayCell) fails { Bad } {
     if cell.hop + 1 != c.circuits[i].hops.len() { fail Bad { why: "a relay in the middle spoke out of turn" } }
     let goal = c.circuits[i].goal
     match cell.command {
+        1 => if goal is .Answer(conn) { c.opened(i, conn, cell)? }
         2 | 3 | 4 => c.stream_cell(i, cell)?
         5 if cell.stream == 0 => {
             if c.circuits[i].proofs.is_empty() { fail Bad { why: "unexpected window update" } }
@@ -381,6 +422,8 @@ fn Client.relay_cell(mut c: Client, i: u64, cell: RelayCell) fails { Bad } {
             c.circuits[i].hops.push(hop)
             c.extend(i)?
         }
+        35 => if goal is .Point(n) { c.called(n, cell.data) }
+        38 => if goal is .Point(n) { c.hosted(.Up(n)) }
         39 => if goal is .Meeting(conn) {
             for x in mut c.conns { if x.id == conn { x.meeting_ready = true } }
             c.introduce_next(conn)
@@ -391,9 +434,9 @@ fn Client.relay_cell(mut c: Client, i: u64, cell: RelayCell) fails { Bad } {
         }
         37 => if goal is .Meeting(conn) {
             let .Some(at) = c.conns.find_index({ x => x.id == conn }) else { return }
-            let intro = c.conns[at].intro ?? fail Bad { why: "unexpected rendezvous" }
+            if c.conns[at].tried.is_empty() { fail Bad { why: "unexpected rendezvous" } }
             if c.conns[at].is_open || c.circuits[i].streams.len() > 0 { fail Bad { why: "repeated rendezvous" } }
-            c.circuits[i].hops.push(meet(intro, c.conns[at].secret, cell.data)?)
+            c.circuits[i].hops.push(met(c.conns[at].tried, c.conns[at].secret, cell.data)?)
             c.begin(i, .Connection(conn), 1, ":${c.conns[at].port}\0", [])
         }
         _ => {}
@@ -417,7 +460,7 @@ fn Client.open_circuit(mut c: Client, goal: Goal, move path: Vec<Relay>) {
     }
     c.circuits.push(Circuit {
         id, goal, path, hops: [], secret, streams: [], next_stream: 1, credit: 1000, sent: 0, proofs: [],
-        received: 0, again: 0, dead: false,
+        received: 0, again: 0, since_ms: c.now_ms, dead: false,
     })
 }
 
@@ -450,11 +493,13 @@ fn Client.built(mut c: Client, i: u64) fails { Bad } {
         }
         .Introduction(conn) => {
             let .Some(x) = c.conns.find_index({ x => x.id == conn }) else { return }
-            let intro = c.conns[x].intro ?? fail Bad { why: "no introduction point" }
+            if c.conns[x].tried.is_empty() { fail Bad { why: "no introduction point" } }
+            let intro = c.conns[x].tried[c.conns[x].tried.len() - 1]
             let meeting = c.conns[x].meeting ?? fail Bad { why: "no meeting point" }
-            let body = introduce(intro, c.conns[x].secret, c.conns[x].sub, c.conns[x].cookie, meeting)?
+            let body = introduce(intro, c.conns[x].secret, c.conns[x].sub, c.conns[x].cookie, meeting, c.conns[x].pass)?
             let _ = c.relay_send(i, 34, 0, body)
         }
+        .Point(_) | .Upload(_) | .Answer(_) => c.host_built(i)?
     }
 }
 
@@ -464,12 +509,12 @@ fn Client.destroy(mut c: Client, i: u64) {
     c.put_cell(c.circuits[i].id, 4, [0u8])
 }
 
+fn Client.destroy_all(mut c: Client, goal: Goal) {
+    for i in 0..c.circuits.len() { if c.circuits[i].goal == goal { c.destroy(i) } }
+}
+
 fn Client.drop_circuits(mut c: Client, conn: u64) {
-    for i in 0..c.circuits.len() {
-        if c.circuits[i].goal == .Descriptor(conn) || c.circuits[i].goal == .Meeting(conn) || c.circuits[i].goal == .Introduction(conn) {
-            c.destroy(i)
-        }
-    }
+    for goal in [Goal.Descriptor(conn), .Meeting(conn), .Introduction(conn), .Answer(conn)] { c.destroy_all(goal) }
 }
 
 /// A circuit broke: do the same work another way.
@@ -480,7 +525,8 @@ fn Client.lost(mut c: Client, i: u64, why: str) fails { Bad } {
     let unbuilt = c.circuits[i].hops.len() < path.len()
     c.destroy(i)
     // Any relay on an unfinished path may be the broken one, so take another path to the same step.
-    if unbuilt && again < MAX_REBUILDS && c.rebuild(goal, path[path.len() - 1]) {
+    // The host asks for an introduction point at another relay instead.
+    if unbuilt && !(goal is .Point(_)) && again < MAX_REBUILDS && c.rebuild(goal, path[path.len() - 1]) {
         let last = c.circuits.len() - 1
         c.circuits[last].again = again + 1
         return
@@ -493,6 +539,9 @@ fn Client.lost(mut c: Client, i: u64, why: str) fails { Bad } {
             if c.conns.any({ x => x.id == conn && x.is_open }) { c.close(conn); c.events.push(.Closed(conn)) }
             else { c.retry(conn, why) }
         }
+        .Point(n) => { c.drop_point(n); c.hosted(.Down(n)) }
+        .Upload(id) => c.posted(id, false)
+        .Answer(conn) => c.hang_up(conn)
     }
 }
 
@@ -585,9 +634,12 @@ fn Client.stream_cell(mut c: Client, i: u64, cell: RelayCell) fails { Bad } {
     let job = c.circuits[i].streams[s].job
     match cell.command {
         4 => {
+            if c.circuits[i].streams[s].is_open { fail Bad { why: "a stream opened twice" } }
             c.circuits[i].streams[s].is_open = true
             if job is .Connection(conn) {
                 for x in mut c.conns { if x.id == conn { x.is_open = true } }
+                c.destroy_all(.Descriptor(conn))
+                c.destroy_all(.Introduction(conn))
                 c.events.push(.Connected(conn))
             }
             c.flush(i)
@@ -665,10 +717,17 @@ fn Client.document(mut c: Client, i: u64, job: Job, body: [u8]) fails { Bad } {
             c.destroy(i)
             let .Some(x) = c.conns.find_index({ x => x.id == conn }) else { return }
             match try read_descriptor(body, c.conns[x].blinded, c.conns[x].sub, now) {
-                .Ok(intros) => { c.conns[x].intros = intros; c.introduce_next(conn) }
+                .Ok(intros) => {
+                    // Whoever wrote the descriptor must not choose where relays connect to.
+                    let known = intros.filter({ p => c.is_listed(p.relay) })
+                    if known.is_empty() { c.find_descriptor(conn, "the relay list has none of the introduction points"); return }
+                    c.conns[x].intros = known
+                    c.introduce_next(conn)
+                }
                 .Err(e) => c.find_descriptor(conn, e.why)
             }
         }
+        .Upload(id) => c.posted(id, true)
         .Connection(_) => {}
     }
     if c.circuits[i].goal is .Directory && c.loading.is_some() && c.circuits[i].streams.is_empty() { c.use_directory(i)? }
@@ -692,10 +751,10 @@ fn Client.use_directory(mut c: Client, i: u64) fails { Bad } {
     let .Some(d) = std.mem.take(mut c.loading) else { return }
     let relays: Vec<Relay> = []
     for l in d.listed {
-        if l.relay.weight == 0 { continue }
         if c.known.lookup(digest_name(l.digest)) is .Some(k) { relays.push(Relay { ed: k.ed, ntor: k.ntor, ..l.relay }) }
     }
-    if relays.len() < 4 { c.directory_later(i); return }
+    // Relays without a weight hold descriptors, but no path uses them.
+    if relays.filter({ r => r.weight > 0 }).len() < 4 { c.directory_later(i); return }
     if c.bridge is .Some(b) {
         if relays.any({ r => r.ed == b.ed || r.rsa == b.rsa }) { fail Bad { why: "bridge is also listed" } }
         relays.push(b)
@@ -710,6 +769,13 @@ fn Client.use_directory(mut c: Client, i: u64) fails { Bad } {
     c.consensus = .Some(d)
     c.destroy(i)
     if first { c.events.push(.Ready) }
+    c.place_host()
+}
+
+/// Whether the relay list has exactly this relay, at this address. The bridge is not one of them.
+fn Client.is_listed(c: Client, r: Relay) -> bool {
+    if c.config.bridge is .Some(own) && own == r.rsa { return false }
+    c.relays.any({ x => x.ed == r.ed && x.rsa == r.rsa && x.addr == r.addr && x.port == r.port })
 }
 
 // Onion services.
@@ -722,8 +788,10 @@ fn Client.attempt(mut c: Client, id: u64) {
     c.conns[x].tries += 1
     c.conns[x].deadline_ms = c.now_ms + ATTEMPT_MS
     c.conns[x].cookie = array20(c.random.next()[0..20])
+    c.conns[x].secret = c.random.next()
     c.conns[x].intros = []
-    c.conns[x].intro = .None
+    c.conns[x].tried = []
+    c.conns[x].pause_ms = .None
     c.conns[x].meeting_ready = false
     let places: Option<Vec<Relay>> = .None
     if c.consensus is .Some(d) {
@@ -745,7 +813,9 @@ fn Client.attempt(mut c: Client, id: u64) {
 fn Client.retry(mut c: Client, id: u64, why: str) {
     let .Some(x) = c.conns.find_index({ x => x.id == id }) else { return }
     c.drop_circuits(id)
-    if c.conns[x].tries >= MAX_TRIES { c.give_up(id, why) } else { c.attempt(id) }
+    if c.conns[x].tries >= c.conns[x].most || c.now_ms >= c.conns[x].start_ms + TRYING_MS { c.give_up(id, why); return }
+    let full = std.num.min(PAUSE_MS << std.num.min(c.conns[x].tries, 8), PAUSE_MOST_MS)
+    c.conns[x].pause_ms = .Some(c.now_ms + full / 2 + be64(c.random.next(), 0) % (full / 2))
 }
 
 fn Client.give_up(mut c: Client, id: u64, why: str) {
@@ -770,14 +840,13 @@ fn Client.introduce_next(mut c: Client, id: u64) {
     let .Some(x) = c.conns.find_index({ x => x.id == id }) else { return }
     if !c.conns[x].meeting_ready { return }
     if c.conns[x].intros.is_empty() {
-        if c.conns[x].intro.is_some() { c.retry(id, "no introduction point answered") }
+        if !c.conns[x].tried.is_empty() { c.retry(id, "no introduction point answered") }
         return
     }
     let at = be64(c.random.next(), 0) % c.conns[x].intros.len()
     let intro = c.conns[x].intros[at]
     let _ = try c.conns[x].intros.remove(at)
-    c.conns[x].intro = .Some(intro)
-    c.conns[x].secret = c.random.next()
+    c.conns[x].tried.push(intro)
     match c.route(intro.relay) {
         .Some(path) => c.open_circuit(.Introduction(id), path)
         .None => c.give_up(id, "there are too few relays for a circuit")
