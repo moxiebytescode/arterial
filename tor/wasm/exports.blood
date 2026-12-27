@@ -17,7 +17,8 @@ pub fn tor_start(config: [u8], seed: [u8], now_ms: u64) -> u64 needs { Host } {
     for i in 0..32u64 { fixed[i] = seed[i] }
     let .Ok(read) = try tor.Config.parse(std.text.from_utf8_lossy(config)) else { return 0 }
     let client = tor.Client.start(read, fixed, now_ms)
-    Host.relay(client.output())
+    let .Ok(first) = try client.output() else { return 0 }
+    Host.relay(first)
     std.hot.box_new<tor.Client>(client)
 }
 
@@ -26,10 +27,13 @@ pub fn tor_start(config: [u8], seed: [u8], now_ms: u64) -> u64 needs { Host } {
 pub fn tor_receive(handle: u64, bytes: [u8], now_ms: u64) -> bool needs { Host } {
     let client = std.hot.box_take<tor.Client>(handle)
     let outcome: Result<(), tor.Bad> = if bytes.len == 0 { try client.tick(now_ms) } else { try client.receive(bytes, now_ms) }
-    let ok = outcome.is_ok()
-    if outcome is .Err(e) { Host.event(4, 0, e.why) }
+    if outcome is .Err(e) {
+        std.hot.box_put<tor.Client>(handle, move client)
+        Host.event(4, 0, e.why)
+        return false
+    }
     settle(handle, move client)
-    ok
+    true
 }
 
 /// Returns the connection's number, or 0 if `address` is not an onion address or nothing is ready.
@@ -61,10 +65,13 @@ pub fn tor_close(handle: u64, conn: u64) needs { Host } {
 
 /// Hands over what the call produced, once the client is back in its box.
 fn settle(handle: u64, move client: tor.Client) needs { Host } {
-    let output = client.output()
+    let output = try client.output()
     let events = client.take_events()
     std.hot.box_put<tor.Client>(handle, move client)
-    if output.len() > 0 { Host.relay(output) }
+    match output {
+        .Ok(bytes) => if !bytes.is_empty() { Host.relay(bytes) }
+        .Err(e) => { Host.event(4, 0, e.why); return }
+    }
     for event in events {
         match event {
             .Ready => Host.event(0, 0, "")

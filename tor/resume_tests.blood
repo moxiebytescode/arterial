@@ -1,0 +1,96 @@
+/// A stopped private network must be findable as soon as it runs again. The oracle knows only that. The
+/// service half follows the standard Tor program: it prepares for two time periods, and replaces the
+/// older one when it sees the next shared random run. The client half is the real `Period.at`.
+namespace tor
+
+/// Time moves in steps of 240 seconds, half of a period on the test network.
+@derive(Copy)
+struct Findable {}
+
+@derive(Copy, Eq, Hash, Show)
+struct Reach { up: bool, slept: u64, found: bool }
+
+impl verify.Named<str> for Findable {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+
+impl verify.Model<Reach, str> for Findable {
+    fn init(_m: Self, mut out: Vec<Reach>) { out.push(Reach { up: true, slept: 0, found: true }) }
+    fn actions(_m: Self, _s: Reach, mut out: Vec<str>) { for a in ["wait", "stop", "resume"] { out.push(a.clone()) } }
+    fn step(_m: Self, s: Reach, a: str) -> Option<Reach> {
+        match a {
+            "wait" => .Some(if s.up { s } else { Reach { up: false, slept: std.num.min(6, s.slept + 1), found: false } })
+            "stop" => if s.up { .Some(Reach { up: false, slept: 0, found: false }) } else { .None }
+            _ => if s.up { .None } else { .Some(Reach { up: true, slept: 0, found: true }) }
+        }
+    }
+}
+
+@derive(Copy)
+struct Outage { now: u64, first: bool, seen: Reach, saved: u64, periods: (u64, u64), turn: u64, keeps_lists: bool = false }
+
+fn Outage.period(_s: Outage, time: u64) -> u64 {
+    Period.at(Consensus { valid_after: time, interval: 20, valid_until: time + 60, current: .None, previous: .None, params: Map.new(), listed: [] }).number
+}
+fn Outage.start(mut s: Outage, list: u64) {
+    let p = s.period(list)
+    s.periods = if list % 480 < 240 { (p, p + 1) } else { (p - 1, p) }
+    s.turn = (list / 480 + 1) * 480
+}
+fn Outage.learn(mut s: Outage, list: u64) {
+    if list >= s.turn {
+        s.periods = (s.periods.1, s.period(list) + 1)
+        s.turn = (list / 480 + 1) * 480
+    }
+    s.saved = list
+}
+fn Outage.look(s: Outage) -> bool {
+    let p = s.period(s.now)
+    s.periods.0 == p || s.periods.1 == p
+}
+
+impl verify.Sut<Reach, str> for Outage {
+    fn reset(mut s: Self) {
+        s.now = 1_798_392_020 + if s.first { 0 } else { 240 }
+        s.start(s.now)
+        s.saved = s.now
+        s.seen = Reach { up: true, slept: 0, found: true }
+    }
+    fn apply(mut s: Self, a: str) fails { verify.Refused } {
+        if a == "stop" && !s.seen.up || a == "resume" && s.seen.up { fail verify.Refused {} }
+        match a {
+            "wait" => {
+                s.now += 240
+                if s.seen.up { s.learn(s.now) } else { s.seen.slept = std.num.min(6, s.seen.slept + 1) }
+            }
+            "stop" => s.seen = Reach { up: false, slept: 0, found: false }
+            _ => {
+                s.start(if s.keeps_lists { s.saved } else { s.now })
+                s.learn(s.now)
+                s.seen = Reach { up: true, slept: 0, found: true }
+            }
+        }
+        if s.seen.up { s.seen.found = s.look() }
+    }
+    fn observe(s: Self) -> Reach { s.seen }
+}
+
+test "a resumed service can be found at once after an outage of any length" {
+    let space = verify.spec<Findable, Reach, str>(Findable {}).explore(.{ name: "outage", deadlock: true })
+    let spec = verify.spec<Findable, Reach, str>(Findable {})
+    for first in [true, false] {
+        let s = Outage { now: 0, first, seen: Reach { up: true, slept: 0, found: true }, saved: 0, periods: (0, 0), turn: 0 }
+        spec.try_conform(space, mut s, .{ name: "outage" }).assert_proved()
+        s.keeps_lists = true
+        verify.breaks("start from a relay list saved before the outage", spec.try_conform(space, mut s, .{ name: "outage" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "the service periods match the ones recorded in the outage that showed the fault" {
+    // The list of 17:34:20 was used at 17:45, and the next one came at 17:45:40. The service logged these numbers.
+    let s = Outage { now: 0, first: true, seen: Reach { up: true, slept: 0, found: true }, saved: 0, periods: (0, 0), turn: 0 }
+    s.start(1_798_392_860)
+    assert s.periods == (3_746_650, 3_746_651)
+    s.learn(1_798_393_540)
+    assert s.periods == (3_746_651, 3_746_653) && s.period(1_798_393_540) == 3_746_652
+}

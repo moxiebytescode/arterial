@@ -270,7 +270,8 @@ fn read_cert(raw: [u8], now: u64) -> EdCert fails { Bad } {
     if take8(raw, mut r)? != 1 { fail Bad { why: "unknown certificate version" } }
     let kind = take8(raw, mut r)?.to_u8()
     if take32(raw, mut r)? * 3600 < now { fail Bad { why: "expired relay certificate" } }
-    let _ = take8(raw, mut r)?
+    let subject = take8(raw, mut r)?
+    if subject != 1 && !(kind == 5 && subject == 3) { fail Bad { why: "unexpected certificate key type" } }
     let key = array32(take(raw, mut r, 32)?)
     let signer: Option<[u8; 32]> = .None
     for _ in 0..take8(raw, mut r)? {
@@ -278,7 +279,10 @@ fn read_cert(raw: [u8], now: u64) -> EdCert fails { Bad } {
         let extension = take8(raw, mut r)?
         let flags = take8(raw, mut r)?
         let body = take(raw, mut r, size)?
-        if extension == 4 && size == 32 { signer = .Some(array32(body)) }
+        if extension == 4 {
+            if size != 32 || signer.is_some() { fail Bad { why: "bad signing key extension" } }
+            signer = .Some(array32(body))
+        }
         else if flags & 1 == 1 { fail Bad { why: "unknown certificate extension" } }
     }
     if raw.len - r.at != 64 { fail Bad { why: "bad certificate length" } }
@@ -286,6 +290,7 @@ fn read_cert(raw: [u8], now: u64) -> EdCert fails { Bad } {
 }
 
 fn EdCert.is_signed_by(c: EdCert, key: [u8; 32]) -> bool {
+    if c.signer is .Some(pin) && pin != key { return false }
     let end = c.raw.len() - 64
     std.crypto.ed25519_verify_bytes(key, c.raw[0..end], c.raw[end..]) is .Valid
 }
@@ -300,11 +305,46 @@ fn check_link(body: [u8], ed: [u8; 32], peer: [u8; 32], now: u64) fails { Bad } 
         let kind = take8(body, mut r)?
         let size = take16(body, mut r)?
         let raw = take(body, mut r, size)?
+        if (kind == 4 && signing.is_some()) || (kind == 5 && link.is_some()) { fail Bad { why: "duplicate link certificate" } }
         if kind == 4 { signing = .Some(read_cert(raw, now)?) }
         if kind == 5 { link = .Some(read_cert(raw, now)?) }
     }
+    if r.at != body.len { fail Bad { why: "trailing certificate bytes" } }
     let s = signing ?? fail Bad { why: "the first relay sent no signing key" }
     let l = link ?? fail Bad { why: "the first relay sent no link certificate" }
-    if s.kind != 4 || !s.is_signed_by(ed) { fail Bad { why: "the first relay is not the configured one" } }
+    if s.kind != 4 || s.signer.is_none() || !s.is_signed_by(ed) { fail Bad { why: "the first relay is not the configured one" } }
     if l.kind != 5 || !l.is_signed_by(s.key) || l.key != peer { fail Bad { why: "someone is between this client and the first relay" } }
+}
+
+/// Only for a descriptor delivered directly over the authenticated, pinned
+/// bridge link. Never accept one from a mirror. Both identities are provisioned
+/// by the private fixture. Zero weight excludes this hop from random selection.
+fn read_bridge(body: [u8], config: Config) -> Relay fails { Bad } {
+    let rsa = config.bridge ?? fail Bad { why: "missing bridge pin" }
+    let text = (try std.text.from_utf8(std.slice.to_vec(body))).ok() ?? fail Bad { why: "bad bridge descriptor" }
+    let ed_ok = false
+    let rsa_ok = false
+    let ntor: Option<[u8; 32]> = .None
+    for line in text.lines() {
+        if line.starts_with("master-key-ed25519 ") {
+            if ed_ok || unbase64_32(line[19..])? != config.entry { fail Bad { why: "wrong bridge identity" } }
+            ed_ok = true
+        }
+        if line.starts_with("fingerprint ") {
+            if rsa_ok || hex20(std.text.join(line[12..].clone().split(" "), ""))? != rsa { fail Bad { why: "wrong bridge fingerprint" } }
+            rsa_ok = true
+        }
+        if line.starts_with("ntor-onion-key ") {
+            if ntor.is_some() { fail Bad { why: "duplicate bridge key" } }
+            ntor = .Some(unbase64_32(line[15..])?)
+        }
+    }
+    if !rsa_ok || !ed_ok { fail Bad { why: "missing bridge identities" } }
+    let key = ntor ?? fail Bad { why: "missing bridge key" }
+    Relay { rsa, ed: config.entry, ntor: key, addr: config.entry_addr, port: config.entry_port, weight: 0, hsdir: false }
+}
+
+fn Consensus.current_at(d: Consensus, now_ms: u64) -> bool {
+    let now = now_ms / 1000
+    d.valid_after <= now && now < d.valid_until
 }

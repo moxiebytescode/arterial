@@ -1,0 +1,59 @@
+/// The oracle is a public relay's limit: a circuit may send 60 directory requests at once. It counts
+/// requests on its own and knows nothing about how the client groups relays.
+namespace tor
+
+@derive(Copy)
+struct RelayLimit {}
+
+@derive(Copy, Eq, Hash, Show)
+struct Loaded { asked: u64, open: bool }
+
+impl verify.Named<u64> for RelayLimit {
+    fn action_name(_m: Self, a: u64) -> str { "$a relays" }
+}
+
+impl verify.Model<Loaded, u64> for RelayLimit {
+    fn init(_m: Self, mut out: Vec<Loaded>) { out.push(Loaded { asked: 0, open: true }) }
+    fn actions(_m: Self, _s: Loaded, mut out: Vec<u64>) { for n in [1u64, 8, 500, 501, 9969, 20_000] { out.push(n) } }
+    fn step(_m: Self, _s: Loaded, a: u64) -> Option<Loaded> { .Some(Loaded { asked: a, open: true }) }
+}
+
+struct Loading { batch: u64, seen: Loaded }
+
+impl verify.Sut<Loaded, u64> for Loading {
+    fn reset(mut s: Self) { s.seen = Loaded { asked: 0, open: true } }
+    fn apply(mut s: Self, a: u64) fails { verify.Refused } {
+        let c = ready_fixture()
+        c.tls.stage = .Open
+        c.link = .Open
+        c.load_directory()
+        c.circuits[0].hops.push(Hop.relay(std.rand.stream_bytes(1, 72)))
+        let blank = Relay { rsa: [0; 20], ed: [0; 32], ntor: [0; 32], addr: [0; 4], port: 1, hsdir: false, weight: 1 }
+        let d = Consensus { valid_after: 1, interval: 20, valid_until: 61, current: .None, previous: .None, params: Map.new(), listed: [] }
+        for n in 0..a { d.listed.push(Listed { relay: blank, digest: std.crypto.sha256("relay $n") }) }
+        c.loading = .Some(d)
+        // The keys and the relay list each took one request before this.
+        let requests = 2u64
+        c.load_relays(0, s.batch)
+        let asked: Set<str> = Set.new()
+        for stream in c.circuits[0].streams {
+            requests += 1
+            let line = std.text.from_utf8_lossy(stream.outbox)
+            let path = line.split(" ")[1].clone()
+            let names = path["/tor/micro/d/".len()..].clone()
+            for name in names.split("-") { let _ = asked.insert(name.clone()) }
+        }
+        s.seen = Loaded { asked: asked.len(), open: requests <= 60 }
+    }
+    fn observe(s: Self) -> Loaded { s.seen }
+}
+
+test "loading a public-sized directory asks for every relay within a relay's request limit" {
+    let spec = verify.spec<RelayLimit, Loaded, u64>(RelayLimit {})
+    let space = spec.explore(.{ name: "directory requests", deadlock: true })
+    assert space.states_len() == 7
+    let t = Loading { batch: BATCH, seen: Loaded { asked: 0, open: true } }
+    spec.try_conform(space, mut t, .{ name: "directory requests" }).assert_proved()
+    t.batch = 90
+    verify.breaks("ask for 90 relays at a time", spec.try_conform(space, mut t, .{ name: "directory requests" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}

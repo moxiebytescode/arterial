@@ -1,0 +1,75 @@
+#!/bin/sh
+# Only the reference peers are external programs. No broker or public network.
+set -eu
+if [ -z "${ARTERIAL_MOUNT:-}" ]; then
+  vault=$(mktemp -d)
+  trap 'rm -rf "$vault"' EXIT
+  "$(dirname "$0")/../encrypted-run" "$vault" --ephemeral "$0" "$@"
+  exit 0
+fi
+cd "$(dirname "$0")/.."
+server=${SNOWFLAKE_SERVER:-snowflake-server}
+command -v "$server" >/dev/null || { echo "Set SNOWFLAKE_SERVER to Snowflake server v2.15.5" >&2; exit 1; }
+blood=.toolchain/blood-0.0.24/blood
+./setup
+mkdir -p build
+"$blood" build tor.site.main -o build/tor-site
+"$blood" build tor.probe.main -o build/tor-probe
+if [ -n "${CHROME:-}" ]; then "$blood" build arterial.e2e.tor.main -o build/tor-e2e; fi
+work=$(mktemp -d)
+echo "Snowflake fixture: $work"
+net=$work/net
+build/tor-site 17900 2>"$work/site.log" &
+site=$!
+cleanup() {
+    if [ -n "${ref:-}" ]; then kill "$ref" 2>/dev/null || true; fi
+    kill "$site" 2>/dev/null || true
+    tor/testnet stop "$net"
+}
+trap cleanup EXIT
+tor/testnet start "$net" 17900
+mkdir -m700 "$net/bridge" "$work/state"
+sed 's/relay4/bridge/g; s/17004/17009/' "$net/relay4/torrc" >"$net/bridge/torrc"
+printf 'BridgeRelay 1\nPublishServerDescriptor 0\n' >>"$net/bridge/torrc"
+"${TOR:-tor}" -f "$net/bridge/torrc" --quiet
+tries=0
+until grep -q 'Bootstrapped 100%' "$net/bridge/log" 2>/dev/null &&
+    [ "$(grep -c '^r ' "$net/bridge/cached-microdesc-consensus" 2>/dev/null)" = 8 ] &&
+    [ -s "$net/bridge/cached-microdescs.new" ]; do
+    tries=$((tries+1))
+    [ "$tries" -lt 90 ] || { tail "$net/bridge/log"; exit 1; }
+    sleep 1
+done
+# A new bridge may report bootstrap before it can serve the signed directory.
+# Wait for one fresh consensus (20-second votes in this fixture).
+consensus=$net/bridge/cached-microdesc-consensus
+first=$(grep "^valid-after " "$consensus")
+tries=0
+while [ "$(grep "^valid-after " "$consensus")" = "$first" ]; do
+    tries=$((tries+1))
+    [ "$tries" -lt 60 ] || exit 1
+    sleep 1
+done
+ed=$(cut -d' ' -f2 "$net/bridge/fingerprint-ed25519")
+rsa=$(cut -d' ' -f2 "$net/bridge/fingerprint")
+sed "s|^entry .*|entry 127.0.0.1:17009 $ed|" "$net/client.conf" >"$net/snow.conf"
+echo "bridge $rsa" >>"$net/snow.conf"
+
+TOR_PT_MANAGED_TRANSPORT_VER=1 TOR_PT_STATE_LOCATION="$work/state" \
+TOR_PT_SERVER_TRANSPORTS=snowflake TOR_PT_SERVER_BINDADDR=snowflake-127.0.0.1:17801 \
+TOR_PT_ORPORT=127.0.0.1:17009 "$server" -disable-tls >"$work/server.log" 2>&1 &
+ref=$!
+tries=0
+until grep -q '^SMETHOD snowflake 127.0.0.1:17801' "$work/server.log"; do
+    tries=$((tries+1))
+    [ "$tries" -lt 10 ] && kill -0 "$ref" || { cat "$work/server.log"; exit 1; }
+    sleep 1
+done
+timeout 110 build/tor-probe "$net/snow.conf" snow
+sed 's/^bridge .*/bridge 0000000000000000000000000000000000000000/' "$net/snow.conf" >"$net/wrong.conf"
+if timeout 15 build/tor-probe "$net/wrong.conf" snow >"$work/wrong.log" 2>&1; then exit 1; fi
+grep 'wrong bridge fingerprint' "$work/wrong.log"
+if [ -n "${CHROME:-}" ]; then
+    tor/bundle "$net/snow.conf" ws://127.0.0.1:17801/ "$work/snow.html"
+    build/tor-e2e "$CHROME" build "$work/snow.html" "$net/snow.conf" snow "$work/run"
+fi

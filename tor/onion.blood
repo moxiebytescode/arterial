@@ -99,7 +99,7 @@ fn read_descriptor(body: [u8], blinded: [u8; 32], sub: [u8; 32], now: u64) -> Ve
         if line.starts_with("signature ") { signature = unbase64(line[10..])? }
     }
     let signing = cert ?? fail Bad { why: "unsigned onion descriptor" }
-    if signing.kind != 8 || !signing.is_signed_by(blinded) { fail Bad { why: "the onion descriptor is not from this address" } }
+    if signing.kind != 8 || signing.signer.is_none() || !signing.is_signed_by(blinded) { fail Bad { why: "the onion descriptor is not from this address" } }
     let end = (try text.find("\nsignature ")).ok() ?? fail Bad { why: "unsigned onion descriptor" }
     let signed = "Tor onion service descriptor sig v3${text[0..end + 1]}"
     if std.crypto.ed25519_verify_bytes(signing.key, signed, signature) is .Invalid { fail Bad { why: "forged onion descriptor" } }
@@ -138,21 +138,43 @@ fn read_intros(lines: Vec<str>, signing: [u8; 32], now: u64) -> Vec<Intro> fails
     if !lines.any({ l => l.starts_with("create2-formats ") && l.split(" ").contains("2") }) {
         fail Bad { why: "the onion service needs a newer handshake" }
     }
-    for i in 0..lines.len() {
-        let line = lines[i]
-        if line.starts_with("introduction-point ") {
-            let relay = read_specifiers(unbase64(line[19..])?)?
-            out.push(Intro { relay, auth: [0; 32], enc: [0; 32] })
+    let i = 0u64
+    while i < lines.len() {
+        if !lines[i].starts_with("introduction-point ") { i += 1; continue }
+        let relay = read_specifiers(unbase64(lines[i][19..])?)?
+        let onion: Option<[u8;32]> = .None
+        let enc: Option<[u8;32]> = .None
+        let subject: Option<[u8;32]> = .None
+        let auth: Option<[u8;32]> = .None
+        i += 1
+        while i < lines.len() && !lines[i].starts_with("introduction-point ") {
+            let line = lines[i]
+            if line.starts_with("onion-key ntor ") {
+                if onion.is_some() { fail Bad { why: "duplicate onion key" } }
+                onion = .Some(unbase64_32(line[15..])?)
+            }
+            if line.starts_with("enc-key ntor ") {
+                if enc.is_some() { fail Bad { why: "duplicate encryption key" } }
+                enc = .Some(unbase64_32(line[13..])?)
+            }
+            if line == "auth-key" || line == "enc-key-cert" {
+                let cert = read_cert(object(lines, i)?, now)?
+                if cert.signer.is_none() || !cert.is_signed_by(signing) { fail Bad { why: "invalid introduction signer" } }
+                if line == "auth-key" {
+                    if cert.kind != 9 || auth.is_some() { fail Bad { why: "invalid authentication certificate" } }
+                    auth = .Some(cert.key)
+                } else {
+                    if cert.kind != 11 || subject.is_some() { fail Bad { why: "invalid encryption certificate" } }
+                    subject = .Some(cert.key)
+                }
+            }
+            i += 1
         }
-        if out.is_empty() { continue }
-        let last = out.len() - 1
-        if line.starts_with("onion-key ntor ") { out[last].relay.ntor = unbase64_32(line[15..])? }
-        if line.starts_with("enc-key ntor ") { out[last].enc = unbase64_32(line[13..])? }
-        if line == "auth-key" {
-            let cert = read_cert(object(lines, i)?, now)?
-            if cert.kind != 9 || !cert.is_signed_by(signing) { fail Bad { why: "forged introduction point" } }
-            out[last].auth = cert.key
-        }
+        relay.ntor = onion ?? fail Bad { why: "missing onion key" }
+        let key = enc ?? fail Bad { why: "missing encryption key" }
+        let certified = subject ?? fail Bad { why: "missing encryption certificate" }
+        if !matches_encryption_key(key, certified) { fail Bad { why: "uncertified encryption key" } }
+        out.push(Intro { relay, auth: auth ?? fail Bad { why: "missing authentication key" }, enc: key })
     }
     if out.is_empty() { fail Bad { why: "the onion service is not accepting connections" } }
     out

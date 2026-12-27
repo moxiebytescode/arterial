@@ -1,0 +1,136 @@
+/// Independent tiny server fixture. The KCP sequence and segment lengths
+/// fit in a byte. Deliberately split smux headers across KCP boundaries.
+namespace tor
+
+@derive(Show)
+struct Sample {
+    data: Vec<u8>
+    split: u64
+    chunk: u64
+    repeat: bool
+    skip: bool
+}
+
+fn sample(mut t: std.Tape) -> Sample {
+    let data = t.bytes(24)
+    Sample { split: 1 + t.pick(data.len() + 7), chunk: 1 + t.pick(64), repeat: t.bool(), skip: t.bool(), data }
+}
+
+fn segment(seq: u8, bytes: [u8]) -> Vec<u8> {
+    let packet: Vec<u8> = [
+        (152 + bytes.len).to_u8(),
+        0, 0, 0, 0, 81, 0, 128, 0, 0, 0, 0, 0,
+        seq, 0, 0, 0, 0, 0, 0, 0, bytes.len.to_u8(), 0, 0, 0,
+    ]
+    packet.push_bytes(bytes)
+    packet
+}
+
+fn decode_sample(s: Sample) -> Option<Vec<u8>> {
+    let frame: Vec<u8> = [2, 2, s.data.len().to_u8(), 0, 3, 0, 0, 0]
+    frame.push_bytes(s.data)
+    let first = segment(0, frame[..s.split])
+    let last = segment(1, frame[s.split..])
+    let wire: Vec<u8> = [1, 99]
+    if !s.skip {
+        wire.push_bytes(first)
+        if s.repeat { wire.push_bytes(first) }
+    }
+    wire.push_bytes(last)
+    if s.repeat { wire.push_bytes(last) }
+    let t = Tunnel.open([0u8; 12])
+    let bytes: Vec<u8> = []
+    let at = 0u64
+    while at < wire.len() {
+        let end = std.num.min(at + s.chunk, wire.len())
+        let .Ok(part) = try t.receive(wire[at..end]) else { return .None }
+        bytes.push_bytes(part)
+        at = end
+    }
+    .Some(bytes)
+}
+
+test "a split stream delivers exactly one copy or rejects a gap" (seed: u64) {
+    verify.compare<Sample, Option<Vec<u8>>>(
+        .{ name: "stream", seed, trials: 64 },
+        sample, decode_sample,
+        { s: Sample => if s.skip { .None } else { .Some(s.data.clone()) } },
+    )
+}
+
+test "invalid Snowflake length prefixes permanently close the link" (seed: u64) {
+    verify.property(seed: seed, trials: 64) { mut tape =>
+        let t = Tunnel.open([0u8; 12])
+        let a = tape.draw<u8>() | 64
+        let b = tape.draw<u8>() | 128
+        let c = tape.draw<u8>() | 128
+        (try t.receive([a, b])).is_ok() && (try t.receive([c])).is_err() &&
+            (try t.receive([])).is_err() && (try t.output(b"next", 1)).is_err()
+    }
+}
+
+/// The runner owns this tape so --fuzz can minimize and replay at the CLI.
+test "packet boundaries and retransmits preserve the stream" (_seed: u64, mut tape: std.Tape) {
+    let s = sample(mut tape)
+    let got = decode_sample(s)
+    if s.skip { assert got.is_none() } else { assert got == .Some(s.data.clone()) }
+}
+
+/// Model the observable stream, without exposing any decoder counters.
+/// Packets 0..2 each carry one byte. The fourth input has a foreign conversation id.
+@derive(Copy, Eq, Hash)
+struct StreamView { delivered: u64 = 0, closed: bool = false }
+
+@derive(Copy)
+struct Ordered {}
+
+impl verify.Named<u8> for Ordered {
+    fn action_name(_m: Self, seq: u8) -> str { if seq == 3 { "foreign" } else { "packet $seq" } }
+}
+
+impl verify.Model<StreamView, u8> for Ordered {
+    fn init(_m: Self, mut out: Vec<StreamView>) { out.push(StreamView {}) }
+    fn actions(_m: Self, _s: StreamView, mut out: Vec<u8>) {
+        for seq in 0..4u8 { out.push(seq) }
+    }
+    fn step(_m: Self, s: StreamView, seq: u8) -> Option<StreamView> {
+        if s.closed || seq.to_u64() < s.delivered { return .Some(s) }
+        if seq == 3 || seq.to_u64() > s.delivered { return .Some(StreamView { delivered: s.delivered, closed: true }) }
+        .Some(StreamView { delivered: s.delivered + 1 })
+    }
+}
+
+struct Receiver { tunnel: Tunnel, seen: StreamView }
+
+impl verify.Sut<StreamView, u8> for Receiver {
+    fn reset(mut r: Self) {
+        r.tunnel = Tunnel.open([0u8; 12])
+        r.seen = StreamView {}
+    }
+    fn apply(mut r: Self, seq: u8) fails { verify.Refused } {
+        let packet = segment(seq, [2u8, 2, 1, 0, 3, 0, 0, 0, seq])
+        if seq == 3 { packet[1] = 1 }
+        match try r.tunnel.receive(packet) {
+            .Err(_) => {
+                r.seen.closed = true
+                if (try r.tunnel.output([], 0)).is_ok() { fail verify.Refused {} }
+            }
+            .Ok(bytes) => {
+                if r.seen.closed { fail verify.Refused {} }
+                for byte in bytes {
+                    if byte.to_u64() != r.seen.delivered { fail verify.Refused {} }
+                    r.seen.delivered += 1
+                }
+            }
+        }
+    }
+    fn observe(r: Self) -> StreamView { r.seen }
+}
+
+test "every three-packet stream transition rejects gaps and foreign sessions or delivers in order" {
+    let spec = verify.spec<Ordered, StreamView, u8>(Ordered {})
+    let space = spec.explore(.{ name: "ordered", deadlock: true })
+    assert space.states_len() == 8 && space.generated_edges() == 32
+    let receiver = Receiver { tunnel: Tunnel.open([0u8; 12]), seen: StreamView {} }
+    spec.conform(space, mut receiver, .{ name: "ordered" })
+}

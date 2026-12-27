@@ -21,8 +21,9 @@ const ATTEMPT_MS: u64 = 15_000
 const START_MS: u64 = 60_000
 const DIRECTORY_RETRY_MS: u64 = 3_000
 const MAX_DOCUMENT: u64 = 16 * 1024 * 1024
-/// Microdescriptors asked for in one request.
-const BATCH: u64 = 90
+/// Microdescriptors asked for in one request. Public relays close a circuit that sends more than 60
+/// directory requests at once, and expect clients to ask for 500 relays at a time.
+const BATCH: u64 = 500
 
 /// An unpredictable stream from the host's 32-byte seed.
 struct Random { seed: [u8; 32], count: u64 }
@@ -37,7 +38,7 @@ enum LinkStage { Tls, Versions, Certificates, Open }
 enum Goal { Directory, Descriptor(u64), Meeting(u64), Introduction(u64) }
 
 @derive(Copy, Eq)
-enum Job { Authorities, Consensus, Relays, Descriptor(u64), Connection(u64) }
+enum Job { Bridge, Authorities, Consensus, Relays, Descriptor(u64), Connection(u64) }
 
 struct Stream {
     id: u64
@@ -114,6 +115,8 @@ pub struct Client {
     /// Relay keys by `digest_name`.
     priv known: Map<str, Relay>
     priv relays: Vec<Relay>
+    priv bridge: Option<Relay>
+    priv tunnel: Option<Tunnel>
 }
 
 /// Starts a client. `seed` must be 32 fresh bytes from a cryptographic random source.
@@ -121,16 +124,28 @@ pub fn Client.start(move config: Config, seed: [u8; 32], now_ms: u64) -> Client 
     let random = Random { seed, count: 0 }
     let tx = std.bytes.Bytes.new()
     let link = Tls.start(random.next(), random.next(), random.next(), mut tx)
+    let tunnel: Option<Tunnel> = if config.bridge.is_some() {
+        let id = random.next()
+        .Some(Tunnel.open(id[0..12]))
+    } else { .None }
     Client {
-        config, broken: false, random, now_ms, start_deadline_ms: now_ms + START_MS, directory_ms: 0, tls: link, tx, cells: [], link: .Tls,
+        tunnel, config, broken: false, random, now_ms, start_deadline_ms: now_ms + START_MS, directory_ms: 0, tls: link, tx, cells: [], link: .Tls,
         link_checked: false, circuits: [], next_circuit: 0x80000001, conns: [], next_conn: 1, events: [],
-        authorities: [], consensus: .None, loading: .None, known: Map.new(), relays: [],
+        authorities: [], consensus: .None, loading: .None, known: Map.new(), relays: [], bridge: .None,
     }
 }
 
 /// Bytes to send to the entry relay, in order.
-pub fn Client.output(mut c: Client) -> Vec<u8> {
+pub fn Client.output(mut c: Client) -> Vec<u8> fails { Bad } {
+    if c.broken { fail Bad { why: "this link already failed" } }
     let out = std.mem.replace(mut c.tx, std.bytes.Bytes.new())
+    if std.mem.take(mut c.tunnel) is .Some(t) {
+        c.broken = true
+        let wire = t.output(out, c.now_ms)?
+        c.tunnel = .Some(move t)
+        c.broken = false
+        return wire
+    }
     out.into_vec()
 }
 
@@ -138,13 +153,27 @@ pub fn Client.take_events(mut c: Client) -> Vec<Event> { std.mem.take(mut c.even
 
 pub fn Client.is_ready(c: Client) -> bool { c.consensus.is_some() && !c.broken }
 
-/// Takes bytes from the entry relay. A failure ends this client: the link cannot be trusted.
-pub fn Client.receive(mut c: Client, bytes: [u8], now_ms: u64) fails { Bad } {
+/// Check on input and dial as well as timer ticks. A suspended browser can
+/// resume with an expired directory before its next scheduled tick.
+fn Client.check_time(mut c: Client, now_ms: u64) fails { Bad } {
     if c.broken { fail Bad { why: "this link already failed" } }
     c.now_ms = now_ms
+    if c.consensus is .Some(d) && !d.current_at(now_ms) {
+        c.broken = true
+        fail Bad { why: "the active Tor directory is no longer current" }
+    }
+}
+
+/// Takes bytes from the entry relay. A failure ends this client: the link cannot be trusted.
+pub fn Client.receive(mut c: Client, bytes: [u8], now_ms: u64) fails { Bad } {
+    c.check_time(now_ms)?
     // Set until every byte has passed its checks, so a failure below leaves the client stopped.
     c.broken = true
-    c.read(bytes)?
+    if std.mem.take(mut c.tunnel) is .Some(t) {
+        let incoming = t.receive(bytes)?
+        c.tunnel = .Some(move t)
+        if !incoming.is_empty() { c.read(incoming)? }
+    } else { c.read(bytes)? }
     c.broken = false
 }
 
@@ -170,12 +199,14 @@ fn Client.read(mut c: Client, bytes: [u8]) fails { Bad } {
 
 /// Call it about once a second: it ends attempts that take too long and keeps the directory current.
 pub fn Client.tick(mut c: Client, now_ms: u64) fails { Bad } {
-    if c.broken { fail Bad { why: "this link already failed" } }
-    c.now_ms = now_ms
+    c.check_time(now_ms)?
     let due = false
     match c.consensus {
         .None => {
-            if now_ms > c.start_deadline_ms { fail Bad { why: "the Tor network did not answer in time" } }
+            if now_ms > c.start_deadline_ms {
+                c.broken = true
+                fail Bad { why: "the Tor network did not answer in time" }
+            }
             due = c.link is .Open
         }
         .Some(d) => due = now_ms / 1000 > d.valid_after + d.interval * 3 / 2
@@ -189,7 +220,7 @@ pub fn Client.tick(mut c: Client, now_ms: u64) fails { Bad } {
 
 /// Starts a connection to an onion service. `Connected` or `Failed` follows.
 pub fn Client.connect(mut c: Client, onion: Onion, port: u16, now_ms: u64) -> u64 requires c.is_ready() {
-    c.now_ms = now_ms
+    if (try c.check_time(now_ms)).is_err() { return 0 }
     let id = c.next_conn
     c.next_conn += 1
     c.conns.push(Conn {
@@ -200,14 +231,31 @@ pub fn Client.connect(mut c: Client, onion: Onion, port: u16, now_ms: u64) -> u6
     id
 }
 
-/// Sends on an open connection. Returns false when it is not open.
+/// Refuse the entire write when the unsent queue would exceed the limit.
+const MAX_QUEUED: u64 = 5 * 1024 * 1024
+
+fn Stream.enqueue(mut s: Stream, bytes: [u8]) -> bool {
+    if bytes.len > MAX_QUEUED - (s.outbox.len() - s.sent) { return false }
+    if s.sent > 0 && s.outbox.len() + bytes.len > MAX_QUEUED {
+        s.outbox = std.slice.to_vec(s.outbox[s.sent..])
+        s.sent = 0
+    }
+    s.outbox.push_bytes(bytes)
+    true
+}
+
+fn authenticated_update(data: [u8], proof: [u8;20]) -> bool {
+    data.len >= 23 && data[0] == 1 && be16(data, 1) == data.len - 3 && std.crypto.ct_eq(data[3..23], proof)
+}
+
+/// False if the connection is closed or the stream needs backpressure.
 pub fn Client.send(mut c: Client, conn: u64, bytes: [u8]) -> bool {
     if c.broken { return false }
     for i in 0..c.circuits.len() {
         if c.circuits[i].dead || c.circuits[i].goal != .Meeting(conn) { continue }
         for s in 0..c.circuits[i].streams.len() {
             if !c.circuits[i].streams[s].is_open { continue }
-            c.circuits[i].streams[s].outbox.push_bytes(bytes)
+            if !c.circuits[i].streams[s].enqueue(bytes) { return false }
             c.flush(i)
             return true
         }
@@ -317,13 +365,13 @@ fn Client.relay_cell(mut c: Client, i: u64, cell: RelayCell) fails { Bad } {
         5 if cell.stream == 0 => {
             if c.circuits[i].proofs.is_empty() { fail Bad { why: "unexpected window update" } }
             let proof = c.circuits[i].proofs[0]
+            if !authenticated_update(cell.data, proof) { fail Bad { why: "false window update" } }
             let _ = try c.circuits[i].proofs.remove(0)
-            if cell.data.len() < 23 || !std.crypto.ct_eq(cell.data[3..23], proof) { fail Bad { why: "false window update" } }
             c.circuits[i].credit += 100
             c.flush(i)
         }
         5 => {
-            for s in mut c.circuits[i].streams { if s.id == cell.stream { s.credit = std.num.min(s.credit + 50, 500) } }
+            for s in mut c.circuits[i].streams { if s.id == cell.stream && s.credit <= 450 { s.credit += 50 } }
             c.flush(i)
         }
         15 => {
@@ -390,7 +438,7 @@ fn Client.extend(mut c: Client, i: u64) fails { Bad } {
 /// The circuit has all its hops.
 fn Client.built(mut c: Client, i: u64) fails { Bad } {
     match c.circuits[i].goal {
-        .Directory => c.get(i, .Authorities, "/tor/keys/all")
+        .Directory => if c.config.bridge.is_some() { c.get(i, .Bridge, "/tor/server/authority") } else { c.get(i, .Authorities, "/tor/keys/all") }
         .Descriptor(conn) => {
             let .Some(x) = c.conns.find_index({ x => x.id == conn }) else { return }
             c.get(i, .Descriptor(conn), "/tor/hs/3/${std.enc.base64_str(c.conns[x].blinded, .StandardNoPad)}")
@@ -596,6 +644,10 @@ fn Client.load_directory(mut c: Client) { c.open_circuit(.Directory, []) }
 fn Client.document(mut c: Client, i: u64, job: Job, body: [u8]) fails { Bad } {
     let now = c.now_ms / 1000
     match job {
+        .Bridge => {
+            c.bridge = .Some(read_bridge(body, c.config)?)
+            c.get(i, .Authorities, "/tor/keys/all")
+        }
         .Authorities => {
             c.authorities = read_authorities(body, c.config.authorities, now)?
             c.get(i, .Consensus, "/tor/status-vote/current/consensus-microdesc")
@@ -623,14 +675,14 @@ fn Client.document(mut c: Client, i: u64, job: Job, body: [u8]) fails { Bad } {
 }
 
 /// Asks for the relays the new consensus lists that this client has no keys for.
-fn Client.load_relays(mut c: Client, i: u64) {
+fn Client.load_relays(mut c: Client, i: u64, batch: u64 = BATCH) {
     let missing: Vec<str> = []
     if c.loading is .Some(d) {
         for l in d.listed { if !c.known.contains(digest_name(l.digest)) { missing.push(digest_name(l.digest)) } }
     }
     let at = 0u64
     while at < missing.len() {
-        let end = std.num.min(at + BATCH, missing.len())
+        let end = std.num.min(at + batch, missing.len())
         c.get(i, .Relays, "/tor/micro/d/${std.text.join(missing.slice(at, end), "-")}")
         at = end
     }
@@ -643,7 +695,16 @@ fn Client.use_directory(mut c: Client, i: u64) fails { Bad } {
         if l.relay.weight == 0 { continue }
         if c.known.lookup(digest_name(l.digest)) is .Some(k) { relays.push(Relay { ed: k.ed, ntor: k.ntor, ..l.relay }) }
     }
-    if !relays.any({ r => r.ed == c.config.entry }) || relays.len() < 4 { c.directory_later(i); return }
+    if relays.len() < 4 { c.directory_later(i); return }
+    if c.bridge is .Some(b) {
+        if relays.any({ r => r.ed == b.ed || r.rsa == b.rsa }) { fail Bad { why: "bridge is also listed" } }
+        relays.push(b)
+    } else if !relays.any({ r => r.ed == c.config.entry }) { c.directory_later(i); return }
+    if !d.current_at(c.now_ms) { c.directory_later(i); return }
+    if c.consensus is .Some(previous) && d.valid_after <= previous.valid_after {
+        c.directory_later(i)
+        return
+    }
     let first = c.consensus.is_none()
     c.relays = move relays
     c.consensus = .Some(d)
@@ -724,7 +785,7 @@ fn Client.introduce_next(mut c: Client, id: u64) {
 }
 
 test "a relay without a directory yet is asked again, and a forged directory ends the client" {
-    let config = Config { authorities: [[1; 20]], entry: [0; 32], entry_addr: [127, 0, 0, 1], entry_port: 1 }
+    let config = Config { authorities: [[1; 20]], entry: [0; 32], entry_addr: [127, 0, 0, 1], entry_port: 1, bridge: .None }
     let c = Client.start(config, [7; 32], 0)
     c.tls.stage = .Open
     c.link = .Open
@@ -744,4 +805,42 @@ test "a relay without a directory yet is asked again, and a forged directory end
     let forged = c.circuits[0].streams[0].id
     c.circuits[0].streams[0].body = std.bytes.of_str("HTTP/1.0 200 OK\r\n\r\nnetwork-status-version 3\ndirectory-signature x\n")
     assert (try c.stream_cell(0, RelayCell { hop: 0, command: 3, stream: forged, data: [], digest: [0; 20] })).is_err()
+}
+
+test "the bridge startup deadline permanently closes the client even after a clock rollback" {
+    let config = Config { authorities: [[1; 20]], entry: [0; 32], entry_addr: [127, 0, 0, 1], entry_port: 1, bridge: .Some([2; 20]) }
+    let c = Client.start(config, [7; 32], 0)
+    c.tick(60_000)?
+    assert (try c.tick(60_001)).is_err()
+    assert (try c.tick(59_000)).is_err()
+    assert (try c.output()).is_err()
+    assert (try c.receive([], 59_000)).is_err()
+}
+
+fn ready_fixture() -> Client {
+    let config = Config { authorities: [[1; 20]], entry: [0; 32], entry_addr: [127, 0, 0, 1], entry_port: 1, bridge: .None }
+    let c = Client.start(config, [7; 32], 1000)
+    c.directory_ms = 100000
+    c.consensus = .Some(Consensus { valid_after: 1, interval: 20, valid_until: 61, current: .None, previous: .None, params: Map.new(), listed: [] })
+    c
+}
+
+test "an unanswered refresh cannot extend directory validity" {
+    let c = ready_fixture()
+    c.tick(60999)?
+    assert c.is_ready()
+    assert (try c.tick(61000)).is_err()
+    assert !c.is_ready()
+    assert (try c.receive([], 2000)).is_err()
+    assert (try c.output()).is_err()
+}
+
+test "a suspended client checks time before receiving or dialing" {
+    let c = ready_fixture()
+    assert c.connect(Onion { key: [0;32] }, 80, 61000) == 0
+    assert !c.is_ready()
+    let early = ready_fixture()
+    assert (try early.receive([], 999)).is_err()
+    let late = ready_fixture()
+    assert (try late.receive([], 61000)).is_err()
 }

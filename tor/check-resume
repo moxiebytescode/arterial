@@ -1,0 +1,42 @@
+#!/bin/sh
+# After a stop, the onion service must start from a relay list made after the restart, not a saved one.
+# An old list makes it prepare for past time periods, so clients cannot find it (see resume_tests.blood).
+# Runs two networks side by side: one with tor/testnet, and one with a copy that keeps the saved lists,
+# which must fail. Needs the standard Tor program (TOR and TOR_GENCERT). Takes about two minutes.
+set -eu
+cd "$(dirname "$0")/.."
+base=${TESTNET_BASE:-21000}
+work=$(mktemp -d)
+trap 'for net in "$work"/net-*; do [ ! -d "$net" ] || tor/testnet stop "$net"; done; sleep 1; rm -rf "$work"' EXIT
+sed 's| "$dir"/\*/diff-cache$||' tor/testnet >"$work/keeps-lists"
+chmod +x "$work/keeps-lists"
+! cmp -s tor/testnet "$work/keeps-lists" || { echo "tor/check-resume: the broken copy is not broken" >&2; exit 1; }
+
+first_list() { # TESTNET NAME BASE: writes fresh, old or none for the first relay list after a resume
+    export TESTNET_BASE=$3
+    net=$work/net-$2
+    tor/testnet start "$net" $(($3 + 900)) >/dev/null
+    tor/testnet stop "$net"
+    # Longer than two votes, so every saved list is older than the restart.
+    sleep 45
+    rm -f "$net/onion/cached-microdesc-consensus"
+    started=$(date +%s)
+    "$1" resume "$net" &
+    resuming=$!
+    until list=$(sed -n 's/^valid-after //p' "$net/onion/cached-microdesc-consensus" 2>/dev/null) && [ -n "$list" ]; do
+        kill -0 $resuming 2>/dev/null || { echo none >"$work/$2"; return; }
+        sleep 0.2
+    done
+    wait $resuming
+    if [ "$(date -u -d "$list" +%s)" -ge $((started - 20)) ]; then echo fresh; else echo old; fi >"$work/$2"
+}
+first_list tor/testnet fixed "$base" & fixed=$!
+first_list "$work/keeps-lists" broken $((base + 1000)) & broken=$!
+wait $fixed || true
+wait $broken || true
+got=$(cat "$work/fixed" 2>/dev/null || echo none)
+[ "$got" = fresh ] || { echo "FAIL the service started from a relay list: $got" >&2; exit 1; }
+echo "PASS the service starts from a new relay list"
+got=$(cat "$work/broken" 2>/dev/null || echo none)
+[ "$got" = old ] || { echo "FAIL keeping the saved lists was not caught: $got" >&2; exit 1; }
+echo "PASS keeping the saved lists is caught"
