@@ -1,0 +1,139 @@
+/// Writes the document that tells callers where to meet a service (rend-spec-v3, HS-DESC). `read_descriptor`
+/// is the other half. The layout is C Tor's to the byte. It leaves out what this service does not offer.
+namespace tor
+
+/// Hours that every certificate lasts (C Tor, HS_DESC_CERT_LIFETIME).
+const CERT_HOURS: u64 = 54
+/// The middle layer is a multiple of this, which hides the number of introduction points.
+const DESCRIPTOR_PAD: u64 = 10_000
+/// Bytes of a signing seed, an unused x25519 secret, two salts and 16 clients that do not exist.
+const DESCRIPTOR_NOISE: u64 = 32 + 32 + 16 + 16 + 16 * 40
+
+/// The descriptor of `key` for one period, ready to upload. `now` is Unix seconds. `seed` is 32 fresh
+/// secret bytes for every call. A relay keeps it only if `revision` is above the one it has.
+fn write_descriptor(key: OnionKey, period: Period, points: Vec<Intro>, revision: u64, now: u64, seed: [u8; 32]) -> Vec<u8> fails { Bad } {
+    if points.is_empty() || points.len() > MAX_INTROS { fail Bad { why: "a descriptor lists 1 to 20 introduction points" } }
+    // Certificates count hours in 32 bits.
+    if now > 0xffff_ffff * 3600 - (CERT_HOURS + 1) * 3600 { fail Bad { why: "the clock is wrong" } }
+    let signer = key.at(period)
+    let blinded = signer.blinded()
+    let sub = subcredential(key.onion().key, blinded)
+
+    let hidden = std.bytes.Bytes.new()
+    hidden.push_str("arterial descriptor v1")
+    hidden.push_bytes(seed)
+    let noise = std.crypto.shake256(hidden, DESCRIPTOR_NOISE)
+    let signing = array32(noise[0..32])
+    let public = std.crypto.ed25519_public(signing)
+
+    let inner = std.bytes.Bytes.new()
+    inner.push_str("create2-formats 2\n")
+    // C Tor rounds the time down here and up below. The odd way round of both certificates is in the
+    // specification: the descriptor's key signs the point's keys.
+    let hours = now / 3600 + CERT_HOURS
+    for p in points {
+        if p.relay.port == 0 { fail Bad { why: "an introduction point has no IPv4 address" } }
+        let enc = edwards_of_x25519(p.enc) ?? fail Bad { why: "bad encryption key" }
+        let auth_cert = signed_by(signing, certificate(9, hours, p.auth, public))
+        let enc_cert = signed_by(signing, certificate(11, hours, enc, public))
+        put_point(mut inner, link_specifiers(p.relay), p.relay.ntor, auth_cert, p.enc, enc_cert)
+    }
+    let sealed = seal_layer(inner, noise[64..80], blinded, sub, revision, "hsdir-encrypted-data")
+    let middle = middle_layer(std.crypto.x25519_public(array32(noise[32..64])), noise[96..], sealed)
+    let outside = seal_layer(middle, noise[80..96], blinded, sub, revision, "hsdir-superencrypted-data")
+
+    let cert = certificate(8, (now + 3599) / 3600 + CERT_HOURS, public, blinded)
+    cert.push_bytes(signer.sign(cert)?)
+    let out = outer_document(cert, revision, outside)
+    let signed = std.bytes.of_str("Tor onion service descriptor sig v3")
+    signed.push_bytes(out)
+    out.push_str("signature ${std.enc.base64_str(std.crypto.ed25519_sign_bytes(signing, signed), .StandardNoPad)}\n")
+    std.mem.volatile_zero_slice(mut signing)
+    std.mem.volatile_zero_slice(mut noise)
+    out.into_vec()
+}
+
+/// A certificate without its signature (cert-spec): `signer` vouches for `key` until `hours` after 1970.
+fn certificate(kind: u8, hours: u64, key: [u8; 32], signer: [u8; 32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([1u8, kind])
+    out.push_u32_be(hours.to_u32())
+    out.push_byte(1)
+    out.push_bytes(key)
+    out.push_bytes([1u8, 0, 32, 4, 0])
+    out.push_bytes(signer)
+    out.into_vec()
+}
+
+fn signed_by(seed: [u8; 32], move cert: Vec<u8>) -> Vec<u8> {
+    cert.push_bytes(std.crypto.ed25519_sign_bytes(seed, cert))
+    cert
+}
+
+/// Base64 in lines of 64 between BEGIN and END, without a last newline.
+fn put_object(mut out: std.bytes.Bytes, name: str, raw: [u8]) {
+    out.push_str("-----BEGIN $name-----\n")
+    let text = std.enc.base64_str(raw, .Standard)
+    let at = 0u64
+    while at < text.len() {
+        let end = std.num.min(at + 64, text.len())
+        out.push_str(text[at..end])
+        out.push_str("\n")
+        at = end
+    }
+    out.push_str("-----END $name-----")
+}
+
+fn put_point(mut out: std.bytes.Bytes, specifiers: [u8], ntor: [u8; 32], auth_cert: [u8], enc: [u8; 32], enc_cert: [u8]) {
+    out.push_str("introduction-point ${std.enc.base64_str(specifiers, .Standard)}\n")
+    out.push_str("onion-key ntor ${std.enc.base64_str(ntor, .Standard)}\nauth-key\n")
+    put_object(mut out, "ED25519 CERT", auth_cert)
+    out.push_str("\nenc-key ntor ${std.enc.base64_str(enc, .Standard)}\nenc-key-cert\n")
+    put_object(mut out, "ED25519 CERT", enc_cert)
+    out.push_str("\n")
+}
+
+/// Every address admits everyone, but nobody can see that: `clients` holds 16 random entries of 40 bytes.
+fn middle_layer(ephemeral: [u8; 32], clients: [u8], sealed: [u8]) -> std.bytes.Bytes requires clients.len == 640 {
+    let out = std.bytes.Bytes.new()
+    out.push_str("desc-auth-type x25519\ndesc-auth-ephemeral-key ${std.enc.base64_str(ephemeral, .Standard)}\n")
+    for i in 0..16u64 {
+        let c = clients[40 * i..40 * i + 40]
+        out.push_str("auth-client ${std.enc.base64_str(c[0..8], .StandardNoPad)} ${std.enc.base64_str(c[8..24], .StandardNoPad)} ${std.enc.base64_str(c[24..40], .StandardNoPad)}\n")
+    }
+    out.push_str("encrypted\n")
+    put_object(mut out, "MESSAGE", sealed)
+    while out.len() % DESCRIPTOR_PAD != 0 { out.push_byte(0) }
+    out
+}
+
+/// Everything that the last signature covers.
+fn outer_document(cert: [u8], revision: u64, sealed: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("hs-descriptor 3\ndescriptor-lifetime 180\ndescriptor-signing-key-cert\n")
+    put_object(mut out, "ED25519 CERT", cert)
+    out.push_str("\nrevision-counter $revision\nsuperencrypted\n")
+    put_object(mut out, "MESSAGE", sealed)
+    out.push_str("\n")
+    out
+}
+
+/// What `open_layer` opens.
+fn seal_layer(plain: [u8], salt: [u8], blinded: [u8; 32], sub: [u8; 32], revision: u64, purpose: str) -> Vec<u8> requires salt.len == 16 {
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(blinded)
+    input.push_bytes(sub)
+    input.push_bytes(int8(revision))
+    input.push_bytes(salt)
+    input.push_str(purpose)
+    let keys = std.crypto.shake256(input, 80)
+    let body = std.slice.to_vec(plain)
+    let n = body.len()
+    let cipher = Ctr.new(keys[0..32], keys[32..48])
+    cipher.apply(mut body.items.slice_mut(0, n))
+    let mac = sha3([int8(32), keys[48..80], int8(16), salt, body])
+    let out = std.slice.to_vec(salt)
+    out.push_bytes(body)
+    out.push_bytes(mac)
+    out
+}

@@ -1,0 +1,554 @@
+/// The service half against known answers and against our caller half.
+///
+/// Where the recorded values come from:
+/// - Introduction, one-time keys and proof: Tor specification, rend-spec appendix G.1.
+/// - ntor keys: C Tor 0.4.9.11, src/test/ntor_ref.py `server`, asked for 92 bytes, with every secret set to a
+///   repeated byte.
+/// - ESTABLISH_INTRO, the pass and the cells: a separate Python program that follows the specification with
+///   hashlib, textbook Ed25519 and `openssl enc -aes-256-ctr`.
+namespace tor
+
+fn answer_hex(text: str) -> Vec<u8> {
+    (try std.enc.hex_decode_vec(text)).ok() ?? []
+}
+fn answer_bytes(n: u8) -> [u8; 32] { [n; 32] }
+
+const G1_AUTH: str = "34e171e4358e501bff21ed907e96ac6bfef697c779d040bbaf49acc30fc5d21f"
+const G1_ENC: str = "8e5127a40e83aabf6493e41f142b6ee3604b85a3961cd7e38d247239aff71979"
+const G1_ENC_SECRET: str = "a0ed5dbf94eeb2edb3b514e4cf6abff6022051cc5f103391f1970a3fcd15296a"
+const G1_SUB: str = "0085d26a9deba252263bf0231aeac59b17ca11bad8a218238ad6487cbad68b57"
+const G1_X_SECRET: str = "60b4d6bf5234dcf87a4e9d7487bdf3f4a69b6729835e825ca29089cfdda1e341"
+const G1_Y_SECRET: str = "68cb5188ca0cd7924250404fab54ee1392d3d2b9c049a2e446513875952f8f55"
+const G1_Y: str = "8fbe0db4d4a9c7ff46701e3e0ee7fd05cd28be4f302460addeec9e93354ee700"
+const G1_PROOF: str = "4a92e8437b8424d5e5ec279245d5c72b25a0327acf6daf902079fcb643d8b208"
+const G1_SEED: str = "4d0c72fe8aff35559d95ecc18eb5a36883402b28cdfd48c8a530a5a3d7d578db"
+
+fn g1_plain() -> Vec<u8> {
+    let out = answer_hex("6bd364c12638dd5c3be23d76aca05b04e6ce932c0101000100200de6130e4fcac4edda24e21220cc3eadae403ef6b7d11c8273ac71908de565450300067f00000113890214f823c4f8cc085c792e0aee0283fe00ad7520b37d0320728d5df39b7b7077a0118a900ff4456c382f0041300acf9c58e51c392795ef87")
+    while out.len() < 190 { out.push(0) }
+    out
+}
+
+fn g1_message() -> Vec<u8> {
+    answer_hex("000000000000000000000000000000000000000002002034e171e4358e501bff21ed907e96ac6bfef697c779d040bbaf49acc30fc5d21f00bf04348b46d09aed726f1d66c618fdea1de58e8cb8b89738d7356a0c59111d5dadbecccb38e378304dcc179d3d9e437b452af5702ced2ccfec085bc02c4c175fa446525c1b9d5530563c362fdffb802dab8cd9ebc7a5ee17da62e37deeb0eb187fbb48c63298b0e83f391b7566f42adc97c46ba7588278273a44ce96bc68ffdae31ef5f0913b9a9c7e0f173dbc0bddcd4acb4c4600980a7ddd9eaec6e7f3fa3fc37cd95e5b8bfb3e35717012b78b4930569f895cb349a07538e42309c993223aea77ef8aea64f25ddee97da623f1aec0a47f150002150455845c385e5606e41a9a199e7111d54ef2d1a51b7554d8b3692d85ac587fb9e69df990efb776d8")
+}
+
+fn g1_keys() -> PointKeys {
+    let keys = PointKeys.new(answer_bytes(0), array32(answer_hex(G1_ENC_SECRET)))
+    keys.auth = array32(answer_hex(G1_AUTH))
+    keys
+}
+
+fn g1_relay() -> Relay {
+    Relay {
+        rsa: array20(answer_hex("f823c4f8cc085c792e0aee0283fe00ad7520b37d"))
+        ed: array32(answer_hex("728d5df39b7b7077a0118a900ff4456c382f0041300acf9c58e51c392795ef87"))
+        ntor: answer_bytes(9), addr: [127, 0, 0, 1], port: 5001, hsdir: false, weight: 0
+    }
+}
+
+/// A caller that follows the specification and can put anything into its message. The proof covers
+/// `head | X | C` from byte `from`, which is 0 in real messages.
+fn answer_sealed(secret: [u8; 32], auth: [u8; 32], enc: [u8; 32], sub: [u8; 32], head: [u8], plain: [u8], from: u64) -> Vec<u8> fails { Bad } {
+    let name = "tor-hs-ntor-curve25519-sha3-256-1"
+    let mine = std.crypto.x25519_public(secret)
+    let input = std.slice.to_vec(exchange(secret, enc)?)
+    input.push_bytes(auth)
+    input.push_bytes(mine)
+    input.push_bytes(enc)
+    input.push_bytes(std.bytes.of_str("$name$name:hs_key_extract$name:hs_key_expand"))
+    input.push_bytes(sub)
+    let keys = std.crypto.shake256(input, 64)
+    let body = std.slice.to_vec(plain)
+    let iv: [u8; 16] = [0; 16]
+    let cipher = Ctr.new(keys[0..32], iv)
+    let n = body.len()
+    cipher.apply(mut body.items.slice_mut(0, n))
+    let out = std.slice.to_vec(head)
+    out.push_bytes(mine)
+    out.push_bytes(body)
+    out.push_bytes(sha3([int8(32), keys[32..64], out[from..]]))
+    out
+}
+
+test "the published introduction is opened and answered with the published proof" {
+    let keys = g1_keys()
+    assert keys.enc == array32(answer_hex(G1_ENC))
+    let sub = array32(answer_hex(G1_SUB))
+    let call = open_call(keys, [answer_bytes(1), sub], g1_message())?
+    assert call.plain == g1_plain()
+    let (mine, proof, _) = finish_call(keys, call.client, call.shared, array32(answer_hex(G1_Y_SECRET)))?
+    assert std.enc.hex_str(mine) == G1_Y && std.enc.hex_str(proof) == G1_PROOF
+    // The test's own caller makes the published bytes, so the tests below may rely on it.
+    let head = g1_message()
+    head.truncate(56)
+    let x = array32(answer_hex(G1_X_SECRET))
+    assert answer_sealed(x, keys.auth, keys.enc, sub, head, g1_plain(), 0)? == g1_message()
+    // It asks for congestion control, which we never offer. With another extension it is answered.
+    let onion = Onion { key: answer_bytes(3) }
+    match try read_call(keys, [sub], onion, [g1_relay()], g1_message()) {
+        .Err(e) => assert e.why == "the caller asks for congestion control"
+        .Ok(_) => assert false
+    }
+    let plain = g1_plain()
+    plain[21] = 5
+    let other = answer_sealed(x, keys.auth, keys.enc, sub, head, plain, 0)?
+    let read = read_call(keys, [sub], onion, [g1_relay()], other)?
+    assert read.caller == .None && read.meeting.port == 5001
+    assert std.enc.hex_str(read.cookie) == "6bd364c12638dd5c3be23d76aca05b04e6ce932c"
+    assert std.enc.hex_str(read.meeting.ntor) == "0de6130e4fcac4edda24e21220cc3eadae403ef6b7d11c8273ac71908de56545"
+    let (body, _) = reply(keys, read, array32(answer_hex(G1_Y_SECRET)), answer_bytes(8))?
+    assert body.len() == 168 && body[0..20] == read.cookie
+    assert std.enc.hex_str(body[20..84]) == "$G1_Y$G1_PROOF"
+}
+
+/// Which layer the service puts at the far end. Only `Right` is correct.
+@derive(Copy, Eq, Show)
+enum AnswerLayer { Right, NotReversed, CiphersOnly }
+
+fn answer_layer(kind: AnswerLayer) -> Hop {
+    let seed = answer_hex(G1_SEED)
+    seed.push_bytes(std.bytes.of_str("tor-hs-ntor-curve25519-sha3-256-1:hs_key_expand"))
+    let hop = Hop.service(std.crypto.shake256(seed, 128))
+    if kind is .NotReversed { return hop }
+    hop = hop.reversed()
+    if kind is .CiphersOnly { std.mem.swap(mut hop.out_sum, mut hop.back_sum) }
+    hop
+}
+
+fn answer_cell(i: u64, salt: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for j in 0..(i * 37 + salt) % 499 { out.push(((i * 7 + j + salt) & 255).to_u8()) }
+    out
+}
+
+/// Sends the recorded thousand cells each way. Names the first difference, or nothing.
+fn answer_recorded(move service: Hop) -> str {
+    let near: Vec<Hop> = [answer_layer(.NotReversed)]
+    let far: Vec<Hop> = [service]
+    let to = std.crypto.Sha3_256.new()
+    let back = std.crypto.Sha3_256.new()
+    for i in 0..1000u64 {
+        let (body, sent) = seal_relay(mut near, 2, 7, answer_cell(i, 1))
+        to.update(body)
+        let cell = (try open_relay(mut far, move body)).ok() ?? return "the service cannot read"
+        if cell.data != answer_cell(i, 1) || cell.stream != 7 || cell.digest != sent { return "the service reads something else" }
+        if i == 99 && std.enc.hex_str(cell.digest) != "57f5d6484205bf714745bbcd197d59a9ef4e58ec" { return "wrong digest to confirm" }
+        let (answer, proof) = seal_relay(mut far, 2, 7, answer_cell(i, 2))
+        back.update(answer)
+        if i == 99 && std.enc.hex_str(proof) != "122017bbac9d670f21d8794728664df15e1cbc4b" { return "wrong digest to expect" }
+        let read = (try open_relay(mut near, move answer)).ok() ?? return "the caller cannot read"
+        if read.data != answer_cell(i, 2) || read.digest != proof { return "the caller reads something else" }
+    }
+    if std.enc.hex_str(to.finish()) != "ff24f0500cb0a1dd9d7b07deb5c2390819fea59bf19ccb6846aeb75bfeca6f55" { return "other cells to the service" }
+    if std.enc.hex_str(back.finish()) != "b38b15b445e25908e06d7a7ec4b3245c42cbb17d3ad24c11ef9d3cb130f5ed45" { return "other cells to the caller" }
+    ""
+}
+
+test "the service's layer makes and reads the recorded cells, and half reversed layers do not" {
+    let sub = array32(answer_hex(G1_SUB))
+    let call = open_call(g1_keys(), [sub], g1_message())?
+    let (_, _, layer) = finish_call(g1_keys(), call.client, call.shared, array32(answer_hex(G1_Y_SECRET)))?
+    assert answer_recorded(move layer) == ""
+    assert answer_recorded(answer_layer(.Right)) == ""
+    assert answer_recorded(answer_layer(.NotReversed)) == "the service cannot read"
+    assert answer_recorded(answer_layer(.CiphersOnly)) == "the service cannot read"
+}
+
+test "a circuit keeps the nonce of its key exchange, and registers with the last relay's" {
+    let relay = g1_relay()
+    relay.ntor = array32(answer_hex("0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20"))
+    for i in 0..20u64 { relay.rsa[i] = (i + 1).to_u8() }
+    let answer = answer_hex("7b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b14fae00bcc3c5308655566b03a30fe60e3b150c5298ed397caf0dd7b97155cbd88")
+    let made = answer_hex("e25ffffde25404733f37397f3f9fde5f04969bd6e8cf7bb6e1a432d2e3abc74838f9e3b79672a3299f9d8c6d55479c6c7a5e9e3fe5d3b918b66bee3de799e45ad9dfd18fd59371acaab5b3ae653bf883a41bb0093c757c2ea18620a3")
+    let hop = ntor_finish(relay, answer_bytes(0x11), answer)?
+    assert hop.nonce == array20(made[72..92])
+    // The other 72 bytes still give the same cells.
+    let plain: Vec<Hop> = [Hop.relay(made[0..72])]
+    let last: Vec<Hop> = [hop]
+    let (a, _) = seal_relay(mut plain, 9, 0, b"same")
+    let (b, _) = seal_relay(mut last, 9, 0, b"same")
+    assert a == b
+
+    let keys = PointKeys.new(answer_bytes(0x44), answer_bytes(1))
+    let good = "020020d759793bbc13a2819a827c76adb6fba8a49aee007f49f2d0992d99b825ad2c4800effd09c6d5c850f273507ad14658ecbdc577fc5914c29aea5255bf56455693b50040dbb731b6120f0106944d305562ae0cdfb18bc7346d367e61dfb9282fb6367311d702febf04d40eb6eca451ee28c9bc6c945871360dfd31ddd90a8b2b4cda7b01"
+    let first = Hop.relay(std.rand.stream_bytes(1, 72))
+    first.nonce = [7; 20]
+    let path: Vec<Hop> = [first]
+    path.append_move(move last)
+    let message = establish(keys, path)
+    assert message.len() == 134 && std.enc.hex_str(message) == good
+    // The nonce of another relay, or the first 20 bytes of the keys, gives a message the relay would refuse.
+    path[1].nonce = [7; 20]
+    assert std.enc.hex_str(establish(keys, path)) != good
+    path[1].nonce = array20(made[0..20])
+    assert std.enc.hex_str(establish(keys, path)) != good
+}
+
+test "the first relay's key exchange also gives its nonce" {
+    let mine: [u8; 20] = [1; 20]
+    let seed: Vec<u8> = []
+    seed.push_bytes(mine)
+    seed.push_bytes([2u8; 20])
+    seed.push(0)
+    // tor-spec, KDF-TOR: KH is the first digest, and the relay sends it back as its proof.
+    let nonce = std.crypto.sha1(seed)
+    let answer = Vec.filled<u8>(20, 2)
+    answer.push_bytes(nonce)
+    let hop = fast_keys(mine, answer)?
+    assert hop.nonce == nonce
+}
+
+fn answer_path(seed: u64) -> (Vec<Hop>, Vec<Hop>) {
+    let near: Vec<Hop> = []
+    let relays: Vec<Hop> = []
+    for i in 0..3u64 {
+        let keys = std.rand.stream_bytes(seed * 10 + i, 72)
+        near.push(Hop.relay(keys))
+        relays.push(Hop.relay(keys).reversed())
+    }
+    (near, relays)
+}
+
+/// What the six relays do to a cell on its way from one end to the other.
+fn answer_carry(mut from: Vec<Hop>, mut to: Vec<Hop>, mut body: Vec<u8>) {
+    for i in 0..3u64 { from[i].back.apply(mut body.items.slice_mut(0, CELL_BODY)) }
+    for i in 0..3u64 { to[2 - i].out.apply(mut body.items.slice_mut(0, CELL_BODY)) }
+}
+
+test "our caller and our service meet and exchange a thousand cells each way over six relays" {
+    let keys = PointKeys.new(answer_bytes(0x21), answer_bytes(0x22))
+    let point = Intro { relay: g1_relay(), auth: keys.auth, enc: keys.enc }
+    let x = answer_bytes(0x23)
+    let sub = answer_bytes(0x24)
+    let cookie: [u8; 20] = [0x25; 20]
+    let message = introduce(point, x, sub, cookie, g1_relay())?
+    // Both descriptors name the same point, so either subcredential must do.
+    let call = read_call(keys, [answer_bytes(1), sub], Onion { key: answer_bytes(3) }, [g1_relay()], message)?
+    assert read_call(keys, [sub, answer_bytes(1)], Onion { key: answer_bytes(3) }, [g1_relay()], message)?.seal == call.seal
+    assert call.cookie == cookie && call.caller == .None && call.meeting == g1_relay()
+    let (body, end) = reply(keys, call, answer_bytes(0x26), answer_bytes(0x27))?
+    let (caller, caller_relays) = answer_path(1)
+    let (service, service_relays) = answer_path(2)
+    caller.push(meet(point, x, body[20..])?)
+    service.push(end)
+    let sent: [u64; 2] = [0, 0]
+    let order = std.rand.stream_bytes(5, 4000)
+    for turn in order {
+        let from_caller = if sent[0] == 1000 { false } else { sent[1] == 1000 || turn & 1 == 0 }
+        let side = if from_caller { 0u64 } else { 1u64 }
+        if sent[side] == 1000 { break }
+        let data = answer_cell(sent[side], side + 3)
+        let (cell, proof) = if from_caller { seal_relay(mut caller, 2, 1, data) } else { seal_relay(mut service, 2, 1, data) }
+        if from_caller { answer_carry(mut caller_relays, mut service_relays, mut cell) } else { answer_carry(mut service_relays, mut caller_relays, mut cell) }
+        let got = if from_caller { open_relay(mut service, move cell)? } else { open_relay(mut caller, move cell)? }
+        assert got.hop == 3 && got.data == data && got.digest == proof
+        sent[side] += 1
+    }
+    assert sent[0] == 1000 && sent[1] == 1000
+    // A second attempt is the same answer. Another one-time key is another answer.
+    let (again, _) = reply(keys, call, answer_bytes(0x26), answer_bytes(0x27))?
+    let (other, _) = reply(keys, call, answer_bytes(0x28), answer_bytes(0x29))?
+    assert again == body && other[20..84] != body[20..84] && other[84..] != body[84..]
+    assert (try meet(point, x, other[84..])).is_err()
+}
+
+/// What a caller may send, one difference at a time from a good call by a member.
+@derive(Copy, Eq, Show)
+enum AnswerCase {
+    Good, OtherPeriod, OldPeriod, NoPass, Unknown, ShortPass, LongPass, ForgedPass, PassElsewhere, SecondPass, PassTwice, OpenPass
+    Congestion, KeyType, KeySize, OtherEd, OtherRsa, OtherAddress, OtherPort, NoAddress, NoIdentity, Ipv6
+    OtherPoint, OldId, PointType, HeadChanged, HeadExtension, MacFromKey, MacChanged, SealChanged, LowOrder, Largest, TooLarge
+}
+
+const ANSWER_CASES: [AnswerCase; 33] = [
+    .Good, .OtherPeriod, .OldPeriod, .NoPass, .Unknown, .ShortPass, .LongPass, .ForgedPass, .PassElsewhere, .SecondPass, .PassTwice, .OpenPass,
+    .Congestion, .KeyType, .KeySize, .OtherEd, .OtherRsa, .OtherAddress, .OtherPort, .NoAddress, .NoIdentity, .Ipv6,
+    .OtherPoint, .OldId, .PointType, .HeadChanged, .HeadExtension, .MacFromKey, .MacChanged, .SealChanged, .LowOrder, .Largest, .TooLarge,
+]
+
+@derive(Copy, Eq, Hash, Show)
+enum AnswerVerdict { Start, Member, Nobody, Refused }
+
+/// The rule, as a list: who the service thinks is calling.
+@derive(Copy)
+struct AnswerRule {}
+
+impl verify.Named<AnswerCase> for AnswerRule {
+    fn action_name(_m: Self, a: AnswerCase) -> str { "$a" }
+}
+
+impl verify.Model<AnswerVerdict, AnswerCase> for AnswerRule {
+    fn init(_m: Self, mut out: Vec<AnswerVerdict>) { out.push(.Start) }
+    fn actions(_m: Self, _s: AnswerVerdict, mut out: Vec<AnswerCase>) { for a in ANSWER_CASES { out.push(a) } }
+    fn step(_m: Self, _s: AnswerVerdict, a: AnswerCase) -> Option<AnswerVerdict> {
+        .Some(match a {
+            // Unknown parts are skipped, and a call reads the same in both periods.
+            .Good | .OtherPeriod | .Unknown | .HeadExtension | .Ipv6 | .PassTwice | .Largest => .Member
+            // A pass that proves nothing names nobody. The pass is read only from the sealed part.
+            .NoPass | .ShortPass | .LongPass | .ForgedPass | .PassElsewhere | .SecondPass | .OpenPass => .Nobody
+            _ => .Refused
+        })
+    }
+}
+
+fn answer_extend(mut out: Vec<u8>, kind: u8, body: [u8]) {
+    out.push(kind)
+    out.push(body.len.to_u8())
+    out.push_bytes(body)
+}
+
+const ANSWER_ONION: [u8; 32] = [0x34, 0xb4, 0xd9, 0x04, 0x31, 0x56, 0xcb, 0x6d, 0xcf, 0x0b, 0xeb, 0x0a, 0x29, 0x49, 0xb7, 0x55, 0x9c, 0x94, 0x0d, 0x2b, 0xcb, 0x6d, 0xbe, 0x8c, 0x53, 0xa9, 0xb3, 0x02, 0x78, 0xe3, 0xa7, 0x46]
+
+/// The recorded pass of member key 0x55 for `ANSWER_ONION`.
+fn answer_pass() -> Vec<u8> {
+    answer_hex("c6822637c7d310ec57627be00ba259d253749f4aaf644470cffbe53a35f732422c13c85634790911dbc49907add2d2739278689cbeba4f5aeeccacba9d2b2c0a976db7ecb4336b7de7701ce2284b46ea8fc88e365dc566c9324184521b52c803")
+}
+
+fn answer_message(a: AnswerCase) -> Vec<u8> fails { Bad } {
+    let keys = PointKeys.new(answer_bytes(0x21), answer_bytes(0x22))
+    let head = Vec.filled<u8>(20, 0)
+    if a is .OldId { head[19] = 1 }
+    head.push_bytes([if a is .PointType { 1u8 } else { 2 }, 0, 32])
+    let auth = if a is .OtherPoint { std.crypto.ed25519_public(answer_bytes(0x20)) } else { keys.auth }
+    head.push_bytes(auth)
+    let pass = answer_pass()
+    head.push(if a is .HeadExtension { 2 } else if a is .OpenPass { 1 } else { 0 })
+    if a is .HeadExtension { answer_extend(mut head, 1, []); answer_extend(mut head, 0xff, [1, 2, 3]) }
+    if a is .OpenPass { answer_extend(mut head, 0xa7, pass) }
+
+    let forged = pass.clone()
+    forged[40] ^= 1
+    if a is .PassElsewhere {
+        // A good signature by the same member, for another address.
+        let signed = std.bytes.of_str("arterial call v1")
+        signed.push_bytes(answer_bytes(0x77))
+        forged = std.slice.to_vec(std.crypto.ed25519_public(answer_bytes(0x55)))
+        forged.push_bytes(std.crypto.ed25519_sign_bytes(answer_bytes(0x55), signed))
+    }
+    let plain = Vec.filled<u8>(20, 0x25)
+    match a {
+        .NoPass | .OpenPass => plain.push(0)
+        .ShortPass => { plain.push(1); answer_extend(mut plain, 0xa7, pass[0..95]) }
+        .LongPass => { pass.push(0); plain.push(1); answer_extend(mut plain, 0xa7, pass) }
+        .ForgedPass | .PassElsewhere => { plain.push(1); answer_extend(mut plain, 0xa7, forged) }
+        .SecondPass => { plain.push(2); answer_extend(mut plain, 0xa7, forged); answer_extend(mut plain, 0xa7, pass) }
+        .PassTwice => { plain.push(2); answer_extend(mut plain, 0xa7, pass); answer_extend(mut plain, 0xa7, forged) }
+        .Unknown => { plain.push(3); answer_extend(mut plain, 2, [9; 41]); answer_extend(mut plain, 0xa7, pass); answer_extend(mut plain, 0xff, []) }
+        .Congestion => { plain.push(2); answer_extend(mut plain, 1, []); answer_extend(mut plain, 0xa7, pass) }
+        _ => { plain.push(1); answer_extend(mut plain, 0xa7, pass) }
+    }
+    plain.push(if a is .KeyType { 2 } else { 1 })
+    plain.push(0)
+    plain.push(if a is .KeySize { 33 } else { 32 })
+    if a is .KeySize { plain.push(9) }
+    plain.push_bytes(answer_bytes(0x31))
+    let relay = g1_relay()
+    if a is .OtherEd { relay.ed[31] ^= 1 }
+    if a is .OtherRsa { relay.rsa[0] ^= 1 }
+    if a is .OtherAddress { relay.addr[3] = 2 }
+    if a is .OtherPort { relay.port = 5002 }
+    plain.push(if a is .Ipv6 { 4 } else if a is .NoAddress | .NoIdentity { 2 } else { 3 })
+    if a is .Ipv6 { answer_extend(mut plain, 1, [1; 18]) }
+    if !(a is .NoAddress) {
+        let place = std.slice.to_vec(relay.addr)
+        place.push((relay.port >> 8).to_u8())
+        place.push((relay.port & 255).to_u8())
+        answer_extend(mut plain, 0, place)
+    }
+    if !(a is .NoIdentity) { answer_extend(mut plain, 2, relay.rsa) }
+    answer_extend(mut plain, 3, relay.ed)
+    let size = if a is .Largest { 490 - 120u64 } else if a is .TooLarge { 491 - 120u64 } else { 246 }
+    while plain.len() < size { plain.push(0) }
+
+    let sub = if a is .OtherPeriod { answer_bytes(0x42) } else if a is .OldPeriod { answer_bytes(0x43) } else { answer_bytes(0x41) }
+    let out = answer_sealed(answer_bytes(0x23), auth, keys.enc, sub, head, plain, if a is .MacFromKey { 20 } else { 0 })?
+    let n = out.len()
+    if a is .HeadChanged {
+        // The introduction relay adds an extension of its own.
+        let longer = std.slice.to_vec(out[0..55])
+        longer.push_bytes([1u8, 9, 0])
+        longer.push_bytes(out[56..])
+        return longer
+    }
+    if a is .MacChanged { out[n - 1] ^= 128 }
+    if a is .SealChanged { out[100] ^= 1 }
+    if a is .LowOrder { for i in 0..32u64 { out[56 + i] = 0 } }
+    out
+}
+
+/// Ways to use the real reader wrongly, or a caller's word taken where the rule wants a check.
+@derive(Copy, Eq, Show)
+enum AnswerFault { None, FirstPeriodOnly, AnyRelay, AnyAddress }
+
+struct AnswerReader { fault: AnswerFault, last: AnswerVerdict }
+
+fn answer_verdict(fault: AnswerFault, a: AnswerCase, message: [u8]) -> AnswerVerdict {
+    let keys = PointKeys.new(answer_bytes(0x21), answer_bytes(0x22))
+    let subs: Vec<[u8; 32]> = [answer_bytes(0x41), answer_bytes(0x42)]
+    if fault is .FirstPeriodOnly { subs.truncate(1) }
+    let decoy = g1_relay()
+    decoy.ed = answer_bytes(1)
+    decoy.rsa = [1; 20]
+    let relays: Vec<Relay> = [decoy, g1_relay()]
+    if fault is .AnyRelay {
+        let any = g1_relay()
+        any.port = 5002
+        relays.push(any)
+    }
+    let onion = Onion { key: if fault is .AnyAddress && a is .PassElsewhere { answer_bytes(0x77) } else { ANSWER_ONION } }
+    let call = (try read_call(keys, subs, onion, relays, message)).ok() ?? return .Refused
+    let want = g1_relay()
+    want.ntor = answer_bytes(0x31)
+    if !(fault is .AnyRelay) && call.meeting != want { return .Start }
+    match call.caller {
+        .None => .Nobody
+        .Some(key) => if key == std.crypto.ed25519_public(answer_bytes(0x55)) { .Member } else { .Start }
+    }
+}
+
+impl verify.Sut<AnswerVerdict, AnswerCase> for AnswerReader {
+    fn reset(mut t: Self) { t.last = .Start }
+    fn apply(mut t: Self, a: AnswerCase) fails { verify.Refused } {
+        let message = (try answer_message(a)).ok() ?? fail verify.Refused {}
+        t.last = answer_verdict(t.fault, a, message)
+    }
+    fn observe(t: Self) -> AnswerVerdict { t.last }
+}
+
+test "a call is answered only with complete evidence, and names a member only with that member's pass" {
+    let spec = verify.spec<AnswerRule, AnswerVerdict, AnswerCase>(AnswerRule {})
+    let space = spec.explore(.{ name: "calls", deadlock: true })
+    assert space.states_len() == 4 && space.generated_edges() == 4 * 33
+    let reader = AnswerReader { fault: .None, last: .Start }
+    spec.try_conform(space, mut reader, .{ name: "calls" }).assert_proved()
+    for fault in [AnswerFault.FirstPeriodOnly, .AnyRelay, .AnyAddress] {
+        reader.fault = fault
+        verify.breaks("$fault", spec.try_conform(space, mut reader, .{ name: "calls" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "each refusal comes from its own check" {
+    let keys = PointKeys.new(answer_bytes(0x21), answer_bytes(0x22))
+    let subs: Vec<[u8; 32]> = [answer_bytes(0x41), answer_bytes(0x42)]
+    let table: Vec<(str, Vec<AnswerCase>)> = [
+        ("an altered introduction", [.OldPeriod, .MacFromKey, .MacChanged, .SealChanged, .HeadChanged]),
+        ("the meeting relay is not in the directory", [.OtherEd, .OtherRsa, .OtherAddress, .OtherPort, .NoIdentity]),
+        ("an introduction point has no IPv4 address", [.NoAddress]),
+        ("obsolete introduction", [.OldId]),
+        ("an introduction for another point", [.OtherPoint, .PointType]),
+        ("the caller asks for congestion control", [.Congestion]),
+        ("unknown circuit key type", [.KeyType, .KeySize]),
+        ("bad key share", [.LowOrder]),
+        ("long introduction", [.TooLarge]),
+    ]
+    for (want, cases) in table {
+        for a in cases {
+            match try read_call(keys, subs, Onion { key: ANSWER_ONION }, [g1_relay()], answer_message(a)?) {
+                .Err(e) => assert e.why == want
+                .Ok(_) => assert false
+            }
+        }
+    }
+}
+
+test "a repeated call has the same seal, and no other call has" {
+    let keys = PointKeys.new(answer_bytes(0x21), answer_bytes(0x22))
+    let seals: Vec<[u8; 32]> = []
+    for a in [AnswerCase.Good, .OtherPeriod, .NoPass, .Ipv6] {
+        let message = answer_message(a)?
+        let read = read_call(keys, [answer_bytes(0x41), answer_bytes(0x42)], Onion { key: ANSWER_ONION }, [g1_relay()], message)?
+        assert read.seal == std.crypto.sha3_256(message[56..])
+        assert !seals.contains(read.seal)
+        seals.push(read.seal)
+    }
+}
+
+/// A message whose proof begins inside the caller's key, one byte early. A caller finds a key that makes such
+/// a proof right after a few hundred tries, so the size must be checked beside the proof.
+fn answer_overlap(secret: [u8; 32], keys: PointKeys, sub: [u8; 32], head: [u8]) -> (Vec<u8>, bool) fails { Bad } {
+    let name = "tor-hs-ntor-curve25519-sha3-256-1"
+    let mine = std.crypto.x25519_public(secret)
+    let input = std.slice.to_vec(exchange(secret, keys.enc)?)
+    input.push_bytes(keys.auth)
+    input.push_bytes(mine)
+    input.push_bytes(keys.enc)
+    input.push_bytes(std.bytes.of_str("$name$name:hs_key_extract$name:hs_key_expand"))
+    input.push_bytes(sub)
+    let out = std.slice.to_vec(head)
+    out.push_bytes(mine[0..31])
+    let proof = sha3([int8(32), std.crypto.shake256(input, 64)[32..64], out])
+    out.push_bytes(proof)
+    (out, proof[0] == mine[31])
+}
+
+test "a proof that overlaps the caller's key is refused by its size" {
+    let sub = array32(answer_hex(G1_SUB))
+    let head = g1_message()
+    head.truncate(56)
+    let secret = answer_bytes(0)
+    let found = false
+    for n in 0..5000u64 {
+        std.bytes.store_u64_be_slice(mut secret, 8, n)
+        let (message, fits) = answer_overlap(secret, g1_keys(), sub, head)?
+        if !fits { continue }
+        found = true
+        match try open_call(g1_keys(), [sub], message) {
+            .Err(e) => assert e.why == "message is too short"
+            .Ok(_) => assert false
+        }
+        break
+    }
+    assert found
+}
+
+test "no introduction can stop the service except by being refused" {
+    let keys = g1_keys()
+    let sub = array32(answer_hex(G1_SUB))
+    let whole = g1_message()
+    for n in 0..whole.len() { assert (try open_call(keys, [sub], whole[0..n])).is_err() }
+    for i in 0..whole.len() {
+        let changed = whole.clone()
+        changed[i] ^= 1 << (i % 8).to_u8()
+        assert (try open_call(keys, [sub], changed)).is_err()
+    }
+    assert (try open_call(keys, [], whole)).is_err()
+    let relays: Vec<Relay> = [g1_relay()]
+    let onion = Onion { key: ANSWER_ONION }
+    let head = whole.clone()
+    head.truncate(56)
+    let refused = 0u64
+    for seed in 0..1000u64 {
+        // Bytes from the introduction relay, with a right beginning in every second one.
+        let noise = std.rand.stream_bytes(seed, seed % 500)
+        if seed % 2 == 0 { for i in 0..std.num.min(noise.len(), 55) { noise[i] = head[i] } }
+        if (try read_call(keys, [sub], onion, relays, noise)).is_err() { refused += 1 }
+        // A caller seals whatever it likes. The first bytes are right, so the deeper readers see noise too.
+        let plain = std.rand.stream_bytes(seed + 5000, seed % 371)
+        let kept = [0u64, 21, 58, 59, 61][seed % 5]
+        let good = g1_plain()
+        good[21] = 5
+        for i in 0..std.num.min(plain.len(), kept) { plain[i] = good[i] }
+        if (try read_call(keys, [sub], onion, relays, answer_sealed(answer_bytes(5), keys.auth, keys.enc, sub, head, plain, 0)?)).is_err() { refused += 1 }
+    }
+    assert refused == 2000
+    // Counts and sizes that point past the end.
+    for at in [20u64, 22, 58, 60, 68, 90] {
+        let plain = g1_plain()
+        plain[21] = 5
+        plain[at] = 255
+        assert (try read_call(keys, [sub], onion, relays, answer_sealed(answer_bytes(5), keys.auth, keys.enc, sub, head, plain, 0)?)).is_err()
+    }
+    // Every point of small order, as either half of the exchange.
+    for text in ["00", "01", "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800", "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157", "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"] {
+        let point = answer_hex(text)
+        while point.len() < 32 { point.push(0) }
+        let message = whole.clone()
+        for i in 0..32u64 { message[56 + i] = point[i] }
+        match try open_call(keys, [sub], message) {
+            .Err(e) => assert e.why == "bad key share"
+            .Ok(_) => assert false
+        }
+        assert (try finish_call(keys, array32(point), answer_bytes(1), answer_bytes(2))).is_err()
+    }
+}

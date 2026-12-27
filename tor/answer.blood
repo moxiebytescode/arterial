@@ -1,0 +1,176 @@
+/// The service half of an onion connection (rend-spec): registering at an introduction relay, reading a
+/// caller's introduction, and answering it at the relay the caller chose. `introduce` and `meet` are the
+/// other half. Everything here is a pure function. Which calls to answer is decided elsewhere.
+namespace tor
+
+/// The keys of one introduction point. Both secrets are 32 fresh random bytes, used for one point only.
+struct PointKeys { auth_seed: [u8; 32], enc_secret: [u8; 32], auth: [u8; 32], enc: [u8; 32] }
+
+fn PointKeys.new(auth_seed: [u8; 32], enc_secret: [u8; 32]) -> PointKeys {
+    PointKeys { auth_seed, enc_secret, auth: std.crypto.ed25519_public(auth_seed), enc: std.crypto.x25519_public(enc_secret) }
+}
+
+/// The ESTABLISH_INTRO message for the last relay of `hops`. It fits only that circuit.
+fn establish(keys: PointKeys, hops: Vec<Hop>) -> Vec<u8> requires hops.len() > 0 {
+    let out: Vec<u8> = [2, 0, 32]
+    out.push_bytes(keys.auth)
+    out.push(0)
+    out.push_bytes(hs_mac(hops[hops.len() - 1].nonce, out))
+    let signed = std.bytes.of_str("Tor establish-intro cell v1")
+    signed.push_bytes(out)
+    out.push_bytes([0u8, 64])
+    out.push_bytes(std.crypto.ed25519_sign_bytes(keys.auth_seed, signed))
+    out
+}
+
+/// An INTRODUCE2 message that was made by somebody who read our descriptor, and not changed since.
+struct OpenedCall {
+    /// The hash of the sealed part. A repeated message has the same one.
+    seal: [u8; 32]
+    /// The caller's one-time key, and the secret it shares with this introduction point.
+    client: [u8; 32]
+    shared: [u8; 32]
+    plain: Vec<u8>
+}
+
+/// `subs` holds the subcredential of every descriptor now in use, because both name the same points.
+fn open_call(keys: PointKeys, subs: Vec<[u8; 32]>, message: [u8]) -> OpenedCall fails { Bad } {
+    if message.len > 490 { fail Bad { why: "long introduction" } }
+    let r = Reader { at: 0 }
+    for b in take(message, mut r, 20)? { if b != 0 { fail Bad { why: "obsolete introduction" } } }
+    if take8(message, mut r)? != 2 || take16(message, mut r)? != 32 || take(message, mut r, 32)? != keys.auth {
+        fail Bad { why: "an introduction for another point" }
+    }
+    for _ in 0..take8(message, mut r)? { let _ = take_extension(message, mut r)? }
+    let sealed = r.at
+    let client = array32(take(message, mut r, 32)?)
+    if message.len - r.at < 32 { fail Bad { why: "message is too short" } }
+    let end = message.len - 32
+    let shared = exchange(keys.enc_secret, client)?
+
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(shared)
+    input.push_bytes(keys.auth)
+    input.push_bytes(client)
+    input.push_bytes(keys.enc)
+    input.push_str(HS_NTOR)
+    input.push_str("${HS_NTOR}:hs_key_extract")
+    input.push_str("${HS_NTOR}:hs_key_expand")
+    // Every subcredential is tried, and the right key is kept without a branch on which one it was.
+    let key: [u8; 32] = [0; 32]
+    let fits = 0u8
+    for sub in subs {
+        let text = input.clone()
+        text.push_bytes(sub)
+        let made = std.crypto.shake256(text, 64)
+        let proof = hs_mac(made[32..64], message[0..end])
+        let differs = 0u8
+        for i in 0..32u64 { differs = differs | (proof[i] ^ message[end + i]) }
+        // 255 if `differs` is zero, else 0.
+        let mask = (((differs.to_u32() + 255) >> 8).to_u8() ^ 1).wrapping_neg().black_box()
+        for i in 0..32u64 { key[i] = key[i] | (made[i] & mask) }
+        fits = fits | mask
+    }
+    if fits == 0 { fail Bad { why: "an altered introduction" } }
+    let plain = std.slice.to_vec(message[r.at..end])
+    let iv: [u8; 16] = [0; 16]
+    let cipher = Ctr.new(key, iv)
+    let n = plain.len()
+    cipher.apply(mut plain.items.slice_mut(0, n))
+    OpenedCall { seal: sha3([message[sealed..]]), client, shared, plain }
+}
+
+fn take_extension(b: [u8], mut r: Reader) -> (u64, [u8]) fails { Bad } {
+    let kind = take8(b, mut r)?
+    let size = take8(b, mut r)?
+    (kind, take(b, mut r, size)?)
+}
+
+/// A caller who may be answered.
+struct Introduction {
+    seal: [u8; 32]
+    /// Names the caller's circuit at the meeting relay.
+    cookie: [u8; 20]
+    /// Our own entry for the relay the caller chose, with the circuit key that the caller gave.
+    meeting: Relay
+    /// The member key the caller proved to have. None if it proved nothing.
+    caller: Option<[u8; 32]>
+    client: [u8; 32]
+    shared: [u8; 32]
+}
+
+/// Reads an INTRODUCE2 message sent to `onion`. A meeting relay that is not in `relays` is refused, so that no
+/// caller can make this client send relays to an address of its choice.
+fn read_call(keys: PointKeys, subs: Vec<[u8; 32]>, onion: Onion, relays: Vec<Relay>, message: [u8]) -> Introduction fails { Bad } {
+    let call = open_call(keys, subs, message)?
+    let r = Reader { at: 0 }
+    let cookie = array20(take(call.plain, mut r, 20)?)
+    let caller: Option<[u8; 32]> = .None
+    let passes = 0u64
+    for _ in 0..take8(call.plain, mut r)? {
+        let (kind, body) = take_extension(call.plain, mut r)?
+        // Our descriptor does not offer congestion control, and this caller would count its windows differently.
+        if kind == 1 { fail Bad { why: "the caller asks for congestion control" } }
+        // Only the first extension of a kind counts.
+        if kind == 0xa7 {
+            passes += 1
+            if passes == 1 { caller = read_pass(body, onion) }
+        }
+    }
+    if take8(call.plain, mut r)? != 1 || take16(call.plain, mut r)? != 32 { fail Bad { why: "unknown circuit key type" } }
+    let ntor = array32(take(call.plain, mut r, 32)?)
+    let named = read_specifiers(call.plain[r.at..])?
+    let at = relays.find_index({ x => x.ed == named.ed && x.rsa == named.rsa && x.addr == named.addr && x.port == named.port })
+        ?? fail Bad { why: "the meeting relay is not in the directory" }
+    let meeting = relays[at]
+    meeting.ntor = ntor
+    Introduction { seal: call.seal, cookie, meeting, caller, client: call.client, shared: call.shared }
+}
+
+/// `key | signature`. The signature names the address that was called, so it is no use at any other.
+fn read_pass(body: [u8], onion: Onion) -> Option<[u8; 32]> {
+    if body.len != 96 { return .None }
+    let key = array32(body[0..32])
+    let signed = std.bytes.of_str("arterial call v1")
+    signed.push_bytes(onion.key)
+    if std.crypto.ed25519_verify_bytes(key, signed, body[32..96]) is .Invalid { return .None }
+    .Some(key)
+}
+
+/// The RENDEZVOUS1 message for the meeting relay, and the layer shared with the caller. Send the message first
+/// and then add the layer to the circuit. `secret` and `noise` are fresh random bytes. A second attempt for the
+/// same call uses the same `secret`.
+fn reply(keys: PointKeys, call: Introduction, secret: [u8; 32], noise: [u8; 32]) -> (Vec<u8>, Hop) fails { Bad } {
+    let (mine, proof, layer) = finish_call(keys, call.client, call.shared, secret)?
+    let out = std.slice.to_vec(call.cookie)
+    out.push_bytes(mine)
+    out.push_bytes(proof)
+    // Standard Tor sends 168 bytes, so the relay sees no difference.
+    out.push_bytes(std.crypto.shake256(noise, 84))
+    (out, layer)
+}
+
+/// Our one-time public key, the proof that we own the point, and our end of the new layer.
+fn finish_call(keys: PointKeys, client: [u8; 32], shared: [u8; 32], secret: [u8; 32]) -> ([u8; 32], [u8; 32], Hop) fails { Bad } {
+    let mine = std.crypto.x25519_public(secret)
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(exchange(secret, client)?)
+    input.push_bytes(shared)
+    input.push_bytes(keys.auth)
+    input.push_bytes(keys.enc)
+    input.push_bytes(client)
+    input.push_bytes(mine)
+    input.push_str(HS_NTOR)
+    let auth = std.bytes.Bytes.new()
+    auth.push_bytes(hs_mac(input, "${HS_NTOR}:hs_verify"))
+    auth.push_bytes(keys.auth)
+    auth.push_bytes(keys.enc)
+    auth.push_bytes(mine)
+    auth.push_bytes(client)
+    auth.push_str(HS_NTOR)
+    auth.push_str("Server")
+    let seed = std.bytes.Bytes.new()
+    seed.push_bytes(hs_mac(input, "${HS_NTOR}:hs_key_extract"))
+    seed.push_str("${HS_NTOR}:hs_key_expand")
+    (mine, hs_mac(auth, "${HS_NTOR}:hs_mac"), Hop.service(std.crypto.shake256(seed, 128)).reversed())
+}
