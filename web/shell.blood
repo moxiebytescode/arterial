@@ -8,10 +8,25 @@ pub enum App { Chat, Directory }
 @derive(Copy, Eq, Show)
 pub enum Arrival { NoInvite, Saved, OtherMember, Unreadable }
 
+/// Window visibility lasts only for the current session. Saved preferences keep their wire format.
+@derive(Copy, Eq, Show)
+pub enum Front { Desktop, Chat, Directory, Utility(Tool) }
+
+pub fn Front.label(f: Front) -> str {
+    match f { .Desktop => "Desktop", .Chat => "Chat", .Directory => "Directory", .Utility(t) => t.label() }
+}
+
 pub struct Shell {
+    pub explorer: Explorer
+    pub front: Front = .Desktop
+    /// The open room has the poll form on screen, with this many answer boxes.
+    pub asking: bool = false
+    pub poll_answers: u64 = 2
     pub client: Option<arterial.Client>
     pub arrival: Arrival
     pub app: App
+    pub desk: Desk
+    pub replies: ReplyHistory
     pub peer: Option<arterial.Id>
     pub notice: str
     /// For each peer, the first timeline position not yet seen. Others start at `opened_at`.
@@ -20,14 +35,20 @@ pub struct Shell {
 }
 
 /// Accepts `invite` if there is one, then opens whichever identity this profile holds.
-pub fn Shell.start(invite: str) -> Shell needs { arterial.port.Store } fails { arterial.port.Unavailable, std.Malformed } {
+pub fn Shell.start(invite: str, onion: bool = false) -> Shell needs { arterial.port.Store } fails { arterial.port.Unavailable, std.Malformed } {
     let arrival: Arrival = if invite.len() == 0 { .NoInvite } else {
         match (try arterial.Invite.from_text(invite)).ok() {
             .Some(i) => if arterial.accept_invite(i)? { .Saved } else { .OtherMember }
             .None => .Unreadable
         }
     }
-    let client = arterial.Client.open(arterial.Routes { tor: false })?
+    let client = arterial.Client.open(arterial.Routes { tor: onion })?
+    // Polls were once a separate app. Whatever it left in the queue has no app to vouch for it.
+    if client is .Some(c) {
+        let kept = c.clone()
+        kept.drop_posts({ _, _ => true }, .Conflict)?
+        client = .Some(kept)
+    }
     let opened_at: u64 = 0
     let app: App = .Directory
     let notice: str = ""
@@ -39,7 +60,10 @@ pub fn Shell.start(invite: str) -> Shell needs { arterial.port.Store } fails { a
         }
         if arrival is .Unreadable { notice = "That invite link is incomplete. You are still signed in as ${c.invite.name}." }
     }
-    Shell { client, arrival, app, peer: .None, notice, seen: Map.new(), opened_at }
+    let desk = if arterial.port.Store.get("desk")? is .Some(bytes) { arterial.unpack<Desk>(bytes)? }
+        else { Desk { tool: .Closed, wide: false, chat: app is .Chat, motion: true } }
+    if desk.tool is .Polls { desk.tool = .Closed }
+    Shell { client, arrival, desk, explorer: Explorer.load()?, replies: ReplyHistory.new(), app: if desk.chat { .Chat } else { .Directory }, peer: .None, notice, seen: Map.new(), opened_at }
 }
 
 priv fn next_order(c: arterial.Client) -> u64 {
@@ -47,13 +71,18 @@ priv fn next_order(c: arterial.Client) -> u64 {
 }
 
 pub fn Shell.show(mut s: Shell, app: App) {
+    s.front = if app is .Chat { .Chat } else { .Directory }
+    s.desk.chat = app is .Chat
     s.app = app
     s.notice = ""
     s.mark_seen()
 }
 
 pub fn Shell.talk_to(mut s: Shell, peer: Option<arterial.Id>) {
+    s.front = .Chat
+    s.desk.chat = true
     s.app = .Chat
+    if s.peer != peer { s.asking = false }
     s.peer = peer
     s.notice = ""
     s.mark_seen()
@@ -61,13 +90,13 @@ pub fn Shell.talk_to(mut s: Shell, peer: Option<arterial.Id>) {
 
 /// Everything in the open conversation counts as seen.
 pub fn Shell.mark_seen(mut s: Shell) {
-    if s.app is .Chat && s.peer is .Some(peer) && s.client is .Some(c) { s.seen.insert(peer, next_order(c)) }
+    if s.front is .Chat && s.peer is .Some(peer) && s.client is .Some(c) { s.seen.insert(peer, next_order(c)) }
 }
 
 pub fn Shell.unread(s: Shell, peer: arterial.Id) -> u64 {
     let .Some(c) = s.client else { return 0 }
     let from = s.seen.lookup(peer) ?? s.opened_at
-    c.items.count { i => i.peer == peer && i.key.from_id == peer && i.order >= from }
+    c.items.count { i => i.peer == peer && !c.is_vote(i) && i.key.from_id != c.me.id && i.order >= from }
 }
 
 /// One line of the conversation list.
@@ -78,7 +107,8 @@ pub struct Contact { pub card: arterial.Entry, pub unread: u64, priv last: u64 }
 pub fn Shell.contacts(s: Shell) -> Vec<Contact> {
     let found: Vec<Contact> = []
     let .Some(c) = s.client else { return found }
-    for p in c.people { found.push(Contact { card: p.clone(), unread: s.unread(p.id), last: 0 }) }
+    let people = if c.board is .Some(board) { board.members.clone() } else { c.people.clone() }
+    for p in people { if p.id != c.me.id { found.push(Contact { card: p.clone(), unread: s.unread(p.id), last: 0 }) } }
     for item in c.items {
         if !found.any({ f => f.card.id == item.peer }) && c.person(item.peer) is .Some(card) {
             found.push(Contact { card, unread: s.unread(item.peer), last: 0 })
@@ -95,6 +125,7 @@ pub fn explain(e: arterial.ComposeError) -> str {
         .TextTooLong => "That message is too long. The limit is about 65,000 characters."
         .FileTooLarge => "That file is too large. The limit is ${size_text(max_file())}."
         .NoSuchPerson => "Choose someone to write to first."
+        .BadPoll => "Write a question and two to six different answers. Questions can be ${arterial.MAX_QUESTION} bytes long and answers ${arterial.MAX_ANSWER}."
         .Storage => "This browser could not save the message, so it was not sent."
     }
 }
@@ -106,4 +137,12 @@ pub fn size_text(bytes: u64) -> str {
     if bytes < 1024 * 1024 { return "${(bytes + 512) / 1024} KB" }
     let tenths = (bytes * 10 + 512 * 1024) / (1024 * 1024)
     "${tenths / 10}.${tenths % 10} MB"
+}
+
+/// A saved membership is not a connection in this browser session.
+pub fn Shell.await_connection(mut s: Shell) {
+    if std.mem.replace(mut s.client, .None) is .Some(c) {
+        c.joined = false
+        s.client = .Some(c)
+    }
 }

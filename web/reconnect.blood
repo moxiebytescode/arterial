@@ -1,0 +1,102 @@
+/// The life of a Tor connection attempt. One attempt runs at a time and ends exactly once, however many
+/// parts of it fail. What an earlier attempt still reports is ignored.
+namespace arterial.web
+
+priv const OPEN_MS: u64 = 10_000
+priv const START_MS: u64 = 65_000
+/// A connection that lasted this long was a good one, so the next failure starts from a short delay.
+priv const STABLE_MS: u64 = 30_000
+
+@derive(Copy)
+pub struct Dialer {
+    /// The number of the latest attempt.
+    priv attempt: u64
+    priv phase: Phase
+    /// When the phase runs out.
+    priv until: u64
+    priv window: u32
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Resting, Opening, Starting, Ready, Ended }
+
+@derive(Copy)
+pub enum DialInput {
+    /// The carrier of this attempt is open.
+    Opened(u64)
+    /// Tor is ready.
+    Ready(u64)
+    /// Something in this attempt failed.
+    Lost(u64)
+    /// Time passed.
+    Tick
+    /// Nobody needs Tor any more.
+    End
+}
+
+@derive(Copy, Eq, Show)
+pub enum DialOrder {
+    /// Open a carrier. What it reports carries this number.
+    Dial(u64)
+    /// Start Tor on the open carrier.
+    Start(u64)
+    /// Connections can be made.
+    Up(u64)
+    /// Close the carrier and every connection on it. Given once for each `Dial`.
+    Drop(u64)
+}
+
+/// The first `Tick` dials.
+pub fn Dialer.open() -> Dialer { Dialer { attempt: 0, phase: .Resting, until: 0, window: 0 } }
+
+/// When to pass the next `Tick`.
+pub fn Dialer.next(d: Dialer) -> Option<u64> { if d.phase is .Ready | .Ended { .None } else { .Some(d.until) } }
+
+/// `now` is in milliseconds and never goes back. `entropy` spreads the retries of many tabs.
+pub fn Dialer.step(mut d: Dialer, input: DialInput, now: u64, entropy: u32) -> Option<DialOrder> {
+    let running = d.phase is .Opening | .Starting | .Ready
+    match input {
+        .Opened(n) => {
+            if n != d.attempt || !(d.phase is .Opening) { return .None }
+            d.phase = .Starting
+            d.until = now + START_MS
+            .Some(.Start(n))
+        }
+        .Ready(n) => {
+            if n != d.attempt || !(d.phase is .Starting) { return .None }
+            d.phase = .Ready
+            d.until = now + STABLE_MS
+            .Some(.Up(n))
+        }
+        .Lost(n) => if n == d.attempt && running { .Some(d.drop(now, entropy)) } else { .None }
+        .Tick => {
+            if d.phase is .Ready | .Ended || now < d.until { return .None }
+            if running { return .Some(d.drop(now, entropy)) }
+            d.attempt += 1
+            d.phase = .Opening
+            d.until = now + OPEN_MS
+            .Some(.Dial(d.attempt))
+        }
+        .End => {
+            d.phase = .Ended
+            if running { .Some(.Drop(d.attempt)) } else { .None }
+        }
+    }
+}
+
+priv fn Dialer.drop(mut d: Dialer, now: u64, entropy: u32) -> DialOrder {
+    d.window = retry_window(d.window, d.phase is .Ready && now >= d.until)
+    d.phase = .Resting
+    d.until = now + retry_delay(d.window, entropy).to_u64()
+    .Drop(d.attempt)
+}
+
+/// Milliseconds until the next attempt. A short-lived connection does not reset the failure count.
+priv fn retry_window(previous: u32, stable: bool) -> u32 {
+    if stable || previous == 0 { 1000 } else { std.num.min(previous, 15000u32) * 2 }
+}
+
+/// Keep jitter even at the cap.
+priv fn retry_delay(window: u32, entropy: u32) -> u32 {
+    window / 2 + entropy % (window / 2 + 1)
+}

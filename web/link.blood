@@ -1,0 +1,135 @@
+/// The community link: which way packets leave, when each may leave, and how long to wait for its answers.
+/// The community's signed transport record chooses the way when the link opens, and it never changes.
+///
+/// A request that cannot leave is held here only until the next `Route`, and for at most a minute. It
+/// leaves if that report says everything can. Otherwise it ends with `left: false`. The link never sends
+/// anything again: the core still has the message and asks again later.
+namespace arterial.web
+
+@derive(Copy, Eq, Show)
+pub enum Way {
+    /// Tabs on this computer and paired devices.
+    Local
+    Tor
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum LinkState { Connecting, Connected, Waiting }
+
+pub struct Link {
+    priv way: Way
+    priv state: LinkState
+    /// Whether small packets and large ones can leave.
+    priv chat: bool
+    priv bulk: bool
+    priv waits: Vec<Wait>
+}
+
+@derive(Copy)
+priv struct Wait {
+    id: u64
+    bulk: bool
+    /// It is a request. Other packets are not held and nobody answers them.
+    asks: bool
+    /// Handed to the way.
+    leaving: bool
+    left: bool
+    until: u64
+}
+
+@derive(Copy)
+pub enum LinkInput {
+    /// Send packet `id`.
+    Send { id: u64, bulk: bool, asks: bool }
+    /// The way took packet `id`, or could not.
+    Sent { id: u64, left: bool }
+    /// What the way can carry now. Unless it is both, every packet here ends.
+    Route { chat: bool, bulk: bool }
+    /// Time passed.
+    Tick
+}
+
+@derive(Copy, Eq, Show)
+pub enum LinkOrder {
+    /// Hand packet `id` to the link's way now.
+    Send(u64)
+    /// Nothing more will come for packet `id`. Given once for each packet.
+    Over { id: u64, left: bool }
+    Show(LinkState)
+}
+
+/// `record` is the community's signed transport record, or empty if it has none. `network` is the Tor
+/// network in this copy. `.None` if the record is damaged or names another network.
+pub fn Link.open(record: [u8], network: [u8]) -> Option<Link> {
+    let way: Way = match arterial.plan(record, .None, network) {
+        .Standard => .Local
+        .Tor => .Tor
+        .Refused | .OtherNetwork => return .None
+    }
+    let local = way is .Local
+    .Some(Link { way, state: if local { .Connected } else { .Connecting }, chat: local, bulk: local, waits: [] })
+}
+
+/// The only way this community's packets leave.
+pub fn Link.way(l: Link) -> Way { l.way }
+
+/// When to pass the next `Tick`.
+pub fn Link.next(l: Link) -> Option<u64> {
+    let out: Option<u64> = .None
+    for w in l.waits { out = .Some(if out is .Some(t) { std.num.min(t, w.until) } else { w.until }) }
+    out
+}
+
+/// `now` is in milliseconds and never goes back.
+pub fn Link.step(mut l: Link, input: LinkInput, now: u64) -> Vec<LinkOrder> {
+    let out: Vec<LinkOrder> = []
+    match input {
+        .Send { id, bulk, asks } => {
+            if l.waits.any({ w => w.id == id }) { return out }
+            l.waits.push(Wait { id, bulk, asks, leaving: false, left: false, until: now + SENDING_MS })
+        }
+        .Sent { id, left } => {
+            let way = l.way
+            for w in mut l.waits {
+                if w.id != id || !w.leaving || w.left { continue }
+                w.left = left
+                w.until = if left && w.asks { now + answer_ms(way, w.bulk) } else { now }
+            }
+        }
+        .Route { chat, bulk } => {
+            l.chat = chat
+            l.bulk = bulk
+            let state: LinkState = if chat && bulk { .Connected } else if l.state is .Connecting { .Connecting } else { .Waiting }
+            if state != l.state { out.push(.Show(state)) }
+            l.state = state
+            // What was on its way may be lost, so nothing here can still be sure of an answer.
+            if !(chat && bulk) { for w in mut l.waits { w.until = now } }
+        }
+        .Tick => {}
+    }
+    for w in l.waits { if w.until <= now { out.push(.Over { id: w.id, left: w.left }) } }
+    l.waits.retain({ w => w.until > now })
+    for w in mut l.waits {
+        if w.leaving { continue }
+        if if w.bulk { l.bulk } else { l.chat } {
+            w.leaving = true
+            out.push(.Send(w.id))
+        } else if !w.asks {
+            w.until = now
+            out.push(.Over { id: w.id, left: false })
+        }
+    }
+    l.waits.retain({ w => w.until > now })
+    out
+}
+
+/// How long a packet may take to leave.
+priv const SENDING_MS: u64 = 60_000
+
+/// How long others may take to answer once it left.
+priv fn answer_ms(way: Way, bulk: bool) -> u64 {
+    match way {
+        .Local => if bulk { 30_000 } else { 2_500 }
+        .Tor => if bulk { 120_000 } else { 15_000 }
+    }
+}

@@ -1,0 +1,211 @@
+---
+name: Arterial
+description: A near-black browser desktop in one red ink, after the Blood language's site.
+colors:
+  accent: "#f23652"
+  stamp: "#dc1f3a"
+  on-accent: "#0a0a0a"
+  page: "#0a0a0a"
+  panel: "#131211"
+  side: "#0e0d0d"
+  hover: "#23211f"
+  line: "#343230"
+  ink: "#f2f0ec"
+  soft: "#a6a39e"
+  bad: "#ff9a9f"
+  good: "#f2f0ec"
+  mine: "#4d131f"
+  theirs: "#211f1d"
+typography:
+  task:
+    fontFamily: '"OpenMono Kinky", ui-monospace, Menlo, Consolas, monospace'
+    fontSize: "23px"
+    fontWeight: 700
+    lineHeight: 1.48
+    letterSpacing: "-0.025em"
+  body:
+    fontFamily: '"OpenMono Kinky", ui-monospace, Menlo, Consolas, monospace'
+    fontSize: "15px"
+    fontWeight: 400
+    lineHeight: 1.48
+  control:
+    fontFamily: '"OpenMono Kinky", ui-monospace, Menlo, Consolas, monospace'
+    fontSize: "15px"
+    fontWeight: 400
+    lineHeight: 1.48
+  dialog-title:
+    fontFamily: '"OpenMono Kinky", ui-monospace, Menlo, Consolas, monospace'
+    fontSize: "16px"
+    fontWeight: 700
+    lineHeight: 1.3
+  field-label:
+    fontFamily: '"OpenMono Kinky", ui-monospace, Menlo, Consolas, monospace'
+    fontSize: "14px"
+    fontWeight: 400
+    lineHeight: 1.48
+  purpose:
+    fontFamily: '"OpenMono Kinky", ui-monospace, Menlo, Consolas, monospace'
+    fontSize: "13px"
+    fontWeight: 400
+    lineHeight: 1.48
+  dock:
+    fontFamily: '"OpenMono Kinky", ui-monospace, Menlo, Consolas, monospace'
+    fontSize: "12px"
+    fontWeight: 400
+    lineHeight: 1.48
+  code:
+    fontFamily: "ui-monospace, Menlo, Consolas, monospace"
+    fontSize: "12px"
+    fontWeight: 400
+    lineHeight: 1.5
+spacing:
+  tight: "4px"
+  related: "8px"
+  tools: "12px"
+  group: "16px"
+  thread: "20px"
+  dialog: "24px"
+components:
+  button-primary:
+    typography: "{typography.control}"
+    backgroundColor: "{colors.accent}"
+    textColor: "{colors.on-accent}"
+    padding: "6px 12px"
+  button-secondary:
+    typography: "{typography.control}"
+    backgroundColor: "{colors.panel}"
+    textColor: "{colors.ink}"
+    padding: "6px 12px"
+  button-secondary-hover:
+    backgroundColor: "{colors.hover}"
+  gate-input:
+    backgroundColor: "{colors.page}"
+    textColor: "{colors.ink}"
+    padding: "9px 11px"
+  launcher:
+    typography: "{typography.dock}"
+    textColor: "{colors.ink}"
+    padding: "5px 0"
+  launcher-current:
+    backgroundColor: "#ffffff19"
+  conversation-current:
+    backgroundColor: "{colors.mine}"
+    textColor: "{colors.ink}"
+    padding: "6px 12px"
+  composer:
+    typography: "{typography.body}"
+    backgroundColor: "{colors.page}"
+    textColor: "{colors.ink}"
+    padding: "9px 12px"
+  listing:
+    padding: "{spacing.group}"
+---
+# Design System: Arterial
+
+## Overview
+
+**Creative North Star: "Printed in one ink"**
+
+Arterial borrows the look of [blood-lang.org](https://blood-lang.org): near-black paper, one red ink, halftone dots, square corners and one monospace face. A dotted drop with a heartbeat cut through it hangs at the right of the wallpaper. The desktop stays clear between the system bar and the dock.
+
+Opening an app brings up one opaque window. The app keeps its icon in the title bar and its place in the dock. Workspace identity and connection controls stay above the window.
+
+**Key Characteristics:**
+
+- Black, paper white and red. No other hue
+- One illustrated icon, name and plain-language purpose per app
+- A centered dock with a red rule under the current app
+- Solid reading surfaces and brief, optional motion
+
+## Colors
+
+**Red** marks main actions, links, focus, unread counts and the current place. **Paper** is for text. **Mist** is for supporting copy. **Soot** holds window content, **Coal** its sidebars and title bar, and **Black** the fields. **Seam** divides sections. Outgoing messages and poll bars use **Dried red**. Incoming messages use a warm gray.
+
+| App | Icon | Dock hint |
+| --- | --- | --- |
+| Chat | Overlapping bubbles | Rooms and direct messages |
+| Directory | Address book | Find people and list your profile |
+| Files | Folder | Organize and share files |
+| Settings | Gear | Motion and workspace details |
+
+Pulse has no dock icon. The heartbeat in the system bar opens it and hides it again.
+
+**Pale red** marks connection failures, rejected messages and destructive actions. Red is everywhere, so never rely on it alone: errors always have words, and states have their own shapes.
+
+**The Stamp Rule.** A main action is a red stamp with a rough edge and dark capitals. Use one per view where possible. Everything else is a plain outline or red text.
+
+## Typography
+
+Use OpenMono Kinky for controls and reading, and OpenMono Cond in capitals for fixed headings. Names that people chose keep their own case and use the text face. The one-file pages embed both fonts. The native node's page falls back to the computer's monospace font. Use tabular figures for changing counts and time. The scale follows the space each label occupies. Pulse pairs tabular counts with a vector heart. White marks received messages and red marks sent messages. The `print` filter reduces the anatomy to black, dark red, red and white. Each direction also has a label and an arrow.
+
+### Hierarchy
+
+- **Task** names the work in a utility window. The title bar already names the app.
+- **Purpose** explains an app above its dock icon on hover or keyboard focus.
+- **Body** carries messages and explanatory text. **Control** adds weight to action labels.
+- **Dock** keeps the app name visible below its icon. Keep conversation metadata similarly compact.
+
+## Layout
+
+Use four rows in a full-height viewport (100dvh). The system bar and dock size to their contents. The remaining row shows the wallpaper or the open window. Scroll long lists and window contents inside that row.
+
+Use small gaps for related controls, 16px around groups and 20px along the sides of a conversation. Utilities use 26px by 32px padding.
+
+| Window | Regular width | Interior |
+| --- | --- | --- |
+| Profile access | Up to 500px or 94% | Two name fields side by side when creating a community |
+| Files | Up to 1040px or 96% | 186px locations sidebar, flexible grid or list and a 292px details pane |
+| Pulse | Up to 860px or 96% | Counts flank the heart and move below it at 620px or less |
+| Settings | Up to 610px or 96% | One scrolling column |
+| Directory | Up to 760px or 96% | Profile listing control above member rows |
+| Chat | Up to 1080px or 96% | 248px conversation list beside a flexible thread |
+
+At 950px wide and below, hide the clock and extra brand label. At 720px and below, keep the system bar on one row and give the app the available height. Show the conversation list or thread with a back control. At 420px and below, stack the creation fields. Short screens compact the shelf at 790px high and again at 530px.
+
+Community directories keep the signed listing separate from the import field. Place Copy and Show together below each community name and align Forget at the far end of the same row. Keep keys hidden until requested or manual copying is needed.
+
+## Elevation & Depth
+
+**Shadow Vocabulary**
+
+- Windows, Connections and the dock share a 1px outline and one broad shadow (`0 0 0 1px var(--line), 0 20px 60px #000c`).
+- A light status notice floats above the window (`0 6px 24px #0004`).
+- Inside a window, separate regions with a change of tone or a 1px line.
+
+When motion is welcome, a window opens from 97% scale over 200ms. Dock icons rise 4px and grow by 10% over 180ms on hover or keyboard focus. Both use `cubic-bezier(.16,1,.3,1)`. When both the workspace and the device allow motion, a mailbox reply triggers one 800ms sequence in Pulse. The incoming trace reaches the heart, the heart contracts and the outgoing trace lights up. A burst of replies can share a beat. Counts include every reply.
+
+## Shapes
+
+Corners are square everywhere. Draw icons for Arterial in its 64-unit SVG view box, in the ink-stamp style of [blood-lang.org](https://blood-lang.org): flat red and paper shapes, slightly rough edges, and halftone or stripes for shade. No gradients or glossy finishes. Window controls use simple strokes at 16px.
+
+## Components
+
+**Dock.** Render the app list in `web/render.blood`. Use the same SVG from `web/host/index.html` in the dock and title bar. The dock adds a 14px by 3px underline to the current launcher. Locked launchers dim to 64% opacity. Show desktop sits before the available apps.
+
+**System bar and window.** The bar holds the community name, then icon buttons for connection, Tor, connections, lock, help and the member menu. Invitations live in Chat and Directory. The connection and Tor icons change shape with their state, and every icon button carries its state in its accessible name and tooltip. The member menu at the right edge shows the name and leads to the Directory listing, Settings and profile help. The title bar puts minimize, resize and close after the app name. Hide resize on small screens. Close turns red on hover.
+
+**Buttons and fields.** A stamp brightens on hover. A secondary action has a 1px border and fills with a warm gray on hover. Keyboard focus uses a 2px accent outline offset by 2px, flush against textareas. Profile access sets Create, Join and Unlock as tabs and underlines the pressed choice in red. Put labels above fields and errors beside the affected task.
+
+**Community access.** A fresh browser starts on Create. Saved profiles start on Unlock, and a guest tab opens Join once. Show the community and member name after a valid paste. Keep the password and passkey choices beside the same field label. Invite opens a separate dialog so the private invite stays apart from volunteer tickets.
+
+**Help.** Keep Help available in the system bar before and after unlock. Each app has a question mark in its title bar that opens the relevant topic without changing the app. Pair the topic list with a scrollable article. On narrow screens, use a native topic selector above the article.
+
+**Chat and Directory.** Mark the selected conversation with a red rule on its left. Keep the thread header visible while messages scroll. Limit each message to the smaller of 75% and 560px on wider screens, or 88% on narrow screens. In Directory, pair the profile visibility explanation with its button inside one outlined group. Separate members with rules.
+
+**Files.** Show the current folder path above the file list. On narrow screens, place locations in one row and let the selected file fill the window. When opened from Chat, keep the destination and Cancel visible above the toolbar.
+
+**Polls.** The form replaces the composer in the open room and gives the half-written message back afterwards. In the thread a poll is one card. Each answer is a button with its count, its voters and a bar behind the words. An outline marks the member's own choice.
+
+## Do's and Don'ts
+
+### Do:
+
+- **Do** keep each app name visible in the dock and show its purpose on hover or keyboard focus.
+- **Do** give each status a different icon shape and an accessible name, not only a color.
+- **Do** preserve the dock and system bar while the window content scrolls.
+
+### Don't:
+
+- **Don't** give an app its own color, round a corner or add a gradient.
+- **Don't** put the wallpaper behind a message thread or form field.
+- **Don't** move private invitations or mailbox controls into the app list.

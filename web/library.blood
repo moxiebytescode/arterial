@@ -1,0 +1,211 @@
+namespace arterial.web
+
+/// Only entries under My Files own content. Conversation views are derived from
+/// the current client and never write to its item, file or upload keys.
+@derive(Eq, bind.Pack)
+pub struct Document {
+    pub key: str, pub parent: str, pub name: str, pub folder: bool,
+    pub size: u64, pub at: u64
+}
+
+pub struct Explorer {
+    pub entries: Vec<Document> = []
+    pub dir: str = "my"
+    pub selected: str = ""
+    pub picking: Option<arterial.Id> = .None
+    pub grid: bool = true
+    pub query: str = ""
+    pub edit: str = ""
+    pub error: str = ""
+}
+
+pub fn Explorer.load() -> Explorer needs { arterial.port.Store } fails { arterial.port.Unavailable, std.Malformed } {
+    let entries: Vec<Document> = if arterial.port.Store.get("library/index")? is .Some(bytes) {
+        arterial.unpack<Vec<Document>>(bytes)?
+    } else { [] }
+    Explorer { entries }
+}
+
+fn Explorer.save(x: Explorer) needs { arterial.port.Store } fails { arterial.port.Unavailable } {
+    arterial.port.Store.put("library/index", arterial.pack(x.entries))?
+}
+
+pub fn Explorer.local(x: Explorer, dir: str) -> bool {
+    dir == "my" || x.entries.any({ f => f.key == dir && f.folder })
+}
+
+/// A parent chain has at most one step per stored entry. Refuse cycles.
+pub fn Explorer.allowed_parent(x: Explorer, key: str, parent: str) -> bool {
+    let cursor = parent.clone()
+    for _ in 0..(x.entries.len() + 1) {
+        if cursor == "my" { return true }
+        if cursor == key { return false }
+        let .Some(row) = x.entries.find({ f => f.folder && f.key == cursor }) else { return false }
+        cursor = row.parent.clone()
+    }
+    false
+}
+
+pub fn Explorer.visit(mut x: Explorer, dir: str) {
+    x.dir = dir.clone()
+    x.query = ""
+    x.selected = ""
+    x.edit = ""
+    x.error = ""
+}
+
+fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 || name == "." || name == ".." || name.contains("/") || name.contains("\\") { return false }
+    for i in 0..name.len() { if name.byte(i) < 32 { return false } }
+    true
+}
+
+fn Explorer.duplicate(x: Explorer, parent: str, name: str, except: str) -> bool {
+    x.entries.any({ f => f.key != except && f.parent == parent && f.name == name })
+}
+
+pub fn Explorer.add(mut x: Explorer, parent: str, name: str, content: [u8], folder: bool)
+    needs { arterial.port.Store, arterial.port.Clock, arterial.port.Entropy } fails { arterial.port.Unavailable } {
+    if !x.local(parent) { x.error = "Choose a folder in My Files."; return }
+    let title = name.trim().clone()
+    if !valid_name(title) { x.error = "Use a name up to 255 bytes without slashes or control characters."; return }
+    let size = content.len
+    if size > max_file() { x.error = explain(.FileTooLarge); return }
+    let n: u64 = 1
+    while x.duplicate(parent, title, "") {
+        if folder { x.error = "That name is already in use here."; return }
+        n += 1
+        title = "$n - ${name.trim()}"
+        if title.len() > 255 { x.error = "Shorten the file name before importing another copy."; return }
+    }
+    let key = "m${arterial.port.Entropy.key().to_id().hex()}"
+    if x.entries.any({ f => f.key == key }) { x.error = "Couldn’t assign a file ID. Try again."; return }
+    if !folder { arterial.port.Store.put("library/data/$key", content)? }
+    x.entries.push(Document { key: key.clone(), parent: parent.clone(), name: title, size, at: arterial.port.Clock.now_ms(), folder })
+    x.save()?
+    x.visit(parent)
+    x.selected = key
+}
+
+pub fn Explorer.change(mut x: Explorer, verb: str, value: str)
+    needs { arterial.port.Store } fails { arterial.port.Unavailable } {
+    let .Some(i) = x.entries.find_index({ f => f.key == x.selected }) else { return }
+    let row = x.entries[i].clone()
+    match verb {
+        "rename" => {
+            let name = value.trim()
+            if !valid_name(name) { x.error = "Use a name up to 255 bytes without slashes or control characters."; return }
+            if x.duplicate(row.parent, name, row.key) { x.error = "That name is already in use here."; return }
+            x.entries[i].name = name.clone()
+        }
+        "move" => {
+            if !x.allowed_parent(row.key, value) { x.error = "Choose a folder outside this folder."; return }
+            if x.duplicate(value, row.name, row.key) { x.error = "That name is already in use there."; return }
+            x.entries[i].parent = value.clone()
+            x.dir = value.clone()
+        }
+        "delete" => {
+            if x.entries.any({ f => f.parent == row.key }) { x.error = "Move or delete this folder’s contents first."; return }
+            if !row.folder { arterial.port.Store.remove("library/data/${row.key}")? }
+            let _ = (try x.entries.swap_remove(i)).ok()
+            x.selected = ""
+        }
+        _ => return
+    }
+    x.save()?
+    x.edit = ""
+    x.error = ""
+    x.query = ""
+}
+
+pub fn file_key(item: arterial.Item) -> str { "c${item.key.path()}" }
+
+fn selected_file(x: Explorer, c: arterial.Client) -> Option<(str, Vec<u8>)>
+    needs { arterial.port.Store } fails { arterial.port.Unavailable } {
+    if x.entries.find({ f => !f.folder && f.key == x.selected }) is .Some(row) &&
+        arterial.port.Store.get("library/data/${row.key}")? is .Some(bytes) {
+        return .Some((row.name.clone(), bytes))
+    }
+    if c.items.find({ i => file_key(i) == x.selected }) is .Some(item) && item.file is .Some(f) &&
+        !(item.state is .Fetching | .Broken) && c.destination(item.peer).is_some() &&
+        c.file_bytes(f.id)? is .Some(bytes) {
+        return .Some((f.name.clone(), bytes))
+    }
+    .None
+}
+
+/// The picker captures the conversation on entry. Returning to the composer
+/// only stages a local copy. The normal Chat submit is the sole send action.
+pub fn Shell.file_action(mut s: Shell, c: arterial.Client, action: str, arg: str) -> Outcome
+    needs { arterial.port.Store, arterial.port.Clock, arterial.port.Entropy } fails { arterial.port.Unavailable } {
+    if action == "files-pick" {
+        if s.front is .Chat && s.peer is .Some(peer) && can_send(c, peer) {
+            s.explorer.picking = .Some(peer)
+            s.explorer.edit = ""
+            s.explorer.error = ""
+            s.explorer.selected = ""
+            s.explorer.query = ""
+            s.desk.tool = .Files
+            s.front = .Utility(.Files)
+        }
+        return .Nothing
+    }
+    if !(s.front is .Utility(.Files)) { return .Nothing }
+    s.explorer.error = ""
+    match action {
+        "files-cancel" => {
+            s.explorer.picking = .None
+            s.show(.Chat)
+        }
+        "files-dir" => {
+            if s.explorer.local(arg) || arg == "recent" || arg == "shared" || arg == "rooms" ||
+                (arg.starts_with("r") && (try arterial.Id.from_hex(arg[1..arg.len()])).ok() is .Some(peer) && c.room(peer).is_some()) {
+                s.explorer.visit(arg)
+            }
+        }
+        "files-view" => s.explorer.grid = arg == "grid"
+        "files-search" => {
+            s.explorer.query = arg.clone()
+            s.explorer.selected = ""
+            s.explorer.edit = ""
+        }
+        "files-select" => {
+            s.explorer.selected = arg.clone()
+            s.explorer.edit = ""
+        }
+        "files-edit" => {
+            if arg == "new" { s.explorer.selected = "" }
+            s.explorer.edit = arg.clone()
+        }
+        "files-confirm" => {
+            let verb = s.explorer.edit.clone()
+            if verb == "new" {
+                let parent = s.explorer.dir.clone()
+                s.explorer.add(parent, arg, b"", true)?
+            } else { s.explorer.change(verb, arg)? }
+        }
+        "files-read" | "files-export" | "files-copy" | "files-attach" | "files-share" => {
+            if action == "files-read" && arg != s.explorer.selected { return .Nothing }
+            let .Some((name, bytes)) = selected_file(s.explorer, c)? else {
+                s.explorer.error = "This file isn’t available on this device."
+                return .Nothing
+            }
+            if action == "files-read" { return .Preview { bytes } }
+            if action == "files-export" { return .Download { name, bytes } }
+            if action == "files-copy" {
+                s.explorer.add("my", name, bytes, false)?
+                return .Nothing
+            }
+            let dest = if action == "files-attach" { s.explorer.picking } else { (try arterial.Id.from_hex(arg)).ok() }
+            if dest is .Some(peer) && can_send(c, peer) && !(c.link is .Removed) {
+                s.explorer.picking = .None
+                s.explorer.edit = ""
+                s.talk_to(.Some(peer))
+                return .Attach { peer, name, bytes }
+            }
+            s.explorer.error = "Choose a conversation with another member."
+        }
+        _ => {}
+    }
+    .Nothing
+}

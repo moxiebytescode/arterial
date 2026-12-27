@@ -4,15 +4,19 @@ namespace arterial.web
 /// The parts of the page that repaint on their own, so a repaint never touches a half-typed
 /// message. The number is the index into `PANES` in host.js.
 @derive(Copy, Eq, Show)
-pub enum Pane { Status, Nav, People, Thread, Composer, Notice, Announce }
+pub enum Pane { Status, Nav, People, Thread, Composer, Notice, Announce, Dock, Titlebar, Account, Asking }
 
-pub const PANES: [Pane; 7] = [.Status, .Nav, .People, .Thread, .Composer, .Notice, .Announce]
+pub const PANES: [Pane; 11] = [.Status, .Nav, .People, .Thread, .Composer, .Notice, .Announce, .Dock, .Titlebar, .Account, .Asking]
 
 pub fn Shell.render(s: Shell, pane: Pane) -> str {
     let m = Markup.new()
     match pane {
+        .Dock => dock(s, mut m)
         .Status => status(s, mut m)
+        .Account => account(s, mut m)
+        .Asking => asking(s, mut m)
         .Nav => nav(s, mut m)
+        .Titlebar => titlebar(s, mut m)
         .People => people(s, mut m)
         .Thread => thread(s, mut m)
         .Composer => composer(s, mut m)
@@ -24,37 +28,102 @@ pub fn Shell.render(s: Shell, pane: Pane) -> str {
 
 priv fn status(s: Shell, mut m: Markup) {
     let .Some(c) = s.client else { return }
-    m.raw("<div class='workspace'><strong>")
+    m.raw("<strong class='workspace' data-testid='join-status' data-joined='${c.joined}'>")
     m.name(c.invite.workspace_name)
-    m.raw("</strong><span data-testid='join-status' data-joined='${c.joined}'>")
-    m.raw(if c.joined { "You are " } else { "Joining as " })
-    m.name(c.invite.name)
-    m.raw("</span></div>")
+    m.raw("</strong>")
     let waiting = c.items.count { i => i.state is .Queued }
     let queued = if waiting == 0 { "" } else { ", $waiting queued" }
-    let (link, words): (str, str) = match c.link {
+    let (link, words) = link_text(c.link)
+    let glyph = match c.link { .Online => "online", .Connecting => "connecting", _ => "offline" }
+    // The heartbeat opens Pulse, and puts it away again. Before joining there is only help to offer.
+    let press = if !c.joined { "data-help='Connection'" } else if s.front is .Utility(.Pulse) {
+        "data-act='window' data-arg='minimize' aria-expanded='true'"
+    } else { "data-act='dock' data-arg='Pulse' aria-expanded='false'" }
+    let label = if c.joined { "$words$queued. Pulse" } else { "$words$queued" }
+    m.raw("<button id='connection' class='signal' data-testid='connection' data-link='$link' data-queued='$waiting' $press title='$label' aria-label='$label'>")
+    icon(mut m, glyph)
+    if waiting > 0 && glyph == "offline" { m.raw("<b aria-hidden='true'>$waiting</b>") }
+    m.raw("</button>")
+}
+
+pub fn link_text(link: arterial.Link) -> (str, str) {
+    match link {
         .Connecting => ("connecting", "Connecting")
         .Online => ("online", "Online")
-        .Offline => ("offline", "Offline$queued")
-        .NoRoute => ("no-route", "No Tor route$queued")
+        .Offline => ("offline", "Offline")
+        .NoRoute => ("no-route", "No Tor route")
         .Removed => ("removed", "Removed")
     }
-    m.raw("<p class='link' data-testid='connection' data-link='$link' data-queued='$waiting'><i></i>$words</p>")
+}
+
+/// Who this profile is, and what they can change about it.
+priv fn account(s: Shell, mut m: Markup) {
+    let .Some(c) = s.client else { return }
+    m.raw("<details id='me'><summary aria-label='Your profile' title='Your profile'>")
+    icon(mut m, "user")
+    m.raw("</summary><div class='menu'><p><strong>")
+    m.name(c.invite.name)
+    m.raw("</strong><span>")
+    m.name(c.invite.workspace_name)
+    m.raw("</span></p>")
+    if c.joined {
+        m.raw("<button id='me-listing' data-act='publish' data-arg='${!c.listed}'>")
+        m.raw(if c.listed { "Hide me from Directory" } else { "Show me in Directory" })
+        m.raw("</button><button id='me-settings' data-act='dock' data-arg='Settings'>Settings</button>")
+    }
+    m.raw("<button id='me-help' data-help='Profiles'>About your profile</button></div></details>")
 }
 
 priv fn nav(s: Shell, mut m: Markup) {
     if !s.is_joined() { return }
     let unread: u64 = 0
     for c in s.contacts() { unread += c.unread }
-    nav_item(mut m, "chat", "Chat", s.app is .Chat, unread)
-    nav_item(mut m, "directory", "Directory", s.app is .Directory, 0)
+    if s.client is .Some(client) && client.board is .Some(b) {
+        for r in b.rooms { if b.includes(r, client.me.id, r.epochs.len()) { unread += s.unread(r.id) } }
+    }
+    let front = s.front.label()
+    m.raw("<div class='launchers' data-front='$front'>")
+    for (name, purpose) in [
+        ("Chat", "Rooms and direct messages"), ("Directory", "Find people and list your profile"),
+        ("Files", "Organize and share files"),
+        ("Settings", "Motion and workspace details"),
+    ] {
+        let (action, arg) = match name {
+            "Chat" => ("show", "chat")
+            "Directory" => ("show", "directory")
+            _ => ("dock", name.clone())
+        }
+        let id = "nav-$arg"
+        let current = if name == front { " aria-current='page'" } else { "" }
+        m.raw("<button id='$id' data-testid='$id' data-act='$action' data-arg='$arg' aria-description='$purpose'$current>")
+        icon(mut m, name)
+        m.raw("<span>$name</span>")
+        if name == "Chat" { badge(mut m, unread) }
+        m.raw("</button>")
+    }
+    m.raw("</div>")
 }
 
-priv fn nav_item(mut m: Markup, app: str, label: str, here: bool, unread: u64) {
-    let current = if here { " aria-current='page'" } else { "" }
-    m.raw("<button id='nav-$app' data-act='show' data-arg='$app' data-testid='nav-$app'$current>$label")
-    badge(mut m, unread)
+pub fn icon(mut m: Markup, name: str) {
+    m.raw("<svg class='icon' aria-hidden='true' viewBox='0 0 64 64'><use href='#icon-$name'/></svg>")
+}
+
+priv fn titlebar(s: Shell, mut m: Markup) {
+    if !s.is_joined() || s.front is .Desktop { return }
+    let label = s.front.label()
+    let size = if s.desk.wide { "Restore" } else { "Maximize" }
+    m.raw("<div class='title' data-app='$label' data-wide='${s.desk.wide}'>")
+    icon(mut m, label)
+    m.raw("<strong>$label</strong>")
+    m.raw("<button data-help='$label' aria-label='$label help' title='$label help'>")
+    icon(mut m, "help")
     m.raw("</button>")
+    for (arg, title) in [("minimize", "Minimize"), ("resize", size), ("close", "Close")] {
+        m.raw("<button data-act='window' data-arg='$arg' aria-label='$title' title='$title'>")
+        icon(mut m, arg)
+        m.raw("</button>")
+    }
+    m.raw("</div>")
 }
 
 priv fn badge(mut m: Markup, unread: u64) {
@@ -80,9 +149,10 @@ priv fn people(s: Shell, mut m: Markup) {
         if c.link is .NoRoute {
             gate(mut m, "This workspace needs Tor", "It only allows Tor connections, and this browser tab cannot make one. Nothing was sent.")
         } else if c.link is .Offline {
-            gate(mut m, "Cannot reach the workspace", "Your invite is saved. This page keeps trying.")
+            gate(mut m, "Waiting for a connection", "Your profile is saved. Keep this tab open while it retries.")
+            m.raw("<button class='connection-help' data-help='Connection'>How to connect</button>")
         } else if c.link is .Connecting || c.link is .Online {
-            gate(mut m, "Joining", "Proving to the node that this invite is yours.")
+            gate(mut m, "Connecting to your community", "Waiting for another member’s tab.")
         }
         return
     }
@@ -97,7 +167,7 @@ priv fn gate(mut m: Markup, title: str, words: str) {
 }
 
 priv fn directory(c: arterial.Client, mut m: Markup) {
-    m.raw("<div class='directory'><h1>Directory</h1><div class='listing'><div><h2>")
+    m.raw("<div class='directory'><div class='heading'><h1>Community directory</h1>$INVITE</div><p>Find people who chose to share a profile. Joining a community doesn’t list you here.</p><div class='listing'><div><h2>")
     m.raw(if c.listed { "You are listed" } else { "You are not listed" })
     m.raw("</h2><p>")
     m.raw(if c.listed { "Members of this workspace can see your name and public keys." }
@@ -123,6 +193,10 @@ priv fn directory(c: arterial.Client, mut m: Markup) {
     m.raw("</ul></div>")
 }
 
+/// Only the creator can invite, and only the page knows whether this tab holds the creator's key.
+/// style.css hides this until `data-owner` says so.
+priv const INVITE: str = "<button id='inviteSomeone' class='invite' aria-label='Invite someone'>+ Invite</button>"
+
 /// Enough of an id to tell two people with one name apart.
 priv fn short_id(id: arterial.Id) -> str {
     let hex = id.hex()
@@ -131,10 +205,32 @@ priv fn short_id(id: arterial.Id) -> str {
 
 priv fn contacts(s: Shell, mut m: Markup) {
     let picked = if s.peer.is_some() { " picked" } else { "" }
-    m.raw("<div class='contacts$picked'><h1>Chat</h1>")
+    m.raw("<div class='contacts$picked'><div class='heading'><h1>Conversations</h1>$INVITE</div>")
+    if s.client is .Some(client) && client.board is .Some(b) {
+        m.raw("<div class='room-label'>Rooms")
+        if b.members[0].id == client.me.id {
+            m.raw("<button id='newRoom' aria-label='Create room'>+ New</button>")
+        }
+        m.raw("</div><ul class='rooms'>")
+        for r in b.rooms {
+            if !b.includes(r, client.me.id, r.epochs.len()) { continue }
+            let current = if s.peer == Option.Some(r.id) { " aria-current='true'" } else { "" }
+            m.raw("<li><button data-act='talk' data-arg='${r.id.hex()}' data-testid='room'$current data-name='")
+            m.text(r.name)
+            m.raw("'><span class='name'><span class='room-mark'>")
+            m.raw(if r.private_room { "<svg aria-label='Private' class='icon'><use href='#icon-lock'/></svg>" } else { "#" })
+            m.raw("</span> ")
+            m.name(r.name)
+            m.raw("</span>")
+            badge(mut m, s.unread(r.id))
+            m.raw("</button></li>")
+        }
+        m.raw("</ul><div class='room-label'>Direct messages</div>")
+    }
     let all = s.contacts()
     if all.len() == 0 {
-        m.raw("<p class='empty'>Nobody to write to yet. Find people in the Directory.</p></div>")
+        if s.client is .Some(c) && c.board.is_some() { m.raw("<p class='empty'>Invite a member to start a conversation.</p></div>") }
+        else { m.raw("<p class='empty'>Nobody to write to yet. Find people in the Directory.</p></div>") }
         return
     }
     m.raw("<ul>")
@@ -152,39 +248,63 @@ priv fn contacts(s: Shell, mut m: Markup) {
     m.raw("</ul></div>")
 }
 
-/// The card of the person whose conversation is on screen.
-priv fn open_peer(s: Shell) -> Option<arterial.Entry> {
-    if !s.is_joined() || s.app != .Chat { return .None }
-    if s.client is .Some(c) && s.peer is .Some(peer) { c.person(peer) } else { .None }
-}
-
 priv fn thread(s: Shell, mut m: Markup) {
     let .Some(c) = s.client else { return }
-    let .Some(peer) = open_peer(s) else {
-        if s.is_joined() && s.app is .Chat { m.raw("<p class='empty'>Choose someone to see your messages.</p>") }
-        return
+    if !c.joined || s.app != .Chat { return }
+    let .Some(peer) = s.peer else { m.raw("<p class='empty'>Choose a room or a person to send messages and files.</p>"); return }
+    let .Some(title) = c.destination(peer) else { return }
+    m.raw("<header><button id='back' class='back' data-act='show' data-arg='contacts' aria-label='All conversations'><svg class='icon' aria-hidden='true'><use href='#icon-back'/></svg></button>")
+    if c.board is .Some(b) && c.room(peer) is .Some(r) {
+        let n = r.epochs.len()
+        let members = [p.name.clone() for p in b.members if b.includes(r, p.id, n)]
+        m.raw("<div class='room-heading'><h2>")
+        m.name(title)
+        m.raw("</h2><p>")
+        m.raw(if r.private_room { "Private" } else { "Community" })
+        m.raw(" · ${members.len()} · ")
+        m.text(std.text.join(members, ", "))
+        m.raw("</p></div>")
+        if r.private_room && b.members[0].id == c.me.id {
+            m.raw("<button id='roomAccess' data-room='${peer.hex()}' data-mask='${r.epochs[n-1]}'>Members</button>")
+        }
+    } else {
+        m.raw("<h2>")
+        m.name(title)
+        m.raw("</h2><code>${short_id(peer)}</code>")
     }
-    m.raw("<header><button id='back' class='back' data-act='show' data-arg='contacts' aria-label='All conversations'>&larr;</button><h2>")
-    m.name(peer.name)
-    m.raw("</h2><code>${short_id(peer.id)}</code></header><ol data-peer='${peer.id.hex()}'>")
+    m.raw("</header><ol data-peer='${peer.hex()}'>")
     let any = false
     for item in c.items {
-        if item.peer == peer.id {
+        if item.peer == peer && !c.is_vote(item) {
             message(c, item, mut m)
             any = true
         }
     }
     m.raw("</ol>")
-    if !any { m.raw("<p class='empty'>No messages yet. Yours will wait on the node if they are away.</p>") }
+    if !any {
+        if c.room(peer).is_some() { m.raw("<p class='empty'>Start the conversation. Only current room members receive new messages and files.</p>") }
+        else { m.raw("<p class='empty'>No messages yet. Yours will wait on the node if they are away.</p>") }
+    }
 }
 
 priv fn message(c: arterial.Client, item: arterial.Item, mut m: Markup) {
     let mine = item.key.from_id == c.me.id
     let side = if mine { "mine" } else { "theirs" }
     let (state, words) = state_text(item.state)
-    m.raw("<li class='$side' data-testid='message-item' data-id='${item.key.id.hex()}' data-state='$state'>")
+    if c.room(item.peer).is_some() && item.state is .Refused(_) {
+        words = "Delivery incomplete. Check room membership before resending."
+    }
+    let poll = c.poll(item)
+    let look = if poll.is_some() { " poll" } else { "" }
+    m.raw("<li class='$side$look' data-testid='message-item' data-id='${item.key.id.hex()}' data-state='$state'>")
     m.raw(if mine { "<span class='sr'>You: </span>" } else { "" })
-    if item.text.len() > 0 {
+    if c.room(item.peer).is_some() && !mine && c.person(item.key.from_id) is .Some(author) {
+        m.raw("<strong class='author'>")
+        m.name(author.name)
+        m.raw("</strong>")
+    }
+    if poll is .Some(p) { ballot(c, item, p, mut m) }
+    else if item.text.len() > 0 {
         m.raw("<p class='text' dir='auto'>")
         m.text(item.text)
         m.raw("</p>")
@@ -197,7 +317,7 @@ priv fn message(c: arterial.Client, item: arterial.Item, mut m: Markup) {
             let id = f.id.hex()
             m.raw("<button id='save-$id' data-act='save' data-arg='${item.key.path()}' data-testid='save' data-name='")
             m.text(f.name)
-            m.raw("'>Save<span class='sr'> ")
+            m.raw("'>Save encrypted<span class='sr'> ")
             m.name(f.name)
             m.raw("</span></button>")
         }
@@ -206,6 +326,45 @@ priv fn message(c: arterial.Client, item: arterial.Item, mut m: Markup) {
     m.raw("<p class='meta'><time data-ms='${item.at_ms}'></time>")
     if words.len() > 0 { m.raw("<span class='state'>$words</span>") }
     m.raw("</p></li>")
+}
+
+/// A poll as a card: one button per answer, with its count and who chose it.
+priv fn ballot(c: arterial.Client, item: arterial.Item, poll: arterial.Poll, mut m: Markup) {
+    let votes = c.ballots(item)
+    let mine = votes.find({ v => v.voter == c.me.id })
+    let closed = if can_send(c, item.peer) && !(c.link is .Removed) && !(item.state is .Refused(_)) { "" } else { " disabled" }
+    m.raw("<div class='ballot'><h3 dir='auto'>")
+    m.text(poll.question)
+    m.raw("</h3>")
+    for i in 0..poll.answers.len() {
+        let chosen = if mine is .Some(v) { v.choice == i } else { false }
+        let voters = votes.filter({ v => v.choice == i })
+        let share = if votes.is_empty() { 0u64 } else { voters.len() * 100 / votes.len() }
+        m.raw("<button id='vote-${item.key.id.hex()}-$i' class='choice' style='--share:$share%' data-act='vote' data-arg='${item.key.path()}/$i' aria-pressed='$chosen'$closed><span class='answer' dir='auto'>")
+        m.text(poll.answers[i])
+        m.raw("</span><span class='count'>${voters.len()}<span class='sr'> ")
+        m.raw(if voters.len() == 1 { "vote" } else { "votes" })
+        m.raw("</span></span>")
+        if voters.len() > 0 {
+            m.raw("<span class='voters'>")
+            for n in 0..voters.len() {
+                if n > 0 { m.raw(", ") }
+                if voters[n].voter == c.me.id { m.raw("You") }
+                else { m.name(if c.person(voters[n].voter) is .Some(p) { p.name } else { "Someone" }) }
+            }
+            m.raw("</span>")
+        }
+        m.raw("</button>")
+    }
+    let total = if votes.len() == 1 { "1 vote" } else { "${votes.len()} votes" }
+    let words = if mine is .Some(v) {
+        match v.state {
+            .Queued => "Sending your vote"
+            .Refused(_) => "Your vote didn’t reach everyone. Choose it again to resend."
+            _ => "You can change your vote"
+        }
+    } else if closed.len() > 0 { "Voting isn’t available" } else { "Choose one" }
+    m.raw("<p class='votes'>$total · $words</p></div>")
 }
 
 priv fn state_text(state: arterial.ItemState) -> (str, str) {
@@ -230,13 +389,25 @@ priv fn refusal_text(why: arterial.Refusal) -> str {
 }
 
 priv fn composer(s: Shell, mut m: Markup) {
-    let .Some(peer) = open_peer(s) else { return }
-    if s.client is .Some(c) && c.link is .Removed { return }
-    let id = peer.id.hex()
+    let .Some(c) = s.client else { return }
+    if !c.joined || c.link is .Removed || s.app != .Chat { return }
+    let .Some(peer) = s.peer else { return }
+    let .Some(title) = c.destination(peer) else { return }
+    if c.board is .Some(b) && c.room(peer) is .Some(r) &&
+        !b.members.any({ p => p.id != c.me.id && b.includes(r, p.id, r.epochs.len()) }) {
+        m.raw("<div class='solo-room'>Only you are here. ")
+        if b.members[0].id == c.me.id && b.members.len() == 1 {
+            m.raw("<button id='inviteFromChat'>Invite someone</button>")
+        } else { m.raw("The creator can add another member to this room.") }
+        m.raw("</div>")
+        return
+    }
+    let id = peer.hex()
     m.raw("<form data-peer='$id'><label class='sr' for='text'>Message to ")
-    m.name(peer.name)
+    m.name(title)
     m.raw("</label><textarea id='text' data-testid='composer' rows='1' placeholder='Write a message'></textarea>")
-    m.raw("<div class='tools'><label class='attach'><input id='file' type='file' data-testid='file' data-max='${max_file()}'><span>Attach a file</span></label><output id='picked' for='file'></output><button id='send' class='primary' data-testid='send'>Send</button></div></form>")
+    let poll = if c.room(peer).is_some() { "<button type='button' id='poll-open' data-act='poll-open'>Poll</button>" } else { "" }
+    m.raw("<div class='tools'><button type='button' id='choose-file' data-act='files-pick'>Attach a file</button>$poll<input hidden id='file' type='file' data-testid='file' data-max='${max_file()}'><output id='picked' for='file'></output><button hidden id='remove-file' type='button'>Remove</button><button id='send' class='primary' data-testid='send'>Send</button></div></form>")
 }
 
 priv fn notice(s: Shell, mut m: Markup) {
@@ -249,10 +420,12 @@ priv fn notice(s: Shell, mut m: Markup) {
 /// The newest unseen or just-shown incoming message, for screen readers.
 priv fn announce(s: Shell, mut m: Markup) {
     let .Some(c) = s.client else { return }
-    if c.items.len() == 0 { return }
-    let last = c.items[c.items.len() - 1]
+    let heard = c.items.filter({ i => !c.is_vote(i) })
+    if heard.is_empty() { return }
+    let last = heard[heard.len() - 1]
     if last.key.from_id == c.me.id || last.order < s.opened_at { return }
-    m.raw("<span data-order='${last.order}'>New message from ")
-    m.name(if c.person(last.peer) is .Some(p) { p.name } else { "someone" })
+    m.raw("<span data-order='${last.order}'>")
+    m.raw(if c.poll(last).is_some() { "New poll from " } else { "New message from " })
+    m.name(if c.person(last.key.from_id) is .Some(p) { p.name } else { "someone" })
     m.raw("</span>")
 }

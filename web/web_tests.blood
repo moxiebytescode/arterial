@@ -42,7 +42,7 @@ priv fn Bench.start(b: Bench, invite: str) -> Shell fails { arterial.port.Unavai
 priv fn Bench.send(b: Bench, mut s: Shell, event: Event) -> Outcome fails { arterial.port.Unavailable } {
     provide {
         arterial.port.Store.InMemory(b.store), arterial.port.Clock.At(1_800_000_000_000), arterial.port.Entropy.Counting(b.entropy),
-        arterial.port.Transport.Discard, arterial.port.Sealer.Experimental,
+        arterial.port.Transport.Discard, arterial.port.Sealer.Experimental(arterial.Key { raw: [42; 32] }),
     } { s.handle(event)? }
 }
 priv fn Bench.reply(b: Bench, mut s: Shell, tag: u64, answer: arterial.Answer) fails { arterial.port.Unavailable } {
@@ -84,14 +84,14 @@ test "another member's invite changes nothing" {
     let s = b.start(invite("Grace").to_text())?
     assert s.arrival is .OtherMember
     assert s.render(.Notice).contains("already belongs to Ada")
-    assert s.render(.Status).contains("<bdi>Ada</bdi>")
+    assert s.render(.Account).contains("<bdi>Ada</bdi>")
 }
 
 test "joining turns into the directory once the node agrees" {
     let b = Bench.new()
     let s = b.start(invite("Ada").to_text())?
     assert s.arrival is .Saved
-    assert s.render(.People).contains("Joining")
+    assert s.render(.People).contains("Connecting to your community")
     let _ = b.send(mut s, .Tick)?
     b.reply(mut s, 1, .Joined { listed: false })?
     assert s.render(.Status).contains("data-joined='true'")
@@ -125,6 +125,10 @@ test "a queued message is counted while offline and survives reopening" {
     let _ = b.send(mut s, .Compose { text: "hi", file: .None })?
     let _ = b.send(mut s, .Lost(3))?
     assert s.render(.Status).contains("Offline, 1 queued")
+    let _ = b.send(mut s, act("dock", "Pulse"))?
+    assert s.render(.Dock).contains(" · 1 message · 1 queued")
+    let _ = b.send(mut s, act("home", ""))?
+    assert s.render(.Dock).is_empty()
     let again = b.start("")?
     assert again.app is .Chat
     let _ = b.send(mut again, act("talk", card("Grace").id.hex()))?
@@ -154,4 +158,793 @@ test "file sizes read naturally" {
     assert size_text(12) == "12 B"
     assert size_text(2048) == "2 KB"
     assert size_text(max_file()) == "4.0 MB"
+}
+
+@derive(Copy)
+struct Layout {}
+
+impl verify.Named<str> for Layout {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+
+fn initial() -> Desk { Desk { tool: .Closed, chat: false, motion: true, wide: false } }
+
+impl verify.Model<Desk, str> for Layout {
+    fn init(_m: Self, mut out: Vec<Desk>) { out.push(initial()) }
+    fn actions(_m: Self, _s: Desk, mut out: Vec<str>) {
+        for a in ["Files", "Settings", "Pulse", "close", "resize", "motion", "reload", "chat", "directory"] { out.push(a.clone()) }
+    }
+    fn step(_m: Self, s: Desk, a: str) -> Option<Desk> {
+        .Some(Desk {
+            tool: if a == "close" { .Closed } else if a == "Pulse" { .Pulse } else if a == "Settings" { .Settings }
+                else if a == "Files" { .Files } else { s.tool },
+            wide: s.wide != (a == "resize"), motion: s.motion != (a == "motion"),
+            chat: a == "chat" || (s.chat && a != "directory"),
+        })
+    }
+}
+
+struct Desktop { bench: Bench, shell: Shell, broken: bool }
+
+impl verify.Sut<Desk, str> for Desktop {
+    fn reset(mut t: Self) {
+        t.bench = Bench.new()
+        if (try t.bench.joined("Grace")).ok() is .Some(s) { t.shell = s } else { assert false }
+    }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        if a == "reload" {
+            if (try t.bench.start("")).ok() is .Some(s) { t.shell = s } else { assert false }
+            if t.broken { t.shell.desk = initial() }
+        } else {
+            let name = if a == "chat" || a == "directory" { "show" } else { "dock" }
+            assert (try t.bench.send(mut t.shell, .Act { name, arg: a.clone() })).ok().is_some()
+        }
+    }
+    fn observe(t: Self) -> Desk { t.shell.desk }
+}
+
+test "layout persists independently of conversation and motion" {
+    let spec = verify.spec<Layout, Desk, str>(Layout {})
+    let space = spec.explore(.{ name: "layout", deadlock: true })
+    assert space.states_len() == 32
+    let bench = Bench.new()
+    let t = Desktop { bench, shell: bench.joined("Grace")?, broken: false }
+    spec.try_conform(space, mut t, .{ name: "layout" }).assert_proved()
+    t.broken = true
+    verify.breaks("forget layout", spec.try_conform(space, mut t, .{ name: "layout" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+@derive(Copy, Eq, Show)
+enum SessionAction { Reopen, Connect, Chat, Files }
+
+@derive(Copy)
+struct SessionRule {}
+
+impl verify.Named<SessionAction> for SessionRule {
+    fn action_name(_m: Self, a: SessionAction) -> str { "$a" }
+}
+impl verify.Model<bool, SessionAction> for SessionRule {
+    fn init(_m: Self, mut out: Vec<bool>) { out.push(false) }
+    fn actions(_m: Self, live: bool, mut out: Vec<SessionAction>) {
+        if !live { out.push(.Connect) }
+        for a in [SessionAction.Reopen, .Chat, .Files] { out.push(a) }
+    }
+    fn step(_m: Self, live: bool, a: SessionAction) -> Option<bool> {
+        .Some(match a { .Connect => true, .Reopen => false, _ => live })
+    }
+}
+
+struct SessionCheck { bench: Bench, shell: Shell, broken: bool }
+
+impl verify.Sut<bool, SessionAction> for SessionCheck {
+    fn reset(mut t: Self) {
+        let .Some(s) = (try t.bench.start("")).ok() else { assert false; return }
+        t.shell = s
+        t.shell.await_connection()
+    }
+    fn apply(mut t: Self, a: SessionAction) fails { verify.Refused } {
+        let b = t.bench
+        match a {
+            .Reopen => {
+                let .Some(s) = (try b.start("")).ok() else { assert false; return }
+                t.shell = s
+                if !t.broken { t.shell.await_connection() }
+            }
+            .Connect => {
+                assert (try b.send(mut t.shell, .Tick)).is_ok()
+                assert (try b.reply(mut t.shell, 1, .Joined { listed: false })).is_ok()
+            }
+            .Chat | .Files => {
+                let before = t.shell.desk
+                let event = if a is .Chat { act("show","chat") } else { act("dock","Files") }
+                assert (try b.send(mut t.shell, event)).is_ok()
+                if !t.shell.is_joined() { assert t.shell.desk == before }
+            }
+        }
+    }
+    fn observe(t: Self) -> bool { t.shell.render(.Nav).contains("nav-chat") }
+}
+test "one fresh workspace connection enables all apps on each open" {
+    let spec = verify.spec<SessionRule, bool, SessionAction>(SessionRule {})
+    let space = spec.explore(.{ name: "workspace session", deadlock: true })
+    assert space.generated_edges() == 7
+    let bench = Bench.new()
+    let t = SessionCheck { bench, shell: bench.joined("Grace")?, broken: false }
+    spec.try_conform(space, mut t, .{ name: "workspace session" }).assert_proved()
+    t.broken = true
+    verify.breaks("trust an earlier connection", spec.try_conform(space, mut t, .{ name: "workspace session" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+/// The desktop always starts clear. A background conversation cannot consume unread mail.
+@derive(Copy)
+struct Windows {}
+
+impl verify.Named<str> for Windows {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+
+impl verify.Model<str, str> for Windows {
+    fn init(_m: Self, mut out: Vec<str>) { out.push("Desktop") }
+    fn actions(_m: Self, _s: str, mut out: Vec<str>) {
+        for a in ["Chat", "Directory", "Files", "Settings", "Pulse", "Home", "Reload"] { out.push(a.clone()) }
+    }
+    fn step(_m: Self, s: str, a: str) -> Option<str> {
+        // The heartbeat is the only way into Pulse, and the way out.
+        .Some(if a == "Home" || a == "Reload" || (a == "Pulse" && s == "Pulse") { "Desktop" } else { a.clone() })
+    }
+}
+
+struct WindowCheck { bench: Bench, shell: Shell, broken: bool, stuck: bool }
+
+impl verify.Sut<str, str> for WindowCheck {
+    fn reset(mut t: Self) {
+        t.bench = Bench.new()
+        let .Some(s) = (try t.bench.joined("Grace")).ok() else { assert false; return }
+        t.shell = s
+    }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        if a == "Reload" {
+            let .Some(s) = (try t.bench.start("")).ok() else { assert false; return }
+            t.shell = s
+        } else {
+            if t.broken && a == "Home" { return }
+            let e = match a {
+                "Home" => act("home", "")
+                "Pulse" => {
+                    // Press the button as drawn.
+                    let bar = t.shell.render(.Status)
+                    let opens = bar.contains("data-act='dock' data-arg='Pulse'")
+                    assert opens != bar.contains("data-act='window' data-arg='minimize'")
+                    if opens || t.stuck { act("dock", "Pulse") } else { act("window", "minimize") }
+                }
+                "Chat" => act("show", "chat")
+                "Directory" => act("show", "directory")
+                _ => act("dock", a)
+            }
+            assert (try t.bench.send(mut t.shell, e)).is_ok()
+        }
+    }
+    fn observe(t: Self) -> str {
+        let nav = t.shell.render(.Nav)
+        assert !nav.contains("id='nav-Pulse'")
+        for label in ["Desktop", "Chat", "Directory", "Files", "Settings", "Pulse"] {
+            if nav.contains("data-front='$label'") { return label.clone() }
+        }
+        "missing"
+    }
+}
+
+test "unlock and home expose the desktop, only the chosen app comes forward" {
+    let spec = verify.spec<Windows, str, str>(Windows {})
+    let space = spec.explore(.{ name: "desktop windows", deadlock: true })
+    assert space.states_len() == 6 && space.generated_edges() == 42
+    let bench = Bench.new()
+    let t = WindowCheck { bench, shell: bench.joined("Grace")?, broken: false, stuck: false }
+    spec.try_conform(space, mut t, .{ name: "windows" }).assert_proved()
+    t.broken = true
+    verify.breaks("ignore home", spec.try_conform(space, mut t, .{ name: "windows" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    t.broken = false
+    t.stuck = true
+    verify.breaks("the heartbeat only opens", spec.try_conform(space, mut t, .{ name: "windows" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+/// Where a poll can be asked, and what becomes of the form when the member looks elsewhere.
+@derive(Copy, Eq, Hash, Show)
+enum Place { General, Lab, Alone, Direct }
+@derive(Copy, Eq, Hash, Show)
+struct PollPage { at: Place, form: bool, asked: u64 }
+
+@derive(Copy)
+struct PollFlow {}
+
+impl verify.Named<str> for PollFlow {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+impl verify.Model<PollPage, str> for PollFlow {
+    fn init(_m: Self, mut out: Vec<PollPage>) { out.push(PollPage { at: .General, form: false, asked: 0 }) }
+    fn actions(_m: Self, s: PollPage, mut out: Vec<str>) {
+        for a in ["general", "lab", "alone", "direct", "open", "cancel", "ask elsewhere", "ask nothing"] { out.push(a.clone()) }
+        if s.asked < 2 { out.push("ask") }
+    }
+    fn step(_m: Self, s: PollPage, a: str) -> Option<PollPage> {
+        let to: Place = match a { "general" => .General, "lab" => .Lab, "alone" => .Alone, "direct" => .Direct, _ => s.at }
+        let form = match a {
+            "open" => s.at is .General | .Lab
+            "cancel" | "ask" => false
+            _ => s.form && to == s.at
+        }
+        .Some(PollPage { at: to, form, asked: if a == "ask" && s.form { s.asked + 1 } else { s.asked } })
+    }
+}
+
+fn community() -> arterial.Board {
+    arterial.Board { members: [card("Ada"), card("Grace"), card("Dee")], rooms: [
+        arterial.Room { id: secret("general").to_id(), name: "general", private_room: false, epochs: [7] }
+        arterial.Room { id: secret("lab").to_id(), name: "lab", private_room: true, epochs: [3] }
+        arterial.Room { id: secret("alone").to_id(), name: "alone", private_room: true, epochs: [1] }
+    ] }
+}
+
+fn Bench.enter(b: Bench, mut s: Shell, place: str) {
+    if std.mem.replace(mut s.client, .None) is .Some(c) {
+        provide { arterial.port.Store.InMemory(b.store) } { assert (try c.install_board(community())).is_ok() }
+        s.client = .Some(c)
+    }
+    assert (try b.send(mut s, act("talk", secret(place).to_id().hex()))).is_ok()
+}
+
+struct PollCheck { bench: Bench, shell: Shell, broken: bool }
+impl verify.Sut<PollPage, str> for PollCheck {
+    fn reset(mut t: Self) {
+        t.bench = Bench.new()
+        if (try t.bench.joined("Grace")).ok() is .Some(s) { t.shell = s } else { assert false }
+        t.bench.enter(mut t.shell, "general")
+    }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        let here = if t.shell.peer is .Some(id) { id.hex() } else { "" }
+        let there = secret(if here == secret("lab").to_id().hex() { "general" } else { "lab" }).to_id().hex()
+        let e = match a {
+            "direct" => act("talk", card("Grace").id.hex())
+            "open" => act("poll-open", "")
+            "cancel" => act("poll-close", "")
+            "ask" => act("poll", "$here\u{1f}Ready?\u{1f}Yes\u{1f}No")
+            // As if the form had kept the room it was opened in.
+            "ask elsewhere" => act("poll", "${if t.broken { here } else { there }}\u{1f}Ready?\u{1f}Yes\u{1f}No")
+            "ask nothing" => act("poll", "$here\u{1f} \u{1f}Yes\u{1f}No")
+            _ => act("talk", secret(a).to_id().hex())
+        }
+        let had_form = !t.shell.render(.Asking).is_empty()
+        let result = try t.bench.send(mut t.shell, e)
+        assert (result is .Ok(.Composed)) == (had_form && (a == "ask" || (t.broken && a == "ask elsewhere")))
+    }
+    fn observe(t: Self) -> PollPage {
+        let .Some(c) = t.shell.client else { assert false; return PollPage { at: .General, form: false, asked: 9 } }
+        let at: Place = .Direct
+        for (name, place) in [("general", Place.General), ("lab", .Lab), ("alone", .Alone)] { if t.shell.peer == .Some(secret(name).to_id()) { at = place } }
+        let form = t.shell.render(.Asking)
+        assert form.is_empty() || (t.shell.peer is .Some(id) && form.contains("data-room='${id.hex()}'"))
+        // The button is there exactly where a poll can be asked, and the draft message is never disturbed.
+        assert t.shell.render(.Composer).contains("data-act='poll-open'") == (at is .General | .Lab)
+        PollPage { at, form: !form.is_empty(), asked: c.items.count({ i => c.poll(i).is_some() }) }
+    }
+}
+
+test "a poll goes only to the room on screen, and only rooms with company offer one" {
+    let spec = verify.spec<PollFlow, PollPage, str>(PollFlow {})
+    let space = spec.explore(.{ name: "asking", deadlock: true })
+    let bench = Bench.new()
+    let t = PollCheck { bench, shell: bench.joined("Grace")?, broken: false }
+    spec.try_conform(space, mut t, .{ name: "asking" }).assert_proved()
+    t.broken = true
+    verify.breaks("a form for one room posts in another", spec.try_conform(space, mut t, .{ name: "asking" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "a poll is one card with buttons, counts and names, and votes stay out of the conversation" {
+    let b = Bench.new()
+    let s = b.joined("Grace")?
+    b.enter(mut s, "general")
+    let general = secret("general").to_id()
+    let _ = b.send(mut s, act("poll-open", ""))?
+    for _ in 0..9 { let _ = b.send(mut s, act("answers", ""))? }
+    assert s.render(.Asking).contains("id='answer-5'") && !s.render(.Asking).contains("id='answer-6'") && !s.render(.Asking).contains("id='add-answer'")
+    assert b.send(mut s, act("poll", "${general.hex()}\u{1f}$HOSTILE\u{1f}$HOSTILE\u{1f}Plain\u{1f}"))? is .Composed
+    assert s.render(.Asking).is_empty()
+    let page = s.render(.Thread)
+    assert page.contains("<h3 dir='auto'>$ESCAPED</h3>") && page.contains("dir='auto'>$ESCAPED</span>")
+    assert page.contains("0 votes · Choose one") && !page.contains("aria-pressed='true'")
+    let .Some(c) = s.client else { assert false; return }
+    let path = c.items[0].key.path()
+    let _ = b.send(mut s, act("vote", "$path/1"))?
+    let _ = b.send(mut s, act("vote", "$path/1"))?
+    let _ = b.send(mut s, act("vote", "$path/0"))?
+    // Neither names an answer of this poll.
+    let _ = b.send(mut s, act("vote", "$path/2"))?
+    assert s.render(.Notice).contains("two to six")
+    let _ = b.send(mut s, act("vote", "$path/77"))?
+    page = s.render(.Thread)
+    assert page.contains("1 vote · Sending your vote") && page.contains("aria-pressed='true'><span class='answer' dir='auto'>$ESCAPED")
+    assert page.split("<li ").len() == 2 && page.split("class='voters'>You<").len() == 2
+    let .Some(after) = s.client else { assert false; return }
+    assert after.items.len() == 3 && s.unread(general) == 0
+    let _ = b.send(mut s, act("dock", "Pulse"))?
+    assert s.render(.Dock).contains(" · 1 message · 1 queued")
+    let again = b.start("")?
+    b.enter(mut again, "general")
+    assert again.render(.Thread).contains("1 vote · Sending your vote")
+}
+
+test "every connection state has its own words, and a flat line whenever messages must wait" {
+    let b = Bench.new()
+    let s = b.joined("Grace")?
+    let _ = b.send(mut s, act("talk", card("Grace").id.hex()))?
+    let _ = b.send(mut s, .Compose { text: "hi", file: .None })?
+    for (link, words, waits) in [(arterial.Link.Connecting, "Connecting", false), (.Online, "Online", false),
+        (.Offline, "Offline", true), (.NoRoute, "No Tor route", true), (.Removed, "Removed", true)] {
+        if std.mem.replace(mut s.client, .None) is .Some(c) { c.link = link; s.client = .Some(c) }
+        let bar = s.render(.Status)
+        assert bar.contains("title='$words, 1 queued. Pulse' aria-label='$words, 1 queued. Pulse'")
+        assert bar.contains("#icon-offline") == waits && bar.contains("#icon-online") == (words == "Online")
+        assert bar.contains("#icon-connecting") == (words == "Connecting")
+        assert bar.contains("<b aria-hidden='true'>1</b>") == waits
+    }
+}
+
+test "the profile menu names the member and offers the listing they do not have" {
+    let b = Bench.new()
+    let s = b.joined("Grace")?
+    assert s.render(.Account).contains("data-act='publish' data-arg='true'>Show me")
+    b.reply(mut s, 3, .Done)?
+    let _ = b.send(mut s, act("publish", "true"))?
+    b.reply(mut s, 4, .Done)?
+    assert s.render(.Account).contains("data-act='publish' data-arg='false'>Hide me")
+    assert !s.render(.Status).contains("Ada")
+}
+
+test "a profile saved with the old Polls app open still opens" {
+    let b = Bench.new()
+    let _ = b.joined("Grace")?
+    provide { arterial.port.Store.InMemory(b.store) } {
+        arterial.port.Store.put("desk", arterial.pack(Desk { tool: .Polls, wide: true, chat: true, motion: true }))?
+    }
+    let s = b.start("")?
+    assert s.desk == Desk { tool: .Closed, wide: true, chat: true, motion: true }
+}
+
+/// A bounded tree with one optional folder and one optional document.
+/// The model stores positions only. The implementation uses random ids,
+/// encrypted profile records and the actual explorer actions.
+@derive(Copy, Eq, Hash, Show)
+enum Where { Absent, Root, Inside }
+@derive(Copy, Eq, Hash, Show)
+struct LibraryState { folder: bool, file: Where, renamed: bool }
+@derive(Copy)
+struct LibraryModel {}
+
+impl verify.Named<str> for LibraryModel {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+impl verify.Model<LibraryState, str> for LibraryModel {
+    fn init(_m: Self, mut out: Vec<LibraryState>) {
+        out.push(LibraryState { folder: false, file: .Absent, renamed: false })
+    }
+    fn actions(_m: Self, s: LibraryState, mut out: Vec<str>) {
+        out.push("reopen")
+        out.push("folder")
+        if s.folder { out.push("delete folder"); out.push("cycle") }
+        if s.file is .Absent { out.push("import") }
+        else {
+            for a in ["rename","move in","move out","delete","preview"] { out.push(a.clone()) }
+        }
+    }
+    fn step(_m: Self, s: LibraryState, a: str) -> Option<LibraryState> {
+        let next = s
+        match a {
+            "folder" => next.folder = true
+            "delete folder" => if !(s.file is .Inside) { next.folder = false }
+            "import" => next.file = .Root
+            "move in" => if s.folder { next.file = .Inside }
+            "move out" => next.file = .Root
+            "rename" => next.renamed = true
+            "delete" => { next.file = .Absent; next.renamed = false }
+            _ => {}
+        }
+        .Some(next)
+    }
+}
+
+struct LibraryCheck { b: Bench, s: Shell, broken: bool }
+fn LibraryCheck.event(mut t: LibraryCheck, e: Event) {
+    assert (try t.b.send(mut t.s, e)).is_ok()
+}
+
+impl verify.Sut<LibraryState, str> for LibraryCheck {
+    fn reset(mut t: Self) {
+        t.b = Bench.new()
+        let .Some(s) = (try t.b.joined("Grace")).ok() else { assert false; return }
+        t.s = s
+        t.event(act("dock","Files"))
+    }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        let folder = t.s.explorer.entries.find({ f => f.folder })
+        let parent = if folder is .Some(f) { f.key.clone() } else { "missing" }
+        let file = t.s.explorer.entries.find({ f => !f.folder })
+        t.event(act("files-dir","my"))
+        match a {
+            "reopen" => {
+                let .Some(s) = (try t.b.start("")).ok() else { assert false; return }
+                t.s = s
+                t.event(act("dock","Files"))
+                if t.broken { t.s.explorer.entries.clear() }
+            }
+            "folder" => {
+                t.event(act("files-edit","new"))
+                t.event(act("files-confirm","Work"))
+            }
+            "import" => t.event(.Import { parent: "my", name: "draft.txt", bytes: b"example" })
+            "delete folder" | "cycle" => {
+                t.event(act("files-select",parent))
+                t.event(act("files-edit",if a == "cycle" { "move" } else { "delete" }))
+                t.event(act("files-confirm",parent))
+            }
+            _ => {
+                let .Some(f) = file else { assert false; return }
+                t.event(act("files-select",f.key))
+                if a == "preview" {
+                    let result = try t.b.send(mut t.s, act("files-read",f.key))
+                    assert result is .Ok(.Preview { bytes }) && bytes == b"example"
+                } else {
+                    t.event(act("files-edit",if a.starts_with("move") { "move" } else { a.clone() }))
+                    t.event(act("files-confirm",if a == "move in" { parent.clone() } else if a == "move out" { "my" } else { "final.txt" }))
+                }
+            }
+        }
+    }
+    fn observe(t: Self) -> LibraryState {
+        let rows = t.s.explorer.entries
+        let folders = rows.count({ f => f.folder })
+        let files = rows.count({ f => !f.folder })
+        assert folders <= 1 && files <= 1
+        assert rows.all({ f => !f.folder || (f.parent == "my" && f.name == "Work") })
+        provide { arterial.port.Store.InMemory(t.b.store) } {
+            assert ((try arterial.port.Store.keys("library/data/")).ok() ?? []).len() == files
+        }
+        let .Some(f) = rows.find({ row => !row.folder }) else {
+            return LibraryState { folder: folders == 1, file: .Absent, renamed: false }
+        }
+        assert f.parent == "my" || rows.any({ p => p.folder && p.key == f.parent })
+        LibraryState { folder: folders == 1, file: if f.parent == "my" { .Root } else { .Inside }, renamed: f.name == "final.txt" }
+    }
+}
+
+test "file edits preserve the tree, bytes and nonempty folders across reload" {
+    let spec = verify.spec<LibraryModel, LibraryState, str>(LibraryModel {})
+    let space = spec.explore(.{ name: "my files", deadlock: true })
+    assert space.states_len() == 8 && space.generated_edges() == 58
+    let b = Bench.new()
+    let t = LibraryCheck { b, s: b.joined("Grace")?, broken: false }
+    spec.try_conform(space, mut t, .{ name: "library" }).assert_proved()
+    t.broken = true
+    verify.breaks("discard the folder index on reload", spec.try_conform(space, mut t, .{ name: "library" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "imports require a live session, validate the active folder and keep hostile names inert" {
+    let b = Bench.new()
+    let s = b.joined("Grace")?
+    let _ = b.send(mut s, act("dock","Files"))?
+    for name in ["", "..", "one/two", " x\ny "] {
+        let _ = b.send(mut s, .Import { parent: "my", name: name.clone(), bytes: b"1" })?
+    }
+    let _ = b.send(mut s, .Import { parent: "missing", name: "stale", bytes: b"1" })?
+    assert s.explorer.entries.is_empty()
+    for _ in 0..2 { let _ = b.send(mut s, .Import { parent: "my", name: HOSTILE, bytes: b"" })? }
+    assert s.explorer.entries.len() == 2 && s.explorer.entries[0].name != s.explorer.entries[1].name
+    assert s.render(.Dock).contains(ESCAPED) && !s.render(.Dock).contains("<img")
+    s.await_connection()
+    let _ = b.send(mut s, .Import { parent: "my", name: "blocked", bytes: b"1" })?
+    assert s.explorer.entries.len() == 2
+    assert Bench.new().joined("Grace")?.explorer.entries.is_empty()
+}
+
+/// Only an explicit attachment returns bytes to the captured composer.
+/// A canceled or background picker cannot fill a new conversation.
+@derive(Copy, Eq, Show, Hash)
+enum PickerState { Chat, Picking, Chosen, Away, Attached }
+@derive(Copy)
+struct PickerRule {}
+
+impl verify.Named<str> for PickerRule {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+impl verify.Model<PickerState, str> for PickerRule {
+    fn init(_m: Self, mut out: Vec<PickerState>) { out.push(.Chat) }
+    fn actions(_m: Self, _s: PickerState, mut out: Vec<str>) {
+        for a in ["open","select","attach","cancel","home","chat"] { out.push(a.clone()) }
+    }
+    fn step(_m: Self, s: PickerState, a: str) -> Option<PickerState> {
+        .Some(match (s, a) {
+            (_, "home") => .Away
+            (_, "chat") => .Chat
+            (.Chat | .Attached, "open") => .Picking
+            (.Picking, "select") => .Chosen
+            (.Chosen, "attach") => .Attached
+            (.Picking | .Chosen, "cancel") => .Chat
+            (.Attached, _) => .Chat
+            _ => s
+        })
+    }
+}
+
+struct PickerCheck { b: Bench, s: Shell, broken: bool, staged: bool = false }
+impl verify.Sut<PickerState,str> for PickerCheck {
+    fn reset(mut t: Self) {
+        t.b = Bench.new()
+        let .Some(s) = (try t.b.joined("Grace")).ok() else { assert false; return }
+        t.s = s
+        t.staged = false
+        for e in [act("dock","Files"), Event.Import { parent: "my", name: "item", bytes: b"draft" }, act("talk",card("Grace").id.hex())] {
+            assert (try t.b.send(mut t.s, e)).is_ok()
+        }
+    }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        let event = match a {
+            "open" => act("files-pick","")
+            "select" => act("files-select",t.s.explorer.entries[0].key)
+            "attach" => act("files-attach","")
+            "cancel" => act("files-cancel","")
+            "chat" => act("show","chat")
+            _ => act("home","")
+        }
+        let .Ok(result) = try t.b.send(mut t.s, event) else { assert false; return }
+        t.staged = result is .Attach { .. }
+        if result is .Attach { peer, name, bytes } {
+            assert peer == card("Grace").id && name == "item" && bytes == b"draft"
+        }
+        if t.broken && a == "select" && t.s.explorer.picking.is_some() { t.staged = true }
+        assert t.s.client is .Some(c) && c.items.is_empty()
+    }
+    fn observe(t: Self) -> PickerState {
+        if t.staged { return .Attached }
+        if t.s.front is .Desktop { return .Away }
+        if t.s.front is .Chat { return .Chat }
+        assert t.s.explorer.picking.is_some()
+        if t.s.explorer.selected.is_empty() { .Picking } else { .Chosen }
+    }
+}
+
+test "picking previews and stages a file without sending" {
+    let spec = verify.spec<PickerRule, PickerState, str>(PickerRule {})
+    let space = spec.explore(.{ name: "file picker", deadlock: true })
+    assert space.states_len() == 5 && space.generated_edges() == 30
+    let b = Bench.new()
+    let t = PickerCheck { b, s: b.joined("Grace")?, broken: false }
+    spec.try_conform(space, mut t, .{ name: "file picker" }).assert_proved()
+    t.broken = true
+    verify.breaks("selecting stages without confirmation", spec.try_conform(space, mut t, .{ name: "file picker" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+/// Each action opens a fresh page or dialog. The oracle fixes the expected
+/// screen independently of both the DOM and the runtime's routing functions.
+@derive(Copy)
+struct Welcome {}
+
+impl verify.Named<str> for Welcome {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+
+impl verify.Model<str, str> for Welcome {
+    fn init(_m: Self, mut out: Vec<str>) { out.push("closed") }
+    fn actions(_m: Self, _s: str, mut out: Vec<str>) {
+        for a in ["fresh","saved","guest","guest with saved","first","another","resend","full","full resend","no membership","missing invite"] {
+            out.push(a.clone())
+        }
+    }
+    fn step(_m: Self, _s: str, a: str) -> Option<str> {
+        .Some(match a {
+            "fresh" => "new"
+            "saved" => "resume"
+            "guest" | "guest with saved" => "join"
+            "first" | "another" | "missing invite" => "name"
+            "resend" | "full" | "full resend" => "share"
+            _ => "closed"
+        })
+    }
+}
+
+struct WelcomeCheck { screen: str, broken: bool = false }
+impl verify.Sut<str, str> for WelcomeCheck {
+    fn reset(mut t: Self) { t.screen = "closed" }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        if a == "fresh" || a == "saved" || a.starts_with("guest") {
+            let stored = a.ends_with("saved")
+            t.screen = landing(a.starts_with("guest") && !(t.broken && stored), stored)
+        } else {
+            let has_guest = a == "another" || a == "resend" || a.starts_with("full")
+            let space = !a.starts_with("full") && a != "no membership"
+            let page = invite_page(has_guest, space, a.ends_with("resend") || a == "missing invite")
+            t.screen = match page { .Closed => "closed", .New => "name", .Share => "share" }
+        }
+    }
+    fn observe(t: Self) -> str { t.screen.clone() }
+}
+
+test "guest tab wins over saved profiles and existing invites stay available at capacity" {
+    let spec = verify.spec<Welcome, str, str>(Welcome {})
+    let space = spec.explore(.{ name: "community access", deadlock: true })
+    assert space.states_len() == 6 && space.generated_edges() == 66
+    let t = WelcomeCheck { screen: "closed" }
+    spec.try_conform(space, mut t, .{ name: "community access" }).assert_proved()
+    t.broken = true
+    verify.breaks("unlock instead of opening the guest tab", spec.try_conform(space, mut t, .{ name: "community access" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+/// The person picks a network, Tor comes and goes, and they press Create. The oracle records what
+/// Create may do. It starts with no choice, so any preselected network is a difference.
+@derive(Copy)
+struct Doorway {}
+
+@derive(Eq, Hash, Show)
+struct Door { picked: str, up: bool, made: str }
+
+impl verify.Named<str> for Doorway {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+
+impl verify.Model<Door, str> for Doorway {
+    fn init(_m: Self, mut out: Vec<Door>) { out.push(Door { picked: "", up: false, made: "" }) }
+    fn actions(_m: Self, _s: Door, mut out: Vec<str>) {
+        for a in ["standard", "tor", "connect", "drop", "create"] { out.push(a.clone()) }
+    }
+    fn step(_m: Self, s: Door, a: str) -> Option<Door> {
+        let n = s.clone()
+        n.made = ""
+        match a {
+            "connect" => n.up = true
+            "drop" => n.up = false
+            "create" => n.made = if s.picked == "" { "ask" } else if s.picked == "tor" && !s.up { "wait" } else { s.picked.clone() }
+            _ => n.picked = a.clone()
+        }
+        .Some(n)
+    }
+}
+
+struct DoorCheck { at: Door, choice: Network, preselect: bool = false, hurry: bool = false }
+impl verify.Sut<Door, str> for DoorCheck {
+    fn reset(mut t: Self) {
+        t.at = Door { picked: "", up: false, made: "" }
+        t.choice = if t.preselect { .Standard } else { .Unchosen }
+    }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        t.at.made = ""
+        match a {
+            "connect" => t.at.up = true
+            "drop" => t.at.up = false
+            "standard" => { t.at.picked = a.clone(); t.choice = .Standard }
+            "tor" => { t.at.picked = a.clone(); t.choice = .Tor }
+            _ => t.at.made = match network_start(true, t.choice, t.at.up || t.hurry) {
+                .Choose => "ask"
+                .Wait => "wait"
+                .Go => if t.choice == .Tor { "tor" } else { "standard" }
+            }
+        }
+    }
+    fn observe(t: Self) -> Door { t.at.clone() }
+}
+
+test "a community needs a chosen network, and a Tor community needs Tor first" {
+    let spec = verify.spec<Doorway, Door, str>(Doorway {})
+    let space = spec.explore(.{ name: "network choice", deadlock: true })
+    let t = DoorCheck { at: Door { picked: "", up: false, made: "" }, choice: .Unchosen }
+    spec.try_conform(space, mut t, .{ name: "network choice" }).assert_proved()
+    t.preselect = true
+    verify.breaks("preselect Standard", spec.try_conform(space, mut t, .{ name: "network choice" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    t.preselect = false
+    t.hurry = true
+    verify.breaks("create before Tor connects", spec.try_conform(space, mut t, .{ name: "network choice" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    for choice in [Network.Unchosen, .Standard, .Tor] { assert network_start(false, choice, false) == .Go }
+}
+
+test "help only renders known topics for the current build and never launches an app" {
+    for name in ["Desktop","Chat","Directory","Files","Pulse","Settings","Invites","Connection","Privacy","Profiles"] {
+        let html = help_page(name)
+        assert html.contains("data-help='$name' aria-current='page'")
+        assert html.contains("id='topicName'>$name</h2>")
+        assert !html.contains("data-act=")
+    }
+    let unknown = help_page("<script>")
+    assert unknown.contains("id='topicName'>Desktop</h2>") && !unknown.contains("<script>")
+}
+
+/// Oracle tracks the ages of two individual replies, including simultaneous
+/// replies. Age 60 means absent or expired. No circular indexing here.
+@derive(Copy, Eq, Hash, Show)
+struct Ages { total: u64 = 0, newest: u64 = 60, oldest: u64 = 60 }
+
+@derive(Copy)
+struct Minute {}
+
+impl verify.Named<u64> for Minute {
+    fn action_name(_m: Self, a: u64) -> str {
+        match a { 0 => "reply", 999 => "rewind", _ => "wait $a seconds" }
+    }
+}
+
+impl verify.Model<Ages, u64> for Minute {
+    fn init(_m: Self, mut out: Vec<Ages>) { out.push(Ages {}) }
+    fn actions(_m: Self, s: Ages, mut out: Vec<u64>) {
+        if s.total < 2 { out.push(0) }
+        for a in [15u64,44,59,60,121,999] { out.push(a) }
+    }
+    fn step(_m: Self, s: Ages, a: u64) -> Option<Ages> {
+        if a == 0 { return .Some(Ages { total: s.total + 1, newest: 0, oldest: s.newest }) }
+        .Some(Ages { total: s.total, newest: std.num.min(60, s.newest + a), oldest: std.num.min(60, s.oldest + a) })
+    }
+}
+
+struct Monitor { history: ReplyHistory, ms: u64 = 0, broken: bool = false }
+
+impl verify.Sut<Ages, u64> for Monitor {
+    fn reset(mut t: Self) { t.history = ReplyHistory.new(); t.ms = 1800123 }
+    fn apply(mut t: Self, a: u64) fails { verify.Refused } {
+        if a == 999 { t.ms -= 1000 } else { t.ms += a * 1000 }
+        if t.broken && a == 60 { return }
+        t.history.advance(t.ms, a == 0)
+    }
+    fn observe(t: Self) -> Ages {
+        let seen = Ages { total: t.history.total }
+        for i in 0..60 {
+            for _ in 0..t.history.sample(i) {
+                seen.oldest = seen.newest
+                seen.newest = 59 - i
+            }
+        }
+        seen
+    }
+}
+
+test "Pulse expires replies by clock second, preserving the session total on jumps and rewinds" {
+    let spec = verify.spec<Minute, Ages, u64>(Minute {})
+    let space = spec.explore(.{ name: "reply history", deadlock: true })
+    let t = Monitor { history: ReplyHistory.new() }
+    spec.try_conform(space, mut t, .{ name: "real buckets" }).assert_proved()
+    t.broken = true
+    verify.breaks("stale reply on full rotation", spec.try_conform(space, mut t, .{ name: "real buckets" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+@derive(Copy)
+struct Disclosure {}
+
+impl verify.Named<str> for Disclosure {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+
+impl verify.Model<bool, str> for Disclosure {
+    fn init(_m: Self, mut out: Vec<bool>) { out.push(false) }
+    fn actions(_m: Self, _s: bool, mut out: Vec<str>) {
+        for a in ["toggle", "copied", "denied"] { out.push(a.clone()) }
+    }
+    fn step(_m: Self, shown: bool, a: str) -> Option<bool> {
+        .Some(if shown { a != "toggle" } else { a != "copied" })
+    }
+}
+
+@derive(Copy)
+struct CodeControl { shown: bool = false, broken: bool = false }
+impl verify.Sut<bool, str> for CodeControl {
+    fn reset(mut t: Self) { t.shown = false }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        t.shown = code_visible(t.shown, if t.broken && a == "copied" { "denied" } else { a.clone() })
+    }
+    fn observe(t: Self) -> bool { t.shown }
+}
+
+test "public code stays collapsed on successful copy and opens for manual copy" {
+    let spec = verify.spec<Disclosure, bool, str>(Disclosure {})
+    let space = spec.explore(.{ name: "public code", deadlock: true })
+    assert space.states_len() == 2 && space.generated_edges() == 6
+    let t = CodeControl {}
+    spec.try_conform(space, mut t, .{ name: "copy and show" }).assert_proved()
+    t.broken = true
+    verify.breaks("always reveal on copy", spec.try_conform(space, mut t, .{ name: "copy and show" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    let row = listing_row(HOSTILE, "test-key")
+    assert row.contains("<bdi>$ESCAPED</bdi>") && row.contains("textarea hidden readonly")
 }

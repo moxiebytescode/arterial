@@ -1,0 +1,151 @@
+/// The promise, in half seconds and without the dialer's own types: one attempt at a time, each given up
+/// once, ten seconds to open, 65 to start, and longer pauses until a connection has lasted 30 seconds.
+namespace arterial.web
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Stage { Pausing, Opening, Starting, Up, Over }
+
+/// `left` counts down to what happens next, and in `Up` to a good connection. `pause` is the last one.
+/// `open` is how many carriers are open.
+@derive(Copy, Eq, Hash, Show)
+priv struct Line { stage: Stage, left: u64, pause: u64, open: i64 }
+
+@derive(Copy, Eq, Show)
+priv enum Happens { Opens, Starts, Fails, OldOpens, OldStarts, OldFails, HalfSecond, NobodyNeedsIt }
+
+@derive(Copy)
+priv struct Reconnect {}
+
+impl verify.Named<Happens> for Reconnect { fn action_name(_m: Self, a: Happens) -> str { "$a" } }
+
+priv fn Line.fail(s: Line, good: bool) -> Line {
+    let pause: u64 = if good { 1 } else { match s.pause { 0 => 1, 1 => 2, 2 => 4, 4 => 8, 8 => 16, _ => 30 } }
+    Line { stage: .Pausing, left: pause, pause, open: 0 }
+}
+
+impl verify.Model<Line, Happens> for Reconnect {
+    fn init(_m: Self, mut out: Vec<Line>) { out.push(Line { stage: .Opening, left: 20, pause: 0, open: 1 }) }
+    fn actions(_m: Self, _s: Line, mut out: Vec<Happens>) {
+        for a in [Happens.Opens, .Starts, .Fails, .OldOpens, .OldStarts, .OldFails, .HalfSecond, .NobodyNeedsIt] { out.push(a) }
+    }
+    fn step(_m: Self, s: Line, a: Happens) -> Option<Line> {
+        let running = s.stage is .Opening | .Starting | .Up
+        .Some(match a {
+            .Opens => if s.stage is .Opening { Line { stage: .Starting, left: 130, pause: s.pause, open: 1 } } else { s }
+            .Starts => if s.stage is .Starting { Line { stage: .Up, left: 60, pause: s.pause, open: 1 } } else { s }
+            .Fails => if running { s.fail(s.stage is .Up && s.left == 0) } else { s }
+            .OldOpens | .OldStarts | .OldFails => s
+            .HalfSecond => {
+                if s.stage is .Over || (s.stage is .Up && s.left == 0) { return .Some(s) }
+                let n = Line { stage: s.stage, left: s.left - 1, pause: s.pause, open: s.open }
+                if n.left > 0 || s.stage is .Up { n }
+                else if s.stage is .Pausing { Line { stage: .Opening, left: 20, pause: s.pause, open: 1 } }
+                else { n.fail(false) }
+            }
+            .NobodyNeedsIt => Line { stage: .Over, left: 0, pause: s.pause, open: 0 }
+        })
+    }
+}
+
+@derive(Copy, Eq)
+priv enum DialSlip { Nothing, OldCounts, DropsTwice, ClockStands, AlwaysGood }
+
+/// The real `Dialer`. Everything here except the clock comes from its orders and `next`.
+priv struct Attempts { d: Dialer, now: u64, attempt: u64, up_at: u64, seen: Line, slip: DialSlip }
+
+priv fn Attempts.start(slip: DialSlip) -> Attempts {
+    let t = Attempts { d: Dialer.open(), now: 5, attempt: 0, up_at: 0, seen: Line { stage: .Pausing, left: 0, pause: 0, open: 0 }, slip }
+    t.pass(.Tick)
+    t
+}
+
+priv fn Attempts.pass(mut t: Attempts, input: DialInput) {
+    let .Some(order) = t.d.step(input, t.now, 0) else { return }
+    t.obey(order)
+    if t.slip is .DropsTwice && order is .Drop(_) { t.obey(order) }
+}
+
+priv fn Attempts.obey(mut t: Attempts, order: DialOrder) {
+    match order {
+        .Dial(n) => {
+            assert n == t.attempt + 1
+            t.attempt = n
+            t.seen.stage = .Opening
+            t.seen.open += 1
+        }
+        .Start(n) => { assert n == t.attempt; t.seen.stage = .Starting }
+        .Up(n) => { assert n == t.attempt; t.seen.stage = .Up; t.up_at = t.now }
+        .Drop(n) => {
+            assert n == t.attempt
+            t.seen.open -= 1
+            t.seen.stage = .Over
+            if t.d.next() is .Some(at) {
+                t.seen.stage = .Pausing
+                t.seen.pause = (at - t.now) / 500
+            }
+        }
+    }
+}
+
+impl verify.Sut<Line, Happens> for Attempts {
+    fn reset(mut t: Self) { t = Attempts.start(t.slip) }
+    fn apply(mut t: Self, a: Happens) fails { verify.Refused } {
+        let old = if t.slip is .OldCounts { t.attempt } else { t.attempt - 1 }
+        match a {
+            .Opens => t.pass(.Opened(t.attempt))
+            .Starts => t.pass(.Ready(t.attempt))
+            .Fails => {
+                if t.slip is .AlwaysGood && t.seen.stage is .Up { t.now = std.num.max(t.now, t.up_at + 30_000) }
+                t.pass(.Lost(t.attempt))
+            }
+            .OldOpens => t.pass(.Opened(old))
+            .OldStarts => t.pass(.Ready(old))
+            .OldFails => t.pass(.Lost(old))
+            .HalfSecond => {
+                // Nothing may happen a millisecond early.
+                let before = t.seen.stage
+                t.now += 499
+                t.pass(.Tick)
+                assert t.seen.stage == before
+                t.now += 1
+                if !(t.slip is .ClockStands) { t.pass(.Tick) }
+            }
+            .NobodyNeedsIt => { t.pass(.End); t.seen.stage = .Over }
+        }
+    }
+    fn observe(t: Self) -> Line {
+        let s = t.seen
+        s.left = match s.stage {
+            .Over => 0
+            .Up => 60 - std.num.min(60, (t.now - t.up_at) / 500)
+            _ => if t.d.next() is .Some(at) && at > t.now { (at - t.now) / 500 } else { 0 }
+        }
+        s
+    }
+}
+
+test "a Tor connection is tried once at a time, given up once and tried again more slowly" {
+    let spec = verify.spec<Reconnect, Line, Happens>(Reconnect {})
+    let space = spec.explore(.{ name: "attempts", deadlock: true })
+    let t = Attempts.start(.Nothing)
+    spec.try_conform(space, mut t, .{ name: "attempts" }).assert_proved()
+    for (what, slip) in [("an old attempt's reports count", DialSlip.OldCounts), ("a carrier is closed twice", .DropsTwice),
+        ("nobody watches the clock", .ClockStands), ("every connection counts as a good one", .AlwaysGood)] {
+        t.slip = slip
+        verify.breaks(what, spec.try_conform(space, mut t, .{ name: "attempts" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "the pause is between half and all of its window" {
+    for (entropy, full) in [(0u32, false), (1, false), (4_294_967_295, false), (0, true)] {
+        let d = Dialer.open()
+        let now = 0u64
+        for window in [1000u64, 2000, 4000, 8000, 16000, 30000, 30000] {
+            let .Some(.Dial(n)) = d.step(.Tick, now, 0) else { assert false; return }
+            assert d.step(.Lost(n), now, if full { (window / 2).to_u32() } else { entropy }) == .Some(.Drop(n))
+            let pause = (d.next() ?? now) - now
+            assert pause >= window / 2 && pause <= window && (!full || pause == window)
+            now += pause
+        }
+    }
+}
