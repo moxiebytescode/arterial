@@ -1,0 +1,479 @@
+# Arterial experimental baseline
+
+Use synthetic data only. There is one browser build. It can include the [private Tor test network](#tor-communities). Standard communities exchange mail without an Arterial-operated server, and their members can see each other’s network addresses. Tor communities test IP separation between members through the Blood Tor client.
+
+## One HTML file and browser mailboxes
+
+Run `./web/bundle` from the project root. Open `build/arterial.html` in recent desktop Chrome. The printed SHA-256 describes that file. Verify it through a separately trusted channel before sharing. A new disposable signing key makes each build different. The embedded verifier cannot protect against a replaced HTML file.
+
+1. Select **Create**. Enter a community name such as The Lab and your display name, for example Ada. Choose a password of at least 12 characters or select **Generate password**. Save the generated value before continuing. Each click uses 32 fresh random bytes. The clipboard may retain copied text. On a compatible HTTPS hostname or localhost you can also choose **Use a passkey instead**. See [local storage](#local-storage) for requirements.
+2. Select **Create community**. You can start alone. Every member’s tab keeps a [mailbox](#every-tab-helps) in its encrypted profile. Locking or closing the tab stops it from helping. The question mark in the system bar opens the desktop guide. Each app’s question mark opens its own guide. Close Help with Escape.
+3. Choose **+ Invite** in Chat or Directory, enter a guest display name such as Grace and select **Create private invite**. This immediately adds a permanent membership. Arterial does no name lookup and sends no notification. Select **Copy invite** and share the entire text privately. Anyone with it can join as Grace. The creator provisions each identity and knows each guest’s keys.
+   - To try both sides locally, keep the creator tab unlocked and choose **Open guest tab** after copying. Paste the invite, check the community and name, and choose a separate password or passkey. Select **Join community**. On later visits use **Unlock** at the same address in the same browser profile.
+   - For a different guest use **Invite someone else**. For the same guest use **Invite → View existing invites**. At capacity **Invites** opens the saved invites directly. Each of the seven guests has a separate invite.
+4. From the desktop, open **Chat** and choose **#general**. Send a room message or choose a person under **Direct messages**. Directory listings are optional. Try closing Grace’s tab and sending a small attachment from Ada. Keep Ada open. In a new tab choose **Unlock** and enter Grace’s password. If several profiles match, choose by display name and community. Open the room, save the encrypted attachment and compare its digest via **Files → Open encrypted → File details**. Tabs in one browser profile at the same origin use BroadcastChannel. Sharing a static HTML address by itself gives another device no connection to the mailbox.
+5. To connect another device in a Standard community, both members open **Pair trusted devices**. Both accept IP exposure. Exchange the offer and answer privately, and repeat after reload. Direct links use WebRTC without public ICE servers. A volunteer from outside the community can also hold mail: give them the roster ticket from **Connections → Add a backup mailbox**. They paste it in **Join** and choose **Host mailbox**.
+6. Open an app from the labeled dock. Hover or use keyboard focus to see its purpose. One window is visible at a time. Drag its title bar on desktop, maximize it, or use the monitor button in the dock to return home. Minimize keeps the current tool ready. Closing it clears the tool selection. Press the heartbeat in the system bar to open **Pulse** and again to put it away. It shows the connection and the sent, received and queued messages for the selected chat or all conversations. The heart responds to mailbox replies. **Pause** stops animation while counts continue. **Settings** controls the same preference. Pulse also respects reduced motion.
+7. Use **Connections → Community directories → Copy listing** to share a public community name and key. **Show listing** reveals the signed text without changing the import field. Anyone can assemble a plain text directory of these signed lines, including on a static site. Paste one line per entry and choose **Add listings**. Verified entries appear by name. Only rejected lines stay in the input. Use **Copy key** or **Show key** to compare a saved workspace key. If copying is blocked, the value opens selected for manual copying. **Forget** removes the listing from this profile. No memberships, private tickets or contact data are in this format. A listing does not grant access. Compare keys independently and request a private ticket. Automatic federation and recovery are open design questions.
+
+### Every tab helps
+
+Every open, unlocked tab keeps a mailbox and serves the others. There is no setting. A member's screen reads only from its own mailbox, so that is the only one it believes.
+
+- **Sending.** An upload goes to everyone who is online. **Sent** means that another tab stored it. The creator's own mailbox is enough for the creator, who can be alone.
+- **Reading.** Each poll asks the other tabs for mail. They hand over each item as its sender signed it, with both signatures. A helper cannot change or invent one. A helper's refusal only means "try later".
+- **Limits.** A helper holds at most 512 messages and 8 attachments for other people. The creator and volunteers hold what the mailbox allows. Nothing expires.
+- **What helpers see.** Who sends to whom, when and how much, for every room and direct message, including private rooms they are not in.
+- **What it does not do.** Helpers do not copy mail to each other later. A message arrives when its reader is online with someone who was there when it was sent. A dishonest helper can say it stored a message and drop it. The sender's own copy still arrives when both are online. A member who missed someone's directory choice learns it when both are online, within a minute.
+- **Cost.** Every online member receives every upload, so a file costs each of them its size once for each recipient.
+
+[`mailbox/delivery.blood`](../mailbox/delivery.blood) holds the rules. The page gives it each request, each packet that arrives and the end of each wait. Its `tell` passes the outcome to the client. [`replay/helpers_tests.blood`](../replay/helpers_tests.blood) runs both with the real client.
+
+Create, Join and Unlock each connect the entire desktop. After the initial
+connection, transient outages still allow queued work. Reopening requires
+a new response. The model in `web/web_tests.blood` checks seven transitions
+and catches a deliberately broken implementation that trusts the previous
+connection. The peer Chrome test checks the disabled launcher and all four
+enabled apps together.
+
+The desktop model checks 32 transitions between home and the apps,
+including reopening. Broken variants that ignore Home, or where the heartbeat
+opens Pulse but never hides it, must be caught as conformance drift. [Polls](#polls) have their own models. Browser tests cover the connection
+gate, solo state, dock launchers and delivery. The models do not cover pixel
+layout, pointer placement or browser focus.
+
+## Files and Chat attachments
+
+1. Open **Files → My Files**. Choose **New folder**, open it and use **Import** to copy a small test file from your device. You can do this alone. The encrypted profile stores the copy, its name and its folder. Keep the original. The file limit is 4 MiB minus 48 bytes.
+2. Use the folder path to go up a level. Search matches names in the current location and its subfolders, ignoring ASCII case. Switch between grid and list. Select a file to preview up to 8 KiB of UTF-8 text or a PNG, JPEG, GIF or WebP image. Expand **File details** to check the byte count and SHA-256.
+3. Select a personal file or use the menu on a folder to rename, move or delete it. Empty a folder before deleting it. Removing a local copy leaves sent messages and other people's copies intact.
+4. **Shared with Me** shows incoming attachments. **Rooms** groups attachments by room. **Recent** combines imports and Chat attachments by date. Choose **Copy to My Files** to organize a separate copy of an attachment.
+5. In **Chat**, open a conversation and choose **Attach a file**. Pick a file or import one and confirm the destination. Cancel returns to the draft. From Files, **Share in Chat** lets you choose a conversation. Both paths wait for **Send** in Chat.
+6. **Save encrypted** downloads a .arterial file. Use **Open encrypted** with the same unlocked profile to import it as a new local copy.
+
+## Rooms in the standalone peer build
+
+Each new default community starts with **#general**, **#development** and
+**#random**. In Chat the creator can choose **+ New** to add a community
+room or check **Private room** and select members. Select **Members** in a
+private room to change that list. The creator always belongs. A room needs
+at least two members to send. The demo allows eight people in total, 24
+rooms and 256 membership versions per room. Community membership itself
+is append-only. Removing someone from a private room leaves their other
+rooms and direct messages intact.
+
+The room header shows the intended recipients, including the sender.
+Files links an attachment to its conversation. Pulse counts messages for
+the selected conversation. Its mailbox trace covers all conversations,
+including automatic checks. Each peak represents the number of replies in
+one clock second, scaled to the busiest second in view. Only counts for
+the current second and 59 previous seconds stay in memory. The session
+total survives a clock jump. Neither measure indicates read receipts.
+
+New invitations use `arterial-rooms-1`. Previous two-member post-quantum
+communities keep their conversations and invitation rules. Create a new
+community for rooms.
+
+### Membership and delivery
+
+The encrypted creator profile holds the workspace signing authority,
+membership tickets and disposable member credentials. Treat this person
+as trusted with all keys. Distribute each full ticket privately and
+authenticate it out of band. A ticket pins the creator’s ML-DSA key and
+a certified identity. The creator signs a versioned record containing
+the volunteer roster, ordered verification keys, KEM ciphertexts and
+room history. Members and volunteers exchange this record on updates
+and version mismatches. A peer verifies the pinned signature and checks
+that old identities, keys and room history have not changed. An offline
+replica can have an outdated record. There is no global agreement on
+freshness or defense against a malicious creator.
+
+**Private room contents go to selected members.** The room names, roster,
+membership history and delivery metadata are visible to workspace peers
+and mailbox hosts. They are absent from the public directory listing.
+A volunteer ticket carries no member seed or pair secret. Each pair gets
+an independent ML-KEM-768 exchange as the later member joins. The Blood
+sealer mixes that secret with the ephemeral and static X25519 exchanges.
+Each message and attachment gets a fresh encryption key for each
+recipient. There is no persistent shared room key to redistribute.
+No earlier messages are automatically sent to new members.
+
+The sender queues one sealed copy per recipient, including separate file
+uploads, and keeps one local timeline item. The signed upload names the
+room and membership version. The mailbox checks both endpoints against
+the current version. Recipients
+check the room and version inside the encrypted body against historical
+membership. Retries reuse the saved ciphertext and ID. **Sent** on a room
+item means each recipient’s copy was accepted by at least one mailbox.
+A refusal can leave a partially delivered post. After a membership change
+is learned, stale queued uploads are canceled. Previously delivered data
+cannot be recalled. Disconnected devices and replicas can act on old
+membership until they synchronize. This design multiplies bandwidth and
+temporary memory by the number of recipients. Keep files small.
+
+## Experimental browser cryptography
+
+The standalone peer build includes ML-KEM-768 and ML-DSA-65. It keeps the
+original Web Crypto seed, public key, ciphertext and signature encodings.
+There is no classical mode. The page refuses profiles and invites without
+ML-KEM and ML-DSA keys, and leaves saved ones unchanged. Each message key
+combines ML-KEM-768 with X25519, so breaking one is not enough. The core
+refuses to seal or open anything for a member without an ML-KEM secret.
+`core/seal_tests.blood` checks that against a model and catches a version that
+falls back to X25519. A provider error stops the operation.
+A page that has lost a profile's ML-KEM key stops before it opens anything.
+`web/check peers` tests that, and tests that a page without the guard opens.
+
+Some parts are still classical: Tor's circuits and onion handshake, the TLS or
+WebRTC link around already sealed messages, and the Ed25519 certificates that
+ML-DSA signatures cover from outside. Nothing in
+this repository seals with X25519 alone any more. The core takes an ML-KEM
+secret as a required argument, so such code does not compile.
+
+Blood 0.0.24 has no bundled implementation of either algorithm. To check,
+run `.toolchain/blood-0.0.24/blood map 'std.crypto.*'` and look for ML-KEM,
+Kyber, ML-DSA or Dilithium. The [Blood exports](../web/pq/provider.blood)
+check the buffers and call a small [C adapter](../web/pq/adapter.c) through
+an explicit service. The [builder](../web/pq/build) checks the SHA-256 of
+the upstream [mlkem-native](https://github.com/pq-code-package/mlkem-native/tree/v2.1.0)
+and [mldsa-native](https://github.com/pq-code-package/mldsa-native/tree/v2.1.0)
+v2.1.0 archives on every build. It uses Clang and wasm-ld to link their
+portable C implementations into the Blood provider. The first build needs
+access to GitHub. The resulting HTML contains that Wasm module and the
+upstream MIT notices. There is no runtime download or native installation.
+
+The provider has no imports. The browser passes fresh random bytes and
+copies ticket fields and frames across the module boundary. Temporary
+Wasm slices and expanded private keys are cleared after use. This does
+not guarantee erasure of browser memory. The browser still needs a secure
+context, Web Crypto for vault encryption and hashing, current typed-array
+base64 and hex support, gzip decompression, WebAssembly, IndexedDB and
+Web Locks. Test over HTTPS or localhost for consistent profile storage.
+
+Each request carries an ML-DSA-65 signature on the original signed
+Blood call. The mailbox checks the pinned key and Blood verifies that
+its slot matches the caller. Public listings, app builds, classical
+membership certificates and mailbox replies have no such signature upgrade. This experiment has no
+independent identity verification, ratchet, forward secrecy or audit.
+A creator can impersonate any guest. Use synthetic data only.
+
+Run `./check` for the independent hosting, signer and password models,
+including deliberate guest hosting, downgrade and truncation faults.
+The [provider model](../web/pq/provider_tests.blood) explores 80 transitions
+across two states, eight buffer types and five boundary sizes. It checks
+the real Blood length guard and requires conformance drift when a test
+implementation accepts a truncated signature. Its scope is buffer admission.
+It makes no claim about the security of the cryptographic implementation.
+
+`web/check` exercises the embedded provider, including initial creation
+with native post-quantum methods disabled. `web/check interop` needs a
+reference Chrome build with both native algorithms. A test-only page
+compares public keys, verifies signatures and decapsulates secrets in
+both directions. It also rejects a truncated signature and a changed
+message. The test code stays out of the distributed HTML.
+
+## Compression and verification
+
+Both HTML builders use a native Blood helper to gzip the app and, when
+present, the Tor or post-quantum Wasm module before base64 encoding. The build checks
+that each module shrinks and decodes byte for byte. Chrome streams the
+embedded gzip into the Wasm compiler and reuses the compiled module on
+reconnect. The network configuration keeps its original encoding.
+
+See [payload compression](protocol.md#payload-compression) for the Zstandard
+wire format and compatibility limits. Run `./check` for the finite models in
+`core/compression_tests.blood` and `web/embed/embed_tests.blood`. They compare
+27 payload transitions and six bundle transitions against real codecs.
+The tests require conformance failures for ignoring a decoded size limit
+and truncating a gzip member. They cover representative inputs, not all
+possible frames or malicious decoders.
+
+`web/check` sends 671 bytes of repeated text and a file containing 8,192
+pseudorandom bytes followed by 26,809 identical bytes, then checks the text
+and the recovered file digest.
+
+## Polls
+
+A poll is part of Chat. In a room with at least one other member, select **Poll** next to **Attach a file**. Write a question of up to 240 bytes and two to six different answers of up to 80 bytes each, then select **Send poll**. Direct messages have no polls.
+
+Each member has one vote and can change it. Votes travel as ordinary encrypted room items, with the same retries and confirmations as messages, and do not appear in the thread. No service keeps the tally. Each browser counts the newest vote from each voter by the voter’s own turn number, so the order of arrival does not matter. A vote counts only if its signed sender was in the room, it arrived through the same room as the poll, and its choice exists.
+
+Votes are not anonymous. The card names each voter. A member with a modified client could send different votes to different people, and nothing detects that. People who join the room later do not receive earlier polls. Pages older than this version show a poll as an item that could not be opened.
+
+The [poll tests](../replay/polls_tests.blood) check every order of arrival for two voters against an independent count, and catch a count that adds every vote and one that trusts the last arrival. The Chat model in `web/web_tests.blood` checks where the form is offered and catches a form that posts to another room.
+
+## App permissions
+
+The core and mailbox can still limit a signed package to one build and one room, and withdraw that permission. The former Polls app used this. No screen uses it now, and the page bundles no package. `replay/apps_tests.blood` and `mailbox/` keep its tests. A repeated grant cannot undo a withdrawal on a node that received it. The no-import Wasm sandbox has no CPU watchdog. Do not load arbitrary modules.
+
+## Local storage
+
+Each new password profile gets an independent random UUID. The display name and
+community are stored inside the encrypted snapshot. The profile ID is local
+to the browser and separate from the member ID used by peers. Password unlock checks
+each password snapshot in turn. A single authenticated match opens directly.
+Several matches require an explicit choice. The app rereads and verifies
+the selected snapshot under an exclusive lock. Unlock time grows with the
+number and size of stored profiles.
+
+To reopen data saved before automatic IDs, select **Unlock → Open an older named profile** and enter the original name and password.
+Older classical profiles no longer open. Their data stays where it is.
+Existing storage keys and records stay in place. Keep using the same
+browser profile and origin, including the same localhost port.
+
+The Blood selection model in `web/vault_tests.blood` explores 18 transitions
+and rejects a version that opens the first of several matches. The Chrome
+peer test covers password selection, incorrect passwords and writer locks.
+To test backwards compatibility, save the earlier bundle as
+`build/previous-named.html` before rebuilding. Run
+`build/baseline "$CHROME" "$PWD/build" "$ARTERIAL_MOUNT" named`
+inside the same ephemeral encrypted test environment as `web/check`.
+
+The browser stores one AES-GCM snapshot per profile, using WebCrypto with a fresh 96-bit IV per write and a 128-bit random salt. Passwords use PBKDF2-HMAC-SHA-256 with 600,000 iterations. The vault slot is authenticated. Keys, invitations, private cards, queued jobs, contents, grants, listings and layout are inside the ciphertext. No passphrase or vault key is persisted by the app. A Web Lock serializes writers. Requests and volunteer replies wait for the preceding transaction. A bad password, changed snapshot or failed write cannot silently select plaintext persistence.
+
+Encrypted downloads use a fresh IV, separate authenticated context and a generic filename. They require the original unlocked vault. Keep an independent original. There is no key recovery. The whole snapshot is rewritten on changes, so stay with small files. Salt, IV, size, timing, storage ID and unlock method are observable. Older records expose the hash of their original vault name. Local files may share browser storage, so other pages may copy, delete or roll back ciphertext. A compromised page or machine can access unlocked data.
+
+Automated tests keep their profiles in temporary encrypted mounts and discard the mount keys. The test scripts require FUSE 3, gocryptfs and a working user mount. The desktop does not. None of this encrypts earlier profiles, terminal scrollback, browser history, clipboard, swap, crash reports, OS caches or files selected from disk. Invites carry private seeds.
+
+### Optional passkeys for local encryption
+
+Use a private HTTPS hostname or localhost. The standalone peer build offers **Use a passkey instead** when the browser can request WebAuthn. The provider must support discoverable passkeys, user verification and the [WebAuthn PRF extension](https://www.w3.org/TR/webauthn-3/#prf-extension). The app requests a random, anonymous Arterial label, so the provider does not need the community or display name. A provider may sync credentials or keep a credential even when setup fails. Use a disposable test provider.
+
+The browser returns the PRF output during creation or a second verification. The Blood admission rule requires user presence, verification, an ID of 1–1023 bytes and a 32-byte result. WebCrypto derives the snapshot key with HKDF-SHA-256, the record salt and a profile-specific context. The PRF input includes the exact origin. Only the credential ID hash locates a snapshot under `peer-pk1/`. Decryption authenticates the data before loading. The app neither saves the PRF output nor sends it to the mailbox. This local unlock flow makes no server authentication or post-quantum passkey claim.
+
+Return to the same browser profile, address and port. Use **Unlock with passkey**. If password profiles also exist, choose **Use a passkey instead** first. Losing the credential or the local data loses access. A synced credential alone cannot restore messages. There is no password fallback on passkey profiles, conversion of existing profiles or password recovery.
+
+## Tor communities
+
+The page never picks a network. The creator chooses Standard or Tor, and the
+question mark beside each explains its privacy risks. Tor connects as soon as
+someone chooses it or pastes a Tor invite. **Create** and **Join** wait until it
+is connected. `web/web_tests.blood` models this and catches a preselected
+network and a community created before Tor connects.
+
+A desktop built with `web/bundle CLIENT_CONF` offers **Private Tor network** when creating a community. `CLIENT_CONF` comes from a private network on the same host. The build refuses any other. Without it, the page says Tor is not included, and refuses Tor invites.
+
+Every member dials out through Tor to one onion address, where a Blood [exchange](../tor/pipe/exchange.blood) passes packets between members of the same room. Members need no pairing. [Every open tab](#every-tab-helps) can hold mail. The page must be able to reach the forwarder.
+
+- **Fixed at creation.** The creator signs the transport into the community record. [`plan`](../core/policy.blood) refuses any later change, a damaged record, or a network this copy was not built with. Tor tokens start with `arterial-tor-1`, so copies that predate Tor refuse them.
+- **One route.** A Tor community opens no BroadcastChannel, HTTP request or WebRTC connection. [`web/link.blood`](../web/link.blood) picks the way once, from the signed record, when the community opens. [Its model](../web/link_tests.blood) catches a Tor community that opens another way. If Tor stops, the core keeps the work queued. The link holds a request only until the next report about the route, and for at most a minute.
+- **What the exchange sees.** Two random-looking room numbers, sizes and times. Every member registers as able to answer requests, so it cannot tell who the creator is from that. Packets are sealed with AES-GCM under a key from the signed record. Every member has that key, so a member could pose as the mailbox. The exchange can drop, delay or replay packets. The mailbox rejects requests older than five minutes and ignores repeated items.
+- **What it does not give.** The relays, exchange and forwarder run on one host under one operator, who can link members. The page itself loads over the tailnet, outside Tor. There is no anonymity.
+- **Not supported.** Volunteer mailboxes. Members’ own tabs do that work.
+
+`tor/live DIR` runs the network, exchange and forwarder on loopback ports 18001 to 18910 until stopped. `DIR/client.conf` is the file to build with. Keep `DIR`: its keys and address are pinned in every Tor community. On an HTTPS page the forwarder is `/tor` on the same host, for example:
+
+```sh
+tor/live "$HOME/.local/share/arterial-tor/net"
+web/bundle "$HOME/.local/share/arterial-tor/net/client.conf" OUT.html
+sudo tailscale serve --bg --https=8443 --set-path /tor http://127.0.0.1:18800
+```
+
+## Verification
+
+Use the pinned Blood 0.0.24 compiler through the scripts. Set CHROME to a desktop Chrome executable. The network tests share ports and must run separately.
+
+| Command | Evidence |
+| --- | --- |
+| `./check` | Type check, lint, Blood tests, the encrypted test mount and `./web/check` |
+| `./web/check` | Three-member rooms, membership changes, room file digest, guest DMs, four profiles, manual direct channels, listing verification, a room poll with changed and offline votes, offline recovery after loss of first replica, two members paired without a volunteer, saved layout, wrong password, a damaged profile, a page that lost its post-quantum key, answers that wait for the save, a changed post-quantum signature, the revision on a held file |
+| `./web/check passkeys` | Chrome virtual authenticator on localhost port 17912, missing PRF refusal, successful enrollment and decryption after lock, snapshot fields. Also part of `./web/check` |
+| `./web/check interop` | Embedded provider compatibility with Chrome Web Crypto |
+| `./web/check tor` | Tor community across three Chrome profiles: rooms, 400,000-byte file, a member away, the creator away and locked, a stalled and a damaged connection, forwarder loss and return, refusal by a copy without Tor or with a changed network, no other connection attempts, no plaintext at the exchange or forwarder |
+| `./tor/check` | Native and Wasm private Tor probes, relay loss, altered traffic and passphrase-protected restart |
+| `./tor/check-resume` | The onion service of a restarted private network starts from a new relay list. A copy that keeps the saved lists is caught |
+| `SNOWFLAKE_SERVER=/path/to/snowflake-server ./tor/check-snow` | Isolated reference Snowflake v2.15.5 endpoint, wrong bridge pin, native and Chrome fetch |
+
+The finite models in `web/web_tests.blood`, `web/vault_tests.blood`, `replay/community_tests.blood`, `replay/apps_tests.blood` and `replay/replicas_tests.blood` explore layout, vault admission, ticket roles, authority and two connected or disconnected stores. Each compares implementation transitions and requires a deliberately broken implementation to produce conformance drift. The replica model assumes delivery to each available store. Real transport is exercised separately. See [testing](testing.md) for delivery liveness, fairness, retry and revocation checks. These models do not verify cryptographic strength, browser internals, physical disk erasure or anonymity. Chrome checks are sampled flows on one Linux machine. No packet-level system egress audit, second physical device or production load test has run.
+
+### Local verification record
+
+Some entries below describe the native node and the onion fixture. Both were removed on 27 December 2026, and their commands no longer exist.
+
+After that removal, `./check` passed, and `blood test` passed 139 tests. `web/check interop`,
+`web/check tor` and `tor/check` also passed. `tor/check-snow` was not run, because the reference
+Snowflake server was not at hand.
+
+A private network stopped for 10 minutes could not be reached for three and a half minutes after it
+was ready again. Tor's log showed why: relays had served a relay list saved before the stop, so the
+onion service prepared for periods 3746650, 3746651 and 3746653, and clients asked for 3746652.
+`tor/testnet resume` now deletes the saved lists. The [outage model](../tor/resume_tests.blood)
+reproduces the logged numbers and catches a service that starts from a saved list. A reboot of the
+whole machine was not tried.
+
+On 27 December 2026 the connection code became three modules: [delivery](../mailbox/delivery.blood),
+the [community link](../web/link.blood) and the [Tor carrier](../web/reconnect.blood). `blood check`,
+`blood lint`, `e2e/check-mount` and `blood test` with 152 tests passed. The Chrome checks also passed:
+peers, passkeys, keyless, interop, and a Tor community on a private network. The models catch four
+mistakes about who holds mail, three about a request's one result, four about the link and four about
+connection attempts. Separately, 22
+faults were put into copies of the three Blood files. One survived at first: mail that came with the
+first answer was left out of it. A test now requires it, and all 22 were caught. That run is not part of the suite.
+Opening a profile saved by the previous build was not tried. `tor/check` was not run, because the Tor
+client itself did not change.
+
+A review of that change found one regression: a packet that waited for a route carried the community
+revision from when it was queued. If the community changed meanwhile, everyone ignored the packet and a
+file could wait two minutes. It now carries the revision from when it leaves. The link also reads the
+signed transport record itself, so its model starts before the choice of route. New
+[page checks](testing.md#real-chrome) use a stand-in for Tor and catch every page with a rule taken out.
+
+The review also moved the step that tells the client its news from the page's Wasm code into
+[`mailbox/delivery.blood`](../mailbox/delivery.blood). The delivery models now run it with the real
+client, and also with rooms. They visit 104 states and 380 steps for a direct message, 160 and 648 for
+each of the two room versions, and 88 and 312 for mail without signatures. Before the two parts were
+joined, 22 faults were put into copies of the delivery code, among them all five about rooms that the
+review found nothing noticed. All 22 were caught. Seven of them, and one that sends a Tor community
+another way, were tried again on the joined code and caught. These fault runs are not part of the suite.
+
+A last round of faults found four things that nothing noticed: a helper's packet with a wrong Ed25519
+signature, one from the future, one from a removed member, and a helper that reports success when its
+disk refuses the write. The code was right, and two tests in
+[`replay/helpers_tests.blood`](../replay/helpers_tests.blood) now cover them. Each fault was put back in
+a copy and caught. A repeated community check in `keep` was removed, since `admits_request` makes it first.
+
+With that, all 160 Blood tests passed, and so did the encrypted test mount, the peers, passkeys, keyless
+and interop Chrome checks, and the community check on a private Tor network. A profile, message and
+invite made by the previous build opened in this one.
+
+The rules for hosting an onion service were then added under `tor/`: keys, time periods, the answer to a
+caller, the host's own rules and the descriptor. No page uses them yet, and they have not hosted anything
+on a Tor network. All 214 Blood tests passed with them, and `tor/check`, `tor/check-host network` and the
+community check still passed. Known gaps:
+
+- `web/check tor` does not repeat the late revision, because it drops both connections together.
+- No Blood test covers the thin Wasm wrapper around `tell`. The Chrome checks run it, but an earlier
+  review showed that they can miss a lost confirmation, new mail or directory choice.
+- The model tests take up to 12 seconds each against Blood's limit of 30. A heavily loaded machine can
+  time out.
+- With one rule taken out of the page at a time, the Chrome checks did not notice a receiver that
+  ignores the revision, a link error that is ignored, or the once-a-minute repeat never running.
+
+For mailboxes in every tab, `blood test` passed 144 tests at the time. The helper model of that time
+had three people coming and going while one wrote to another. It caught four mistakes: only the
+creator holds mail, the sender's own copy counts as sent, helpers lose the signed original, and
+helpers refuse everything. [Testing](testing.md#exhaustive-checks) lists what the current model
+catches. Another test changed every byte of a held packet and expected a refusal.
+In Chrome over the private Tor network, a message and a 400,000-byte file arrived with the creator's
+tab closed. The creator later got both from a third member after the sender had left. A message that
+waited in a creator's mailbox from the previous build still reached its reader. More than three
+members at once, long uptime and a full helper were not tried in a browser.
+
+For Tor communities, `blood test` passed 129 tests. The [exchange model](../tor/pipe/exchange_tests.blood)
+covers four people in two rooms arriving, leaving and sending to everyone,
+the host or one person, with input split at 1, 13 and 4096 bytes. It catches
+an exchange that ignores rooms and one that sends host requests to everyone.
+The [transport record model](../replay/plan_tests.blood) covers five records on
+three builds. It catches a reader that forgets the first record and one that
+falls back to Standard. The existing [delivery model](../replay/model.blood)
+covers a Tor-only send without a route. A page changed to open a
+BroadcastChannel failed the Chrome test at its route check. Chrome and Firefox
+delivered eight messages each through the hosted HTTPS page in about one second
+apiece, which is the polling interval. Restarting the network under two
+connected members took 70 seconds to recover, with one copy delivered.
+These are sampled runs on one host. Passkey profiles, more than
+three members, files near the size limit and long uptime were not tried over Tor.
+
+For Pulse and public listings, [the Blood models](../web/web_tests.blood)
+compare individual reply ages against [the history buckets](../web/pulse.blood)
+and exercise [the public code controls](../web/public_codes.blood).
+The history model covers up to two replies, simultaneous arrival, waits of
+15, 44, 59, 60 or 121 seconds and a clock rewind. It catches a missed expiry
+on a full rotation. The disclosure model checks six transitions over hidden
+and visible states. It catches a variant that reveals a key on successful copy.
+The existing layout model covers motion preferences.
+
+`./check` passed 125 Blood tests (38 cached) and reported lint advice.
+`web/check` exercised the room counters, pause and resume, and revealing a
+verified listing key in Chrome. Additional Linux Chrome and Firefox runs
+covered two-way room traffic, desktop and narrow layouts, reduced motion,
+mixed valid and invalid listings, Forget and successful and denied clipboard
+writes. The clipboard outcomes were simulated. These checks used synthetic
+profiles and did not measure animation speed on physical phones.
+
+The [community access model](../web/web_tests.blood) compares the actual
+landing screen and invitation page with 66 transitions over six states.
+It catches a variant that sends a guest to Unlock when other profiles exist.
+The [passkey model](../web/vault_tests.blood) checks 20 transitions over two
+states, including user presence, verification, missing output and invalid
+lengths. It catches a variant accepting an absent PRF result. These are
+exhaustive within their finite input classes. The existing [ticket model](../replay/community_tests.blood)
+covers volunteer and member authority. Help page tests check topic selection
+and the absence of app actions. Neither model verifies the browser or provider.
+
+For onboarding and passkeys, `./check` passed 123 Blood tests (38 cached),
+reported lint advice and passed the two-profile Chrome acceptance test.
+`./web/check` passed with a loopback-only Blood page fixture and a virtual
+Chrome authenticator. A profile created with the previous password build
+reopened under the updated HTML with its saved file and guest invite intact. Additional Chrome and Firefox smoke tests covered mobile-sized
+and desktop windows, six contextual help pages, keyboard actions, a canceled
+copy permission, invite preview, guest join and return after locking.
+A separate Chrome passkey run exercised the second-prompt path, incorrect
+key material, two passkey profiles and a password profile. These are sampled
+flows using test data. No hardware authenticator, physical phone, synced
+passkey, recovery or cross-device usability test was performed.
+
+For Files, `./check` passed 120 Blood tests (38 cached), with lint advice,
+and the two-profile Chrome test. The [file models](../web/web_tests.blood)
+checked all 58 transitions for one optional folder and one optional file,
+and 30 transitions for a picker with one conversation and one file.
+Both compared the real shell with independent models. They caught a
+discarded index on reload and staging a file on selection without confirmation.
+The desktop model above covers app switching. Browser checks separately
+exercise the dock, which app is visible, draft preservation and encrypted
+file recovery. A visual check caught Chat appearing above Files. The Chrome
+test now checks that Chat stays hidden in Files.
+
+`./web/check` passed the three-member room, offline delivery and paired mailbox scenarios.
+Chrome and Firefox smoke tests used disposable local profiles to exercise
+folders, rename, move, delete, preview, picker cancellation, room delivery
+and sharing a received copy in a direct message. `./web/check onion` passed
+the private direct-message and file regression with a forced disconnect.
+The smoke tests sampled desktop and narrow windows on Linux. They do not
+cover physical phones, exhausted storage, arbitrary folder trees or sharing
+across physical devices.
+
+For rooms, `./check` passed on Linux with Blood 0.0.24 and Chrome for
+Testing 159.0.8154.112. It reported 114 passing Blood tests (31 cached),
+lint advice and a successful two-profile direct-message regression.
+The [room model](../replay/rooms_tests.blood) checked 32 transitions against
+the Blood membership rules and real mailbox and caught a guest self-invite
+mutant. Separate tests exercised eight distinct member slots, revoked
+Polls access, an unacknowledged room upload across restart and confirmation
+after both recipients’ copies were accepted. Existing delivery and
+permission models continue to cover mailbox deduplication and build scope.
+
+`./web/check` passed with a three-tab Chrome room scenario, an offline
+12,047-byte attachment checked by digest, a room poll, Pulse counts,
+guest-to-guest DMs and a private-room membership change. The separate
+volunteer and direct-message scenarios also passed. `./web/check interop`
+passed against Chrome Web Crypto. A same-browser Firefox 162.0.1 smoke
+test exercised a private room and changed its audience. A separate run
+provisioned eight identities, joined from an older invite, sent to seven
+recipients, verified delivery to the last guest and reopened the owner.
+Firefox also reopened both sides of a previous two-person community,
+retained its history and delivered a new direct message. `./web/check onion`
+passed the separate private Tor direct-message regression, including
+a forced disconnect and recovery. Rooms have no Tor coverage.
+These samples do not cover every browser, multi-device room replication,
+concurrent owner edits or a malicious mailbox.
+
+For the embedded provider, `./check` passed on Linux x86-64 with 110
+Blood tests (37 cached), lint advice and the native mailbox Chrome test.
+The provider model also passed in isolation. `./web/check` and
+`./web/check interop` passed with Chrome for Testing 159.0.8154.112.
+A separately retained Web Crypto build created a named profile that the
+updated page reopened. The new HTML was 601,541 bytes, up 31,846 bytes
+from the previous build.
+
+A separate headless Firefox 162.0.1 smoke test served the same HTML via
+a Playwright localhost route in a temporary encrypted profile. The browser
+had no `crypto.subtle.encapsulateBits`. Creation, private invitation,
+guest join and unlock, offline message recovery and the SHA-256 of a
+34,901-byte exported and reopened file passed. This was a same-browser
+two-tab test. Firefox WebRTC, Safari, mobile browsers and the separate
+onion build were outside this provider test.
+
+Before the embedded provider change, the five original checks passed on Linux x86-64 with Blood 0.0.24 and headless Chrome for Testing 159.0.8154.112. The Blood run reported 91 passing tests including cached tests. Lint reported advice. The two-profile test reopened a 300,000-byte encrypted export, compared SHA-256, rejected a wrong passphrase and rejected an altered vault. Both baseline Chrome tests compared a 35,001-byte file after reopening. The onion test closed the active WebSocket before sending, observed a queued state and recorded a second connection to the same loopback URL. The separate relay-loss probe completed 12 of 12 connections in its minute-long run. The Snowflake fixture also rejected the wrong bridge fingerprint.
+
+During launcher testing, an interrupt left a decrypted mount accessible. Explicit INT, TERM and HUP traps now lead through cleanup. Two successive interactive starts and Ctrl-C stops over the same synthetic store passed after the fix. The regression command `e2e/check-mount` interrupts the wrapper, requires removal of the mount point and checks for the plaintext marker and filename in the backing store. This is part of `./check`. Forced process death, power loss and disk forensics remain outside this test. Inspect active mounts after an abnormal exit.

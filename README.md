@@ -2,70 +2,64 @@
 
 # Arterial
 
-Arterial is an open-source workspace that you join from an ordinary Chrome tab. The browser app, the node, and the tests are written in [Blood](https://github.com/anomalyco/blood).
+Arterial is an experimental browser workspace. Chat and Directory share a desktop with Files and Settings. Rooms can hold polls. The heartbeat in the system bar shows the connection and opens Pulse. The core, UI, mailboxes and Tor client are written in [Blood](https://github.com/anomalyco/blood). Browser bindings supply storage, WebCrypto, rendering and network I/O.
 
-This is milestone 1: one local node, two test members, Chat, and Directory. Messages and files are encrypted in the browser, and the node stores only ciphertext.
+> **Experimental. Do not use it with real data.** The end-to-end encryption and the Tor client are new, nobody has audited them, and they promise no security or anonymity. Use throwaway identities, unique test passphrases and made-up messages, and keep these builds off the public internet.
 
-> **Experimental. Do not use it with real data.** The encryption and the Tor client are new, nobody has audited them, and they promise no security or anonymity. Use throwaway identities and made-up messages, and do not put it on the public internet.
+## Open the single file
 
-## Run the demo
+Run `./web/bundle`, then open `build/arterial.html` in desktop Chrome. This build embeds a Blood Wasm provider linked with pinned C implementations of ML-KEM and ML-DSA. The first build fetches their sources from GitHub. No Arterial server or browser-native post-quantum API is required. Open **Help** for the desktop guide. The question mark in each app opens its guide.
 
-You need Clang 16 or newer, `wasm-ld`, `curl`, and desktop Chrome. On Ubuntu, run `sudo apt install clang lld curl`. The first run downloads the pinned Blood 0.0.24 compiler (about 140 MB) into `.toolchain/` and checks its SHA-256.
+On a private HTTPS hostname or localhost, compatible browsers offer **Use a passkey instead** when creating or joining. The browser and provider must support WebAuthn PRF. Keep your local profile data and the passkey. Direct HTML files use passwords. Existing profiles keep their original unlock method.
 
-```sh
-./demo
-```
+Start alone, then invite up to seven guests. The name labels a new member. Copy the private invite and send it to that person yourself. Chat opens in **#general**. Use **+ New** for community or private rooms, or select a name for a direct message. Earlier two-person communities keep their existing messages. Create a new community to try rooms. Every open tab helps deliver messages. The [baseline guide](docs/baseline.md) covers the exact steps, trust boundaries, private onion build and model checks.
 
-The command prints one link for Ada and one for Grace. Each link contains that member's private key. Press Ctrl-C to stop the node. Your data stays in `data/`. To start again with new identities, run `./demo --reset`, and use new Chrome profiles.
+## What you need to build it
 
-### Use another computer
+Use Linux with Clang 16 or newer, wasm-ld and curl. On Ubuntu install `clang lld curl`. `./web/bundle` calls `./setup`, which downloads the pinned Blood 0.0.24 compiler and verifies its SHA-256. The tests also need Chrome, gocryptfs and working FUSE 3 (`gocryptfs fuse3` on Ubuntu).
 
-Pass one private address that the other computer can reach. For example, use this machine's Tailscale address:
-
-```sh
-./demo --host "$(tailscale ip -4)"
-```
-
-The node listens only on that address and refuses `0.0.0.0`. The page itself travels over plain HTTP, so use a network that encrypts traffic, such as Tailscale. An SSH tunnel to `127.0.0.1:8787` also works.
-
-## Try offline delivery with two profiles
-
-1. In Chrome, open the profile menu and add two profiles.
-2. In the first profile, open Ada's link. Wait for **Online**.
-3. In the second profile, open Grace's link. In **Directory**, select **List me**.
-4. Close every window of Grace's profile.
-5. In Ada's profile, open **Directory** and select **Message** next to Grace. Send a message with a small file. It shows **Sent**.
-6. To check what the node saved, run `grep -r "some words from your message" data/node`. It finds nothing.
-7. Open Grace's profile again and go to `http://127.0.0.1:8787/`. The message is in **Chat**, once.
-8. Save the file and compare it with the original, for example with `sha256sum`.
-
-To see a retry, stop the node with Ctrl-C just before you send the message in step 5. It shows **Queued**. Run `./demo` again, and it changes to **Sent**.
+The browser needs a secure context for the vault. Open the file directly, or serve it on localhost or over HTTPS.
 
 ## Run the tests
+
+New protocols and subsystems must include [model verification](CONTRIBUTING.md#model-verification-is-required).
 
 ```sh
 CHROME=/path/to/chrome ./check
 ```
 
-To test the address that another computer would use, add `ADDRESS="$(tailscale ip -4)"`.
+This runs the type checker, the linter, all Blood tests and the desktop tests in separate Chrome profiles. The desktop tests stop the sender and a mailbox, recover the message from another mailbox, compare the file bytes, and check that a wrong password or a damaged profile stays closed. They also check three rules that only the page can break: an answer waits until its data is saved, a changed post-quantum signature gets no answer, and a held packet leaves with the current community revision.
 
-This command runs the type checker, the linter, all Blood tests, and then the two-profile scenario in real Chrome. The Chrome test throws away the node's answers to force retries. It also restarts the node, compares the file bytes, and searches everything the node saved for the test plaintext.
+Run `./web/check tor` for a Tor community on a private test network. [Tor communities](docs/baseline.md#tor-communities) explains how to include Tor in the desktop.
 
-[docs/testing.md](docs/testing.md) says what ran, what was measured, and what is not covered.
+[docs/testing.md](docs/testing.md) says what ran and what is not covered.
 
 ## Layout
 
 | Path | Contents |
 | --- | --- |
 | `core/` | Identity, wire format, transport policy, sealing, and the client. It reaches its host only through the services in `core/port.blood`. |
-| `mailbox/` | What a node decides: membership, directory, and mailboxes |
-| `node/` | The native node, its file store, and the demo provisioner |
+| `mailbox/` | What a mailbox decides: membership, directory, and mailboxes |
 | `web/` | The interface in Blood, the Wasm exports, and one small JavaScript host |
 | `replay/` | An independent model of delivery, replayed against the real core and mailbox |
-| `tor/` | An experimental Tor client that runs in the tab, and its private test network. Chat does not use it yet. |
-| `e2e/` | The Chrome tests and the measurements |
+| `tor/` | An experimental Tor client that runs in the tab, and its private test network. |
+| `e2e/` | The Chrome tests |
+
+Three Blood modules decide how messages travel between tabs. Each has its own model, and the page carries out what they say.
+
+| Module | What it promises | Decides | Page code | Model |
+| --- | --- | --- | --- | --- |
+| Delivery | Every request gets one result, and the page never learns who helped | `mailbox/delivery.blood` | `web/static/portal.js` | `replay/helpers_tests.blood` |
+| Community link | The signed community record picks one way, Tor or this computer, and packets use no other. A request with no way out is held until the route is next reported, for at most a minute. Then it leaves or is reported as not sent | `web/link.blood` | `web/static/link.js`, `web/static/exchange.js` | `web/link_tests.blood` |
+| Tor carrier | Bytes arrive complete and in order, or the connection ends. One attempt runs at a time | `web/reconnect.blood` | `web/static/carrier.js`, `web/static/tor.js` | `web/reconnect_tests.blood` |
+
+The core in `core/client.blood` keeps each message until it is delivered and asks again after a failure. The link itself never resends.
+
+One retry rule is still in the page. When a connection to the Tor exchange ends, `web/static/exchange.js` joins again after 2 to 4 seconds, without longer pauses and without a time limit on the exchange's welcome. No model covers this.
 
 [docs/protocol.md](docs/protocol.md) explains how an invite binds to membership, how a sender gets the recipient's key, and what the node can see. [docs/decisions.md](docs/decisions.md) lists the open decisions. [docs/tor.md](docs/tor.md) covers the Tor client and its limits.
+
+The desktop embeds subsets of [OpenMono](web/fonts/OpenMono-OFL.txt), the Blood project's typeface, under the SIL Open Font License 1.1.
 
 ## License
 

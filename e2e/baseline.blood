@@ -1,0 +1,662 @@
+namespace arterial.e2e.baseline
+
+struct Lab { chrome: str, url: str, dir: str }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let a = std.os.args()
+            if a.len() != 4 { fail arterial.e2e.Problem { what: "expected CHROME PAGE DIR peers|local|named|interop|rooms|rules|passkeys|keyless" } }
+            if a[3] == "passkeys" { passkey_test(a[0],a[2])?; return 0 }
+            if a[3] == "keyless" { keyless(a[0],a[1],a[2])?; return 0 }
+            if a[3] == "rules" { arterial.e2e.rules.run(a[0], a[1], "${a[2]}/rules")?; return 0 }
+            if a[3] == "named" {
+                named_profile(a[0],a[1],a[2])?
+                return 0
+            }
+            if a[3] == "local" {
+                local_tabs(Lab { chrome: a[0].clone(), url: "http://127.0.0.1:8791/", dir: a[2].clone() })?
+                return 0
+            }
+            let s = Lab { chrome: a[0].clone(), url: "file://${a[1]}", dir: a[2].clone() }
+            if a[3] == "rooms" { room_tabs(s)?; return 0 }
+            if a[3] == "interop" {
+                let b = arterial.e2e.Browser.start(s.chrome, "${s.dir}/reference", "Web Crypto")?
+                defer b.quit()
+                b.visit(s.url)?
+                b.wait_for("provider", "document.body?.dataset.ready==='yes'")?
+                if !(b.eval("window.checkPQ()")?.as_bool() ?? false) {
+                    fail arterial.e2e.Problem { what: "provider interoperability" }
+                }
+            } else if a[3] == "peers" {
+                run(s)?
+                arterial.e2e.rules.run(a[0], a[1], "${a[2]}/rules")?
+            }
+            else { fail arterial.e2e.Problem { what: "unknown check ${a[3]}" } }
+            std.sys.Stdio.eprintln("PASS ${a[3]}")
+            0
+        } catch {
+            arterial.e2e.Problem { what } => { std.sys.Stdio.eprintln("FAIL $what"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("FAIL $kind $path"); 1 }
+        }
+    }
+}
+
+fn open(mut b: arterial.e2e.Browser, s: Lab, role: str, token: str)
+    needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.visit(s.url)?
+    b.wait_for("static bundle", "document.body?.dataset.ready === 'yes'")?
+    if role == "create" {
+        b.click("[data-mode=new]")?
+        b.type_into("#community", "Arterial lab")?
+        b.type_into("#myname", "Ada")?
+    } else if !token.is_empty() {
+        b.click("[data-mode=join]")?
+        b.type_into("#ticket", token)?
+        let visible = if role == "volunteer" { "volunteer" } else { "accept" }
+        b.wait_for("matching invite role", "document.querySelector('#preview').checkVisibility() && document.querySelector('#$visible').checkVisibility()")?
+    }
+    if role == "resume" { b.click("[data-mode=resume]")? }
+    b.type_into("#pass", "synthetic vault only")?
+    b.click("#$role")?
+    b.wait_for("vault", "!document.querySelector('#gate')")?
+    let _ = b.eval("document.querySelector('#links').open=false")?
+    if role == "create" { b.click("#nav-directory")? }
+}
+
+fn invite_later(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.wait_for("solo workspace", "document.querySelector('[data-link=online]') && !document.querySelector('#guestKey').value")?
+    b.click("#inviteSomeone")?
+    b.type_into("#guest", "Grace")?
+    b.click("#makeInvite")?
+    b.wait_for("created guest", "document.querySelector('#guestKey').value.length>0 && document.querySelector('#inviteName').textContent.includes('Grace')")?
+}
+
+fn exchange(mut src: arterial.e2e.Browser, mut dst: arterial.e2e.Browser)
+    needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    src.wait_for("pairing code", "document.querySelector('#outgoing').value.length>0")?
+    let code = src.text("document.querySelector('#outgoing').value")?
+    dst.type_into("#incoming", code)?
+    dst.click("#apply")?
+}
+
+fn pair(mut a: arterial.e2e.Browser, mut b: arterial.e2e.Browser)
+    needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let prepare = "document.querySelector('#links').open=true; document.querySelector('#pair').open=true; document.querySelector('#consent').checked=true; document.querySelector('#outgoing').value=''"
+    let _ = a.eval(prepare)?
+    let _ = b.eval(prepare)?
+    let count = a.count("parseInt(document.querySelector('#paired').textContent)||0")?
+    a.click("#offer")?
+    exchange(mut a, mut b)?
+    exchange(mut b, mut a)?
+    a.wait_for("direct channel", "parseInt(document.querySelector('#paired').textContent)>$count")?
+    let _ = a.eval("document.querySelector('#links').open=false")?
+    let _ = b.eval("document.querySelector('#links').open=false")?
+}
+
+fn run(s: Lab) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    let dir = s.dir
+    room_tabs(s)?; local_tabs(s)?
+    let a = arterial.e2e.Browser.start(s.chrome, "$dir/a", "Ada")?
+    defer a.quit()
+    let g = arterial.e2e.Browser.start(s.chrome, "$dir/g", "Grace")?
+    defer g.quit()
+    let h = arterial.e2e.Browser.start(s.chrome, "$dir/h", "First")?
+    defer h.quit()
+    let j = arterial.e2e.Browser.start(s.chrome, "$dir/j", "Second")?
+    defer j.quit()
+    open(mut a, s, "create", "")?
+    invite_later(mut a)?
+    let host = a.text("document.querySelector('#hostKey').value")?
+    let guest = a.text("document.querySelector('#guestKey').value")?
+    a.click("#closeInvite")?
+    let _ = a.eval("document.querySelector('#links').open=true; document.querySelector('#directories').open=true")?
+    a.click("#publish-list .show-code")?
+    let listing = a.text("document.querySelector('#publish-list textarea').value")?
+    a.wait_for("sharing leaves import separate", "!document.querySelector('#listing-input').value")?
+    open(mut h, s, "volunteer", host)?
+    open(mut j, s, "volunteer", host)?
+    open(mut g, s, "accept", guest)?
+    let _ = g.eval("document.querySelector('#links').open=true; document.querySelector('#catalog').parentElement.open=true")?
+    g.type_into("#listing-input", listing)?
+    g.click("#import-list")?
+    g.wait_for("an independent listing", "document.querySelector('#catalog').textContent.includes('Arterial lab')")?
+    g.wait_for("key initially hidden", "document.querySelector('#catalog textarea').hidden && !document.querySelector('#listing-input').value")?
+    g.click("#catalog .show-code")?
+    g.wait_for("full key revealed", "!document.querySelector('#catalog textarea').hidden && document.querySelector('#catalog textarea').value.length===64")?
+    g.click("#catalog .show-code")?
+    g.wait_for("key hidden again", "document.querySelector('#catalog textarea').hidden")?
+    pair(mut a, mut h)?
+    pair(mut a, mut j)?
+    pair(mut g, mut h)?
+    pair(mut g, mut j)?
+    g.click("#nav-directory")?
+    std.sys.Stdio.eprintln("ok   four direct links, three independent Chrome profiles plus the sender")
+    g.click("#publish")?
+    g.wait_for("publication", "document.querySelector('[data-listed=true]')")?
+    g.visit("about:blank")?
+    g.wait_for("recipient offline", "location.href==='about:blank'")?
+    a.click("#nav-chat")?
+    a.click(".rooms [data-name=general]")?
+    a.click("#poll-open")?
+    a.type_into("#question", "Ready?")?
+    a.click("#ask")?
+    a.wait_for("poll sent", "document.querySelector('.poll[data-state=sent] .choice:enabled') && !document.querySelector('#ask') && document.querySelector('.room-heading').innerText.includes('general')")?
+    a.click("[data-arg=Files]")?
+    a.click("[data-arg=resize]")?
+    a.click("#nav-chat")?
+    a.click("[data-testid=contact]")?
+    let bytes = std.rand.stream_bytes(77, 8192)
+    bytes.push_bytes(Vec.filled<u8>(26809, 65))
+    let message = std.text.join(Vec.filled<str>(32, "Private test payload"), " ")
+    std.sys.Fs.write("$dir/sample.bin", bytes)?
+    a.type_into("#text", message)?
+    a.choose_file("#file", "$dir/sample.bin")?
+    a.click("#send")?
+    let n: u64 = 1
+    a.wait_for("encrypted delivery", "document.querySelectorAll('[data-state=sent]').length===$n")?
+    a.idle(500)?
+    a.visit("about:blank")?
+    h.visit("about:blank")?
+    a.wait_for("sender offline", "location.href==='about:blank'")?
+    std.sys.Stdio.eprintln("ok   stored while recipient was closed")
+    open(mut g, s, "resume", "")?
+    pair(mut g, mut j)?
+    g.click("#nav-chat")?
+    g.click("[data-testid=contact]")?
+    g.wait_for("all items", "document.querySelectorAll('[data-state=received]').length===$n && document.querySelector('#thread').innerText.includes('$message')")?
+    g.click(".rooms [data-name=general]")?
+    g.wait_for("the poll reached the replica", "document.querySelector('.ballot h3').textContent==='Ready?'")?
+    g.click("[data-testid=contact]")?
+    g.wait_for("back in the conversation", "document.querySelector('[data-testid=save]')")?
+    let path = "$dir/out"
+    std.sys.Fs.make_dir_all(path)?
+    g.download_to(path)?
+    g.click("[data-testid=save]")?
+    for _ in 0..100 { if std.sys.Fs.exists("$path/attachment.arterial")? { break }; g.idle(100)? }
+    g.click("[data-arg=Files]")?
+    g.choose_file("#open-export", "$path/attachment.arterial")?
+    let digest = std.enc.hex_str(std.crypto.sha256(bytes))
+    g.wait_for("export digest", "document.querySelector('#file-info')?.textContent.includes('$digest')")?
+    if !a.errors.is_empty() || !g.errors.is_empty() || !h.errors.is_empty() || !j.errors.is_empty() {
+        fail arterial.e2e.Problem { what: "Chrome reported an error" }
+    }
+    if a.requested.any({ u => u.starts_with("http") }) || g.requested.any({ u => u.starts_with("http") }) {
+        fail arterial.e2e.Problem { what: "unexpected HTTP request" }
+    }
+    std.sys.Stdio.eprintln("ok   recovered the exact encrypted attachment with the sender offline")
+    open(mut a, s, "resume", "")?
+    a.wait_for("reopened desktop", "document.querySelector('#nav-Files')?.checkVisibility()")?
+    a.click("#nav-Files")?
+    a.wait_for("saved wide pane", "document.querySelector('#titlebar [data-wide=true]')")?
+    std.sys.Stdio.eprintln("ok   layout survived reopening")
+    // No volunteer is left. The two members connect to each other and need nobody else.
+    j.visit("about:blank")?
+    pair(mut a, mut g)?
+    a.click("#nav-chat")?
+    a.click("[data-testid=contact]")?
+    a.type_into("#text", "Straight across")?
+    a.click("#send")?
+    g.click("#nav-chat")?
+    g.click("[data-testid=contact]")?
+    g.wait_for("a message without a volunteer", "[...document.querySelectorAll('#thread .text')].filter(x=>x.textContent==='Straight across').length===1")?
+    g.type_into("#text", "And back")?
+    g.click("#send")?
+    a.wait_for("the answer", "[...document.querySelectorAll('#thread .text')].filter(x=>x.textContent==='And back').length===1")?
+    std.sys.Stdio.eprintln("ok   two members paired directly with no volunteer")
+}
+
+fn local_tabs(s: Lab) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    let b = arterial.e2e.Browser.start(s.chrome, "${s.dir}/local", "Local tabs")?
+    defer b.quit()
+    b.visit(s.url)?
+    b.wait_for("desktop", "document.body?.dataset.ready==='yes' && document.querySelectorAll('#nav button:disabled').length===4")?
+    // Exercise the default flow on a host without Web Crypto PQ operations.
+    let _ = b.eval(r#"(() => {
+        for (const name of ['encapsulateBits','decapsulateBits']) Object.defineProperty(crypto.subtle,name,{value:undefined});
+        for (const name of ['generateKey','importKey','sign','verify']) {
+            const original = crypto.subtle[name].bind(crypto.subtle);
+            crypto.subtle[name] = (...args) => {
+                const alg = args[name === 'importKey' ? 2 : 0];
+                if (String(alg?.name || alg).startsWith('ML-')) throw Error('native PQ disabled');
+                return original(...args);
+            };
+        }
+    })()"#)?
+    let _ = b.eval("document.querySelectorAll('#nav button').forEach(button=>button.click())")?
+    b.wait_for("single workspace prompt", "!document.querySelector('#vault') && document.querySelector('#welcome').textContent==='Open Arterial' && !document.querySelector('#nav [data-act]')")?
+    b.click("#openHelp")?
+    b.wait_for("help before unlock", "document.querySelector('#guide').open && document.querySelector('#topicName').textContent==='Desktop' && document.querySelectorAll('#nav button:disabled').length===4")?
+    b.click("#closeHelp")?
+    b.click("[data-mode=join]")?
+    b.type_into("#ticket","incomplete")?
+    b.wait_for("bad invite can be replaced", "document.querySelector('#ticketStatus').textContent.includes('not recognized') && document.querySelector('#preview').hidden")?
+    b.click("[data-mode=new]")?
+    b.click("#generate")?
+    let first = b.text("document.querySelector('#pass').value")?
+    b.click("#generate")?
+    let password = b.text("document.querySelector('#pass').value")?
+    if first == password || password.len() != 43 || first.len() != 43 { fail arterial.e2e.Problem { what: "password generation" } }
+    b.click("[data-mode=new]")?
+    b.type_into("#community", "Lab")?
+    b.type_into("#myname", "Ada")?
+    b.click("#create")?
+    b.wait_for("confirm generated password", "document.querySelector('#problem').textContent.includes('Save')")?
+    b.click("#kept")?
+    b.click("#create")?
+    b.wait_for("post-quantum default", "document.querySelector('#desktop') && !document.querySelector('#brand').textContent")?
+    b.wait_for("creator online without a volunteer", "document.querySelector('[data-link=online]')")?
+    b.wait_for("all apps available", "document.querySelectorAll('#nav button:enabled').length===4 && !document.querySelector('#gate')")?
+    b.wait_for("dock only", "!document.querySelector('#shortcuts') && document.querySelectorAll('#nav button[aria-description]').length===4 && !document.querySelector('#desktop').checkVisibility()")?
+    b.click("#nav-Files")?
+    b.wait_for("only Files is visible", "!document.querySelector('main').checkVisibility() && document.querySelector('[data-app=Files]') && document.querySelector('#restore-file').checkVisibility()")?
+    b.click("[data-arg=new]")?
+    b.type_into("#file-value", "Research")?
+    b.click("#file-confirm")?
+    b.click(".entry[title=Research]")?
+    std.sys.Fs.write("${s.dir}/notes.txt", b"LOCAL FILE SAMPLE")?
+    b.choose_file("#local-file","${s.dir}/notes.txt")?
+    b.wait_for("local text preview", "document.querySelector('#file-preview')?.textContent==='LOCAL FILE SAMPLE'")?
+    b.click("[data-arg=rename]")?
+    let _ = b.eval("document.querySelector('#file-value').value='Project notes.txt'")?
+    b.click("#file-confirm")?
+    b.click("#lock")?
+    b.wait_for("solo locked", "document.querySelector('#gate')")?
+    if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "desktop error while locking" } }
+    b.visit("about:blank")?
+    b.wait_for("close solo vault", "location.href==='about:blank'")?
+    b.visit(s.url)?
+    b.wait_for("open solo vault", "document.body?.dataset.ready==='yes'")?
+    b.wait_for("return to Unlock", "document.querySelector('#resume').checkVisibility()")?
+    b.type_into("#pass", password)?
+    b.click("#resume")?
+    b.wait_for("automatic profile unlock", "document.querySelector('[data-link=online]')")?
+    b.click("#nav-Files")?
+    b.click(".entry[title=Research]")?
+    b.click("[data-arg=list]")?
+    b.type_into("#file-search","PROJECT")?
+    b.click(".entry[title='Project notes.txt']")?
+    b.wait_for("file survived lock", "document.querySelector('#file-preview')?.textContent==='LOCAL FILE SAMPLE'")?
+    let original = b.new_tab()?
+    b.visit(s.url)?
+    b.wait_for("second desktop", "document.body?.dataset.ready==='yes'")?
+    b.click("[data-mode=resume]")?
+    b.type_into("#pass", "wrong synthetic pass")?
+    b.click("#resume")?
+    b.wait_for("wrong password", "document.querySelector('#problem').textContent.includes('No profile') && !document.querySelector('#matches button')")?
+    let _ = b.eval("document.querySelector('#pass').value=''")?
+    b.type_into("#pass", password)?
+    b.click("#resume")?
+    b.wait_for("profile locked in first tab", "document.querySelector('#problem').textContent.includes('already open')")?
+    b.visit("about:blank")?
+    b.switch_tab(original)
+    b.click("#nav-directory")?
+    invite_later(mut b)?
+    b.wait_for("solo layout retained in background", "document.querySelector('#open-export') && !document.querySelector('#restore-file').checkVisibility()")?
+    let guest = b.text("document.querySelector('#guestKey').value")?
+    b.click("#closeInvite")?
+    b.click("#inviteSomeone")?
+    b.click("#existingInvite")?
+    if b.text("document.querySelector('#guestKey').value")? != guest { fail arterial.e2e.Problem { what: "resending changed the member" } }
+    b.click("#closeInvite")?
+    let ada = b.new_tab()?
+
+    b.visit("${s.url}#join")?
+    b.wait_for("guest tab takes priority once", "document.body?.dataset.ready==='yes' && document.querySelector('#ticket').checkVisibility() && !location.hash")?
+    b.type_into("#ticket",guest)?
+    b.wait_for("check invite before joining", "document.querySelector('#joinName').textContent==='Grace' && document.querySelector('#joinCommunity').textContent==='Lab' && document.querySelector('#ticket').checkVisibility()===false")?
+    b.type_into("#pass", "synthetic vault only")?
+    b.click("#accept")?
+    b.wait_for("local guest online", "document.querySelector('[data-link=online]')")?
+    b.click("#nav-directory")?
+    b.click("#publish")?
+    b.wait_for("local publication", "document.querySelector('[data-listed=true]')")?
+    b.visit("about:blank")?
+    b.wait_for("Grace offline", "location.href==='about:blank'")?
+    b.switch_tab(ada)
+    b.click("[data-testid=message]")?
+    b.type_into("#text", "Local offline test")?
+    b.click("#send")?
+    b.wait_for("local delivery", "document.querySelector('[data-state=sent]')")?
+    b.visit("about:blank")?
+    b.wait_for("creator closed", "location.href==='about:blank'")?
+    b.visit(s.url)?
+    b.wait_for("desktop again", "document.body?.dataset.ready==='yes'")?
+    b.type_into("#pass", password)?
+    b.click("[data-mode=resume]")?
+    b.click("#resume")?
+    b.wait_for("creator restored", "document.querySelector('[data-link=online]')")?
+    let _ = b.new_tab()?
+    open(mut b, s, "resume", "")?
+    b.click("#nav-chat")?
+    b.click("[data-testid=contact]")?
+    b.wait_for("local recovery", "document.querySelector('#thread').innerText.includes('Local offline test')")?
+    std.sys.Stdio.eprintln("ok   two vaults, automatic mailbox and offline recovery after creator restart")
+    b.visit(s.url)?
+    b.wait_for("fresh vault", "document.body?.dataset.ready==='yes'")?
+    b.click("[data-mode=join]")?
+    b.type_into("#ticket", "${"00".repeat(40)}")?
+    b.wait_for("an invite without post-quantum keys is refused", "document.querySelector('#ticketStatus').textContent.includes('not recognized') && document.querySelector('#preview').hidden && !document.querySelector('#legacy')")?
+    b.type_into("#ticket", "")?
+    b.click("[data-mode=new]")?
+    b.type_into("#pass", "synthetic vault only")?
+    b.type_into("#community", "Earlier lab")?
+    b.type_into("#myname", "Ada")?
+    b.click("#create")?
+    b.wait_for("second community", "document.querySelector('[data-link=online]')")?
+    b.visit(s.url)?
+    b.wait_for("fresh gate", "document.body?.dataset.ready==='yes'")?
+    b.type_into("#pass", "synthetic vault only")?
+    b.click("[data-mode=resume]")?
+    b.click("#resume")?
+    choose_earlier(mut b)?
+    b.wait_for("chosen vault restored", "document.querySelector('[data-link=online]')")?
+    std.sys.Stdio.eprintln("ok   multiple password matches show only authenticated profiles, and there is no classical mode")
+    let stored = b.eval(r#"new Promise(done => {
+        const request = indexedDB.open('arterial-v2');
+        request.onsuccess = () => {
+            let count = 0;
+            const scan = request.result.transaction('vaults').objectStore('vaults').openCursor();
+            scan.onsuccess = () => {
+                const row = scan.result;
+                if (!row) return done(count === 3);
+                if (!/^peer-v3[/][a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(row.key)) return done(false);
+                if (Object.keys(row.value).sort().join() !== 'data,iv,salt') return done(false);
+                const body = new TextDecoder().decode(row.value.data);
+                if (body.includes('LOCAL FILE SAMPLE') || body.includes('Project notes.txt') || body.includes('Grace · Lab') || body.includes('Ada · Earlier lab')) return done(false);
+                count++;
+                row.continue();
+            };
+        };
+    })"#)?
+    if !(stored.as_bool() ?? false) { fail arterial.e2e.Problem { what: "profile storage exposed labels or lacked UUID keys" } }
+    std.sys.Stdio.eprintln("ok   three independent UUID keys and encrypted profile labels")
+    b.visit(s.url)?
+    b.wait_for("locked page", "document.body?.dataset.ready==='yes'")?
+    b.click("[data-mode=resume]")?
+    b.type_into("#pass", "wrong synthetic password")?
+    b.click("#resume")?
+    b.wait_for("a wrong password is refused", "document.querySelector('#problem').textContent.includes('No profile opened') && document.querySelector('#gate')")?
+    let damaged = b.eval(r#"new Promise(done => {
+        const request = indexedDB.open('arterial-v2');
+        request.onsuccess = () => {
+            const tx = request.result.transaction('vaults','readwrite');
+            const scan = tx.objectStore('vaults').openCursor();
+            scan.onsuccess = () => {
+                const row = scan.result;
+                if (!row) return;
+                const value = row.value;
+                new Uint8Array(value.data)[0] ^= 1;
+                row.update(value);
+                row.continue();
+            };
+            tx.oncomplete = () => done(true);
+        };
+    })"#)?
+    if !(damaged.as_bool() ?? false) { fail arterial.e2e.Problem { what: "could not damage the saved profiles" } }
+    b.type_into("#pass", "synthetic vault only")?
+    b.click("#resume")?
+    b.wait_for("a damaged profile stays closed", "document.querySelector('#problem').textContent.includes('No profile opened') && document.querySelector('#gate')")?
+    std.sys.Stdio.eprintln("ok   a wrong password and a damaged profile both stay closed")
+}
+
+fn choose_earlier(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.wait_for("two matching profiles", "document.querySelectorAll('#matches button').length===2 && document.querySelector('#matches').textContent.includes('Grace · Lab') && !document.querySelector('#matches').textContent.includes('Ada · Lab')")?
+    let _ = b.eval("Array.from(document.querySelectorAll('#matches button')).find(x=>x.textContent==='Ada · Earlier lab').click()")?
+}
+
+/// Optional compatibility check against a saved pre-UUID HTML build.
+fn named_profile(chrome: str, builds: str, dir: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    let b = arterial.e2e.Browser.start(chrome, "$dir/earlier", "Named profile")?
+    defer b.quit()
+    b.visit("file://$builds/previous-named.html")?
+    b.wait_for("old page", "document.body?.dataset.ready==='yes'")?
+    let _ = b.eval("document.querySelector('#vault').value='original'")?
+    b.type_into("#pass", "synthetic profile password")?
+    b.type_into("#community", "Earlier community")?
+    b.type_into("#myname", "Ada")?
+    b.click("#create")?
+    b.wait_for("old community", "document.querySelector('[data-link=online]')")?
+    b.click("#lock")?
+    b.wait_for("old page closed", "document.querySelector('#gate')")?
+    b.visit("about:blank")?
+    b.wait_for("blank", "location.href==='about:blank'")?
+    b.visit("file://$builds/arterial.html")?
+    b.wait_for("new page", "document.body?.dataset.ready==='yes'")?
+    b.click("[data-mode=resume]")?
+    b.click("#previous summary")?
+    b.type_into("#oldName", "original")?
+    b.type_into("#pass", "synthetic profile password")?
+    b.click("#resume")?
+    b.wait_for("original profile opens", "document.querySelector('[data-link=online]') && document.querySelector('#status').textContent.includes('Earlier community')")?
+    std.sys.Stdio.eprintln("ok   opened a profile saved in the previous HTML build")
+}
+
+fn room_guest(mut b: arterial.e2e.Browser, s: Lab, name: str, ticket: str)
+    needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.visit(s.url)?
+    b.wait_for("rooms desktop", "document.body?.dataset.ready==='yes'")?
+    if ticket.len() > 0 {
+        b.click("[data-mode=join]")?
+        b.type_into("#ticket",ticket)?
+    } else { b.click("[data-mode=resume]")? }
+    b.type_into("#pass","synthetic guest $name")?
+    b.click(if ticket.len() > 0 { "#accept" } else { "#resume" })?
+    b.wait_for("guest connected", "document.querySelector('[data-link=online]')")?
+    b.click("#nav-chat")?
+    b.click(".rooms [data-name=general]")?
+}
+
+fn room_tabs(s: Lab) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    let b = arterial.e2e.Browser.start(s.chrome, "${s.dir}/rooms", "Rooms")?
+    defer b.quit()
+    open(mut b,s,"create","")?
+    b.click("#nav-chat")?
+    invite_later(mut b)?
+    let first = b.text("document.querySelector('#guestKey').value")?
+    let ada = b.new_tab()?
+    room_guest(mut b,s,"Grace",first)?
+    let grace = b.session.clone()
+    b.switch_tab(ada)
+    b.click("#anotherGuest")?
+    b.type_into("#guest","Dee")?
+    b.click("#makeInvite")?
+    b.wait_for("second personal invite", "document.querySelector('#inviteName').textContent==='Invite Dee'")?
+    let second = b.text("document.querySelector('#guestKey').value")?
+    b.click("#closeInvite")?
+    let _ = b.new_tab()?
+    room_guest(mut b,s,"Dee",second)?
+    let dee = b.session.clone()
+    b.visit("about:blank")?
+    b.wait_for("Dee closed", "location.href==='about:blank'")?
+    b.switch_tab(grace)
+    b.wait_for("signed roster update", "document.querySelector('.room-heading').innerText.includes('Dee')")?
+    let bytes = std.rand.stream_bytes(83, 12047)
+    std.sys.Fs.write("${s.dir}/room.bin",bytes)?
+    b.type_into("#text","Three member room")?
+    b.click("#choose-file")?
+    b.click(".pick-for button")?
+    b.wait_for("cancel preserves draft", "document.querySelector('#text').value==='Three member room' && !document.querySelector('#file').files.length")?
+    b.click("#choose-file")?
+    b.choose_file("#local-file","${s.dir}/room.bin")?
+    b.click("#attach-picked")?
+    b.wait_for("staged for original room", "document.querySelector('#picked').textContent==='room.bin' && !document.querySelector('#thread li')")?
+    b.click("#send")?
+    b.wait_for("one local item", "document.querySelectorAll('[data-state=sent]').length===1")?
+    b.click("#connection")?
+    b.wait_for("room pulse", "document.querySelector('#dock').innerText.includes('general') && document.querySelector('.outgoing b')?.textContent==='1' && document.querySelector('.incoming b')?.textContent==='0'")?
+    b.click("#pulse-motion")?
+    b.wait_for("pulse paused", "document.querySelector('.pulse')?.dataset.motion==='false'")?
+    b.click("#pulse-motion")?
+    b.wait_for("pulse enabled", "document.querySelector('.pulse')?.dataset.motion==='true'")?
+    b.click("#connection")?
+    b.wait_for("the heartbeat puts Pulse away", "document.querySelector('[data-front=Desktop]') && !document.querySelector('.pulse')")?
+    b.click("#connection")?
+    b.wait_for("and brings it back", "document.querySelector('.pulse header').innerText.includes('Online')")?
+    b.switch_tab(ada)
+    b.wait_for("room author", "document.querySelector('.author')?.innerText==='Grace' && document.querySelector('[data-state=received]')")?
+    b.click("#nav-chat")?
+    b.type_into("#text","Half a message")?
+    b.click("#poll-open")?
+    b.wait_for("the form takes the composer's place", "document.activeElement.id==='question' && !document.querySelector('#text').checkVisibility()")?
+    let _ = b.eval("document.querySelector('#answer-0').value='Tea'; document.querySelector('#answer-1').value='Tea'")?
+    b.type_into("#question","Room vote?")?
+    b.click("#ask")?
+    b.wait_for("two equal answers stay on the form", "document.querySelector('#notice').textContent.includes('different answers') && document.querySelector('#question').value==='Room vote?'")?
+    let _ = b.eval("document.querySelector('#answer-1').value='Coffee'")?
+    b.click("#add-answer")?
+    b.wait_for("the draft survives another answer box", "document.querySelector('#question').value==='Room vote?' && document.querySelector('#answer-1').value==='Coffee' && document.activeElement.id==='answer-2'")?
+    b.type_into("#answer-2","Neither")?
+    b.click("#ask")?
+    b.wait_for("the poll opens in its room", "document.querySelector('.poll[data-state=sent]') && document.querySelectorAll('.choice').length===3 && document.querySelector('.votes').textContent.startsWith('0 votes')")?
+    b.click(".choice:nth-of-type(1)")?
+    b.switch_tab(grace)
+    b.click("#nav-chat")?
+    b.wait_for("Ada's vote", "document.querySelector('.choice .voters')?.textContent==='Ada'")?
+    b.click(".choice:nth-of-type(1)")?
+    b.wait_for("two for tea", "document.querySelector('.choice .voters')?.textContent==='Ada, You' && document.querySelector('.votes').textContent==='2 votes · You can change your vote'")?
+    let _ = b.eval("document.querySelector('.choice:nth-of-type(2)').focus()")?
+    b.click(".choice:nth-of-type(2)")?
+    b.wait_for("a changed vote is still one vote", "document.querySelector('.votes').textContent.startsWith('2 votes · You can') && [...document.querySelectorAll('.count')].map(x=>parseInt(x.textContent)).join()==='1,1,0' && document.activeElement.getAttribute('aria-pressed')==='true'")?
+    b.click("#connection")?
+    b.switch_tab(ada)
+    b.wait_for("the change reaches the author", "[...document.querySelectorAll('.count')].map(x=>parseInt(x.textContent)).join()==='1,1,0' && document.querySelectorAll('#thread li').length===2 && !document.querySelector('#nav-chat .badge')")?
+    b.wait_for("the half-written message is back", "document.querySelector('#text').value==='Half a message'")?
+    b.click("#poll-open")?
+    b.wait_for("a fresh form", "document.querySelector('#question').value==='' && document.querySelector('#answer-0').value==='Yes' && !document.querySelector('#answer-2')")?
+    b.click("#poll-close")?
+    b.wait_for("cancel closes the form", "!document.querySelector('#ask') && document.querySelector('#text').checkVisibility()")?
+    b.type_into("#text","")?
+    b.switch_tab(dee)
+    room_guest(mut b,s,"Dee","")?
+    b.wait_for("offline room recovery", "document.querySelectorAll('[data-state=received]').length===2 && document.querySelector('#thread').innerText.includes('Three member room') && document.querySelector('#thread').innerText.includes('Room vote?')")?
+    b.wait_for("votes cast while away", "[...document.querySelectorAll('.voters')].map(x=>x.textContent).join()==='Ada,Grace'")?
+    b.click(".choice:nth-of-type(3)")?
+    b.wait_for("a third vote", "document.querySelector('.votes').textContent==='3 votes · You can change your vote'")?
+    let path = "${s.dir}/room-export"
+    std.sys.Fs.make_dir_all(path)?
+    b.download_to(path)?
+    b.click("[data-testid=save]")?
+    for _ in 0..100 { if std.sys.Fs.exists("$path/attachment.arterial")? { break }; b.idle(100)? }
+    b.click("[data-arg=Files]")?
+    b.click(".places [data-arg=shared]")?
+    b.click(".entry[title='room.bin']")?
+    b.wait_for("received file preview", "document.querySelector('#file-info')?.textContent.includes('SHA-256')")?
+    b.click("[data-act=files-copy]")?
+    b.wait_for("private copy", "document.querySelector('.explorer').dataset.dir==='my'")?
+    b.click(".places [data-arg=rooms]")?
+    b.click(".entry[title='# general']")?
+    b.wait_for("room file projection", "document.querySelectorAll('.entry').length===1")?
+    b.choose_file("#open-export", "$path/attachment.arterial")?
+    let digest = std.enc.hex_str(std.crypto.sha256(bytes))
+    b.wait_for("room file digest", "document.querySelector('#file-info')?.textContent.includes('$digest')")?
+    b.click("#nav-chat")?
+    b.click("[data-testid=contact][data-name=Grace]")?
+    b.wait_for("no room posts in DM", "!document.querySelector('#thread li')")?
+    b.type_into("#text","Direct only")?
+    b.click("#send")?
+    b.wait_for("guest to guest DM", "document.querySelector('[data-state=sent]')")?
+    b.switch_tab(grace)
+    b.wait_for("new DM remains unread behind Pulse", "document.querySelector('[data-app=Pulse]') && document.querySelector('#nav-chat .badge')")?
+    b.click("#nav-chat")?
+    b.click("[data-testid=contact][data-name=Dee]")?
+    b.wait_for("opening the DM clears its badge", "!document.querySelector('[data-testid=contact][data-name=Dee] .badge')")?
+    b.wait_for("guest DM delivered", "document.querySelector('#thread').innerText.includes('Direct only')")?
+    b.switch_tab(ada)
+    b.click("#nav-chat")?
+    b.click("#newRoom")?
+    b.type_into("#roomTitle","design")?
+    b.click("#roomPrivate")?
+    b.click("#roomMembers input[value='2']")?
+    b.click("#roomSave")?
+    b.wait_for("private room", "document.querySelector('#roomAccess') && !document.querySelector('#ask')?.checkVisibility()")?
+    b.type_into("#text","Grace only")?
+    b.click("#send")?
+    b.wait_for("private delivery", "document.querySelector('[data-state=sent]')")?
+    b.switch_tab(grace)
+    b.click(".rooms [data-name=design]")?
+    b.wait_for("selected guest receives", "document.querySelector('#thread').innerText.includes('Grace only')")?
+    b.switch_tab(dee)
+    if b.count("document.querySelectorAll('.rooms [data-name=design]').length")? != 0 {
+        fail arterial.e2e.Problem { what: "private room visible to excluded member" }
+    }
+    b.switch_tab(ada)
+    b.click("#roomAccess")?
+    b.click("#roomMembers input[value='2']")?
+    b.click("#roomMembers input[value='4']")?
+    b.click("#roomSave")?
+    b.switch_tab(dee)
+    b.click(".rooms [data-name=design]")?
+    b.wait_for("no backfill", "!document.querySelector('#thread li')")?
+    b.type_into("#text","Dee only")?
+    b.click("#send")?
+    b.switch_tab(ada)
+    b.wait_for("new membership", "document.querySelector('#thread').innerText.includes('Dee only')")?
+    b.switch_tab(grace)
+    b.wait_for("removed member loses room", "!document.querySelector('.rooms [data-name=design]') && !document.querySelector('#send')")?
+    if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "room console error" } }
+    std.sys.Stdio.eprintln("ok   three members, a poll with changed and offline votes, signed room updates, private access changes, offline file digest, Pulse and separate DMs")
+}
+
+/// Chrome supplies real WebAuthn and WebCrypto, with an ephemeral virtual authenticator.
+/// A page that lost the profile's ML-KEM key must stop. With its guard removed it opens, so the guard is what stops it.
+fn keyless(chrome: str, page: str, dir: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    let source = std.text.from_utf8_lossy(std.sys.Fs.read(page)?)
+    let guard = "if (!(auth.pair instanceof Uint8Array)) throw"
+    let parts = source.split(guard)
+    if parts.len() != 2 { fail arterial.e2e.Problem { what: "the page has no post-quantum key guard" } }
+    let lost = "auth.pair = undefined; "
+    let cases = [("key", "", guard.clone(), true), ("lost", lost.clone(), guard, false), ("unguarded", lost, "if (false) throw", true)]
+    for (name, before, check, opens) in cases {
+        std.sys.Fs.write("$dir/$name.html", std.bytes.of_str("${parts[0]}$before$check${parts[1]}"))?
+        let b = arterial.e2e.Browser.start(chrome, "$dir/keyless-$name", "Keyless")?
+        defer b.quit()
+        b.visit("file://$dir/$name.html")?
+        b.wait_for("page", "document.body?.dataset.ready==='yes'")?
+        b.type_into("#pass", "synthetic vault only")?
+        b.type_into("#community", "Lab")?
+        b.type_into("#myname", "Ada")?
+        b.click("#create")?
+        if opens { b.wait_for("$name: the profile opens", "document.querySelector('[data-link=online]')")? }
+        else { b.wait_for("$name: the page stops", "document.body.innerText.includes('The page stopped') && !document.querySelector('[data-link=online]')")? }
+    }
+    std.sys.Stdio.eprintln("ok   a page without the post-quantum key stops, and only the guard stops it")
+}
+fn passkey_test(chrome: str, dir: str) needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    let b = arterial.e2e.Browser.start(chrome, "$dir/passkey", "Passkey")?
+    defer b.quit()
+    b.visit("http://localhost:17912/")?
+    b.wait_for("passkey option", "document.body?.dataset.ready==='yes' && document.querySelector('#switchMethod').checkVisibility()")?
+    let _ = b.call("WebAuthn.enable", "{}")?
+    let bad = b.call("WebAuthn.addVirtualAuthenticator", r#"{"options":{"protocol":"ctap2","transport":"internal","hasResidentKey":true,"hasUserVerification":true,"isUserVerified":true}}"#)?
+    b.type_into("#community","Passkey lab")?
+    b.type_into("#myname","Local tester")?
+    b.click("#switchMethod")?
+    b.click("#create")?
+    b.wait_for("no encryption fallback", "document.querySelector('#problem').textContent.includes('PRF') && !document.querySelector('#pass').checkVisibility()")?
+    let _ = b.call("WebAuthn.removeVirtualAuthenticator",bad.encode())?
+    let _ = b.call("WebAuthn.addVirtualAuthenticator", r#"{"options":{"protocol":"ctap2","ctap2Version":"ctap2_1","transport":"internal","hasResidentKey":true,"hasUserVerification":true,"isUserVerified":true,"hasPrf":true,"hasHmacSecret":true}}"#)?
+    b.click("#create")?
+    b.wait_for("passkey community", "document.querySelector('[data-link=online]')")?
+    b.click("#lock")?
+    b.wait_for("passkey return", "document.body?.dataset.ready==='yes' && document.querySelector('#resume')?.checkVisibility() && document.querySelector('#keyInfo').checkVisibility()")?
+    b.click("#resume")?
+    b.wait_for("passkey decrypts", "document.querySelector('[data-link=online]') && document.querySelector('#account').textContent.includes('Local tester')")?
+    let stored = b.eval(r#"new Promise(done => {
+        const open = indexedDB.open('arterial-v2');
+        open.onsuccess = () => {
+            const store = open.result.transaction('vaults').objectStore('vaults');
+            const keys = store.getAllKeys(), records = store.getAll();
+            records.onsuccess = () => done(keys.result.length===1 && keys.result[0].startsWith('peer-pk1/') &&
+                Object.keys(records.result[0]).sort().join(',')==='data,iv,salt');
+        };
+    })"#)?
+    if !(stored.as_bool() ?? false) { fail arterial.e2e.Problem { what: "unexpected passkey storage" } }
+    std.sys.Stdio.eprintln("PASS passkey creation, PRF refusal, lock, decryption and snapshot shape")
+}

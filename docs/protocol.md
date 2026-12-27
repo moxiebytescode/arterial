@@ -1,31 +1,29 @@
-# Protocol and trust in the milestone 1 demo
+# Protocol and trust
 
-This page describes what the demo does today. [decisions.md](decisions.md) lists what is still open.
+This page describes what Arterial does today. Here, **the node** is a mailbox. [Every member’s tab keeps one](baseline.md#every-tab-helps), and a member trusts only their own. [decisions.md](decisions.md) lists what is still open. The [baseline guide](baseline.md) covers rooms and post-quantum keys.
 
 ## Identity and membership
 
-The provisioner creates a workspace signing key and two disposable members, Ada and Grace. For each member it picks a random 32-byte seed. The member's Ed25519 signing key and X25519 encryption key both come from that seed.
+The creator's browser makes a workspace signing key and a random 32-byte seed for each member. The member's Ed25519 signing key and X25519 encryption key both come from that seed. Each member also has ML-KEM-768 and ML-DSA-65 keys.
 
 - **Member id.** The id is the first 16 bytes of SHA-256 over the two public keys. Changing a key changes the id.
-- **Card.** A card holds the id, the name, and the two public keys. The workspace key signs it. The provisioner then discards the workspace private key, so nobody can add a member later.
-- **Roster.** The node reads a roster of the two cards. It holds public keys only.
+- **Card.** A card holds the id, the name, and the two public keys. The workspace key signs it. The creator keeps that key in their encrypted profile to add members later.
+- **Roster.** The mailbox reads a roster of the cards. It holds public keys only.
 
 ## How an invite binds to membership
 
-An invite link is `http://HOST:PORT/#invite=...`. The part after `#` contains the workspace public key, the workspace name, the transport policy, the member's name, and the member's **seed**. An invite is therefore a private key. Anyone who has the link is that member.
-
-Browsers do not send the part after `#` to a server. The page saves the invite in the profile's IndexedDB and removes it from the address bar.
+An invite is text that contains the workspace public key, the workspace name, the transport policy, the member's name, and the member's **seed**. An invite is therefore a private key. Anyone who has it is that member. Send it privately, and remember that the clipboard may keep it.
 
 Joining is a request signed with the member's key. The node accepts it only when the id is in the roster, the signature matches the roster's key, the id is not revoked, and the timestamp is within five minutes of the node's clock. Every later request passes the same checks.
 
 ## How a sender gets the recipient's public key
 
 1. The recipient chooses to be listed. Nobody is listed by default.
-2. The sender's client asks the node for the Directory and receives signed cards.
+2. The sender's client asks its own mailbox for the Directory and receives signed cards.
 3. The client checks each card against the workspace public key from its own invite, and discards any card that fails.
 4. The sender encrypts to the X25519 key in the card.
 
-The node cannot swap a key, because it cannot sign a card. This fixture works only because one provisioner made both identities. **It does not solve key discovery between people who have never met.**
+The node cannot swap a key, because it cannot sign a card. This works only because the creator makes every identity. **It does not solve key discovery between people who have never met.**
 
 A delivered message carries its sender's card, so a recipient can read and answer someone who is not listed.
 
@@ -40,18 +38,48 @@ The network may lose or repeat any request. Each message still appears once:
 
 An attachment is a separate encrypted item. It uploads in its own lane, so other messages do not wait for it. The message that refers to it follows once the node has the attachment.
 
+## Polls and votes
+
+A sealed room message starts with `ARTROOM1`. A poll or vote starts with `ARTROOM2` and holds the room, the membership version and one act. A poll carries an id, a question and its answers. A vote carries the poll's author and id, a choice and a turn number. The recipient applies the same membership checks to both kinds. It rejects a second poll under an id that the same author already used. The mailbox sees another sealed item and cannot tell a vote from a message, except by its size and timing.
+
+Each client counts the highest turn from each voter. Equal turns, which only a modified client sends, fall back to the higher choice so that every client that holds both votes agrees.
+
+## Payload compression
+
+Before sealing, the Blood client tries one Zstandard frame per serialized
+message body and one per attachment of at least 128 bytes. It keeps the
+frame only when the frame plus the eight-byte ASCII prefix `ARTZSTD1`
+is smaller than the original. The prefix precedes the sealed box and
+is appended to the authenticated sealing context. Retries reuse the
+stored box, including its prefix. Raw boxes retain the original format.
+
+On receipt the client authenticates the marked box before decompressing.
+If authentication fails it tries the original raw format in case an old
+ephemeral key starts with the marker. Invalid authenticated frames fail
+closed. Expansion is bounded by 64 KiB minus 48 bytes for a message and
+4 MiB minus 48 bytes for a file. A file must also match its declared
+size exactly. The sender applies the original limits before compression.
+
+Both participants need updated clients to read compressed items. There
+is no version negotiation. Mailboxes see the marker and sizes. Compression
+can reveal information through lengths, including relationships between
+text and file metadata in one message. Never mix attacker-controlled
+text with secrets. Frames share no history across items. Vault snapshots,
+key material, protocol control frames and already sealed traffic do not
+go through this compressor.
+
 ## Encryption
 
-`Sealer.Experimental` in `core/seal.blood` combines an ephemeral and a static X25519 exchange, derives a key with HKDF-SHA256, and encrypts with ChaCha20-Poly1305. The workspace, sender, recipient, id, and kind are authenticated with each item.
+`Sealer.Experimental` in `core/seal.blood` combines an ephemeral and a static X25519 exchange with the ML-KEM-768 secret the two members share, derives a key with HKDF-SHA256, and encrypts with ChaCha20-Poly1305. The workspace, sender, recipient, id, and kind are authenticated with each item.
 
-> **Warning:** Nobody has reviewed this construction, and Blood's cryptography is unaudited. Use it only with the disposable demo identities and synthetic data. A stolen recipient key opens every past message that an attacker recorded.
+> **Warning:** Nobody has reviewed this construction, and Blood's cryptography is unaudited. Use it only with the disposable identities and synthetic data. A stolen recipient key opens every past message that an attacker recorded.
 
 ## What each party can see
 
 | Party | Sees | Does not see |
 | --- | --- | --- |
-| Node operator | Both members' names and public keys, who writes to whom, when, sizes, and IP addresses | Message text, file names, file bytes |
+| Another member’s tab, as a helper | Both members' names and public keys, who writes to whom, when and sizes, including private rooms | Message text, file names, file bytes |
 | Other member | Listed cards and items addressed to them | The other's IP address |
 | Anyone with a profile's files | That member's key, messages, and attachments, unencrypted | |
 
-The node also serves the page. A dishonest node could serve a page that leaks keys, and a browser tab cannot detect that. A verified installed client is the planned answer.
+Whoever serves the page could serve one that leaks keys, and a browser tab cannot detect that. A verified installed client is the planned answer.

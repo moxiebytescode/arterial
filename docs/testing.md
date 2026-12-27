@@ -1,6 +1,8 @@
-# What was tested in milestone 1
+# Verification and browser tests
 
 These results come from one Linux x86-64 virtual machine with 8 cores, Blood 0.0.24, and Chrome for Testing 159.0.8154.112 in headless mode.
+
+See [the experimental baseline](baseline.md) for the newer encrypted stores, browser peers, app permissions and Tor communities.
 
 ## The delivery model
 
@@ -22,41 +24,115 @@ These results come from one Linux x86-64 virtual machine with 8 cores, Blood 0.0
 
 The replay found one bug in the mailbox. After a lost answer and a revoked recipient, a retry was told that an item the node already had was refused. The bug is fixed and has a regression test.
 
-## Real Chrome
+## What the verification results mean
 
-`./check` runs `e2e/acceptance.blood` against the real node with two Chrome profiles. The test covers these points:
-
-- Grace lists herself and closes Chrome. Ada finds her and sends a message with a 300,000-byte file.
-- The test discards the node's answers for several seconds. Ada's page keeps showing **Queued** while the node already holds the file, and then the retries succeed. The node holds one copy of each item.
-- The node and both browsers stop and start again.
-- Grace gets the message once, before and after a reload. The saved file is identical.
-- No file in the node's data contains the message text, the file name, or the file's marker, before or after delivery. The same search does find Grace's public name.
-- Chrome's network log shows requests to the node only.
-
-## Measurements
-
-`e2e/measure.blood` produced these numbers with release builds over loopback. They describe Standard transport only. The Tor client is tested separately. See [tor.md](tor.md).
-
-| Measurement | Result |
-| --- | --- |
-| Open an invite in a new profile until someone can be messaged | Median 314 ms, range 310 to 322 ms, 7 profiles |
-| Text delivery with nothing else running | Median 865 ms, p95 869 ms, 40 texts |
-| Text delivery during 104 MB of uploads | Median 902 ms, p95 1,405 ms, 40 texts |
-| Node memory | 4 MB idle, 25 MB peak after the uploads |
-| `app.wasm` | 865 KB, 277 KB with gzip. The node does not compress it yet. |
-
-The recipient asks for new messages about once a second, and that interval sets the delivery time. The opening time does not include starting Chrome. The upload is 25 files of 4 MB, because the demo limits a file to 4 MB.
-
-To repeat the measurements, run:
+Run these from the project root after installing the pinned compiler with
+`./setup`. The normal `./check` includes the Blood tests. These
+commands isolate the models and exercise additional generated inputs without
+starting Chrome or contacting a network.
 
 ```sh
-.toolchain/blood-0.0.24/blood build arterial.e2e.measure.main -o build/arterial-measure
-build/arterial-measure "$CHROME" build /tmp/arterial-measure 8801 127.0.0.1
+blood=.toolchain/blood-0.0.24/blood
+"$blood" test replay tor
+"$blood" test tor/transport_tests.blood --seeds 8:16
+"$blood" test 'tor.packet boundaries and retransmits preserve the stream' --fuzz 256
 ```
+
+### Exhaustive checks
+
+- **Delivery after recovery** in `replay/progress_tests.blood`. Before recovery,
+  losses, restarts and route changes may repeat. Recovery eventually happens,
+  the route stays up, the reader stays open, grants remain valid, and each
+  continuously enabled sender or receiver gets a turn. Under these assumptions
+  the model eventually stays sent, displayed once, saved and confirmed. Removing
+  retries must expose a repeating failure. A permanent outage is outside the claim.
+- **Every tab helps** in `replay/helpers_tests.blood`. Three tabs run the real client and the real
+  `Delivery` while people come and go. `replay/tabs.blood` stands for the page and the link. Four
+  versions run: a direct message, a room message, a room message with an attachment, and a direct
+  message with an attachment whose holders kept no signatures, as old builds did. In the room
+  versions the reader is also taken out and let back in, which makes new epochs. Broken cases: only the
+  creator holds mail, a tab hears its own echo, packets change on the way, helpers refuse
+  everything, helpers lose the signed original, tabs keep the rooms they opened with, and the client
+  misses any one kind of news.
+- **Directory choices** in the same file. One member chooses, closes the tab and returns, while another
+  comes and goes. The broken case never passes a choice on.
+- **One request, one result** in the same file. One request gets junk, refusals, answers and the end of
+  its wait in any order, and must have one result. Broken cases: junk counts as an answer, the wait
+  never ends, and the page passes the same news on twice.
+- **Community link** in `web/link_tests.blood`. It starts from the community's signed transport record
+  and checks which way the link opens. Then it follows one small and one large request, with the route
+  changing at any time, and checks each deadline to the millisecond, for Standard and for Tor. A request
+  with no way out is held until the next route report, for at most a minute. If that report says both
+  connections work, the request leaves. Otherwise it ends as not sent, and the core asks again. Broken
+  cases: a Tor community uses another way, a lost route goes unseen, nobody watches the clock, and a
+  packet that stayed counts as sent. The model does not cover how the page joins the exchange again.
+  `web/static/exchange.js` does that after 2 to 4 seconds every time, with no time limit on the welcome.
+- **Tor connection attempts** in `web/reconnect_tests.blood`. Openings, failures and late reports
+  from an earlier attempt, in half seconds. Broken cases: old reports count, a carrier is closed
+  twice, nobody watches the clock, and every connection counts as a good one. The model covers the
+  decisions. That bytes arrive in order rests on the browser's WebSocket and Tor's own checks, and
+  `web/check tor` tries a stalled and a damaged connection.
+- **Directory** in `replay/directory_tests.blood`. Each of two members can
+  publish, withdraw, read or be revoked. Conformance checks the real mailbox
+  against nine states and 72 transitions. Snapshot refinement also checks the
+  exact replies and keeps distinct disk contents after revocation. Swapping
+  members gives six symmetry classes. The full check still uses both identities.
+- **Mailbox histories** in `replay/history_tests.blood`. For a lost first
+  response and all six service orders of overlapping retry, acknowledgment and
+  list calls, Blood must find a sequential explanation consistent with the
+  observed replies and call intervals. The intervals are simulated. This does
+  not check thread safety or every possible history. A store that forgets
+  receipts must fail.
+- **Snowflake** in `tor/transport_tests.blood`. All 32 transitions of a
+  three-packet model run against the Blood decoder, including duplicates, gaps,
+  a foreign conversation and inputs after closure. The startup regression in
+  `tor/client.blood` also checks that rolling the clock back after timeout
+  cannot revive the link. These checks cover neither anonymity nor public Tor.
+
+In `replay/helpers_tests.blood` the post-quantum signature is a stand-in that fits one signer and one
+frame. The tests therefore notice wrong or swapped arguments, but they do not check ML-DSA itself. Single
+tests there also cover which room packets a reader keeps from a helper, and that an attachment comes back
+exactly as its sender signed it.
+
+### Sampled checks and reproduction
+
+`replay/simulation_tests.blood` varies which failures can coincide in 96
+schedules on the real clients and mailbox. It requires coverage of offline
+queues, file confirmation, late uploads, loss and route changes, then checks
+drainage after faults stop. A faulty host must produce a replayable wrong-route
+failure. The delivery campaigns also vary history length up to 256 steps.
+The sweep replays its planted fallback from a minimized tape. Snowflake
+properties compare split and repeated frames to the original payload and
+check that malformed length prefixes permanently stop the decoder.
+
+Only exhaustive checks require a proved verdict. Passing generated cases
+is evidence for those samples. For a CLI fuzz failure, rerun the exact test
+name with `--replay TOKEN` instead of `--fuzz 256`. For an in-process
+`verify` failure, use the reported token with the matching library driver
+(`replay_simulate`, `replay_trace` or the driver's `replay` option). These
+tokens are scoped to the driver. Keep the test name and generator unchanged
+when replaying.
+
+## Real Chrome
+
+`./check` ends with `web/check peers`, which drives the desktop in separate Chrome profiles. `web/check tor` does the same for a Tor community. [Verification](baseline.md#verification) lists what each one covers.
+
+`e2e/rules.blood`, part of `web/check peers`, checks three rules that live in the page's JavaScript, where
+no Blood test sees them. It runs the real page, then copies with one rule taken out. The run fails unless
+every copy is caught.
+
+| Rule | How it is checked | Copies that must be caught |
+| --- | --- | --- |
+| An answer waits until what it reports is saved | One tab's IndexedDB transaction is kept open. No answer may leave until it commits | One answers other tabs early. One answers its own core early |
+| A request needs its post-quantum signature | A real request is sent again with one bit of the ML-DSA signature changed, at the start, middle and end. Only the unchanged one may get an answer | One accepts every signature |
+| A held packet carries the community's revision from when it leaves | A file is held while the creator adds a room. It must leave with the new revision and arrive | One reads the revision when the file is queued |
+
+The last check uses a stand-in for Tor and the exchange. The page code, the link and the core are the real ones.
 
 ## Not covered
 
-- A second physical computer. The Chrome test also passed on this machine's Tailscale address, which Chrome treats as insecure HTTP, but both browsers ran on the same machine.
+- Two physical computers in one community.
+- Delivery speed. The earlier measurements used the native node, which has been removed.
 - Chrome with a visible window, and any browser other than Chrome.
 - macOS and Linux arm64. The launcher pins their compilers, but nobody has run them.
 - A single 100 MB file, sustained load for hours, many members, and slow or lossy real networks.
