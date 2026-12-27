@@ -1,0 +1,278 @@
+/// Delivery: "send this request and give me the answer". Every open tab keeps a mailbox and serves the
+/// others, and this module hides that. A caller hands it requests, the packets that arrive and the end
+/// of each wait, and gives the returned news to `tell`. It never learns who helped or how often.
+namespace arterial.mailbox
+
+/// Checks the post-quantum signature that member `signer`, counted from 1, put in front of a frame.
+pub service Signatures {
+    fn good(signer: u32, frame: [u8], sign: [u8]) -> bool;
+}
+
+/// A packet is the signer's number, the ML-DSA-65 signature and then the frame.
+pub const HEAD: u64 = 3310
+priv const MAX_PACKETS: u64 = 32
+
+pub struct Delivery {
+    priv roster: Roster
+    priv board: Option<arterial.Board>
+    /// This tab's member, counted from 1. 1 is the creator and 0 a volunteer.
+    priv slot: u32
+    priv jobs: Vec<Job>
+    /// Another tab has answered.
+    priv met: bool
+}
+
+priv struct Job {
+    tag: u64, care: Care, frame: Vec<u8>, head: Vec<u8>
+    mine: Option<arterial.Answer>
+    heard: Heard
+    /// Answered, but others may still bring mail until the wait ends.
+    done: bool
+}
+
+/// What this tab's client needs to know, in this order. `tell` passes it on.
+pub enum News {
+    /// The one result of request `tag`. The client gets it once this call's writes are durable.
+    Answer { tag: u64, answer: arterial.Answer }
+    /// The one result of request `tag`: nobody is there.
+    Lost(u64)
+    /// This member already has the item. Confirm it again.
+    Known(arterial.ItemKey)
+    /// Mail and a file without their signatures. Take them only if they open.
+    Letters(Vec<arterial.Letter>)
+    File { from_id: arterial.Id, id: arterial.Id, sealed: Vec<u8> }
+    /// Somebody is here for the first time. Tell them this member's directory choice.
+    Choice(bool)
+}
+
+/// Tells this tab's client the news, in order. Returns the answer to a request, if there is one: pass it
+/// to `Client.reply` once every write of this call and the one that made the news is durable.
+pub fn tell(mut c: arterial.Client, news: Vec<News>) -> Option<arterial.Answer>
+    needs { arterial.port.Store, arterial.port.Clock, arterial.port.Sealer, arterial.port.Transport } fails { arterial.port.Unavailable } {
+    let result: Option<arterial.Answer> = .None
+    for n in news {
+        match n {
+            .Answer { answer, .. } => result = .Some(answer.clone())
+            .Lost(tag) => c.lost(tag)
+            .Known(key) => c.confirm(key)
+            .Letters(letters) => for l in letters { c.offer(l)? }
+            .File { from_id, id, sealed } => c.offer_file(from_id, id, sealed)?
+            .Choice(listed) => if c.joined { c.publish(listed) }
+        }
+    }
+    result
+}
+
+/// `slot` is the member this tab belongs to, counted from 1, or 0 for a volunteer.
+pub fn Delivery.open(move roster: Roster, move board: Option<arterial.Board>, slot: u32) -> Option<Delivery> {
+    if slot.to_u64() > roster.members.len() { return .None }
+    .Some(Delivery { roster, board, slot, jobs: [], met: false })
+}
+
+/// The community changed. Requests already waiting go on.
+pub fn Delivery.admit(mut d: Delivery, move roster: Roster, move board: Option<arterial.Board>) -> bool {
+    if d.slot.to_u64() > roster.members.len() { return false }
+    d.roster = roster
+    d.board = board
+    true
+}
+
+/// Starts a request. The caller passes the same packet to the other members.
+pub fn Delivery.ask(mut d: Delivery, tag: u64, packet: [u8]) -> Vec<News>
+    needs { arterial.port.Store, arterial.port.Clock } {
+    if d.jobs.any({ j => j.tag == tag }) { return [] }
+    if packet.len <= HEAD { return [.Lost(tag)] }
+    let frame = std.slice.to_vec(packet[HEAD..])
+    let wants: Care = if (try arterial.Call.read_unverified(frame)).ok() is .Some(call) { care(call.op) } else { .Tell }
+    let job = Job { tag, care: wants, frame, head: std.slice.to_vec(packet[..HEAD]), mine: .None, heard: .Nobody, done: false }
+    job.mine = d.mailbox(job)
+    let out: Vec<News> = []
+    d.settle(mut job, false, mut out)
+    d.jobs.push(job)
+    out
+}
+
+/// Another tab answered request `tag`.
+pub fn Delivery.hear(mut d: Delivery, tag: u64, bytes: [u8]) -> Vec<News>
+    needs { arterial.port.Store, arterial.port.Clock, Signatures } {
+    let .Some(at) = d.jobs.find_index({ j => j.tag == tag }) else { return [] }
+    let .Some(said) = (try arterial.unpack<arterial.Answer>(bytes)).ok() else { return [] }
+    let job = d.jobs.remove(at) ?? return []
+    let out: Vec<News> = []
+    let heard: Heard = .Took
+    let kept = false
+    match said {
+        .Packets(all) => {
+            heard = .Someone
+            for i in 0..std.num.min(all.len(), MAX_PACKETS) { if d.take(all[i], mut out) { kept = true } }
+        }
+        .Mail(letters) => {
+            heard = .Someone
+            out.push(.Letters(letters.clone()))
+        }
+        .Blob(sealed) => {
+            heard = .Someone
+            if (try arterial.Call.read_unverified(job.frame)).ok() is .Some(call) && call.op is .Fetch { from_id, id } {
+                out.push(.File { from_id, id, sealed: sealed.clone() })
+            }
+        }
+        .Refused(_) => heard = .Someone
+        _ => {}
+    }
+    if !(job.heard is .Took) { job.heard = heard }
+    if kept && !job.done { job.mine = d.mailbox(job) }
+    d.settle(mut job, false, mut out)
+    d.jobs.push(job)
+    if !d.met {
+        d.met = true
+        if d.choice() is .Some(listed) { out.push(.Choice(listed)) }
+    }
+    out
+}
+
+/// The wait for request `tag` is over: its time passed or its route went away.
+pub fn Delivery.end(mut d: Delivery, tag: u64) -> Vec<News> {
+    let .Some(at) = d.jobs.find_index({ j => j.tag == tag }) else { return [] }
+    let job = d.jobs.remove(at) ?? return []
+    let out: Vec<News> = []
+    d.settle(mut job, true, mut out)
+    out
+}
+
+/// Answers a packet from another tab once this call's writes are durable. `.None` if no member signed it.
+pub fn Delivery.serve(d: Delivery, packet: [u8]) -> Option<Vec<u8>>
+    needs { arterial.port.Store, arterial.port.Clock, Signatures } {
+    if !d.is_signed(packet) { return .None }
+    .Some(arterial.pack(answer_other(d.roster, packet[HEAD..], packet[..HEAD], d.board, d.limited())))
+}
+
+/// What this member last chose about the directory, for tabs that were away.
+pub fn Delivery.choice(d: Delivery) -> Option<bool> needs { arterial.port.Store } {
+    let .Some(me) = d.me() else { return .None }
+    (try standing(me)).ok() ?? .None
+}
+
+priv fn Delivery.me(d: Delivery) -> Option<arterial.Id> {
+    if d.slot == 0 { .None } else { .Some(d.roster.members[d.slot.to_u64() - 1].id) }
+}
+
+/// The creator and volunteers hold as much as the mailbox allows. Other members hold less.
+priv fn Delivery.limited(d: Delivery) -> Option<arterial.Id> { if d.slot > 1 { d.me() } else { .None } }
+
+priv fn Delivery.is_signed(d: Delivery, packet: [u8]) -> bool needs { Signatures } {
+    packet.len > HEAD && admits_request(d.roster, packet[HEAD..], packet[0].to_u32(), true) &&
+        Signatures.good(packet[0].to_u32(), packet[HEAD..], packet[1..HEAD])
+}
+
+/// What this tab's own mailbox says to its own request.
+priv fn Delivery.mailbox(d: Delivery, job: Job) -> Option<arterial.Answer> needs { arterial.port.Store, arterial.port.Clock } {
+    if !admits_request(d.roster, job.frame, d.slot, true) { return .None }
+    .Some(answer(d.roster, job.frame, job.head, d.board, d.limited()))
+}
+
+/// Keeps one packet a helper held for this member. True if it was mail for them.
+priv fn Delivery.take(d: Delivery, packet: Vec<u8>, mut out: Vec<News>) -> bool
+    needs { arterial.port.Store, arterial.port.Clock, Signatures } {
+    let .Some(me) = d.me() else { return false }
+    if !d.is_signed(packet) { return false }
+    let frame = std.slice.to_vec(packet[HEAD..])
+    let kept = keep(d.roster, frame, d.board, me)
+    if kept is .Known && (try arterial.Call.read_unverified(frame)).ok() is .Some(call) {
+        match call.op {
+            .Put { id, .. } | .RoomPut { id, .. } => out.push(.Known(arterial.ItemKey { from_id: call.from_id, id }))
+            _ => {}
+        }
+    }
+    !(kept is .No)
+}
+
+/// Gives a request its one result as soon as the answers so far are enough.
+priv fn Delivery.settle(d: Delivery, mut job: Job, over: bool, mut out: Vec<News>) {
+    if job.done { return }
+    let mine: Own = if job.mine is .Some(a) { own(a) } else { .Lacks }
+    let answer: arterial.Answer = match verdict(job.care, d.slot == 1, mine, job.heard, over) {
+        .Wait => return
+        .Lost => {
+            job.done = true
+            out.push(.Lost(job.tag))
+            return
+        }
+        .Own => if std.mem.replace(mut job.mine, .None) is .Some(a) { a } else { .Refused(.Unavailable) }
+        .Taken => .Done
+        .Later => .Refused(.Unavailable)
+    }
+    job.done = true
+    out.push(.Answer { tag: job.tag, answer })
+}
+
+/// Who else a request needs.
+@derive(Copy, Eq, Show)
+priv enum Care {
+    /// An upload. It counts as sent when another tab has it.
+    Spread
+    /// Something the others should know.
+    Tell
+    /// Mail that another tab may hold.
+    Collect
+    /// One attachment that another tab may hold.
+    Bring
+}
+
+priv fn care(op: arterial.Op) -> Care {
+    match op {
+        .Put { .. } | .RoomPut { .. } => .Spread
+        .List => .Collect
+        .Fetch { .. } => .Bring
+        _ => .Tell
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Own {
+    /// This tab's mailbox has the answer.
+    Has
+    /// Not here, or not now.
+    Lacks
+    /// The community's rules forbid it. No helper can say this.
+    Never
+}
+
+priv fn own(answer: arterial.Answer) -> Own {
+    match answer {
+        .Mail(letters) => if letters.len() > 0 { .Has } else { .Lacks }
+        .Refused(why) => if why.is_temporary() || why is .Missing { .Lacks } else { .Never }
+        _ => .Has
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Heard { Nobody, Someone, Took }
+
+@derive(Copy, Eq, Show)
+priv enum Verdict {
+    Wait
+    /// Answer with what this tab's mailbox says now.
+    Own
+    /// Another tab stored it.
+    Taken
+    /// Others are here but cannot help. Try this again later.
+    Later
+    /// Nobody answered.
+    Lost
+}
+
+/// `alone` is the creator, whose own mailbox is enough. `over` means the time to answer has passed.
+priv fn verdict(care: Care, alone: bool, own: Own, heard: Heard, over: bool) -> Verdict {
+    if own is .Never { return .Own }
+    let met = heard != .Nobody
+    let settled = match care {
+        .Spread => {
+            if heard is .Took { return .Taken }
+            alone && own is .Has
+        }
+        .Tell => met || alone
+        .Collect => own is .Has || met || alone
+        .Bring => own is .Has
+    }
+    if settled { .Own } else if !over { .Wait } else if met { .Later } else { .Lost }
+}
