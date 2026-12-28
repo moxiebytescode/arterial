@@ -28,7 +28,7 @@ function connect(at) {
   // and the saved entries together.
   async function changed(outcome) {
     if (stopped) return;
-    if (outcome === 2) return stop("Invalid roster","Reopen this workspace.");
+    if (outcome === 2) return stop("The member list could not be read","Reload and unlock this profile again.");
     if (!outcome) throw refusal();
     auth = membership(at);
     const applied = auth;
@@ -120,7 +120,7 @@ function connect(at) {
       if (!tab) return;
       call("app_tick",tab);
       setInterval(() => { call("app_tick",tab); files.next().catch(crash); },TICK_MS);
-      if (auth.rooms && !call("app_install_rooms",at,tab)) throw Error("Could not install this room roster.");
+      if (auth.rooms && !call("app_install_rooms",at,tab)) throw Error("Could not open the rooms of this community.");
       // A tab that was away learns the directory choices of whoever is here.
       setInterval(() => { if (!stopped) call("app_announce",tab,delivery); },60000);
     },
@@ -158,7 +158,7 @@ function showRoute(state) {
 function showConnections(home) {
   const {auth, member, tor} = home, title = titleOf(home);
   $("links").open = false;
-  $("role").textContent = title + (auth.owner ? " · Mailbox running in this tab" : member ? " · Member" : " · Volunteer");
+  $("role").textContent = title + (auth.owner ? " · Creator" : member ? " · Member" : " · Volunteer");
   $("connectNote").textContent = tor
     ? "This community only uses Tor. Members can join from any device that can open this page. Every open tab helps deliver. If nobody else is here, messages wait."
     : member && !auth.rooms ? "This is an earlier two-person community. Create a new community to use rooms."
@@ -244,7 +244,7 @@ function manageInvites() {
   dialog.oncancel = event => { if ($("makeInvite").disabled) event.preventDefault(); };
   $("makeInvite").onclick = async () => {
     const name = field("guest");
-    if (!name) { $("inviteError").textContent = "Enter a guest name."; return; }
+    if (!name) { $("inviteError").textContent = "Enter their name."; return; }
     $("inviteError").textContent = "";
     $("makeInvite").disabled = $("closeInvite").disabled = $("existingInvite").disabled = true;
     try {
@@ -269,7 +269,7 @@ function manageInvites() {
     try {
       await navigator.clipboard.writeText(selected);
       if ($("guestKey").value !== selected) return;
-      $("copyState").textContent = "Copied. Send it privately or try the guest tab below.";
+      $("copyState").textContent = "Copied. Now send it privately.";
       $("copyGuest").textContent = "Invite copied";
     } catch {
       if ($("guestKey").value !== selected) return;
@@ -591,7 +591,7 @@ function inspectInvite() {
   $("accept").hidden = hosting;
   $("volunteer").hidden = !hosting;
   $("ticketStatus").textContent = hosting
-    ? "This tab will store the private roster and encrypted deliveries. Keep it open to host."
+    ? "This tab will store the private member list and sealed messages. Keep it open to host."
     : "Check the name and community, then choose your own password.";
   if (!$("gate").inert) ($("keyInfo").hidden ? $("pass") : hosting ? $("volunteer") : $("accept")).focus();
 }
