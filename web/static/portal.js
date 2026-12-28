@@ -93,7 +93,7 @@ function connect(at) {
     asked.delete(id);
     pass(tag,call("app_end",tab,delivery,tag));
   }
-  const names = {room:(auth.rooms ? "arterial-rooms-1/" : "arterial-pair-2/") + auth.workspace,workspace:auth.workspace};
+  const names = {at,room:(auth.rooms ? "arterial-rooms-1/" : "arterial-pair-2/") + auth.workspace,workspace:auth.workspace};
   const link = communityLink({record:auth.tor,names,at},receive,state => {
     route = state;
     if (front === home) showRoute(state);
@@ -101,7 +101,7 @@ function connect(at) {
   const files = fileLink(link,() => auth,() => tab,delivery,revision);
   const lost = tag => call("app_lost",tab,tag);
   const home = {
-    at, member, tor:link.tor, signed,
+    at, member, tor:link.tor, signed, dial:link.dial,
     get auth() { return auth; },
     get tab() { return tab; },
     // The core hands Tor work only to onionSend, so the other path has nothing to carry it.
@@ -206,6 +206,9 @@ function showInvite(index) {
   $("manual").open = false;
   stopFrames();
   $("guestLink").value = $("guestKey").value = "";
+  $("hostAuto").hidden = !introductionBroker || front.tor;
+  $("dialStatus").textContent = "";
+  $("dialGuest").onclick = () => front.dial(index,true);
   $("inviteName").textContent = "Invite " + auth.names[index-1];
   if (!call("app_invitation",auth.at,index)) return;
   prepareInvite(decoded(0));
@@ -216,6 +219,12 @@ function showInvite(index) {
 
 function manageInvites() {
   const dialog = $("invitations");
+  document.addEventListener("click", event => {
+    if (!front?.tor && event.target.closest("#openPair")) {
+      $("links").open = $("pair").open = true;
+      $("consent").focus();
+    }
+  });
   function openInvites(share) {
     const {auth} = front;
     const page = call("app_invite_page", Number(auth.invites.length > 0), Number(auth.space), Number(share));
@@ -563,13 +572,17 @@ async function accessProfile(action,selectedId) {
     const ats = decoded(23).trim().split("\n").map(handle);
     await durable;
     if (vault.used) rememberKey(vault.used);
+    const dial = action === "accept" && !$("joinAuto").hidden && $("dialOwner").checked;
     openProfile(ats);
+    if (dial) front.dial(1,true);
   });
 }
 // Check a pasted ticket before asking the guest to create a profile. Keep the
 // input local and recheck on submit.
 function inspectInvite() {
   stopScan();
+  $("joinAuto").hidden = true;
+  $("dialOwner").checked = false;
   const value = inviteField("ticket");
   $("ticketStatus").textContent = "";
   $("problem").textContent = "";
@@ -585,6 +598,7 @@ function inspectInvite() {
     return;
   }
   const {community,name,volunteer:hosting,onion} = JSON.parse(decoded(24));
+  $("joinAuto").hidden = !introductionBroker || hosting || onion || !value.startsWith("arterial-rooms-1.");
   $("joinCommunity").textContent = community;
   $("joinRole").textContent = hosting ? "Volunteer mailbox" : "Joining as ";
   $("joinName").textContent = name;
@@ -761,6 +775,7 @@ async function boot() {
   const known = passwords || keys;
   $("switchMethod").hidden = !available;
   $("keySupport").hidden = available;
+  $("standardOnly").hidden = !!torNetwork;
   $("routes").hidden = !torNetwork;
   call("app_tor",utf8.encode(torNetwork));
   $("torNote").textContent = decoded(15);
