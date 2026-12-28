@@ -196,6 +196,11 @@ a flag. For each of six uses the model names every pair of middle and end that m
 those: 348 cases. Broken cases: families, networks, the MiddleOnly flag, the other flags or the weights are ignored. A second
 test compares 20,000 draws with exact shares from a separate program.
 
+`tor/loading_tests.blood` lets pieces of a document, error answers and time arrive in every order. The client waits as long as
+a document grows, up to ten minutes, and never through more than a minute of silence. Broken cases: a minute for everything,
+no limit, and error answers that count. Compressed documents that are damaged or unpack to more than 16 MiB are refused.
+[`tor/check-list`](tor.md#the-full-relay-list) loads a saved public relay list in both browsers. It is run by hand.
+
 The rules on their own are in `tor/host_tests.blood`. The periods, descriptors, keys and handshake have tests beside them.
 
 **Against the standard Tor program.** `tor/check-host` needs `TOR` and `TOR_GENCERT`. Run its modes one at a time.

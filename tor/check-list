@@ -1,0 +1,53 @@
+#!/bin/sh
+# Loads a saved relay list of the public network in Chrome and Firefox, through the reference Snowflake peers and a
+# stand-in for the bridge (tor/stand), and prints what it costs. Nothing leaves this computer.
+#   tor/check-list DIR    DIR is the one that tor/fetch-archive filled
+# RATE limits the bridge's bytes for each second and DELAY adds milliseconds, like a distant network. LIMIT_MS is how
+# long the page may take, 60000 without it. CPU=6 makes Chrome's processor six times slower. ENGINES is "chrome firefox" without it.
+# Needs SNOWFLAKE_TOOLS, CHROME, FIREFOX, openssl, xxd and python3. Uses ports TESTNET_BASE+9 and +801 to +811.
+set -eu
+[ $# = 1 ] || { echo "usage: tor/check-list DIR" >&2; exit 2; }
+list=$(cd "$1" && pwd)
+cd "$(dirname "$0")/.."
+export TESTNET_BASE="${TESTNET_BASE:-17000}"
+: "${SNOWFLAKE_TOOLS:?Set SNOWFLAKE_TOOLS to the directory built as in docs/tor.md}"
+base=$TESTNET_BASE
+bridge=$((base + 9))
+blood=.toolchain/blood-0.0.24/blood
+dir=$(mktemp -d)
+brokers=
+cleanup() {
+    for pid in $brokers ${volunteer:-} ${ref:-} ${stun:-} ${stand:-}; do kill "$pid" 2>/dev/null || true; done
+    [ -n "${KEEP:-}" ] && echo "kept $dir" >&2 || rm -rf "$dir"
+}
+trap cleanup EXIT
+mkdir -p "$dir/net"
+tor/stand/serve "$list" "127.0.0.1:$bridge"
+cp "$list/bridge/client.conf" "$dir/net/snow.conf"
+rsa=$(sed -n 's/^bridge //p' "$dir/net/snow.conf")
+"$blood" build tor.stand.main -o build/tor-stand
+"$blood" build arterial.e2e.list.main -o build/list
+"$blood" build arterial.e2e.firefox.main -o build/firefox-pipe
+build/tor-stand "$list" "$bridge" 2>"$dir/stand.log" &
+stand=$!
+tries=0
+until grep -q microdescriptors "$dir/stand.log"; do
+    tries=$((tries + 1))
+    [ $tries -lt 30 ] && kill -0 "$stand" || { cat "$dir/stand.log" >&2; exit 1; }
+    sleep 1
+done
+. web/snow-net
+port=$((base + 810))
+start_broker "$port"
+web/snow-proxy "$port" >"$dir/volunteer.log" 2>&1 &
+volunteer=$!
+{ cat "$dir/net/snow.conf"; echo "onion none"; echo "broker 127.0.0.1:$port"; echo "stun 127.0.0.1:$((base + 803))"; } >"$dir/client.conf"
+web/bundle "$dir/client.conf" "$dir/page.html" >/dev/null
+failed=
+for engine in ${ENGINES:-chrome firefox}; do
+    program=${CHROME:-}
+    [ "$engine" = chrome ] || program=${FIREFOX:-}
+    echo "$engine, RATE=${RATE:-none} DELAY=${DELAY:-0} CPU=${CPU:-1}:"
+    build/list "$program" "$dir/page.html" "$(cat "$list/time")" "${LIMIT_MS:-60000}" "$dir/$engine" || failed=1
+done
+[ -z "$failed" ] && echo "PASS" || { echo "FAIL" >&2; exit 1; }

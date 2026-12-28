@@ -31,13 +31,16 @@ const PAUSE_MOST_MS: u64 = 8_000
 /// New paths tried for one unfinished step before it counts as failed.
 const MAX_REBUILDS: u64 = 4
 const ATTEMPT_MS: u64 = 15_000
+/// How long the network may say nothing useful before the client is ready, and how long all of that may take. The
+/// relay list is several megabytes, so a slow connection needs time, but no relay may keep a client waiting for ever.
 const START_MS: u64 = 60_000
+const START_MOST_MS: u64 = 600_000
 /// How long one relay may leave a question open. Far shorter than an attempt, which can then go around a relay
 /// that takes everything and never answers.
 const HOP_MS: u64 = 5_000
 /// New paths go around a silent relay for this long.
 const SILENT_MS: u64 = 300_000
-/// How long the whole directory may take.
+/// How long a directory circuit may be silent.
 const DIRECTORY_MS: u64 = 60_000
 const DIRECTORY_RETRY_MS: u64 = 3_000
 /// Data cells that one stream may have on its way.
@@ -137,6 +140,7 @@ pub struct Client {
     priv random: Random
     priv now_ms: u64
     priv start_deadline_ms: u64
+    priv start_most_ms: u64
     /// When to ask again after the entry relay had no usable directory yet.
     priv directory_ms: u64
     priv tls: Tls
@@ -153,6 +157,8 @@ pub struct Client {
     priv consensus: Option<Consensus>
     /// A newer consensus whose relays are still loading.
     priv loading: Option<Consensus>
+    /// The microdescriptors that this client asked for and does not have.
+    priv wanted: Set<str>
     /// Microdescriptors by `digest_name`.
     priv known: Map<str, Micro>
     priv relays: Vec<Relay>
@@ -176,9 +182,9 @@ pub fn Client.start(move config: Config, seed: [u8; 32], now_ms: u64) -> Client 
         .Some(Tunnel.open(id[0..12]))
     } else { .None }
     Client {
-        tunnel, config, broken: false, random, now_ms, start_deadline_ms: now_ms + START_MS, directory_ms: 0, tls: link, tx, cells: [], link: .Tls,
+        tunnel, config, broken: false, random, now_ms, start_deadline_ms: now_ms + START_MS, start_most_ms: now_ms + START_MOST_MS, directory_ms: 0, tls: link, tx, cells: [], link: .Tls,
         link_checked: false, circuits: [], next_circuit: 0x80000001, conns: [], next_conn: 1, events: [],
-        authorities: [], consensus: .None, loading: .None, known: Map.new(), relays: [], families: [], bridge: .None, silent: [], service: [],
+        authorities: [], consensus: .None, loading: .None, wanted: Set.new(), known: Map.new(), relays: [], families: [], bridge: .None, silent: [], service: [],
     }
 }
 
@@ -632,7 +638,8 @@ fn Client.begin(mut c: Client, i: u64, job: Job, command: u8, address: str, move
 }
 
 fn Client.get(mut c: Client, i: u64, job: Job, path: str) {
-    c.begin(i, job, 13, "", std.bytes.of_str("GET $path HTTP/1.0\r\n\r\n"))
+    let accept = if job is .Authorities | .Consensus | .Relays { "Accept-Encoding: deflate\r\n" } else { "" }
+    c.begin(i, job, 13, "", std.bytes.of_str("GET $path HTTP/1.0\r\n$accept\r\n"))
 }
 
 fn Client.flush(mut c: Client, i: u64) {
@@ -693,6 +700,11 @@ fn Client.stream_cell(mut c: Client, i: u64, cell: RelayCell) fails { Bad } {
             } else {
                 if c.circuits[i].streams[s].body.len() > MAX_DOCUMENT { fail Bad { why: "a directory document is too long" } }
                 c.circuits[i].streams[s].body.push_bytes(cell.data)
+                // An error answer fits one cell. More than that is a document that still arrives.
+                if c.circuits[i].goal is .Directory && c.circuits[i].streams[s].body.len() > RELAY_DATA {
+                    c.circuits[i].since_ms = c.now_ms
+                    c.start_deadline_ms = std.num.min(c.now_ms + START_MS, c.start_most_ms)
+                }
             }
         }
         _ => {
@@ -702,7 +714,7 @@ fn Client.stream_cell(mut c: Client, i: u64, cell: RelayCell) fails { Bad } {
                 c.close(conn)
                 c.events.push(.Closed(conn))
             } else {
-                match try http_body(body) {
+                match try unpacked(body) {
                     .Ok(document) => c.document(i, job, document)?
                     .Err(e) => if c.circuits[i].goal is .Directory { c.directory_later(i) } else { fail e }
                 }
@@ -725,6 +737,15 @@ fn http_body(answer: [u8]) -> Vec<u8> fails { Bad } {
     if head + 4 > answer.len || answer.len < 12 { fail Bad { why: "a directory relay sent no answer" } }
     if answer[9..12] != b"200" { fail Bad { why: "a directory relay does not have the document" } }
     std.slice.to_vec(answer[head + 4..])
+}
+
+/// The document in an answer. A relay says in its head whether it is compressed (dir-spec, "Standards compliance").
+fn unpacked(answer: [u8]) -> Vec<u8> fails { Bad } {
+    let body = http_body(answer)?
+    let head = std.text.from_utf8_lossy(answer[0..answer.len - body.len()]).lower()
+    if !head.contains("\r\ncontent-encoding: deflate\r\n") { return body }
+    let plain = try std.compress.deflate.inflate_zlib(body, .{ max_out: MAX_DOCUMENT })
+    plain.ok() ?? fail Bad { why: "a directory document is damaged" }
 }
 
 // The directory.
@@ -757,7 +778,9 @@ fn Client.document(mut c: Client, i: u64, job: Job, body: [u8]) fails { Bad } {
             c.load_relays(i)
         }
         .Relays => {
-            for (digest, micro) in read_microdescriptors(body)? { c.known.insert(digest_name(digest), micro.clone()) }
+            for (digest, micro) in read_microdescriptors(body)? {
+                if c.wanted.remove(digest_name(digest)) { c.known.insert(digest_name(digest), micro.clone()) }
+            }
         }
         .Descriptor(conn) => {
             c.destroy(i)
@@ -785,6 +808,8 @@ fn Client.load_relays(mut c: Client, i: u64, batch: u64 = BATCH) {
     if c.loading is .Some(d) {
         for l in d.listed { if !c.known.contains(digest_name(l.digest)) { missing.push(digest_name(l.digest)) } }
     }
+    c.wanted = Set.new()
+    for name in missing { let _ = c.wanted.insert(name.clone()) }
     let at = 0u64
     while at < missing.len() {
         let end = std.num.min(at + batch, missing.len())

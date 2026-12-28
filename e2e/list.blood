@@ -1,0 +1,82 @@
+/// `arterial.e2e.list BROWSER PAGE.html UNIX_TIME LIMIT_MS WORK_DIR`: opens the page at the time of a saved public relay list, picks
+/// Tor, and measures how long the client takes to read the list and what that costs the tab. For tor/check-list.
+namespace arterial.e2e.list
+
+/// The page believes `NOW`. Counts the calls into the Tor client, which run on the page's main thread.
+const WATCH: str = r#"
+{
+    const ahead=NOW*1000-Date.now(), real=Date.now.bind(Date);
+    Date.now=()=>real()+ahead;
+    window.tor={got:0,busy:0,longest:0,starts:0,failures:[],bytes:()=>0};
+    const instantiate=WebAssembly.instantiate;
+    WebAssembly.instantiate=async (...args) => {
+        const env=args[1]?.env, event=env?.host_event;
+        if (event) env.host_event=(kind,id,p,size)=>{
+            if(kind===4 && !id) window.tor.failures.push(new TextDecoder().decode(new Uint8Array(window.tor.memory.buffer,p,size)));
+            event(kind,id,p,size);
+        };
+        const made=await instantiate.apply(WebAssembly,args), t=made.exports;
+        if (!t?.tor_host) return made;
+        window.tor.memory=t.memory;
+        window.tor.starts++;
+        return {exports:{...t,tor_receive:(...a) => {
+            const from=performance.now(), ok=t.tor_receive(...a), took=performance.now()-from;
+            window.tor.got+=a[2]; window.tor.busy+=took; window.tor.longest=Math.max(window.tor.longest,took);
+            return ok;
+        }}};
+    };
+}
+0"#
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let a = std.os.args()
+            if a.len() != 5 { fail arterial.e2e.Problem { what: "usage: arterial.e2e.list BROWSER PAGE.html UNIX_TIME LIMIT_MS WORK_DIR" } }
+            std.sys.Fs.make_dir_all(a[4])?
+            measure(a[0], a[1], a[2], a[3], a[4])?
+            0
+        } catch {
+            arterial.e2e.Problem { what } => { std.sys.Stdio.eprintln("FAIL $what"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("FAIL $kind at $path"); 1 }
+        }
+    }
+}
+
+fn measure(program: str, page: str, time: str, limit: str, dir: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let wait: Option<u64> = try std.num.parse_u64(limit)
+    let b = arterial.e2e.Browser.start(program, "$dir/profile", "list")?
+    defer b.quit()
+    b.visit("file://$page")?
+    b.wait_for("desktop", "document.body?.dataset.ready==='yes'")?
+    let _ = b.eval(WATCH.replace("NOW", time))?
+    // Only Chrome can play a slower processor.
+    if std.sys.Env.var("CPU") is .Some(times) && !program.contains("firefox") { let _ = b.call("Emulation.setCPUThrottlingRate", "{\"rate\":$times}")? }
+    b.idle(1000)?
+    let before = peak(b)?
+    let _ = b.eval("window.first=performance.now()")?
+    b.click("#useTor")?
+    let done = "document.querySelector('#networkState').textContent==='Connected to Tor.'"
+    try { b.wait_for("the relay list", "$done || tor.failures.length", wait ?? 60_000)? } catch {
+        arterial.e2e.Problem { .. } => {}
+    }
+    let after = peak(b)?
+    let facts = b.text(r#"`${Math.round(performance.now()-first)} ms, ${tor.starts} start(s), ${tor.got} bytes, ${Math.round(tor.busy)} ms of work, longest ${Math.round(tor.longest)} ms, ${tor.memory?.buffer.byteLength>>10} KiB of Wasm memory ${tor.failures}`"#)?
+    b.screenshot("$dir/list.png")?
+    std.sys.Stdio.eprintln("     $facts, the tab's process at most $before KiB before and $after KiB after")
+    if !(b.eval(done)?.as_bool() ?? false) { fail arterial.e2e.Problem { what: "the page did not connect" } }
+    if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "the page reported ${b.errors}" } }
+    std.sys.Stdio.eprintln("ok   the page read the list and is connected")
+}
+
+/// The most memory in KiB that the largest process of a tab ever had. The browser's other processes do not count.
+fn peak(b: arterial.e2e.Browser) -> u64 needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", r#"for p in $(pgrep -g "$1"); do
+        tr '\0' ' ' <"/proc/$p/cmdline" | grep -qE 'type=renderer| tab *$' && sed -n 's/^VmHWM:[^0-9]*\([0-9]*\).*/\1/p' "/proc/$p/status"
+    done 2>/dev/null | sort -n | tail -1"#, "sh", "${b.pid()}"]
+    let out = std.sys.Process.run_status(cmd)?
+    peak_of(std.text.from_utf8_lossy(out.stdout))
+}
+fn peak_of(text: str) -> u64 { let n: Option<u64> = try std.num.parse_u64(text.trim()); n ?? 0 }
