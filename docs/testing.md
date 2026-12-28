@@ -208,7 +208,9 @@ minutes. `TOR` and `TOR_GENCERT` name the standard programs, and `TESTNET_BASE` 
 
 `web/check tor` runs the page. Its `tabs` part mutes one tab, so that others can reach it only at the address it hosts. Its
 `two` part has one member in two communities in one tab. A copy of the page that gives everything to the first community
-must deliver nothing in the second.
+must deliver nothing in the second. In `admins`, the creator locks their tab and an admin invites a guest.
+After the admin locks their tab too, the guest and another member exchange messages. The guest model in
+`web/peers_tests.blood` replaces an invited guest and catches a copy that keeps both keys.
 
 ### Recorded behavior
 
@@ -228,7 +230,7 @@ community in Chrome. [Verification](baseline.md#verification) lists what each on
 
 The admins part of both runs checks appointments in Directory, an invite and a private room while the creator
 is away, the creator’s return, competing invites from two admins, an invite lost during a save and a change that missed removal. With
-`EARLIER` set to the previous bundle it checks an old invite, a queued message through reload and the earlier
+`EARLIER` set to a bundle from before admins it checks an old invite, a queued message through reload and the earlier
 page refusing the new record and invite. The old live page has no warning for unknown updates.
 
 Firefox takes commands on a WebSocket, and Chrome on a pipe. `e2e/firefox` joins the two, so both browsers run the same test

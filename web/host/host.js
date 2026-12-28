@@ -498,8 +498,8 @@ function quantum(name, inputs, results = []) {
 const peerOrders = [];
 
 const env = {
-  host_peer(kind, at, about, flag, rev, ticket, bytes, n, name, nn) {
-    peerOrders.push({kind,at,about,flag:!!flag,rev,ticket,bytes:view(bytes,n).slice(),name:view(name,nn).slice()});
+  host_peer(kind, at, about, flag, rev, rn, ticket, bytes, n, name, nn) {
+    peerOrders.push({kind,at,about,flag:!!flag,rev:view(rev,rn).slice(),ticket,bytes:view(bytes,n).slice(),name:view(name,nn).slice()});
   },
   host_pq_public: (s, sn, k, kn) => quantum("pq_public",[[s,sn]],[[k,kn]]),
   host_pq_sign: (s, sn, m, mn, c, cn, o, on) => quantum("pq_sign",[[s,sn],[m,mn],[c,cn]],[[o,on]]),

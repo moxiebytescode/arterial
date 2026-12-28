@@ -196,18 +196,32 @@ pub fn Peers.open(seed: arterial.Key, workspace: arterial.Key, record: [u8], mem
         me, card: card.clone(), workspace, record: std.slice.to_vec(record), contacts: [], ready: false, run: arterial.Id { raw: [0; 16] },
         lines: [], seats: [], cargo: [], busy: [], last: 0, turns: [0, 0], flowed_ms: 0, budget: BUDGET, random: [0; 32], drawn: 0,
     }
-    let _ = p.admit(members)
+    let _ = p.admit(members, 0)
     .Some(p)
 }
 
-/// The roster grew.
-pub fn Peers.admit(mut p: Peers, members: Vec<arterial.Entry>) -> Vec<PeerOrder> {
+/// A signed board can give a place to a different guest. Retire the previous key even on lines
+/// whose greeting is not finished, and discard its queue before the new guest can call.
+pub fn Peers.admit(mut p: Peers, members: Vec<arterial.Entry>, now: u64) -> Vec<PeerOrder> {
+    let out: Vec<PeerOrder> = []
+    let gone: Vec<arterial.Entry> = []
+    for c in p.contacts { if !members.any({ m => m.id == c.entry.id && m.sign == c.entry.sign }) { gone.push(c.entry.clone()) } }
+    for old in gone {
+        p.contacts.retain({ c => c.entry.id != old.id })
+        let seats: Vec<u64> = []
+        for s in p.seats { if s.member == old.id { seats.push(s.id) } }
+        for seat in seats { p.unseat(seat, "the guest changed", now, mut out) }
+        let lines: Vec<u64> = []
+        for l in p.lines { if l.key == old.sign { lines.push(l.id) } }
+        for line in lines { p.cut(line, "the guest changed", now, mut out) }
+    }
     for m in members {
         if p.contacts.any({ c => c.entry.id == m.id }) { continue }
         p.contacts.push(PeerContact { entry: m.clone(), asked: false, next_ms: 0, rest_ms: 0 })
         for s in mut p.seats { if s.member == m.id { s.listed = true } }
     }
-    if p.ready { [.Callers(p.callers())] } else { [] }
+    if p.ready { out.push(.Callers(p.callers())); p.report(now, mut out); p.dial(now, mut out) }
+    out
 }
 
 fn Packet.is_large(p: Packet, large: bool) -> bool { large || p.bytes.len() > SMALL_MOST }
@@ -216,7 +230,7 @@ fn Packet.is_large(p: Packet, large: bool) -> bool { large || p.bytes.len() > SM
 pub fn Peers.send(mut p: Peers, to: To, large: bool, packet: Packet, now: u64) -> (bool, Vec<PeerOrder>) {
     let out: Vec<PeerOrder> = []
     let asks = !packet.reply
-    if packet.id.len() != ID_SIZE || packet.bytes.len() > MAX_PACKET { return (false, out) }
+    if packet.id.len() != ID_SIZE || packet.rev.len() > MARK_SIZE || packet.bytes.len() > MAX_PACKET { return (false, out) }
     if asks && p.cargo.any({ c => c.asks && c.id == packet.id }) { return (false, out) }
     let seats: Vec<u64> = match to {
         .Everyone => p.open_seats()
@@ -253,7 +267,10 @@ pub fn Peers.step(mut p: Peers, move input: PeerInput, now: u64, random: [u8; 32
     match move input {
         .Tor(ready) => p.connected(ready, mut out)
         .Dialed { member, line } => {
-            let .Some(i) = p.contacts.find_index({ c => c.entry.id == member }) else { return out }
+            let .Some(i) = p.contacts.find_index({ c => c.entry.id == member }) else {
+                if line > 0 { out.push(.Hang { line, why: "the guest changed" }) }
+                return out
+            }
             if !p.contacts[i].asked {
                 if line > 0 { out.push(.Hang { line, why: "nobody asked for this" }) }
                 return out
@@ -403,7 +420,7 @@ fn Peers.heard(mut p: Peers, line: u64, bytes: Vec<u8>, now: u64, mut out: Vec<P
 fn Peers.answer(mut p: Peers, i: u64, now: u64, mut out: Vec<PeerOrder>) {
     let line = p.lines[i].id
     let raw = std.mem.take(mut p.lines[i].raw)
-    let .Some(caller) = read_hello(p.me.sign, p.workspace, p.record[32..], p.lines[i].key, raw) else {
+    let .Some(caller) = read_hello(p.me.sign, p.workspace, p.record[32..], p.lines[i].key, raw, p.contacts) else {
         p.cut(line, "not a member's greeting", now, mut out)
         return
     }
@@ -750,6 +767,11 @@ fn Peers.settle(mut p: Peers, now: u64, mut out: Vec<PeerOrder>) {
     p.send_small(now, mut out)
     while p.send_piece(now, mut out) {}
     p.report(now, mut out)
+    p.dial(now, mut out)
+}
+
+/// A board change can start calls without sending file data on a previous budget.
+fn Peers.dial(mut p: Peers, now: u64, mut out: Vec<PeerOrder>) {
     if !p.ready { return }
     for i in 0..p.contacts.len() {
         let member = p.contacts[i].entry.id

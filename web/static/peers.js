@@ -25,7 +25,7 @@ function openPeers() {
   }
   function pass(at, seat, large, {id,reply,rev,bytes}) {
     if (closed || stopped) return false;
-    const taken = !!call("app_peers_send",peers,at,seat,large,!!reply,utf8.encode(id),BigInt(rev),bytes,now());
+    const taken = !!call("app_peers_send",peers,at,seat,large,!!reply,utf8.encode(id),utf8.encode(rev),bytes,now());
     obey();
     return taken;
   }
@@ -61,7 +61,7 @@ function openPeers() {
     } else if (kind === 6) client.pause(about,flag);
     else if (!home) return;
     else if (kind === 7) {
-      const packet = {id:text.decode(name),reply:flag,rev:Number(rev),bytes};
+      const packet = {id:text.decode(name),reply:flag,rev:text.decode(rev),bytes};
       const work = home.receive(packet,answer => pass(at,about,false,answer));
       if (ticket) Promise.resolve(work).then(() => step(10,ticket,empty,at));
     } else if (kind === 8) left(home,text.decode(name),true);
@@ -98,7 +98,7 @@ function openPeers() {
         },
         admit() {
           if (closed || stopped) return;
-          call("app_peers_admit",peers,at);
+          call("app_peers_admit",peers,at,now());
           obey();
         },
         close() {

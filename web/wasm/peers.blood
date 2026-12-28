@@ -6,7 +6,7 @@ extern service Lines {
     /// One order for the page. It only puts it at the end of a list, and does it after the export returns.
     /// `at` is the membership of the community. `about` is a line, the number of its own address, or the seat that a
     /// delivery came from. See `give` for the rest.
-    fn order(kind: u32, at: u64, about: u64, flag: bool, rev: u64, ticket: u64, bytes: [u8], name: [u8]) = "host_peer";
+    fn order(kind: u32, at: u64, about: u64, flag: bool, rev: [u8], ticket: u64, bytes: [u8], name: [u8]) = "host_peer";
 }
 
 /// The connections of this tab, for all its Tor communities. `app_peers_close` gives the handle back.
@@ -23,8 +23,7 @@ pub fn app_peers_join(peers: u64, member: u64, now: u64, random: [u8]) -> bool n
     let .Ok(fresh) = try arterial.unpack<arterial.Key>(random) else { return false }
     let m = held(member)
     let .Some(r) = m.rooms else { return false }
-    let .Some(ticket) = (try arterial.mailbox.Ticket.read(m.ticket)).ok() else { return false }
-    let .Some(invite) = ticket.invite(.TorOnly) else { return false }
+    let .Ok(.Some(invite)) = try m.invite_to_core() else { return false }
     let .Some(own) = arterial.web.Peers.open(invite.seed, invite.workspace, r.tor, r.board.members) else { return false }
     let h = std.hot.box_take<arterial.web.Homes>(peers)
     let orders = h.join(member, own, now, fresh.raw)
@@ -44,11 +43,11 @@ pub fn app_peers_leave(peers: u64, member: u64) needs { Lines } {
 
 /// The community changed.
 @export("app_peers_admit")
-pub fn app_peers_admit(peers: u64, member: u64) needs { Lines } {
+pub fn app_peers_admit(peers: u64, member: u64, now: u64) needs { Lines } {
     let m = held(member)
     let .Some(r) = m.rooms else { return }
     let h = std.hot.box_take<arterial.web.Homes>(peers)
-    let orders = h.admit(member, r.board.members)
+    let orders = h.admit(member, r.board.members, now)
     std.hot.box_put<arterial.web.Homes>(peers, move h)
     give(orders)
 }
@@ -57,10 +56,10 @@ pub fn app_peers_admit(peers: u64, member: u64) needs { Lines } {
 /// signature, or an answer. A question that one tab can answer goes to one tab in turn. False if nobody can
 /// get it now. Otherwise order 8 or 10 follows for a request.
 @export("app_peers_send")
-pub fn app_peers_send(peers: u64, member: u64, seat: u64, large: bool, reply: bool, id: [u8], rev: u64, body: [u8], now: u64) -> bool needs { Lines } {
+pub fn app_peers_send(peers: u64, member: u64, seat: u64, large: bool, reply: bool, id: [u8], rev: [u8], body: [u8], now: u64) -> bool needs { Lines } {
     let topic: Option<u64> = if reply || body.len <= arterial.mailbox.HEAD { .None } else { arterial.mailbox.turn(body[arterial.mailbox.HEAD..]) }
     let to: arterial.web.To = if seat > 0 { .One(seat) } else if topic is .Some(t) { .Turn(t) } else { .Everyone }
-    let packet = arterial.web.Packet { id: std.text.from_utf8_lossy(id), reply, rev, bytes: std.slice.to_vec(body) }
+    let packet = arterial.web.Packet { id: std.text.from_utf8_lossy(id), reply, rev: std.text.from_utf8_lossy(rev), bytes: std.slice.to_vec(body) }
     let h = std.hot.box_take<arterial.web.Homes>(peers)
     let (taken, orders) = h.send(member, to, large, packet, now)
     std.hot.box_put<arterial.web.Homes>(peers, move h)
@@ -128,27 +127,27 @@ priv fn give(orders: Vec<arterial.web.HomeOrder>) needs { Lines } {
             .Host { seed, factor, callers } => {
                 let bytes = std.slice.to_vec(factor.raw)
                 for key in callers { bytes.push_bytes(key.raw) }
-                Lines.order(1, at, 0, false, 0, 0, bytes, seed.raw)
+                Lines.order(1, at, 0, false, "", 0, bytes, seed.raw)
             }
             .Callers(callers) => {
                 let bytes: Vec<u8> = []
                 for key in callers { bytes.push_bytes(key.raw) }
-                Lines.order(2, at, o.address, false, 0, 0, bytes, "")
+                Lines.order(2, at, o.address, false, "", 0, bytes, "")
             }
             // `name` is the member, and `bytes` their key and then their address factor.
             .Dial { member, key, factor } => {
                 let bytes = std.slice.to_vec(key.raw)
                 bytes.push_bytes(factor.raw)
-                Lines.order(3, at, o.address, false, 0, 0, bytes, member.raw)
+                Lines.order(3, at, o.address, false, "", 0, bytes, member.raw)
             }
-            .Write { line, bytes } => Lines.order(4, at, line, false, 0, 0, bytes, "")
-            .Hang { line, why } => Lines.order(5, at, line, false, 0, 0, "", why)
-            .Pause { line, on } => Lines.order(6, at, line, on, 0, 0, "", "")
+            .Write { line, bytes } => Lines.order(4, at, line, false, "", 0, bytes, "")
+            .Hang { line, why } => Lines.order(5, at, line, false, "", 0, "", why)
+            .Pause { line, on } => Lines.order(6, at, line, on, "", 0, "", "")
             // `flag` says that it is an answer, and `name` is the packet's id.
             .Deliver { seat, ticket, packet, .. } => Lines.order(7, at, seat, packet.reply, packet.rev, ticket, packet.bytes, packet.id)
-            .Left(id) => Lines.order(8, at, 0, false, 0, 0, "", id)
-            .Moving(id) => Lines.order(9, at, 0, false, 0, 0, "", id)
-            .Gone(id) => Lines.order(10, at, 0, false, 0, 0, "", id)
+            .Left(id) => Lines.order(8, at, 0, false, "", 0, "", id)
+            .Moving(id) => Lines.order(9, at, 0, false, "", 0, "", id)
+            .Gone(id) => Lines.order(10, at, 0, false, "", 0, "", id)
         }
     }
 }
