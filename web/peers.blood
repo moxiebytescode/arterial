@@ -14,8 +14,9 @@ namespace arterial.web
 @derive(Copy)
 pub enum To {
     Everyone
-    /// Every seat that has not had such a request yet, or else the next seat in turn.
-    Turn
+    /// Every seat that has not had a request on this topic yet, or else the next seat in turn. Topics 0
+    /// and 1 have a circle each. In a shared one, a rare topic could fall on the same seat every time.
+    Turn(u64)
     One(u64)
 }
 
@@ -102,8 +103,8 @@ pub struct Peers {
     busy: Vec<Busy>
     /// The last seat or ticket number.
     last: u64
-    /// The seat that had the last turn.
-    turn: u64
+    /// For each topic, the seat that had the last turn.
+    turns: [u64; 2]
     /// When large data last moved.
     flowed_ms: u64
     random: [u8; 32]
@@ -148,7 +149,8 @@ struct PeerSeat {
     id: u64, member: arterial.Id, run: arterial.Id, listed: bool
     /// Without a line: when the seat is given up.
     until_ms: Option<u64>
-    had_turn: bool
+    /// For each topic.
+    had_turn: [bool; 2]
     queue: Vec<Work>
 }
 
@@ -162,7 +164,8 @@ struct Cargo {
     /// A request of ours. Nobody waits for anything else.
     asks: bool
     waited: bool
-    in_turn: bool
+    /// The topic of a request that asks one tab in turn.
+    topic: Option<u64>
     left: bool
     moving_ms: u64
     copies: Vec<Copied>
@@ -178,7 +181,7 @@ pub fn Peers.open(seed: arterial.Key, workspace: arterial.Key, record: [u8], mem
     if record.len != arterial.TOR_RECORD { return .None }
     let p = Peers {
         me, card: card.clone(), workspace, record: std.slice.to_vec(record), contacts: [], ready: false, run: arterial.Id { raw: [0; 16] },
-        lines: [], seats: [], cargo: [], busy: [], last: 0, turn: 0, flowed_ms: 0, random: [0; 32], drawn: 0,
+        lines: [], seats: [], cargo: [], busy: [], last: 0, turns: [0, 0], flowed_ms: 0, random: [0; 32], drawn: 0,
     }
     let _ = p.admit(members)
     .Some(p)
@@ -203,7 +206,7 @@ pub fn Peers.send(mut p: Peers, to: To, large: bool, packet: Packet, now: u64) -
     let seats: Vec<u64> = match to {
         .Everyone => p.open_seats()
         .One(seat) => { let all = p.open_seats(); all.retain({ s => s == seat }); all }
-        .Turn => p.next_in_turn(now)
+        .Turn(topic) => p.next_in_turn(topic, now)
     }
     if seats.is_empty() { return (false, out) }
     let whole = packet.whole()
@@ -212,7 +215,7 @@ pub fn Peers.send(mut p: Peers, to: To, large: bool, packet: Packet, now: u64) -
     p.last += 1
     let copies: Vec<Copied> = []
     for seat in seats { copies.push(Copied { seat, line: 0, at: 0, end: 0, answered: false }) }
-    p.cargo.push(Cargo { number: p.last, id: packet.id.clone(), large: big, whole, asks, waited: asks, in_turn: to is .Turn, left: false, moving_ms: now, copies })
+    p.cargo.push(Cargo { number: p.last, id: packet.id.clone(), large: big, whole, asks, waited: asks, topic: if to is .Turn(topic) { .Some(topic) } else { .None }, left: false, moving_ms: now, copies })
     p.settle(now, mut out)
     (true, out)
 }
@@ -420,7 +423,7 @@ fn Peers.up(mut p: Peers, i: u64, entry: arterial.Entry, run: arterial.Id, now: 
         if place > 0 { p.unseat(place, now, mut out) }
         p.last += 1
         seat = p.last
-        p.seats.push(PeerSeat { id: seat, member: entry.id, run, listed: p.is_listed(entry.sign), until_ms: .None, had_turn: false, queue: [] })
+        p.seats.push(PeerSeat { id: seat, member: entry.id, run, listed: p.is_listed(entry.sign), until_ms: .None, had_turn: [false, false], queue: [] })
     }
     let .Some(at) = p.line(line) else { return }
     p.lines[at].stage = .Up
@@ -462,20 +465,20 @@ fn Peers.open_seats(p: Peers) -> Vec<u64> {
     out
 }
 
-fn Peers.next_in_turn(mut p: Peers, now: u64) -> Vec<u64> {
+fn Peers.next_in_turn(mut p: Peers, topic: u64, now: u64) -> Vec<u64> requires topic < 2 {
     let open = p.open_seats()
     let fresh: Vec<u64> = []
-    for s in mut p.seats { if !s.had_turn && open.contains(s.id) { s.had_turn = true; fresh.push(s.id) } }
+    for s in mut p.seats { if !s.had_turn[topic] && open.contains(s.id) { s.had_turn[topic] = true; fresh.push(s.id) } }
     if fresh.len() > 0 { return fresh }
-    if p.after(open, now) is .Some(seat) { p.turn = seat; [seat] } else { [] }
+    if p.after(p.turns[topic], open, now) is .Some(seat) { p.turns[topic] = seat; [seat] } else { [] }
 }
 
-/// The next seat after the last one that had a turn, in a circle. Silent ones are passed over.
-fn Peers.after(p: Peers, seats: Vec<u64>, now: u64) -> Option<u64> {
+/// The next seat after `last` in a circle. Silent ones are passed over.
+fn Peers.after(p: Peers, last: u64, seats: Vec<u64>, now: u64) -> Option<u64> {
     let first: Option<u64> = .None
     for seat in seats {
         if !p.lines.any({ l => l.seat == seat && now < l.heard_ms + SILENT_AFTER_MS }) { continue }
-        if seat > p.turn { return .Some(seat) }
+        if seat > last { return .Some(seat) }
         if first is .None { first = .Some(seat) }
     }
     first
@@ -514,9 +517,10 @@ fn Peers.lose(mut p: Peers, line: u64, now: u64) {
     if p.seat(seat) is .Some(s) { p.seats[s].until_ms = .Some(now + GRACE_MS) }
     // A request that asked only this tab asks another one instead.
     for c in 0..p.cargo.len() {
-        if !p.cargo[c].in_turn || !p.cargo[c].waited || p.cargo[c].copies.any({ x => x.seat != seat || x.answered }) { continue }
-        if p.after(p.open_seats(), now) is .Some(other) {
-            p.turn = other
+        let .Some(topic) = p.cargo[c].topic else { continue }
+        if !p.cargo[c].waited || p.cargo[c].copies.any({ x => x.seat != seat || x.answered }) { continue }
+        if p.after(p.turns[topic], p.open_seats(), now) is .Some(other) {
+            p.turns[topic] = other
             p.cargo[c].copies = [Copied { seat: other, line: 0, at: 0, end: 0, answered: false }]
         }
     }
