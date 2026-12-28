@@ -18,43 +18,50 @@ else
   browser=${CHROME:-$(command -v google-chrome || command -v chromium)}
 fi
 if [ "$mode" = tor ]; then
-  # Without another word: the parts that end soon, at the same time. `web/check tor hidden` takes eight minutes.
-  # EARLIER names an earlier version's directory. A community made with its page must work in this one.
-  parts=${2:-rooms tabs two admins}
-  [ -z "${EARLIER:-}" ] || parts="$parts earlier"
+  # The six-minute hidden-tab run can be added with "web/check tor hidden".
+  parts=${2:-rooms tabs two admins change}
   export TESTNET_BASE="${TESTNET_BASE:-17000}"
-  trap 'tor/testnet stop "$dir/net"' EXIT
+  export SNOWFLAKE_TOOLS="${SNOWFLAKE_TOOLS:?Set SNOWFLAKE_TOOLS to the directory built as in docs/tor.md}"
+  brokers=
+  cleanup_snow() {
+    for pid in $brokers ${ref:-} ${stun:-}; do kill "$pid" 2>/dev/null || true; done
+    tor/testnet stop "$dir/net"
+  }
+  trap cleanup_snow EXIT
   tor/testnet start "$dir/net" $((TESTNET_BASE + 910)) >/dev/null
-  "$blood" build tor.pipe.main -o build/tor-pipe
+  . web/snow-net
+  "$blood" build arterial.e2e.firefox.main -o build/firefox-pipe
   "$blood" build arterial.e2e.community.main -o build/community
-  port=$((TESTNET_BASE + 800))
+  port=$((TESTNET_BASE + 810))
+  jobs=
   for part in $parts; do
-    pages=$dir/$part
-    mkdir -p "$pages"
-    { cat "$dir/net/client.conf"; echo "forwarder 127.0.0.1:$port"; } >"$pages/client.conf"
-    web/bundle "$pages/client.conf" "$pages/tor.html"
-    case "$part" in
-      rooms)
+    for engine in chrome firefox; do
+      program=$browser
+      [ "$engine" = chrome ] || program=${FIREFOX:-$(command -v firefox)}
+      name=$engine-$part
+      pages=$dir/$name
+      mkdir -p "$pages"
+      start_broker "$port"
+      { cat "$dir/net/snow.conf"; echo "broker 127.0.0.1:$port"; echo "stun 127.0.0.1:$((base + 803))"; } >"$pages/client.conf"
+      web/bundle "$pages/client.conf" "$pages/tor.html"
+      if [ "$part" = rooms ]; then
         web/bundle "" "$pages/plain.html"
-        # The same network with another entry relay. A saved community must refuse it.
-        sed "s/^entry 127.0.0.1:$((TESTNET_BASE + 4)) /entry 127.0.0.1:$((TESTNET_BASE + 5)) /" "$pages/client.conf" >"$pages/changed.conf"
-        web/bundle "$pages/changed.conf" "$pages/changed.html" ;;
-      earlier) "$EARLIER/web/bundle" "$pages/client.conf" "$pages/earlier.html" ;;
-    esac
-    echo "$port" >"$pages/port"
-    port=$((port + 1))
-  done
-  for part in $parts; do
-    pages=$dir/$part
-    build/community "$part" "$browser" "$pages" "$pages/client.conf" "$(cat "$pages/port")" "$pages/run" 2>"$pages.log" &
-    eval "pid_$part=$!"
+        sed "s/^entry 127.0.0.1:$bridge /entry 127.0.0.1:$((base + 5)) /" "$pages/client.conf" >"$pages/changed.conf"
+        web/bundle "$pages/changed.conf" "$pages/changed.html"
+      fi
+      build/community "$part" "$program" "$pages" "$((base + 803))" "$port" "$pages/run" 2>"$pages.log" &
+      jobs="$jobs $!:$name"
+      port=$((port + 1))
+    done
   done
   failed=
-  for part in $parts; do
-    eval "wait \"\$pid_$part\"" || failed="$failed $part"
-    echo "--- $part"
-    cat "$dir/$part.log"
+  for job in $jobs; do
+    name=${job#*:}
+    wait "${job%:*}" || failed="$failed $name"
+    echo "--- $name"
+    cat "$dir/$name.log"
   done >&2
+  grep -q binding "$dir/stun.log"
   [ -z "$failed" ] || { echo "FAIL$failed" >&2; exit 1; }
   echo "PASS tor" >&2
   exit

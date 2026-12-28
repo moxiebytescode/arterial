@@ -1,12 +1,5 @@
-/// `arterial.e2e.community PART CHROME PAGES CLIENT_CONF PORT WORK_DIR`: Chrome profiles share a Tor community,
-/// with nothing between them but the private Tor network, which must be running, and a forwarder on `PORT`,
-/// which this program starts and records. `PAGES` has the pages from web/check.
-///   rooms    three members: rooms, files, a member away, the creator away, and the forwarder gone and back
-///   tabs     two browsers of one member, reloads during a file, and a tab that must host again
-///   two      one member in two communities in one tab
-///   admins   an admin invites a guest with the creator away
-///   hidden   a tab hidden for six minutes
-///   earlier  a community made with an earlier page
+/// Browser profiles on the private network from web/check tor. PORT names
+/// this scenario's broker. Only the test owns and replaces the volunteer.
 namespace arterial.e2e.community
 
 const UNREAD: str = arterial.e2e.communities.UNREAD
@@ -18,13 +11,12 @@ const HELD: str = "Written while Tor was down"
 const FIRST: str = "The first large file"
 const SECOND: str = "The second large file"
 
-struct Setup { chrome: str, pages: str, config: str, port: str, dir: str }
+struct Setup { chrome: str, pages: str, stun: str, port: str, dir: str }
 fn Setup.page(s: Setup, name: str = "tor") -> str { "file://${s.pages}/$name.html" }
-fn Setup.forward(s: Setup, tap: str) -> Server needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
-    let cmd = std.sys.command("env")
-    cmd.args = ["TAP=${s.dir}/$tap", "build/tor-pipe", s.config.clone(), s.port.clone()]
+fn Setup.volunteer(s: Setup) -> Server needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("web/snow-proxy")
+    cmd.args = [s.port.clone()]
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
-    std.sys.Clock.sleep(std.time.millis(200))
     Server { child }
 }
 
@@ -32,16 +24,16 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         try {
             let a = std.os.args()
-            if a.len() != 6 { fail arterial.e2e.Problem { what: "usage: arterial.e2e.community rooms | tabs | two | admins | hidden | earlier CHROME PAGES CLIENT_CONF PORT WORK_DIR" } }
+            if a.len() != 6 { fail arterial.e2e.Problem { what: "usage: arterial.e2e.community rooms | tabs | two | admins | hidden | change CHROME PAGES STUN_PORT BROKER_PORT WORK_DIR" } }
             std.sys.Fs.make_dir_all(a[5])?
-            let s = Setup { chrome: a[1].clone(), pages: a[2].clone(), config: a[3].clone(), port: a[4].clone(), dir: a[5].clone() }
+            let s = Setup { chrome: a[1].clone(), pages: a[2].clone(), stun: a[3].clone(), port: a[4].clone(), dir: a[5].clone() }
             match a[0] {
                 "rooms" => rooms(s)?
                 "tabs" => tabs(s)?
                 "two" => two(s)?
                 "admins" => admins(s)?
                 "hidden" => hidden(s)?
-                "earlier" => earlier(s)?
+                "change" => change(s)?
                 part => fail arterial.e2e.Problem { what: "no part $part" }
             }
             std.sys.Stdio.eprintln("PASS ${a[0]}")
@@ -73,9 +65,37 @@ fn load(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock } fails { a
 
 const WATCH: str = r#"
 window.dialed=[]; window.other=[];
-window.WebSocket=class extends WebSocket { constructor(u){ super(u); dialed.push(u) } };
-for (const n of ['RTCPeerConnection','BroadcastChannel','EventSource','XMLHttpRequest']) window[n]=class { constructor(){ other.push(n) } };
-window.fetch=()=>{ other.push('fetch'); return Promise.reject(Error()) };
+window.answers=new Set(); window.stuns=[]; window.peers=[]; window.starts=0; window.moved=0; window.first=performance.now();
+window.RTCPeerConnection=class extends RTCPeerConnection {
+    constructor(config) {
+        super(config);
+        stuns.push(...config.iceServers.map(i=>i.urls));
+        peers.push(this);
+    }
+    setRemoteDescription(desc) {
+        if(desc.type!=='answer' || !answers.has(desc.sdp)) other.push('unmatched answer');
+        return super.setRemoteDescription(desc);
+    }
+    createDataChannel(name,...args) {
+        if(name!=='snowflake') other.push(name);
+        const c=super.createDataChannel(name,...args), send=c.send.bind(c);
+        c.send=data=>{moved+=data.byteLength;send(data)};
+        c.addEventListener('message',e=>moved+=e.data.byteLength);
+        return c;
+    }
+};
+for (const n of ['WebSocket','BroadcastChannel','EventSource','XMLHttpRequest']) window[n]=class { constructor(){ other.push(n) } };
+{
+    const real=window.fetch;
+    window.fetch=async(url,init)=>{
+        dialed.push(url);
+        if(init.body.includes('candidate:') || init.redirect!=='error') other.push('offer');
+        const response=await real(url,init);
+        const answer=(await response.clone().json()).answer;
+        if(answer) answers.add(JSON.parse(answer).sdp);
+        return response;
+    };
+}
 window.hosted=0; window.mute=false; window.gap=0; window.given=0;
 {
     const real=WebAssembly.instantiate;
@@ -84,6 +104,7 @@ window.hosted=0; window.mute=false; window.gap=0; window.given=0;
         const made=await real.apply(WebAssembly,args), tor=made.exports;
         if (!tor?.tor_host) return made;
         return {exports:{...tor,
+            tor_start:(...a) => { starts++; window.heap=tor.memory; return tor.tor_start(...a); },
             tor_host:(...a) => { const address=tor.tor_host(...a); if (address) hosted++; return address; },
             tor_dial:(...a) => mute ? 0n : tor.tor_dial(...a),
             tor_send:(...a) => { given+=a[3]; return tor.tor_send(...a); },
@@ -165,8 +186,8 @@ fn rooms(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sy
     let dee = arterial.e2e.Browser.start(s.chrome, "$dir/dee", "Dee")?
     defer dee.quit()
     {
-        let pipe = s.forward("pipe.tap")?
-        defer pipe.stop()
+        let proxy = s.volunteer()?
+        defer proxy.stop()
         load(mut ada, s.page())?
         ada.type_into("#community", COMMUNITY)?
         ada.type_into("#myname", "Ada")?
@@ -177,17 +198,12 @@ fn rooms(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sy
         check("without a choice nothing is created or dialed", ada.eval("!!document.querySelector('#gate') && dialed.length===0 && other.length===0")?.as_bool() ?? false)?
         ada.click(".route:last-of-type .ask")?
         ada.wait_for("the privacy guide", "document.querySelector('#guide').open && document.querySelector('#topicName').textContent==='Privacy'")?
+        pictures(mut ada, "$dir/privacy", "#guideBody")?
         ada.click("#closeHelp")?
-        // Her first connection never opens and her second brings something that is not bytes. Each must be
-        // dropped once, and their late events must not matter.
-        let _ = ada.eval("window.retired=[0,0]; window.WebSocket=class extends WebSocket { constructor(u){ const n=window.tries=(window.tries??-1)+1; if(n>1)return super(u); dialed.push(u); return n ? { readyState:1, set onopen(f){ if(f)setTimeout(f,50) }, set onmessage(f){ if(f){ window.lateBytes=f; setTimeout(()=>f({data:'not bytes'}),300) } }, send(){}, close(){ retired[1]++ } } : { readyState:0, set onerror(f){ if(f)window.lateError=f }, set onclose(f){ if(f)window.lateClose=f }, close(){ retired[0]++ } } } }; 0")?
         ada.click("#useTor")?
         check("Create waits for Tor", ada.eval("document.querySelector('#create').disabled")?.as_bool() ?? false)?
         ada.wait_for("Tor before the community", "!document.querySelector('#create').disabled && document.querySelector('#networkState').textContent==='Connected to Tor.'", 60_000)?
-        let _ = ada.eval("window.lateError(); window.lateClose(); window.lateBytes({data:new ArrayBuffer(8)}); 0")?
-        ada.idle(1200)?
-        check("a stalled and a damaged connection are each replaced exactly once", ada.eval("retired.join()==='1,1' && dialed.length===3 && !document.querySelector('#create').disabled")?.as_bool() ?? false)?
-        ada.screenshot("$dir/gate.png")?
+        pictures(mut ada, "$dir/gate", "#snowNote")?
         ada.click("#create")?
         connected(mut ada)?
         let first = invite(mut ada, "Grace")?
@@ -240,7 +256,7 @@ fn rooms(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sy
         for b in [counts(mut ada)?, counts(mut grace)?, counts(mut dee)?] { check("a member counts one Yes and one No over Tor", b)? }
         ada.screenshot("$dir/room.png")?
 
-        check("Dee's tab used only the forwarder", only_tor(mut dee, s)?)?
+        check("Dee's tab used only Snowflake", only_tor(mut dee, s)?)?
         dee.visit("about:blank")?
         dee.wait_for("closed", "location.href==='about:blank'")?
         say(mut ada, AWAY)?
@@ -250,7 +266,7 @@ fn rooms(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sy
         check("a member who was away received the message on return", true)?
 
         // The creator leaves. The others must not notice.
-        check("Ada's tab used only the forwarder", only_tor(mut ada, s)?)?
+        check("Ada's tab used only Snowflake", only_tor(mut ada, s)?)?
         // Locking ends her connection and leaves nothing open.
         lock(mut ada)?
         grace.choose_file("#file", "$dir/room.bin")?
@@ -275,34 +291,30 @@ fn rooms(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sy
     dee.click("#resume")?
     dee.wait_for("a refusal", "document.querySelector('#problem')?.textContent.includes('Tor network that this copy')")?
     check("a changed Tor network is refused before anything is dialed", dee.eval("dialed.length===0 && other.length===0")?.as_bool() ?? false)?
-    // The forwarder is gone. Nothing may leave another way.
+    // The volunteer is gone. Nothing may leave another way.
     grace.wait_for("the lost route", "document.querySelector('#torState').dataset.state==='waiting'")?
     say(mut grace, HELD)?
     grace.wait_for("the new message queued", "[...document.querySelectorAll('#thread [data-state=queued] .text')].some(x=>x.textContent==='$HELD')")?
-    grace.idle(6000)?
+    grace.wait_for("another broker poll", "dialed.length>1")?
     let states = grace.text("[...document.querySelectorAll('#thread [data-state]')].map(x=>x.dataset.state+': '+(x.querySelector('.text')?.textContent ?? '')).join('; ')")?
     if grace.count("document.querySelectorAll('[data-state=queued]').length")? != 1 { fail arterial.e2e.Problem { what: "with Tor down, not only the new message is queued: $states" } }
     if !only_tor(mut grace, s)? { fail arterial.e2e.Problem { what: "with Tor down the tab tried another way: ${grace.text("[...dialed,...other].join()")?}" } }
     check("with Tor down the message stays queued and nothing else is dialed", true)?
     check("nobody received it", ada.count("[...document.querySelectorAll('#thread .text')].filter(x=>x.textContent==='$HELD').length")? == 0)?
     grace.screenshot("$dir/waiting.png")?
-    let pipe = s.forward("pipe2.tap")?
-    defer pipe.stop()
+    let proxy = s.volunteer()?
+    defer proxy.stop()
     hears(mut ada, HELD)?
     grace.wait_for("a sent message", "!document.querySelector('[data-state=queued]')")?
     check("it arrived once after Tor returned", true)?
-    check("Ada's and Grace's tabs used only the forwarder", only_tor(mut ada, s)? && only_tor(mut grace, s)?)?
+    check("Ada's and Grace's tabs used only Snowflake", only_tor(mut ada, s)? && only_tor(mut grace, s)?)?
     for b in [ada.requested.clone(), grace.requested.clone(), dee.requested.clone()] {
-        check("Chrome requested nothing but the local page", b.all({ u => u.starts_with("file://") || u.starts_with("data:") || u.starts_with("blob:null/") || u == "about:blank" }))?
+        check("Chrome requested nothing but the local page", b.all({ u => u.starts_with("file://") || u.starts_with("data:") || u.starts_with("blob:") || u == "http://127.0.0.1:${s.port}/client" || u == "about:blank" }))?
     }
     check("no page errors", ada.errors.is_empty() && grace.errors.is_empty() && dee.errors.is_empty())?
 
     for b in [mut_blank(mut ada)?, mut_blank(mut grace)?, mut_blank(mut dee)?] { let _ = b }
-    ada.idle(1000)?
-    let carried = std.sys.Fs.read("$dir/pipe.tap")?
-    let words = [COMMUNITY.clone(), "Grace", HELLO.clone(), AWAY.clone(), HELD.clone(), "\"keys\"", "room.bin"]
-    check("the forwarder passed ${carried.len()} bytes and saw no room or message",
-        carried.len() > 800_000 && words.all({ w => !std.text.from_utf8_lossy(carried).contains(w) }))?
+
 }
 
 /// A file of the largest size that the page takes, and its hash as the page shows it.
@@ -337,8 +349,8 @@ fn tabs(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys
     let phone = arterial.e2e.Browser.start(s.chrome, "$dir/phone", "Grace's phone")?
     defer phone.quit()
     {
-        let pipe = s.forward("pipe.tap")?
-        defer pipe.stop()
+        let proxy = s.volunteer()?
+        defer proxy.stop()
         create(mut ada, s.page())?
         connected(mut ada)?
         let ticket = invite(mut ada, "Grace")?
@@ -389,13 +401,13 @@ fn tabs(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys
     for b in [lost(mut ada)?, lost(mut laptop)?] { let _ = b }
     // Grace's tab calls nobody from here on, so Ada can reach it only at its own address.
     let _ = laptop.eval("mute=true; 0")?
-    let pipe = s.forward("pipe2.tap")?
-    defer pipe.stop()
+    let proxy = s.volunteer()?
+    defer proxy.stop()
     connected(mut laptop)?
     say(mut ada, HELD)?
     hears(mut laptop, HELD)?
-    check("after the forwarder restarted, the tab hosts its address again", laptop.count("hosted")? == 2)?
-    check("the tabs used only the forwarder", only_tor(mut ada, s)? && only_tor(mut laptop, s)?)?
+    check("after a volunteer change the tab still hosts its address", laptop.count("hosted")? == 1)?
+    check("the tabs used only Snowflake", only_tor(mut ada, s)? && only_tor(mut laptop, s)?)?
     check("no page errors", ada.errors.is_empty() && laptop.errors.is_empty() && phone.errors.is_empty())?
 }
 
@@ -414,8 +426,8 @@ fn two(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.
     defer grace.quit()
     let dee = arterial.e2e.Browser.start(s.chrome, "$dir/dee", "Dee")?
     defer dee.quit()
-    let pipe = s.forward("pipe.tap")?
-    defer pipe.stop()
+    let proxy = s.volunteer()?
+    defer proxy.stop()
     create(mut ada, s.page(), "Lab")?
     connected(mut ada)?
     let lab = invite(mut ada, "Grace")?
@@ -444,7 +456,7 @@ fn two(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.
     say(mut grace, AWAY)?
     ada.wait_for("a message in Lab", "$UNREAD('Lab')===1", 60_000)?
     check("with Club on screen, both communities deliver", ada.eval("$UNREAD('Club')===0 && !document.body.innerText.includes('$AWAY')")?.as_bool() ?? false)?
-    check("one connection to Tor hosts an address for each", ada.count("hosted")? == 2 && ada.count("dialed.length")? == 1)?
+    check("one connection to Tor hosts an address for each", ada.count("hosted")? == 2 && ada.count("starts")? == 1)?
     // Now Ada's tab calls nobody, so Grace can reach it only at its own address for Lab.
     let _ = ada.eval("mute=true; 0")?
     join(mut grace, s, "")?
@@ -473,11 +485,11 @@ fn two(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.
     say(mut dee, SECOND)?
     reopen(mut ada, s.page("mixed"))?
     ada.wait_for("both communities", "document.querySelectorAll('#communities [data-community]').length===2")?
-    ada.idle(15_000)?
+    ada.wait_for("a connection to Lab in the broken page", "hosted===2 && given>0", 60_000)?
     check("a page that uses the first community's connections for the other delivers nothing there", ada.eval("$UNREAD('Club')===0")?.as_bool() ?? false)?
     reopen(mut ada, s.page())?
     ada.wait_for("the message in Club", "$UNREAD('Club')===1 && $UNREAD('Lab')===0", 60_000)?
-    check("after the right page opened again, both are back and the message arrives", ada.count("hosted")? == 2 && ada.count("dialed.length")? == 1)?
+    check("after the right page opened again, both are back and the message arrives", ada.count("hosted")? == 2 && ada.count("starts")? == 1)?
     // Grace has Lab only. The invite to Club is valid, but it would be her ninth community.
     for n in 2..9u64 { more(mut grace, n)? }
     grace.click("#me-add")?
@@ -488,7 +500,7 @@ fn two(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.
     grace.wait_for("the limit at submission", "document.querySelector('#addProblem').textContent.includes('eight Tor communities')")?
     check("the ninth community is refused at preview and on joining", grace.count("hosted")? == 8 && (grace.eval("document.querySelector('#adding').open && document.querySelector('#addProblem').textContent.includes('eight Tor communities')")?.as_bool() ?? false))?
     pictures(mut grace, "$dir/full", "#addProblem")?
-    check("the tabs used only the forwarder", only_tor(mut ada, s)? && only_tor(mut grace, s)? && only_tor(mut dee, s)?)?
+    check("the tabs used only Snowflake", only_tor(mut ada, s)? && only_tor(mut grace, s)? && only_tor(mut dee, s)?)?
     check("no page errors", ada.errors.is_empty() && grace.errors.is_empty() && dee.errors.is_empty())?
 }
 
@@ -512,8 +524,8 @@ fn hidden(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.s
     defer ada.quit()
     let grace = arterial.e2e.Browser.start(s.chrome, "${s.dir}/grace", "Grace")?
     defer grace.quit()
-    let pipe = s.forward("pipe.tap")?
-    defer pipe.stop()
+    let proxy = s.volunteer()?
+    defer proxy.stop()
     create(mut ada, s.page())?
     connected(mut ada)?
     let ticket = invite(mut ada, "Grace")?
@@ -532,9 +544,10 @@ fn hidden(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.s
     ada.switch_tab(page)
     check("another tab hides Ada's", ada.eval("document.visibilityState==='hidden'")?.as_bool() ?? false)?
     // Chrome slows a page's own timers after five minutes.
-    ada.idle(320_000)?
+    let _ = ada.eval("window.hiddenAt=performance.now(); 0")?
+    ada.wait_for("five minutes hidden", "document.hidden && performance.now()-hiddenAt>=320000", 350_000)?
     let _ = ada.eval("gap=0; 0")?
-    ada.idle(40_000)?
+    ada.wait_for("ticks through minute six", "gap>0 && performance.now()-hiddenAt>=360000", 70_000)?
     let gap = ada.count("Math.round(gap)")?
     check("a tab hidden for six minutes still ticks, at most $gap ms apart", gap > 0 && gap < 5000)?
     join(mut grace, s, "")?
@@ -549,6 +562,7 @@ fn hidden(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.s
 
 fn pictures(mut b: arterial.e2e.Browser, path: str, target: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
     b.screenshot("$path.png")?
+    if b.eval("navigator.userAgent.includes('Firefox')")?.as_bool() ?? false { return }
     let _ = b.call("Emulation.setDeviceMetricsOverride", "{\"width\":360,\"height\":640,\"deviceScaleFactor\":1,\"mobile\":true}")?
     let _ = b.eval("document.querySelector('$target').scrollIntoView({block:'center'})")?
     b.screenshot("$path-360.png")?
@@ -562,51 +576,6 @@ fn more(mut b: arterial.e2e.Browser, n: u64) needs { std.sys.Clock } fails { art
     b.type_into("#addName", "Ada")?
     b.click("#addSave")?
     b.wait_for("Space $n on screen", "!document.querySelector('#adding').open && document.querySelector('[data-testid=join-status]').textContent==='Space $n'")?
-}
-
-/// The earlier page needs a server that is not here, so its messages wait. It must still make the community.
-fn earlier(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
-    let ada = arterial.e2e.Browser.start(s.chrome, "${s.dir}/ada", "Ada")?
-    defer ada.quit()
-    let grace = arterial.e2e.Browser.start(s.chrome, "${s.dir}/grace", "Grace")?
-    defer grace.quit()
-    let pipe = s.forward("pipe.tap")?
-    defer pipe.stop()
-    create(mut ada, s.page("earlier"))?
-    // The earlier page had no limit. Use the last community so a truncated profile cannot pass.
-    for n in 2..10u64 { more(mut ada, n)? }
-    let ticket = invite(mut ada, "Grace")?
-    ada.click("#closeInvite")?
-    ada.click("#nav-chat")?
-    ada.click(".rooms [data-name=general]")?
-    say(mut ada, HELD)?
-    hears(mut ada, HELD)?
-    load(mut grace, s.page("earlier"))?
-    grace.click("[data-mode=join]")?
-    grace.type_into("#ticket", ticket)?
-    grace.wait_for("Tor", "!document.querySelector('#accept').disabled && document.querySelector('#networkState').textContent==='Connected to Tor.'", 60_000)?
-    grace.type_into("#pass", "synthetic guest pass")?
-    grace.click("#accept")?
-    grace.wait_for("a saved profile", "document.body.innerText.includes('Your profile is saved')")?
-    grace.idle(3000)?
-    check("with an earlier page the two cannot meet", ada.count("hosted")? == 0 && grace.count("document.querySelectorAll('.rooms').length")? == 0)?
-    reopen(mut ada, s.page())?
-    arterial.e2e.communities.show(mut ada, "Space 9")?
-    connected(mut ada)?
-    general(mut ada)?
-    join(mut grace, s, "")?
-    hears(mut grace, HELD)?
-    say(mut grace, HELLO)?
-    hears(mut ada, HELLO)?
-    check("after both reload, the ninth community works and the waiting message arrives", ada.count("hosted")? == 9)?
-    ada.click("#me-add")?
-    ada.click("[data-add=create]")?
-    ada.type_into("#addTitle", "Space 10")?
-    ada.type_into("#addName", "Ada")?
-    ada.click("#addSave")?
-    ada.wait_for("the limit on adding", "document.querySelector('#addProblem').textContent.includes('eight Tor communities or more')")?
-    check("the earlier profile keeps all nine but cannot add another", ada.count("hosted")? == 9)?
-    check("no page errors", ada.errors.is_empty() && grace.errors.is_empty())?
 }
 
 fn lock(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
@@ -626,7 +595,7 @@ fn mut_blank(mut b: arterial.e2e.Browser) -> bool needs { std.sys.Clock } fails 
 }
 
 fn only_tor(mut b: arterial.e2e.Browser, s: Setup) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
-    b.eval("dialed.length>0 && dialed.every(u=>u==='ws://127.0.0.1:${s.port}/') && other.length===0")?.as_bool() ?? false
+    b.eval("dialed.length>0 && dialed.every(u=>u==='http://127.0.0.1:${s.port}/client') && stuns.length===peers.length && stuns.every(u=>u==='stun:127.0.0.1:${s.stun}') && other.length===0 && answers.size>0")?.as_bool() ?? false
 }
 
 /// A signed change can travel without the creator. The new guest has no workspace certificate.
@@ -638,8 +607,8 @@ fn admins(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.s
     defer grace.quit()
     let dee = arterial.e2e.Browser.start(s.chrome, "$dir/dee", "Dee")?
     defer dee.quit()
-    let pipe = s.forward("pipe.tap")?
-    defer pipe.stop()
+    let proxy = s.volunteer()?
+    defer proxy.stop()
     create(mut ada, s.page())?
     connected(mut ada)?
     let first = invite(mut ada, "Grace")?
@@ -665,4 +634,48 @@ fn admins(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.s
     hears(mut sam, "Welcome Sam")?
     check("with the creator away an admin invited a member, and the two members talked without either inviter", only_tor(mut sam, s)? && only_tor(mut dee, s)?)?
     check("no page errors", ada.errors.is_empty() && grace.errors.is_empty() && dee.errors.is_empty() && sam.errors.is_empty())?
+}
+
+fn change(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let ada = arterial.e2e.Browser.start(s.chrome, "${s.dir}/ada", "Ada")?
+    defer ada.quit()
+    let grace = arterial.e2e.Browser.start(s.chrome, "${s.dir}/grace", "Grace")?
+    defer grace.quit()
+    let hash = large(s, "handoff.bin", 87)?
+    {
+        let proxy = s.volunteer()?
+        defer proxy.stop()
+        create(mut ada, s.page())?
+        connected(mut ada)?
+        let ms = ada.count("Math.round(performance.now()-first)")?
+        std.sys.Stdio.eprintln("     created and connected in $ms ms")
+        let ticket = invite(mut ada, "Grace")?
+        ada.click("#closeInvite")?
+        general(mut ada)?
+        join(mut grace, s, ticket)?
+        say(mut ada, HELLO)?
+        hears(mut grace, HELLO)?
+        let _ = ada.eval("window.idleAt=performance.now(); window.initial=moved; 0")?
+        ada.wait_for("an idle keepalive interval", "performance.now()-idleAt>=10000 && moved>initial")?
+        std.sys.Stdio.eprintln("     idle bytes in 10 seconds ${ada.count("moved-initial")?}")
+        let start = std.sys.Clock.now()
+        say(mut grace, AWAY)?
+        hears(mut ada, AWAY)?
+        std.sys.Stdio.eprintln("     chat ${(std.sys.Clock.now() - start) / 1_000_000} ms")
+        ada.choose_file("#file", "${s.dir}/handoff.bin")?
+        let _ = ada.eval("given=0; window.before=performance.now(); 0")?
+        say(mut ada, FIRST)?
+        under_way(mut ada)?
+        check("a volunteer leaves during the transfer", grace.count("document.querySelectorAll('#thread [data-testid=save]').length")? == 0)?
+    }
+    let _ = lost(mut ada)?
+    let _ = lost(mut grace)?
+    let proxy = s.volunteer()?
+    defer proxy.stop()
+    has_file(mut grace, FIRST, "handoff.bin", hash, 1)?
+    let ms = ada.count("Math.round(performance.now()-before)")?
+    let memory = ada.count("heap.buffer.byteLength/1024")?
+    std.sys.Stdio.eprintln("     4 MB including replacement in $ms ms, Tor memory $memory KiB")
+    check("unchanged Tor connections and one intact file", ada.count("starts")? == 1 && grace.count("starts")? == 1 && ada.count("peers.length")? > 1 && grace.count("peers.length")? > 1)?
+    check("only Snowflake", only_tor(mut ada, s)? && only_tor(mut grace, s)?)?
 }
