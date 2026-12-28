@@ -52,11 +52,14 @@ function manageRooms() {
     const home = front;
     try {
       const mask = $("roomPrivate").checked ? [...$("roomMembers").querySelectorAll(":checked")].reduce((m,x) => m | Number(x.value),0) : 0;
-      await home.changeRoom(dialog.dataset.room,$("roomTitle").value.trim(),mask,dialog.dataset.seen);
+      const rooms = document.querySelectorAll(".rooms li").length;
+      const saved = home.changeRoom(dialog.dataset.room,$("roomTitle").value.trim(),mask,dialog.dataset.seen);
+      // A new room is in the list already. Opening it only after the save could take the person out of another one.
+      if (document.querySelectorAll(".rooms li").length > rooms) document.querySelector(".rooms li:last-child button").click();
+      await saved;
       // The person may have closed this and opened another community while it was saved.
       if (home !== front) return;
       dialog.close();
-      if (!dialog.dataset.room) document.querySelector(".rooms li:last-child button")?.click();
     } catch (error) { $("roomError").textContent = error.message; }
     finally { $("roomSave").disabled = false; }
   };
