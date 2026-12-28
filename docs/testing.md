@@ -81,7 +81,8 @@ blood=.toolchain/blood-0.0.24/blood
   Each admin makes at most one change. One role can end and start again, and old copies can arrive late. The model
   explores 11,440 states and 287,757 transitions. The implementation replays these for invites and private room
   changes with a stand-in signature provider. Broken copies accept a member’s signature, forget a role ended,
-  keep whichever change arrived first or hide a lost change. Separate examples cover a third admin, forks, limits,
+  keep whichever change arrived first or hide a lost change. A separate replay refuses a private room selection
+  after an update and catches a copy that uses the current roster in place of the one shown. Separate examples cover a third admin, forks, limits,
   guests, volunteers and the move from older records. The proof assumes one writer for the creator.
 - **Several communities** in `replay/communities_tests.blood`. One member's profile gets a second community. Both have a member
   with the same name and the same rooms. The member adds, switches, reads, hears each community in front and behind, gets a packet of
@@ -190,7 +191,7 @@ same checks in Firefox, apart from passkeys, because only Chrome can simulate a 
 community in Chrome. [Verification](baseline.md#verification) lists what each one covers.
 
 The admins part of both runs checks appointments in Directory, an invite and a private room while the creator
-is away, the creator’s return, competing invites from two admins and a change that missed removal. With
+is away, the creator’s return, competing invites from two admins, an invite lost during a save and a change that missed removal. With
 `EARLIER` set to the previous bundle it checks an old invite, a queued message through reload and the earlier
 page refusing the new record and invite. The old live page has no warning for unknown updates.
 
