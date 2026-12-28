@@ -8,7 +8,7 @@ Milestone 1 does not settle these. Each one needs an explicit design decision.
 | Identity and key recovery | One seed for each profile. Clearing the profile loses it. A profile that opens with a passkey or security key can have a backup key. | Device keys, several devices for one person, backup of the data, and recovery |
 | Key discovery | The creator or an admin vouches for each card | How strangers verify each other's keys |
 | Gateway and mailbox migration | Every member’s tab, and optional volunteers | How a member moves without a new identity. The member id does not depend on the node, so it can stay. |
-| Mailbox quotas and expiry | 256 messages and 16 attachments wait for each recipient. Nothing expires. | Expiry periods, limits for each sender, and how long to keep delivery records |
+| Mailbox quotas and expiry | 256 messages wait for each recipient. Nothing expires. | Expiry periods, limits for each sender, and how long to keep delivery records |
 | Mobile transports | None | Background delivery and Tor on phones |
 | Saved keys in a downloaded file | Passphrase-encrypted IndexedDB | Review rollback, backup, local file isolation and key derivation. See [tor.md](tor.md). |
 | Forwarding to Tor | A test forwarder with one fixed relay | Which relays a node may reach, limits for each member, and how to prevent abuse |

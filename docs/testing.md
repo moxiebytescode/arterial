@@ -8,7 +8,7 @@ See [the experimental baseline](baseline.md) for the newer encrypted stores, bro
 
 `replay/model.blood` is a finite model of one item. It covers the transport policy, lost and late requests, retries without a limit, restarts of both apps, and revoked members. It calls no core or mailbox code. `blood test replay` does the following:
 
-- **Explores every state.** The model has 4,116 states and 25,058 transitions, and its rules hold in all of them.
+- **Explores every state.** The model has 2,500 states, and its rules hold in all of them.
 - **Takes every transition on the real code.** Two real clients and the real mailbox run on a fake clock, network, and disk. After each step, the test compares them with the model.
 - **Runs 100 seeded histories of 400 steps.** Each history has 12 messages, 6 of them with files. Requests overlap, get lost, arrive late, and repeat.
 - **Breaks the rules on purpose.** Each break must fail the check:
@@ -40,6 +40,9 @@ blood=.toolchain/blood-0.0.24/blood
 
 ### Exhaustive checks
 
+- **Files** in `web/files_tests.blood`. The model tracks consent, the reader of a reply and which parts survive reload. It drives the real file request, authorization, sealing, storage and decoding code. Broken copies request without consent, seal for a helper or keep a damaged part. The three-member browser check observes the third tab’s incoming traffic, profile writes and part store. It also forces a storage failure and retries.
+- Run `web/check files` separately to transfer 256 MiB between Chrome profiles, reject one byte more, lock and reload partway through, send chat and compare the saved plaintext byte for byte. It reports elapsed times, renderer peak resident memory and the browser’s storage estimate.
+
 - **Delivery after recovery** in `replay/progress_tests.blood`. Before recovery,
   losses, restarts and route changes may repeat. Recovery eventually happens,
   the route stays up, the reader stays open, grants remain valid, and each
@@ -48,8 +51,8 @@ blood=.toolchain/blood-0.0.24/blood
   retries must expose a repeating failure. A permanent outage is outside the claim.
 - **Every tab helps** in `replay/helpers_tests.blood`. Three tabs run the real client and the real
   `Delivery` while people come and go. `replay/tabs.blood` stands for the page and the link. Four
-  versions run: a direct message, a room message, a room message with an attachment, and a direct
-  message with an attachment whose holders kept no signatures, as old builds did. In the room
+  versions run: a direct message, a room message, a room message with a file entry, and a direct
+  message with a file entry whose holders kept no signatures, as old builds did. In the room
   versions the reader is also taken out and let back in, which makes new epochs. Broken cases: only the
   creator holds mail, a tab hears its own echo, packets change on the way, helpers refuse
   everything, helpers lose the signed original, tabs keep the rooms they opened with, and the client
@@ -124,14 +127,13 @@ blood=.toolchain/blood-0.0.24/blood
 
 In `replay/helpers_tests.blood` the post-quantum signature is a stand-in that fits one signer and one
 frame. The tests therefore notice wrong or swapped arguments, but they do not check ML-DSA itself. Single
-tests there also cover which room packets a reader keeps from a helper, and that an attachment comes back
-exactly as its sender signed it.
+tests there also cover which room packets a reader keeps from a helper, and how signed messages are preserved.
 
 ### Sampled checks and reproduction
 
 `replay/simulation_tests.blood` varies which failures can coincide in 96
 schedules on the real clients and mailbox. It requires coverage of offline
-queues, file confirmation, late uploads, loss and route changes, then checks
+queues, file entries, late uploads, loss and route changes, then checks
 drainage after faults stop. A faulty host must produce a replayable wrong-route
 failure. The delivery campaigns also vary history length up to 256 steps.
 The sweep replays its planted fallback from a minimized tape. Snowflake

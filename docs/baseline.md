@@ -11,7 +11,7 @@ Run `./web/bundle` from the project root. Open `build/arterial.html` in recent d
 3. Choose **+ Invite** in Chat or Directory, enter a guest display name such as Grace and select **Create private invite**. This adds a member. If another invite takes the same place, the page tells you to invite again. Arterial does no name lookup and sends no notification. Select **Copy invite** and share the entire text privately. Anyone with it can join as Grace. The inviter makes and keeps that guest’s keys.
    - To try both sides locally, keep the creator tab unlocked and choose **Open guest tab** after copying. Paste the invite, check the community and name, and choose a separate password or key. Select **Join community**. On later visits use **Unlock** at the same address in the same browser profile.
    - For a different guest use **Invite someone else**. For the same guest use **Invite → View existing invites**. At capacity **Invites** opens the saved invites directly. Each of the seven guests has a separate invite.
-4. From the desktop, open **Chat** and choose **#general**. Send a room message or choose a person under **Direct messages**. Directory listings are optional. Try closing Grace’s tab and sending a small attachment from Ada. Keep Ada open. In a new tab choose **Unlock** and enter Grace’s password. If several profiles match, choose by display name and community. Open the room, save the encrypted attachment and compare its digest via **Files → Open encrypted → File details**. Tabs in one browser profile at the same origin use BroadcastChannel. Sharing a static HTML address by itself gives another device no connection to the mailbox.
+4. From the desktop, open **Chat** and choose **#general**. Send a room message or choose a person under **Direct messages**. Directory listings are optional. Try closing Grace’s tab and sending a small attachment from Ada. Keep Ada open. In a new tab choose **Unlock** and enter Grace’s password. If several profiles match, choose by display name and community. Open the room, choose **Download**, save the encrypted attachment and compare its digest via **Files → Open encrypted → File details**. Tabs in one browser profile at the same origin use BroadcastChannel. Sharing a static HTML address by itself gives another device no connection to the mailbox.
 5. To connect another device in a Standard community, both members open **Pair trusted devices**. Both accept IP exposure. Exchange the offer and answer privately, and repeat after reload. Direct links use WebRTC without public ICE servers. A volunteer from outside the community can also hold mail: give them the roster ticket from **Connections → Add a backup mailbox**. They paste it in **Join** and choose **Host mailbox**.
 6. Open an app from the labeled dock. Hover or use keyboard focus to see its purpose. One window is visible at a time. Drag its title bar on desktop, maximize it, or use the monitor button in the dock to return home. Minimize keeps the current tool ready. Closing it clears the tool selection. Press the heartbeat in the system bar to open **Pulse** and again to put it away. It shows the connection and the sent, received and queued messages for the selected chat or all conversations. The heart responds to mailbox replies. **Pause** stops animation while counts continue. **Settings** controls the same preference. Pulse also respects reduced motion.
 7. Use **Connections → Community directories → Copy listing** to share a public community name and key. **Show listing** reveals the signed text without changing the import field. Anyone can assemble a plain text directory of these signed lines, including on a static site. Paste one line per entry and choose **Add listings**. Verified entries appear by name. Only rejected lines stay in the input. Use **Copy key** or **Show key** to compare a saved workspace key. If copying is blocked, the value opens selected for manual copying. **Forget** removes the listing from this profile. No memberships, private tickets or contact data are in this format. A listing does not grant access. Compare keys independently and request a private ticket. Automatic federation and recovery are open design questions.
@@ -22,10 +22,10 @@ Every open, unlocked tab keeps a mailbox and serves the others. There is no sett
 
 - **Sending.** An upload goes to everyone who is online. **Sent** means that another tab stored it. The creator's own mailbox is enough for the creator, who can be alone.
 - **Reading.** Each poll asks the other tabs for mail. They hand over each item as its sender signed it, with both signatures. A helper cannot change or invent one. A helper's refusal only means "try later".
-- **Limits.** A helper holds at most 512 messages and 8 attachments for other people. The creator and volunteers hold what the mailbox allows. Nothing expires.
+- **Limits.** A helper holds at most 512 messages for other people. The creator and volunteers hold what the mailbox allows. Nothing expires.
 - **What helpers see.** Who sends to whom, when and how much, for every room and direct message, including private rooms they are not in.
 - **What it does not do.** Helpers do not copy mail to each other later. A message arrives when its reader is online with someone who was there when it was sent. A dishonest helper can say it stored a message and drop it. The sender's own copy still arrives when both are online. A member who missed someone's directory choice learns it when both are online, within a minute.
-- **Cost.** Every online member receives every upload, so a file costs each of them its size once for each recipient.
+- **Cost.** Every online member receives sealed messages, including file entries. Only the person who asks receives the file data.
 
 [`mailbox/delivery.blood`](../mailbox/delivery.blood) holds the rules. The page gives it each request, each packet that arrives and the end of each wait. Its `tell` passes the outcome to the client. [`replay/helpers_tests.blood`](../replay/helpers_tests.blood) runs both with the real client.
 
@@ -44,12 +44,14 @@ layout, pointer placement or browser focus.
 
 ## Files and Chat attachments
 
-1. Open **Files → My Files**. Choose **New folder**, open it and use **Import** to copy a small test file from your device. You can do this alone. The encrypted profile stores the copy, its name and its folder. Keep the original. The file limit is 4 MiB minus 48 bytes.
-2. Use the folder path to go up a level. Search matches names in the current location and its subfolders, ignoring ASCII case. Switch between grid and list. Select a file to preview up to 8 KiB of UTF-8 text or a PNG, JPEG, GIF or WebP image. Expand **File details** to check the byte count and SHA-256.
+1. Open **Files → My Files**. Choose **New folder**, open it and use **Import** to copy a small test file from your device. You can do this alone. Keep the original. The limit is 256 MiB (268,435,456 bytes). The profile holds the name, folder, key and progress. A separate IndexedDB store holds encrypted parts.
+2. Use the folder path to go up a level. Search matches names in the current location and its subfolders, ignoring ASCII case. Switch between grid and list. For files up to 4 MiB, select one to preview up to 8 KiB of UTF-8 text or a PNG, JPEG, GIF or WebP image. Expand **File details** to check the byte count and SHA-256.
 3. Select a personal file or use the menu on a folder to rename, move or delete it. Empty a folder before deleting it. Removing a local copy leaves sent messages and other people's copies intact.
 4. **Shared with Me** shows incoming attachments. **Rooms** groups attachments by room. **Recent** combines imports and Chat attachments by date. Choose **Copy to My Files** to organize a separate copy of an attachment.
 5. In **Chat**, open a conversation and choose **Attach a file**. Pick a file or import one and confirm the destination. Cancel returns to the draft. From Files, **Share in Chat** lets you choose a conversation. Both paths wait for **Send** in Chat.
-6. **Save encrypted** downloads a .arterial file. Use **Open encrypted** with the same unlocked profile to import it as a new local copy.
+6. A direct message asks the reader to **Accept** or **Decline**. **For all** asks each room member separately. A decline stays on that device and the reader can accept later. In a room the default is **Download**.
+7. Select a file in **My Files** and choose **Add to Shared**. Members can open **Shared**, choose your folder and select **Download**. Your tab must be open and unlocked for any transfer. Locking pauses it. After unlocking, reconnect to continue.
+8. **Save an unencrypted copy** asks before writing a copy anyone can read. **Save encrypted** downloads a .arterial file. Use **Open encrypted** with the same unlocked profile to import it as a new local copy.
 
 ## Rooms in the standalone peer build
 
@@ -99,12 +101,11 @@ and mailbox hosts. They are absent from the public directory listing.
 A volunteer ticket carries no member seed or pair secret. Each pair gets
 an independent ML-KEM-768 exchange as the later member joins. The Blood
 sealer mixes that secret with the ephemeral and static X25519 exchanges.
-Each message and attachment gets a fresh encryption key for each
+Each message and file part gets a fresh encryption key for each
 recipient. There is no persistent shared room key to redistribute.
 No earlier messages are automatically sent to new members.
 
-The sender queues one sealed copy per recipient, including separate file
-uploads, and keeps one local timeline item. The signed upload names the
+The sender queues one sealed message per recipient and keeps one local timeline item. The signed upload names the
 room and membership version. The mailbox checks both endpoints against
 the current version. Recipients
 check the room and version inside the encrypted body against historical

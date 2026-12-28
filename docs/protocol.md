@@ -36,7 +36,11 @@ The network may lose or repeat any request. Each message still appears once:
 3. The recipient's client saves the item, then confirms it. It ignores an id that it already has.
 4. The node records the confirmation, then deletes the ciphertext. A late repeat meets that record and is not stored again.
 
-An attachment is a separate encrypted item. It uploads in its own lane, so other messages do not wait for it. The message that refers to it follows once the node has the attachment.
+## Files
+
+A sealed message carries the name, size, random share id, fingerprint and offer type. A Shared folder sends one such entry to each member. Mailboxes never hold parts. Only after Accept or Download does a reader ask the owner for the hash list, then one part at a time. The owner checks both request signatures, community, reader and the original entry. Room access must hold both at the recorded epoch and now. The reply uses the community sealer for that reader, bound to the exact request. A Standard tab answers on the requesting connection or a separate reply channel. A Tor tab answers on the requesting Tor connection.
+
+A part is 262,144 bytes except for a shorter last part. Its SHA-256 input is the ASCII string `arterial file part v1`, the owner id, the share id, the zero-based part number and the bytes. The fingerprint uses `arterial file v1`, the same ids, the total byte count and the ordered part hashes. Both numbers are unsigned 64-bit little-endian. The reader verifies the list against the fingerprint and every part against its hash and length. Each local copy has a fresh key and random storage id. The page commits each encrypted part before advancing the saved count.
 
 ## Polls and votes
 
@@ -47,7 +51,7 @@ Each client counts the highest turn from each voter. Equal turns, which only a m
 ## Payload compression
 
 Before sealing, the Blood client tries one Zstandard frame per serialized
-message body and one per attachment of at least 128 bytes. It keeps the
+message body of at least 128 bytes. It keeps the
 frame only when the frame plus the eight-byte ASCII prefix `ARTZSTD1`
 is smaller than the original. The prefix precedes the sealed box and
 is appended to the authenticated sealing context. Retries reuse the
@@ -56,9 +60,7 @@ stored box, including its prefix. Raw boxes retain the original format.
 On receipt the client authenticates the marked box before decompressing.
 If authentication fails it tries the original raw format in case an old
 ephemeral key starts with the marker. Invalid authenticated frames fail
-closed. Expansion is bounded by 64 KiB minus 48 bytes for a message and
-4 MiB minus 48 bytes for a file. A file must also match its declared
-size exactly. The sender applies the original limits before compression.
+closed. Expansion is bounded by 64 KiB minus 48 bytes for a message. The sender applies the original limits before compression.
 
 Both participants need updated clients to read compressed items. There
 is no version negotiation. Mailboxes see the marker and sizes. Compression
