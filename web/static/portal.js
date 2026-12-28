@@ -474,17 +474,18 @@ function chooseProfile(matches) {
 }
 
 // Tor connects as soon as someone picks it or pastes a Tor invite, before any profile exists.
-let inviteTor = false;
+// null: no invite yet.
+let inviteTor = null;
 function networkStart() {
   if (!$("gate")) return 2;
   const creating = !$("new").hidden;
-  const choice = creating ? ($("useTor").checked ? 2 : $("useStandard").checked ? 1 : 0) : !$("join").hidden && inviteTor ? 2 : 1;
+  const choice = creating ? ($("useTor").checked ? 2 : $("useStandard").checked ? 1 : 0) : $("join").hidden ? 1 : inviteTor === null ? 0 : inviteTor ? 2 : 1;
   const tor = !!torNetwork && choice === 2;
   if (tor) torOpen(networkStart);
   else torEnd();
   const answer = call("app_network",torKind(),choice,Number(!!torLine?.up && !torLine.paused));
-  $("snowNote").hidden = !tor;
   $("snowNote").textContent = decoded(15);
+  $("snowNote").hidden = !$("snowNote").textContent;
   $("create").disabled = $("accept").disabled = answer === 1;
   const words = !tor ? "" : answer === 1
     ? "Connecting to Tor… You can " + (creating ? "create the community" : "join") + " once it’s connected."
@@ -565,7 +566,7 @@ function inspectInvite() {
   $("inviteEntry").hidden = false;
   $("accept").hidden = $("join").hidden;
   $("volunteer").hidden = true;
-  inviteTor = false;
+  inviteTor = null;
   networkStart();
   if (!value || $("join").hidden) return;
   if (!call("app_preview_invite",utf8.encode(value),utf8.encode(torNetwork))) {
@@ -743,7 +744,8 @@ async function boot() {
   $("switchMethod").hidden = !available;
   $("keySupport").hidden = available;
   $("routes").hidden = !torNetwork;
-  $("torNote").textContent = ["Tor not included in this copy","Uses a private Tor test network","Uses the public Tor network"][torKind()];
+  call("app_tor",utf8.encode(torNetwork));
+  $("torNote").textContent = decoded(15);
   $("gate").dataset.preferKey = keys && !passwords && available ? "yes" : "no";
   call("app_landing", Number(location.hash === "#join"), Number(known));
   $("status").textContent = known ? "Profile locked" : "";
