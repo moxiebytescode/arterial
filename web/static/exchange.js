@@ -6,14 +6,17 @@ const torNetwork = $("network") ? text.decode(asBytes($("network").textContent))
 const torForwarder = torNetwork.match(/^forwarder (127\.0\.0\.1:\d+)$/m)?.[1] ?? "127.0.0.1:17800";
 const torEndpoint = () => location.protocol === "https:" ? "wss://" + location.host + "/tor" : "ws://" + torForwarder + "/";
 
-// The tab has one Tor client. The first page starts it before a profile exists, and the community takes it over.
+// The tab has one Tor client. The first page starts it before a profile exists, and every community of the profile then uses it.
 let torLine = null;
 function torOpen(changed) {
   if (!torLine) {
-    const line = torLine = {up:false};
-    line.client = torClient(torNetwork,forwarder(torEndpoint()),ready => { line.up = ready; line.changed(ready); });
+    const line = torLine = {up:false,heard:new Set()};
+    line.client = torClient(torNetwork,forwarder(torEndpoint()),ready => {
+      line.up = ready;
+      for (const hears of line.heard) hears(ready);
+    });
   }
-  torLine.changed = changed;
+  torLine.heard.add(changed);
   return torLine;
 }
 function torEnd() {

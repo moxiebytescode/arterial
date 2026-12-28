@@ -1,13 +1,21 @@
 
-// Every tab keeps a mailbox and serves the others: see mailbox/delivery.blood. This passes packets
-// between that module and the community link, and shows the community.
+// Every tab keeps a mailbox for each of its communities and serves the others: see mailbox/delivery.blood. This
+// passes packets between that module and each community's link, and shows the community in front.
 const decoded = i => text.decode(outputs[i]);
-function connect(auth) {
-  const {owner} = auth, member = auth.slot > 0;
+// Blood writes a handle without a sign, and passes the same bits with one.
+const handle = words => BigInt.asIntN(64,BigInt(words));
+// Blood's list of the open communities.
+let desk;
+
+// Opens community `at`: its membership, its mailbox and its link. All that belongs to it stays in here.
+function connect(at) {
+  let auth = membership(at);
+  const {owner, place} = auth, member = auth.slot > 0;
   const network = utf8.encode(torNetwork);
-  const delivery = call("app_delivery",auth.at);
+  const delivery = call("app_delivery",at);
   if (!delivery) throw Error("Could not open this tab’s mailbox.");
-  signed = (...packet) => isSigned(auth,...packet);
+  let tab = 0n, route = "connecting";
+  const signed = (...packet) => isSigned(auth,...packet);
   // Which request of this tab an answer belongs to.
   const asked = new Map();
   const revision = () => auth.rev;
@@ -22,10 +30,10 @@ function connect(auth) {
     if (stopped) return;
     if (outcome === 2) return stop("Invalid roster","Reopen this workspace.");
     if (!outcome) throw refusal();
-    auth = membership(auth.at);
+    auth = membership(at);
     await durable;
-    if (owner) {
-      $("hostKey").value = text.decode(saved.get("host"));
+    if (owner && front === home) {
+      $("hostKey").value = text.decode(saved.get(place + "host"));
       if ($("inviteSelect").value) $("inviteSelect").onchange();
     }
     publishPolicy();
@@ -37,7 +45,7 @@ function connect(auth) {
     if (data.id === roomPacket) {
       if (data.rev < revision()) respond(policy());
       if (data.rev > revision()) {
-        const outcome = call("app_follow",auth.at,tab,delivery,data.bytes,network);
+        const outcome = call("app_follow",at,tab,delivery,data.bytes,network);
         // Invalid, stale and unrelated announcements change nothing.
         if (outcome) changed(outcome).catch(crash);
       }
@@ -80,41 +88,259 @@ function connect(auth) {
     asked.delete(id);
     pass(tag,call("app_end",tab,delivery,tag));
   }
-  const link = communityLink(auth.tor,{room:(auth.rooms ? "arterial-rooms-1/" : "arterial-pair-2/") + auth.workspace,workspace:auth.workspace},receive,showRoute);
-  const tor = link.tor;
-  function showRoute(state) {
-    const chip = $("torState");
-    chip.dataset.state = state;
-    const words = {connected:"Tor connected",connecting:"Connecting to Tor",waiting:"Reconnecting to Tor"}[state];
-    chip.title = words;
-    chip.setAttribute("aria-label",words);
-    chip.querySelector("use").setAttribute("href",{connected:"#icon-tor",connecting:"#icon-tor-wait",waiting:"#icon-tor-off"}[state]);
+  const link = communityLink(auth.tor,{room:(auth.rooms ? "arterial-rooms-1/" : "arterial-pair-2/") + auth.workspace,workspace:auth.workspace},receive,state => {
+    route = state;
+    if (front === home) showRoute(state);
+  });
+  const lost = tag => call("app_lost",tab,tag);
+  const home = {
+    at, member, tor:link.tor, signed,
+    get auth() { return auth; },
+    get tab() { return tab; },
+    // The core hands Tor work only to onionSend, so the other path has nothing to carry it.
+    onionSend: link.tor ? request : lost,
+    transport: link.tor ? lost : request,
+    addMember: name => changed(call("app_add_member",at,tab,delivery,utf8.encode(name),network)),
+    changeRoom: (room, title, mask) => changed(call("app_change_room",at,tab,delivery,utf8.encode(room),utf8.encode(title),mask,network)),
+    start() {
+      if (!member) return;
+      // Nothing here may be sealed without ML-KEM. Say so before the core refuses each message.
+      if (!(auth.pair instanceof Uint8Array)) throw Error("This profile has no post-quantum keys. Nothing was opened.");
+      // The signed record already pins the network. The saved pin is checked again on every reopening.
+      tab = launch(at,link.tor && saved.has(place + "onion-network") ? "" : auth.invite,link.tor,link.tor ? torNetwork : "",auth.pair);
+      if (!tab) return;
+      call("app_tick",tab);
+      setInterval(() => call("app_tick",tab),TICK_MS);
+      if (auth.rooms && !call("app_install_rooms",at,tab)) throw Error("Could not install this room roster.");
+      // A tab that was away learns the directory choices of whoever is here.
+      setInterval(() => { if (!stopped) call("app_announce",tab,delivery); },60000);
+    },
+    show() {
+      link.show(true);
+      showConnections(home);
+      if (link.tor) showRoute(route);
+      if (member) return;
+      $("status").textContent = auth.community;
+      $("people").innerHTML = "<div class='gate'><h1>Mailbox running</h1><p>Keep this tab open for offline delivery. Lock the profile to stop.</p></div>";
+    },
+    leave() { link.show(false); },
+    close: () => link.close()
+  };
+  homes.set(at,home);
+  return home;
+}
+
+function showRoute(state) {
+  const chip = $("torState");
+  chip.dataset.state = state;
+  const words = {connected:"Tor connected",connecting:"Connecting to Tor",waiting:"Reconnecting to Tor"}[state];
+  chip.title = words;
+  chip.setAttribute("aria-label",words);
+  chip.querySelector("use").setAttribute("href",{connected:"#icon-tor",connecting:"#icon-tor-wait",waiting:"#icon-tor-off"}[state]);
+}
+
+// The Connections panel and the invitations, for the community in front.
+function showConnections({auth, member, tor}) {
+  $("links").open = false;
+  if (auth.owner) document.body.dataset.owner = "yes";
+  else delete document.body.dataset.owner;
+  $("role").textContent = auth.community + (auth.owner ? " · Mailbox running in this tab" : member ? " · Member" : " · Volunteer");
+  $("connectNote").textContent = tor
+    ? "This community only uses the private Tor network. Members can join from any device that can open this page. Every open tab helps deliver. If nobody else is here, messages wait."
+    : member && !auth.rooms ? "This is an earlier two-person community. Create a new community to use rooms."
+    : "Tabs at the same address in one browser profile connect automatically. Every member’s open tab helps deliver messages.";
+  $("inviteSelect").replaceChildren();
+  $("guestKey").value = $("hostKey").value = $("copyState").textContent = "";
+  for (const label of $("invitations").querySelectorAll(".inviteCommunity")) label.textContent = auth.community;
+  $("backup").hidden = true;
+  if (auth.owner) {
+    if (auth.names.length > 1) showInvite(auth.names.length);
+    updateInvites();
   }
-  // The core hands Tor work only to onionSend, so the other path has nothing to carry it.
-  if (tor) onionSend = request;
-  else transport = request;
-  // A tab that was away learns the directory choices of whoever is here.
-  if (member) setInterval(() => { if (!stopped) call("app_announce",tab,delivery); },60000);
+  const listing = auth.owner && saved.get(auth.place + "public");
+  $("my-listing").hidden = !listing;
+  $("publish-list").replaceChildren();
+  if (listing) {
+    call("app_public_code",listing);
+    $("publish-list").innerHTML = decoded(8);
+  }
+  $("listing-input").value = $("listing-result").textContent = "";
+  $("catalog").replaceChildren();
+  for (const [k,v] of saved) if (k.startsWith(auth.place + "listing/")) showListing(v);
+}
+
+function showInvite(index) {
+  const {auth} = front;
+  $("copyState").textContent = "";
+  $("manual").open = false;
+  $("copyGuest").textContent = "Copy invite";
+  $("inviteName").textContent = "Invite " + auth.names[index-1];
+  if (!call("app_invitation",auth.at,index)) return;
+  $("guestKey").value = decoded(0);
+  $("inviteSelect").replaceChildren(...auth.names.slice(1).map((n,i) => new Option(n,String(i+2))));
+  $("inviteSelect").value = String(index);
+  $("invitePicker").hidden = auth.names.length < 3;
+  $("hostKey").value = text.decode(saved.get(auth.place + "host"));
+}
+
+function updateInvites() {
+  const {auth,tor} = front, hasGuest = auth.names.length > 1;
+  $("backup").hidden = tor || !hasGuest;
+  $("existingInvite").hidden = !hasGuest;
+  $("anotherGuest").hidden = !auth.space;
+}
+
+function manageInvites() {
+  const dialog = $("invitations");
+  function openInvites(share) {
+    const {auth} = front;
+    const page = call("app_invite_page", Number(auth.names.length > 1), Number(auth.space), Number(share));
+    if (!page) return;
+    $("links").open = false;
+    $("share").hidden = page !== 2;
+    $("addGuest").hidden = page !== 1;
+    $("inviteTitle").textContent = page === 2 ? "Invite ready" : "Invite someone";
+    $("inviteError").textContent = "";
+    $("guest").value = "";
+    if (page === 2) showInvite(Number($("inviteSelect").value) || 2);
+    if (!dialog.open) dialog.showModal();
+    dialog.scrollTop = 0;
+    (page === 1 ? $("guest") : $("copyGuest")).focus();
+  }
+  $("inviteSelect").onchange = () => showInvite(Number($("inviteSelect").value));
+  $("existingInvite").onclick = () => openInvites(true);
+  $("anotherGuest").onclick = () => openInvites(false);
+  document.addEventListener("click", event => {
+    if (front.auth.owner && event.target.closest("#inviteSomeone,#inviteFromChat")) openInvites(false);
+  });
+  $("guest").oninput = () => { $("inviteError").textContent = ""; };
+  $("guest").onkeydown = event => {
+    if (event.key === "Enter" && !event.isComposing) {
+      event.preventDefault();
+      $("makeInvite").click();
+    }
+  };
+  dialog.oncancel = event => { if ($("makeInvite").disabled) event.preventDefault(); };
+  $("makeInvite").onclick = async () => {
+    const name = field("guest");
+    if (!name) { $("inviteError").textContent = "Enter a guest name."; return; }
+    $("inviteError").textContent = "";
+    $("makeInvite").disabled = $("closeInvite").disabled = $("existingInvite").disabled = true;
+    try {
+      // This dialog stays open and in front until the change is saved, so the community cannot change here.
+      await front.addMember(name);
+      if (stopped) return;
+      $("guest").value = "";
+      showInvite(front.auth.names.length);
+      updateInvites();
+      openInvites(true);
+    } catch (error) {
+      if (!stopped) $("inviteError").textContent = error.message;
+    } finally { $("makeInvite").disabled = $("closeInvite").disabled = $("existingInvite").disabled = false; }
+  };
+  $("copyGuest").onclick = async () => {
+    const selected = $("guestKey").value;
+    try {
+      await navigator.clipboard.writeText(selected);
+      if ($("guestKey").value !== selected) return;
+      $("copyState").textContent = "Copied. Send it privately or try the guest tab below.";
+      $("copyGuest").textContent = "Invite copied";
+    } catch {
+      if ($("guestKey").value !== selected) return;
+      $("manual").open = true;
+      $("guestKey").select();
+      $("copyGuest").textContent = "Select Copy in your browser";
+    }
+  };
+  $("closeInvite").onclick = () => dialog.close();
+  dialog.onclose = () => { $("manual").open = false; $("guest").value = ""; };
+}
+
+// Joins or creates another community in the open profile. mailbox/profile.blood decides whether it may.
+function manageCommunities() {
+  const dialog = $("adding"), wrong = $("addProblem");
+  let action, busy = false;
+  function mode(next) {
+    action = next;
+    for (const button of $("addModes").querySelectorAll("button")) button.setAttribute("aria-pressed",String(button.dataset.add === next));
+    $("addJoin").hidden = next !== "accept";
+    $("addCreate").hidden = next !== "create";
+    $("addSave").textContent = next === "create" ? "Create community" : "Join community";
+    wrong.textContent = "";
+    $(next === "create" ? "addTitle" : "addTicket").focus();
+  }
+  function inspect() {
+    $("addSeen").textContent = wrong.textContent = "";
+    const value = field("addTicket");
+    if (!value) return;
+    if (!call("app_preview_added",utf8.encode(value),utf8.encode(torNetwork))) { wrong.textContent = decoded(31); return; }
+    const {community,name} = JSON.parse(decoded(24));
+    $("addSeen").textContent = community + ". You join as " + name + ".";
+  }
+  async function add() {
+    if (busy) return;
+    const first = field(action === "create" ? "addTitle" : "addTicket"), name = field("addName");
+    if (!first || action === "create" && !name) {
+      wrong.textContent = action === "create" ? "Enter a community name and your display name." : "Paste an invite first.";
+      return;
+    }
+    const at = call("app_add",utf8.encode(action),utf8.encode(first),utf8.encode(name),utf8.encode(torNetwork));
+    if (stopped) return;
+    if (!at) { wrong.textContent = decoded(31); return; }
+    busy = $("addSave").disabled = $("closeAdding").disabled = true;
+    try {
+      // Nothing of it may leave before it is saved.
+      await durable;
+      if (stopped) return;
+      const home = connect(at);
+      home.start();
+      dialog.close();
+      showHome(home);
+      $("communities").querySelector("[aria-current]").focus();
+    } catch (error) { crash(error); }
+    finally { busy = $("addSave").disabled = $("closeAdding").disabled = false; }
+  }
+  document.addEventListener("click", event => {
+    const button = event.target.closest("button");
+    if (button?.dataset.community) showHome(homes.get(handle(button.dataset.community)));
+    if (button?.id !== "addCommunity" && button?.id !== "me-add") return;
+    for (const id of ["addTicket","addTitle","addName"]) $(id).value = "";
+    $("addSeen").textContent = "";
+    call("app_add_note",Number(front.tor),Number(!!torNetwork));
+    $("addNote").textContent = decoded(15);
+    dialog.showModal();
+    mode("accept");
+  });
+  for (const button of $("addModes").querySelectorAll("button")) button.onclick = () => mode(button.dataset.add);
+  $("addTicket").oninput = inspect;
+  for (const id of ["addTitle","addName"]) $(id).onkeydown = event => {
+    if (event.key === "Enter" && !event.isComposing) add();
+  };
+  $("addSave").onclick = add;
+  $("closeAdding").onclick = () => dialog.close();
+  dialog.oncancel = event => { if (busy) event.preventDefault(); };
+}
+
+// Opens every community of the profile. The first one is on screen.
+function openProfile(ats) {
+  desk = call("app_window");
+  const opened = ats.map(connect), [first] = opened;
   $("pass").value = "";
   $("gate").remove();
-  if (!member) $("nav").replaceChildren();
+  if (!first.member) $("nav").replaceChildren();
   $("links").hidden = false;
   $("lock").hidden = false;
   $("clock").before($("links"), $("lock"));
-  if (tor) {
+  if (first.tor) {
     // Nothing else in this tab may open a peer connection either.
     globalThis.RTCPeerConnection = undefined;
     const chip = document.createElement("button");
     chip.id = "torState";
     chip.className = "signal";
-    chip.dataset.state = "connecting";
     chip.dataset.help = "Connection";
-    chip.title = "Connecting to Tor";
-    chip.setAttribute("aria-label",chip.title);
     chip.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#icon-tor-wait"/></svg>';
     $("status").after(chip);
     $("pair").remove();
-    $("connectNote").textContent = "This community only uses the private Tor network. Members can join from any device that can open this page. Every open tab helps deliver. If nobody else is here, messages wait.";
     $("deviceNote").textContent = "This invite works on other devices too. Open this same address there and choose Join.";
   }
   document.addEventListener("pointerdown", event => {
@@ -126,148 +352,45 @@ function connect(auth) {
       $("links").querySelector("summary").focus();
     }
   });
-  $("role").textContent = auth.community + (member ? " · Member" : " · Volunteer");
   $("lock").onclick = async () => {
-    link.close();
+    for (const home of homes.values()) home.close();
     stopped = true;
     document.body.replaceChildren();
     await durable;
     location.reload();
   };
-  if (!auth.rooms && member) {
-    $("connectNote").textContent = "This is an earlier two-person community. Create a new community to use rooms.";
+  $("import-list").onclick = importListings;
+  manageInvites();
+  manageRooms();
+  if (first.member) manageCommunities();
+  for (const home of opened) home.start();
+  if (stopped) return;
+  showHome(first);
+  if (first.member && vault.used) manageKeys(vault);
+}
+
+function importListings() {
+  const lines = field("listing-input").split(/\r?\n/);
+  const result = $("listing-result");
+  result.classList.remove("success");
+  if (lines.length > 32) {
+    result.textContent = "Add up to 32 listings at a time.";
+    return;
   }
-  if (owner) {
-    $("role").textContent = "Mailbox running in this tab";
-    function showInvite(index) {
-      $("copyState").textContent = "";
-      $("manual").open = false;
-      $("copyGuest").textContent = "Copy invite";
-      $("inviteName").textContent = "Invite " + auth.names[index-1];
-      if (!call("app_invitation",auth.at,index)) return;
-      $("guestKey").value = decoded(0);
-      $("inviteSelect").replaceChildren(...auth.names.slice(1).map((n,i) => new Option(n,String(i+2))));
-      $("inviteSelect").value = String(index);
-      $("invitePicker").hidden = auth.names.length < 3;
-      $("hostKey").value = text.decode(saved.get("host"));
-    }
-    $("inviteSelect").onchange = () => showInvite(Number($("inviteSelect").value));
-    if (auth.rooms) manageRooms(() => auth,(room,title,mask) =>
-      changed(call("app_change_room",auth.at,tab,delivery,utf8.encode(room),utf8.encode(title),mask,network)));
-    if (auth.names.length > 1) showInvite(auth.names.length);
-    const dialog = $("invitations");
-    document.body.dataset.owner = "yes";
-    const hasGuest = () => auth.names.length > 1;
-    function updateInvites() {
-      $("backup").hidden = tor || !hasGuest();
-      $("existingInvite").hidden = !hasGuest();
-      $("anotherGuest").hidden = !auth.space;
-    }
-    function openInvites(share) {
-      const page = call("app_invite_page", Number(hasGuest()), Number(auth.space), Number(share));
-      if (!page) return;
-      $("links").open = false;
-      $("share").hidden = page !== 2;
-      $("addGuest").hidden = page !== 1;
-      $("inviteTitle").textContent = page === 2 ? "Invite ready" : "Invite someone";
-      $("inviteError").textContent = "";
-      $("guest").value = "";
-      if (page === 2) showInvite(Number($("inviteSelect").value) || 2);
-      if (!dialog.open) dialog.showModal();
-      dialog.scrollTop = 0;
-      (page === 1 ? $("guest") : $("copyGuest")).focus();
-    }
-    for (const label of dialog.querySelectorAll(".inviteCommunity")) label.textContent = auth.community;
-    updateInvites();
-    $("existingInvite").onclick = () => openInvites(true);
-    $("anotherGuest").onclick = () => openInvites(false);
-    document.addEventListener("click", event => {
-      if (event.target.closest("#inviteSomeone,#inviteFromChat")) openInvites(false);
-    });
-    $("guest").oninput = () => { $("inviteError").textContent = ""; };
-    $("guest").onkeydown = event => {
-      if (event.key === "Enter" && !event.isComposing) {
-        event.preventDefault();
-        $("makeInvite").click();
-      }
-    };
-    dialog.oncancel = event => { if ($("makeInvite").disabled) event.preventDefault(); };
-    $("makeInvite").onclick = async () => {
-      const name = field("guest");
-      if (!name) { $("inviteError").textContent = "Enter a guest name."; return; }
-      $("inviteError").textContent = "";
-      $("makeInvite").disabled = $("closeInvite").disabled = $("existingInvite").disabled = true;
-      try {
-        await changed(call("app_add_member",auth.at,tab,delivery,utf8.encode(name),network));
-        if (stopped) return;
-        $("guest").value = "";
-        showInvite(auth.names.length);
-        updateInvites();
-        openInvites(true);
-      } catch (error) {
-        if (!stopped) $("inviteError").textContent = error.message;
-      } finally { $("makeInvite").disabled = $("closeInvite").disabled = $("existingInvite").disabled = false; }
-    };
-    $("copyGuest").onclick = async () => {
-      const selected = $("guestKey").value;
-      try {
-        await navigator.clipboard.writeText(selected);
-        if ($("guestKey").value !== selected) return;
-        $("copyState").textContent = "Copied. Send it privately or try the guest tab below.";
-        $("copyGuest").textContent = "Invite copied";
-      } catch {
-        if ($("guestKey").value !== selected) return;
-        $("manual").open = true;
-        $("guestKey").select();
-        $("copyGuest").textContent = "Select Copy in your browser";
-      }
-    };
-    if (saved.has("public")) {
-      call("app_public_code", saved.get("public"));
-      $("publish-list").innerHTML = decoded(8);
-      $("my-listing").hidden = false;
-    }
-    $("links").open = false;
-    $("closeInvite").onclick = () => dialog.close();
-    dialog.onclose = () => { $("manual").open = false; $("guest").value = ""; };
+  const rejected = [];
+  let added = 0;
+  for (const line of lines) {
+    const token = utf8.encode(line.trim());
+    if (showListing(token)) {
+      saved.set(front.auth.place + "listing/" + decoded(9),token);
+      added++;
+    } else if (line.trim()) rejected.push(line);
   }
-  for (const [k,v] of saved) if (k.startsWith("listing/")) showListing(v);
-  $("import-list").onclick = () => {
-    const lines = field("listing-input").split(/\r?\n/);
-    const result = $("listing-result");
-    result.classList.remove("success");
-    if (lines.length > 32) {
-      result.textContent = "Add up to 32 listings at a time.";
-      return;
-    }
-    const rejected = [];
-    let added = 0;
-    for (const line of lines) {
-      const token = utf8.encode(line.trim());
-      if (showListing(token)) {
-        saved.set("listing/" + decoded(9),token);
-        added++;
-      } else if (line.trim()) rejected.push(line);
-    }
-    if (added) persist();
-    $("listing-input").value = rejected.join("\n");
-    result.classList.toggle("success", !!added && !rejected.length);
-    result.textContent = rejected.length ? added + " verified. Check the remaining lines."
-      : added ? added + (added === 1 ? " listing verified." : " listings verified.") : "Paste a listing first.";
-  };
-  if (member) {
-    // Nothing here may be sealed without ML-KEM. Say so before the core refuses each message.
-    if (!(auth.pair instanceof Uint8Array)) throw Error("This profile has no post-quantum keys. Nothing was opened.");
-    // The signed record already pins the network. The saved pin is checked again on every reopening.
-    if (tor) launch(saved.has("onion-network") ? "" : auth.invite,true,torNetwork,auth.pair);
-    else launch(auth.invite, false, "", auth.pair);
-    if (auth.rooms && !call("app_install_rooms",auth.at,tab)) throw Error("Could not install this room roster.");
-    if (vault.used) manageKeys(vault);
-  }
-  else {
-    $("status").textContent = auth.community;
-    $("people").innerHTML = "<div class='gate'><h1>Mailbox running</h1><p>Keep this tab open for offline delivery. Lock the profile to stop.</p></div>";
-  }
+  if (added) persist();
+  $("listing-input").value = rejected.join("\n");
+  result.classList.toggle("success", !!added && !rejected.length);
+  result.textContent = rejected.length ? added + " verified. Check the remaining lines."
+    : added ? added + (added === 1 ? " listing verified." : " listings verified.") : "Paste a listing first.";
 }
 
 function showListing(token) {
@@ -277,7 +400,7 @@ function showListing(token) {
   row.id = id;
   row.innerHTML = decoded(8);
   row.querySelector(".forget").onclick = () => {
-    saved.delete("listing/" + id.slice(8));
+    saved.delete(front.auth.place + "listing/" + id.slice(8));
     row.remove();
     $("listing-result").textContent = "";
     persist();
@@ -399,11 +522,12 @@ async function accessProfile(action,selectedId) {
   const first = action === "create" ? field("community") : field("ticket");
   const onion = Number($("useTor").checked);
   return unlock(oldName || id, pass, step === 1, async () => {
-    const at = call("app_enter",utf8.encode(action),utf8.encode(first),utf8.encode(field("myname")),onion,utf8.encode(torNetwork));
-    if (!at) throw refusal();
+    const entered = call("app_enter",utf8.encode(action),utf8.encode(first),utf8.encode(field("myname")),onion,utf8.encode(torNetwork));
+    if (!entered) throw refusal();
+    const ats = decoded(23).trim().split("\n").map(handle);
     await durable;
     if (vault.used) rememberKey(vault.used);
-    connect(membership(at));
+    openProfile(ats);
   }, id);
 }
 // Check a pasted ticket before asking the guest to create a profile. Keep the

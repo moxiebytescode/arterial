@@ -1,7 +1,7 @@
 // The thin browser side of web/wasm/exports.blood. It moves bytes between the Wasm core, IndexedDB and
 // the DOM, and decides nothing about the workspace.
 
-const PANES = ["status", "nav", "people", "thread", "composer", "notice", "announce", "dock", "titlebar", "account", "asking"];
+const PANES = ["status", "nav", "people", "thread", "composer", "notice", "announce", "dock", "titlebar", "account", "asking", "communities"];
 const TICK_MS = 1000;
 
 const $ = (id) => document.getElementById(id);
@@ -9,8 +9,13 @@ const utf8 = new TextEncoder();
 const text = new TextDecoder();
 
 let wasm;
-let tab = 0n;
 let stopped = false;
+
+// The communities of the open profile, under the number that Blood gave each. All stay connected. `front` is
+// the one on screen, and `tab` its workspace. web/static/portal.js opens and switches them.
+const homes = new Map();
+let front;
+let tab = 0n;
 
 /** Shows why the page cannot go on, and lets nothing else run. */
 function stop(title, words) {
@@ -217,12 +222,8 @@ function commit() {
   sends = [];
 }
 
-// Requests. Each ends in exactly one app_reply or app_lost. The page installs its one route when a
-// community opens. Until then nothing can leave.
-let transport = tag => call("app_lost", tab, tag);
-let onionSend = transport;
-// Whether a member signed a frame. Nobody has, until a community opens.
-let signed = () => false;
+// Requests. Each ends in exactly one app_reply or app_lost. Blood names the community of every frame, and only
+// that community's own link carries it.
 
 // Window placement is local to this tab. The Blood shell owns which window is visible.
 const frame = $("desktop");
@@ -258,7 +259,7 @@ titlebar.addEventListener("pointerdown", event => {
 titlebar.addEventListener("lostpointercapture", () => { drag = null; });
 titlebar.addEventListener("pointermove", event => {
   if (!drag || !titlebar.hasPointerCapture(event.pointerId)) return;
-  const x = Math.max(6 - drag.left, Math.min(event.clientX - drag.x, innerWidth - frame.offsetWidth - drag.left - 6));
+  const x = Math.max($("communities").getBoundingClientRect().right + 6 - drag.left, Math.min(event.clientX - drag.x, innerWidth - frame.offsetWidth - drag.left - 6));
   const y = Math.max($("bar").offsetHeight - drag.top, Math.min(event.clientY - drag.y,
     $("shelf").offsetTop - frame.offsetHeight - drag.top));
   frame.style.transform = "translate(" + x + "px," + y + "px)";
@@ -267,7 +268,7 @@ titlebar.addEventListener("dblclick", event => {
   if (!event.target.closest("button")) titlebar.querySelector("[data-arg=resize]")?.click();
 });
 
-// Painting.
+// Painting. Every room and person has an ID of its own, so the drafts of two communities cannot meet.
 
 const drafts = new Map();
 
@@ -301,15 +302,13 @@ function paint(pane, html) {
   const editing = el.querySelector("#file-value");
   const editMode = el.querySelector(".file-editor")?.dataset.mode;
   const caret = focused === "file-search" ? document.activeElement.selectionStart : null;
-  const form = el.querySelector("form");
-  if (form) drafts.set(form.dataset.peer, $("text").value);
+  keepDrafts(el);
   const thread = el.id === "thread";
   const peer = thread && el.querySelector("ol")?.dataset.peer;
   const atEnd = thread && el.scrollHeight - el.scrollTop - el.clientHeight < 80;
 
   if (el === titlebar) centerWindow();
   const menuOpen = $("me")?.open;
-  for (const box of el.querySelectorAll("[data-draft]")) drafts.set("poll/" + box.dataset.draft, box.value);
   el.innerHTML = html;
   if (el.id === "account" && $("me")) $("me").open = !!menuOpen;
 
@@ -331,6 +330,29 @@ function paint(pane, html) {
   if (focused) $(focused)?.focus({preventScroll:true});
   if (caret !== null) $("file-search")?.setSelectionRange(caret, caret);
   if (thread && (atEnd || peer !== el.querySelector("ol")?.dataset.peer)) el.scrollTop = el.scrollHeight;
+}
+
+function keepDrafts(el) {
+  const form = el.querySelector("form");
+  if (form) drafts.set(form.dataset.peer, $("text").value);
+  for (const box of el.querySelectorAll("[data-draft]")) drafts.set("poll/" + box.dataset.draft, box.value);
+}
+
+// Puts a community on screen. Every pane is emptied first, because `paint` carries things over from what it
+// replaces.
+function showHome(home) {
+  if (home === front || stopped) return;
+  for (const pane of PANES) {
+    if (pane === "communities") continue;
+    if (front) keepDrafts($(pane));
+    $(pane).replaceChildren();
+  }
+  front?.leave();
+  front = home;
+  tab = home.tab;
+  home.show();
+  centerWindow();
+  if (tab) call("app_show",tab);
 }
 
 function stamp(time) {
@@ -478,7 +500,7 @@ const env = {
   host_pq_verify: (k, kn, m, mn, s, sn) => quantum("pq_verify",[[k,kn],[m,mn],[s,sn]]),
   host_pq_encap: (s, sn, c, cn, t, tn, o, on) => quantum("pq_encap",[[s,sn],[c,cn]],[[t,tn],[o,on]]),
   host_pq_decap: (s, sn, t, tn, o, on) => quantum("pq_decap",[[s,sn],[t,tn]],[[o,on]]),
-  host_signed: (signer, frame, n, sign, sn) => Number(signed(signer, view(frame, n), view(sign, sn))),
+  host_signed: (at, signer, frame, n, sign, sn) => Number(homes.get(at).signed(signer, view(frame, n), view(sign, sn))),
   host_emit: (field, ptr, n) => { outputs[field] = view(ptr, n).slice(); },
   host_store_size: (k, kn) => BigInt(saved.get(string(k, kn))?.length ?? -1),
   host_store_read: (k, kn, out, n) => view(out, n).set(saved.get(string(k, kn))),
@@ -501,13 +523,13 @@ const env = {
   },
   host_now_ms: () => BigInt(Date.now()),
   host_random: (out, n) => void crypto.getRandomValues(view(out, n)),
-  host_onion(tag, bulk, frame, n) {
+  host_onion(at, tag, bulk, frame, n) {
     const bytes = view(frame, n).slice();
-    sends.push(() => onionSend(tag, bulk, bytes));
+    sends.push(() => homes.get(at).onionSend(tag, bulk, bytes));
   },
-  host_send(tag, bulk, frame, n) {
+  host_send(at, tag, bulk, frame, n) {
     const bytes = view(frame, n).slice();
-    sends.push(() => transport(tag, bulk, bytes));
+    sends.push(() => homes.get(at).transport(tag, bulk, bytes));
   },
   host_paint: (pane, html, n) => paint(pane, string(html, n)),
   host_preview: (ptr, n) => previewFile(view(ptr, n)),
@@ -644,18 +666,18 @@ document.addEventListener("submit", async (event) => {
       $("thread").scrollTop = $("thread").scrollHeight;
     }
   } catch {
-    act("unreadable-file", "");
+    if (form.isConnected) act("unreadable-file", "");
   } finally {
     composing = false;
   }
 });
 
-// `pair` is this profile's ML-KEM secret, or empty when the community keeps one for each member.
-function launch(invite, onion, network, pair) {
-  tab = call("app_open", utf8.encode(invite), Number(onion), utf8.encode(network), pair);
+// Opens the workspace of community `at`. `pair` is this profile's ML-KEM secret, or empty when the community
+// keeps one for each member.
+function launch(at, invite, onion, network, pair) {
+  const tab = call("app_open", at, desk, utf8.encode(invite), Number(onion), utf8.encode(network), pair);
   if (!tab) return stop("Cannot open profile", onion ? "Invalid Tor invite or changed or missing network pin. No connection was made." : "Invalid saved workspace.");
-  call("app_tick", tab);
-  setInterval(() => call("app_tick", tab), TICK_MS);
+  return tab;
 }
 
 // Hold the exclusive lock until this document goes away.
