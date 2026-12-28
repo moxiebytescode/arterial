@@ -516,9 +516,8 @@ async function enter(action, selectedId = null) {
 async function accessProfile(action,selectedId) {
   const start = networkStart();
   const usingKey = !$("keyInfo").hidden;
-  const oldName = !usingKey && action === "resume" && $("previous").open ? field("oldName") : "";
   const invited = action === "volunteer" ? !$("volunteer").hidden : !$("preview").hidden;
-  const facts = [field("community"),field("myname"),invited,usingKey,generated,$("kept").checked,oldName || selectedId];
+  const facts = [field("community"),field("myname"),invited,usingKey,generated,$("kept").checked,selectedId];
   const step = call("app_gate",utf8.encode(action),facts.reduce((bits,fact,i) => bits | (fact ? 1 << i : 0),0),start,$("pass").value.length);
   if (!step) return problem(decoded(31));
   let id = selectedId;
@@ -547,14 +546,14 @@ async function accessProfile(action,selectedId) {
   }
   const first = action === "create" ? field("community") : field("ticket");
   const onion = Number($("useTor").checked);
-  return unlock(oldName || id, pass, step === 1, async () => {
+  return unlock(id, pass, step === 1, async () => {
     const entered = call("app_enter",utf8.encode(action),utf8.encode(first),utf8.encode(field("myname")),onion,utf8.encode(torNetwork));
     if (!entered) throw refusal();
     const ats = decoded(23).trim().split("\n").map(handle);
     await durable;
     if (vault.used) rememberKey(vault.used);
     openProfile(ats);
-  }, id);
+  });
 }
 // Check a pasted ticket before asking the guest to create a profile. Keep the
 // input local and recheck on submit.
@@ -610,9 +609,8 @@ function desktop() {
     el.innerHTML = '<svg aria-hidden="true" class="icon" viewBox="0 0 64 64"><use href="#icon-' + name + '"/></svg><span>' + name + '</span>';
     $("nav").append(el);
   }
-  let words;
+  let words, returning = false;
   function method(key) {
-    const returning = !$("returning").hidden;
     call("app_gate_words",utf8.encode(returning ? "resume" : $("join").hidden ? "new" : "join"),Number(key));
     words = JSON.parse(decoded(24));
     clearChoices();
@@ -621,7 +619,6 @@ function desktop() {
     $("passwordFields").hidden = key;
     $("keyInfo").hidden = !key;
     $("keyLabel").hidden = !key;
-    $("previous").hidden = key;
     $("passwordLabel").hidden = key;
     $("intro").textContent = words.intro;
     $("passwordLabel").textContent = words.password;
@@ -642,8 +639,9 @@ function desktop() {
     for (const section of ["new","create"]) $(section).hidden = id !== "new";
     $("volunteer").hidden = true;
     for (const section of ["join","accept"]) $(section).hidden = id !== "join";
-    for (const section of ["returning","resume"]) $(section).hidden = id !== "resume";
-    const returning = id === "resume";
+    returning = id === "resume";
+    $("resume").hidden = !returning;
+    $("pass").placeholder = returning ? "" : "12 or more characters";
     method(returning && $("gate").dataset.preferKey === "yes");
     $("passwordTools").hidden = returning;
     $("hint").textContent = words.hint;
@@ -698,10 +696,8 @@ function desktop() {
   };
   function resetSelection() {
     clearChoices();
-    $("resume").hidden = $("returning").hidden;
+    $("resume").hidden = !returning;
   }
-  $("oldName").oninput = resetSelection;
-  $("previous").ontoggle = resetSelection;
   $("pass").oninput = () => {
     resetSelection();
     $("copyPass").hidden = !$("pass").value;

@@ -245,18 +245,11 @@ Several matches require an explicit choice. The app rereads and verifies
 the selected snapshot under an exclusive lock. Unlock time grows with the
 number and size of stored profiles.
 
-To reopen data saved before automatic IDs, select **Unlock → Open an older named profile** and enter the original name and password.
-Older classical profiles no longer open. Their data stays where it is.
-Existing storage keys and records stay in place. Keep using the same
-browser profile and origin, including the same localhost port.
+Keep using the same browser profile and origin, including the same localhost port.
 
 The Blood selection model in `web/vault_tests.blood` explores 18 transitions
 and rejects a version that opens the first of several matches. The Chrome
 peer test covers password selection, incorrect passwords and writer locks.
-To test backwards compatibility, save the earlier bundle as
-`build/previous-named.html` before rebuilding. Run
-`build/baseline "$CHROME" "$PWD/build" "$ARTERIAL_MOUNT" named`
-inside the same ephemeral encrypted test environment as `web/check`.
 
 The browser stores one AES-GCM snapshot per profile, using WebCrypto with a fresh 96-bit IV per write and a 128-bit random salt. Passwords use PBKDF2-HMAC-SHA-256 with 600,000 iterations. The vault slot is authenticated. Keys, invitations, private cards, queued jobs, contents, grants, listings and layout are inside the ciphertext. No passphrase or vault key is persisted by the app. A Web Lock serializes writers. Requests and volunteer replies wait for the preceding transaction. A bad password, changed snapshot or failed write cannot silently select plaintext persistence.
 

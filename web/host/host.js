@@ -135,11 +135,10 @@ async function sealSnapshot(id, key, plain) {
 const entriesNow = () => utf8.encode(JSON.stringify([...saved].map(([k,v]) => [k,v.toBase64()])));
 
 // `password` is what the person typed, or {id, material} of a passkey or security key.
-async function openStore(label, password, creating, profileId) {
+async function openStore(id, password, creating) {
   if (!crypto.subtle || !navigator.locks) throw Error("Use a local file, localhost or HTTPS.");
   const passkey = typeof password !== "string";
-  if (passkey !== (profileId?.startsWith("peer-pk1/") ?? false)) throw Error("Choose the unlock method used to create this profile.");
-  const id = profileId ?? new Uint8Array(await crypto.subtle.digest("SHA-256", utf8.encode("arterial-v2/" + label))).toHex();
+  if (passkey !== id.startsWith("peer-pk1/")) throw Error("Choose the unlock method used to create this profile.");
   await openDatabase();
   const snapshot = await transaction(id);
   const found = Number(snapshot !== undefined);
@@ -687,12 +686,12 @@ function launch(at, invite, onion, network, pair) {
 }
 
 // Hold the exclusive lock until this document goes away.
-function unlock(label, password, create, ready, profileId = null) {
+function unlock(id, password, create, ready) {
   if (!navigator.locks) return problem("Use a local file, localhost or HTTPS.");
-  return navigator.locks.request(profileId ? "arterial-peer/" + profileId : "arterial-v2/" + label, { ifAvailable:true }, async lock => {
+  return navigator.locks.request("arterial-peer/" + id, { ifAvailable:true }, async lock => {
     if (!lock) return problem("This profile is already open in another tab.");
     try {
-      await openStore(label, password, create, profileId);
+      await openStore(id, password, create);
       await ready();
       await new Promise(() => {});
     } catch (error) {
