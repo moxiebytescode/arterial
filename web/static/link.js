@@ -8,6 +8,7 @@ const MAX_PACKET = 5*1024*1024;
 //   tor                     Whether the one way is Tor.
 //   send(bulk, to, packet)  Resolves once nothing more will come for the packet. False: it never left.
 //                           A request may be held first, so the packet is read when it leaves.
+//   show(on)                Whether the panel for pairing devices is this community's now.
 //   close()
 function communityLink(record, names, receive, changed) {
   const link = call("app_link_open",record,utf8.encode(torNetwork));
@@ -50,6 +51,7 @@ function communityLink(record, names, receive, changed) {
       waits.set(++last,{bulk,to,packet,done});
       step(1,last,bulk,!packet.reply);
     }),
+    show: on => way.show?.(on),
     close() {
       closed = true;
       clearTimeout(timer);
@@ -66,22 +68,31 @@ function localBus({room,workspace}, receive) {
   return {
     send(bulk, to, packet) {
       channel.postMessage(packet);
-      direct(packet);
+      direct.send(packet);
       return true;
     },
+    show: direct.show,
     close() {
       channel.close();
-      $("disconnect").click();
+      direct.end();
     }
   };
 }
 
-// Chrome supplies ordered data channels. No broker, ICE service or automatic dialing.
+// Chrome supplies ordered data channels. No broker, ICE service or automatic dialing. The panel shows one
+// community at a time. What it says about this one waits here while another is on screen.
 function devices(workspace,receive) {
+  const panel = {incoming:"",outgoing:"",paired:""};
+  let consent = false, shown = false;
+  const allowed = () => shown ? $("consent").checked : consent;
+  function say(id, words) {
+    panel[id] = words;
+    if (shown) $(id).value = words;
+  }
   const peers = new Set();
   const links = new Set();
   let pendingOffer;
-  const report = () => { $("paired").textContent = links.size + " direct connections"; };
+  const report = () => say("paired",links.size + " direct connections");
   function attach(dc) {
     dc.binaryType = "arraybuffer";
     let frame, offset;
@@ -95,7 +106,7 @@ function devices(workspace,receive) {
     dc.onopen = () => { links.add(send); report(); };
     dc.onclose = () => { links.delete(send); report(); };
     dc.onmessage = ({data}) => {
-      if (!$("consent").checked || stopped) return dc.close();
+      if (!allowed() || stopped) return dc.close();
       try {
         if (!frame) {
           if (typeof data !== "string" || data.length>256) return dc.close();
@@ -125,13 +136,13 @@ function devices(workspace,receive) {
       attach(e.channel);
     };
     pc.onicecandidate = event => {
-      if (!event.candidate && peers.has(pc)) $("outgoing").value = JSON.stringify({workspace,description:pc.localDescription});
+      if (!event.candidate && peers.has(pc)) say("outgoing",JSON.stringify({workspace,description:pc.localDescription}));
     };
     return pc;
   }
   async function pair(offer) {
-    if (!$("consent").checked) return $("paired").textContent = "Confirm address sharing first.";
-    $("outgoing").value = "";
+    if (!$("consent").checked) return say("paired","Confirm address sharing first.");
+    say("outgoing","");
     try {
       if (offer) {
         pendingOffer = connection();
@@ -149,21 +160,34 @@ function devices(workspace,receive) {
           await pendingOffer.setRemoteDescription(code.description);
           pendingOffer = null;
         }
-        $("incoming").value = "";
+        say("incoming","");
       }
-    } catch { $("paired").textContent = "Cannot pair. Check that both sides opened the same community and pasted the whole code."; }
+    } catch { say("paired","Cannot pair. Check that both sides opened the same community and pasted the whole code."); }
   }
-  $("offer").onclick = () => pair(true);
-  $("apply").onclick = () => pair(false);
-  $("disconnect").onclick = () => {
-    $("consent").checked = false;
+  function end() {
+    consent = false;
+    if (shown) $("consent").checked = false;
     for (const pc of peers) pc.close();
     peers.clear();
     links.clear();
     pendingOffer = null;
-    $("incoming").value = $("outgoing").value = "";
+    say("incoming","");
+    say("outgoing","");
     report();
-  };
-  $("consent").onchange = () => { if (!$("consent").checked) $("disconnect").click(); };
-  return packet => { for (const send of links) send(packet); };
+  }
+  function show(on) {
+    if (!on) {
+      consent = $("consent").checked;
+      panel.incoming = $("incoming").value;
+    }
+    shown = on;
+    if (!on) return;
+    $("consent").checked = consent;
+    for (const id in panel) $(id).value = panel[id];
+    $("offer").onclick = () => pair(true);
+    $("apply").onclick = () => pair(false);
+    $("disconnect").onclick = end;
+    $("consent").onchange = () => { if (!$("consent").checked) end(); };
+  }
+  return {send(packet) { for (const send of links) send(packet); },show,end};
 }
