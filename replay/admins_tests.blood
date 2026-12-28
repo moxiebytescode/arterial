@@ -55,7 +55,7 @@ enum ReignAct {
 }
 
 @derive(Copy, Eq, Show)
-enum RuleSlip { Nothing, AnyTerm, FirstHeard, Silent }
+enum RuleSlip { Nothing, AnyTerm, Silent }
 
 @derive(Copy)
 struct Rules {
@@ -89,7 +89,6 @@ fn Rules.tidy(m: Rules, s: Reign, k: Known) -> Known {
 fn Rules.hear(m: Rules, s: Reign, to: u64, heard: Known) -> Reign {
     let next = s
     let mine = s.tabs[to]
-    if m.slip is .FirstHeard && to != 0 && (mine.waits[0] || mine.waits[1]) && heard.rev == mine.rev { return s }
     let k = if heard.rev > mine.rev { heard } else { mine }
     for i in 0..2u64 { k.waits[i] = mine.waits[i] || heard.waits[i] }
     k = m.tidy(s, k)
@@ -173,7 +172,7 @@ fn Rules.shows(m: Rules, s: Reign) -> Reign {
 
 @derive(bind.Pack) struct RawSigned { body: Vec<u8>, signature: Vec<u8> }
 @derive(bind.Pack) struct RawTold { charter: RawSigned, steps: Vec<RawSigned> }
-@derive(Copy, bind.Pack) struct RawAdmin { slot: u32, last: arterial.Key }
+@derive(Copy, bind.Pack) struct RawAdmin { slot: u32, term: arterial.Key, last: arterial.Key }
 @derive(bind.Pack) struct RawTown { board: arterial.Board, keys: Vec<Vec<u8>>, kems: Vec<Vec<u8>>, boxes: Vec<Vec<Vec<u8>>> }
 @derive(bind.Pack) struct RawCharter { rev: u64, workspace: arterial.Key, name: str, tor: Vec<u8>, town: RawTown, admins: Vec<RawAdmin> }
 @derive(bind.Pack) enum RawEdit {
@@ -329,9 +328,12 @@ fn court(invites: bool, slip: CourtSlip = .Nothing) -> Court fails { arterial.ma
 fn Court.hear(mut c: Court, to: u64, from: u64, old: bool) {
     let mine = c.kept[c.tabs[to]].says
     if c.slip is .FirstHeard && to != 0 && !mine.steps.is_empty() && c.kept[from].says.rev == mine.rev { return }
-    // Reads the packet as if it had never heard that the role ended.
-    if c.slip is .ForgetsTheEnd && old { c.tabs[to] = c.start[to] }
+    // Only a copy from a role that ended, with a change that did not reach the creator.
+    let here = c.known(c.tabs[to])
+    let expired = c.slip is .ForgetsTheEnd && old && here.term != c.term && !here.dealt[0] && !mine.shown.has(false)
+    if expired { c.tabs[to] = c.start[to] }
     let heard = c.at(to, 100 + from, .Follow { packet: c.kept[from].packet.clone(), strict: true })
+    if expired { assert heard && c.kept[c.tabs[to]].says.shown.has(false) }
     if heard && c.slip is .Silent { let _ = c.at(to, 1, .Read) }
 }
 
@@ -343,7 +345,7 @@ fn Court.forge(c: Court, to: u64, charter: bool) -> Vec<u8> fails { std.Malforme
     let last = arterial.Key { raw: [7; 32] }
     if charter {
         k.rev += 1
-        k.admins.push(RawAdmin { slot: 4, last })
+        k.admins.push(RawAdmin { slot: 4, term: last, last })
         t.charter = paper(by_max, "charter", arterial.pack(k))
         t.steps = []
     }
@@ -416,6 +418,13 @@ test "admins and the creator agree in every order, and nobody loses a change uns
     let found = spec.try_explore(.{ name: "admins" })
     found.verdict.assert_proved()
     assert (found.space.states_len(), found.space.generated_edges()) == (11440, 287757)
+}
+
+test "the model catches an expired role and a silent loss" {
+    for (slip, rule) in [(RuleSlip.AnyTerm, "role_ends"), (.Silent, "no_silent_loss")] {
+        let proof = verify.spec<Rules, Reign, ReignAct>(Rules { slip }).try_explore(.{ name: "admins" }).verdict
+        verify.breaks("$slip", proof, .{ op: .Some(rule.clone()) }).assert_caught()
+    }
 }
 
 test "the real code does what the model says about invites" { court_conforms(true)? }
@@ -664,7 +673,7 @@ test "an admin manages only the private rooms they are in, and one room keeps on
 
 test "one admin can add only so much until the creator is back" {
     let c = cast_with_admins()?
-    for i in 0..arterial.mailbox.MAX_STEPS { assert c.play("Grace", .Room { room: "", title: "room $i", mask: 0 }) == "ok" }
+    for i in 0..16u64 { assert c.play("Grace", .Room { room: "", title: "room $i", mask: 0 }) == "ok" }
     assert c.play("Grace", .Room { room: "", title: "too many", mask: 0 }) == "Unfit.Full"
     // A page without that rule signs one more. Nobody takes it in or passes it on.
     let t = raw(c.tab("Grace")?.packet())?
@@ -705,7 +714,7 @@ test "someone whose invite did not count is told so, and their old tab changes n
     assert c.play("Ada", .Appoint { who: 1, on: false }) == "ok"
     assert c.hear("Grace", "Ada") == "ok"
     let lost = c.lost("Grace")?
-    assert lost.len() == 1 && lost[0].contains("Xia") && lost[0].contains("no longer an admin")
+    assert lost.len() == 1 && lost[0].contains("Xia") && lost[0].contains("before your admin role ended")
     assert c.play("Grace", .Invite("Xia")) == "Unfit.Manage"
     assert c.hear("Xia", "Ada") == "Unfit.Gone"
     let before = c.tab("Ada")?.packet()
@@ -754,4 +763,14 @@ test "a step beyond the byte budget is neither saved nor passed along" {
     assert c.play("Max", .Hear(t.packet())) == "Unfit.Update"
     assert c.tab("Max")?.packet() == before
     assert c.play("Max", .Hear(Vec.filled<u8>(1_200_001, 0))) == "Unfit.Update"
+}
+
+test "a returning admin hears why an invite from their earlier term stopped working" {
+    let c = cast_with_admins()?
+    assert c.play("Grace", .Invite("Sam")) == "ok"
+    for on in [false, true] { assert c.play("Ada", .Appoint { who: 1, on }) == "ok" }
+    assert c.hear("Grace", "Ada") == "ok"
+    assert c.tab("Grace")?.manages()
+    assert c.lost("Grace")?[0].contains("before your admin role ended")
+    assert c.play("Grace", .Invite("Sam")) == "ok"
 }
