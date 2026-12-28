@@ -14,14 +14,16 @@ pub fn main() -> u8 {
         try {
             let args = std.os.args()
             let stay = args.len() == 2 && args[1] == "stay"
-            let snow = args.len() == 2 && args[1] == "snow"
+            let snow = args.len() == 3 && args[1] == "snow"
             let hosts = args.len() == 3 && args[1] == "host"
             let calls = args.len() == 3 && args[1] == "call"
-            if args.len() != 1 && !stay && !snow && !hosts && !calls { fail Problem { what: "usage: tor.probe CLIENT_CONF [stay | snow | host SEED | call ADDRESS]" } }
+            if args.len() != 1 && !stay && !snow && !hosts && !calls { fail Problem { what: "usage: tor.probe CLIENT_CONF [stay | snow PORT | host SEED | call ADDRESS]" } }
             let text = (try std.text.from_utf8(std.sys.Fs.read(args[0])?)).ok() ?? fail Problem { what: "${args[0]} is not text" }
             if snow {
                 let onion = tor.Onion.from_config(text)?
-                three_requests(text, address_of(onion.key), true)?
+                let port = (try std.num.parse_u64(args[2])).ok() ?? 0
+                if port == 0 || port > 65535 { fail Problem { what: "invalid Snowflake server port" } }
+                three_requests(text, address_of(onion.key), port.to_u16())?
             } else if hosts { serve(text, args[2])? }
             else if calls { three_requests(text, args[2])? }
             else if stay { outlast(text)? } else { run(text)? }
@@ -47,22 +49,22 @@ fn now_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns
 struct Outcome { conn: u64, request: Vec<u8>, answer: Vec<u8>, end: Option<str> }
 
 /// Loads the directory, then starts the requests, `every_ms` apart. `.Err` is a link that was not trusted.
-fn exchange(config: str, requests: Vec<(str, u16, Vec<u8>)>, every_ms: u64 = 0, snow: bool = false) -> Result<Vec<Outcome>, tor.Bad>
+fn exchange(config: str, requests: Vec<(str, u16, Vec<u8>)>, every_ms: u64 = 0, server: u16 = 0) -> Result<Vec<Outcome>, tor.Bad>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem, tor.Bad, std.sys.IoError } {
     let read = tor.Config.parse(config)?
     let raw = (try std.sys.Random.bytes(32)).ok() ?? fail Problem { what: "no randomness" }
     let seed: [u8; 32] = [0; 32]
     for i in 0..32u64 { seed[i] = raw[i] }
     let start = now_ms()
+    let snow = server != 0
     if snow != read.bridge.is_some() { fail Problem { what: "transport does not match the fixture" } }
-    let port = if snow { (read.entry_port.to_u64() + 792).to_u16() } else { read.entry_port }
-    let endpoint = if snow { std.sys.SocketAddr.localhost(port) } else { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(read.entry_addr), read.entry_port) }
+    let endpoint = if snow { std.sys.SocketAddr.localhost(server) } else { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(read.entry_addr), read.entry_port) }
     let fd = std.sys.Net.connect(endpoint, .None)?
     defer std.sys.Net.close_quiet(move fd)
     let poller = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poller) ?? ()
     std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
-    if snow { upgrade(fd, port)? }
+    if snow { upgrade(fd, server)? }
     let frames: Vec<u8> = []
     let loss = Lossy {}
     let client = tor.Client.start(read, seed, start)
@@ -109,7 +111,10 @@ fn exchange(config: str, requests: Vec<(str, u16, Vec<u8>)>, every_ms: u64 = 0, 
         if out.len() == requests.len() && client.is_ready() && out.all({ o => o.end.is_some() }) {
             say("     finished after ${now_ms() - start} ms")
             for o in out { if o.end != .Some("closed") { say("     connection ${o.conn}: ${o.end ?? "open"}") } }
-            if snow { say("     dropped ${loss.dropped} of ${loss.count} packets"); assert loss.dropped > 0 }
+            if snow {
+                say("     ${loss.count} packets, ${loss.dropped} dropped, ${loss.repeated} repeated, ${loss.reordered} reordered")
+                assert loss.dropped > 0 && loss.repeated > 0 && loss.reordered > 0
+            }
             return .Ok(out)
         }
         if now_ms() - start > 120_000 { fail Problem { what: "the requests did not finish" } }
@@ -167,13 +172,13 @@ fn run(config: str)
 }
 
 /// A page, 3 MB down and 1.5 MB up, on three connections at once.
-fn three_requests(config: str, onion: str, snow: bool = false)
+fn three_requests(config: str, onion: str, server: u16 = 0)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem, tor.Bad, std.sys.IoError } {
     let upload = std.rand.stream_bytes(77, 1_500_000)
     let post = std.bytes.Bytes.new()
     post.push_str("POST /sum HTTP/1.0\r\nHost: onion\r\nContent-Length: ${upload.len()}\r\n\r\n")
     post.push_bytes(upload)
-    let .Ok(done) = exchange(config, [(onion.clone(), 80u16, get("/")), (onion.clone(), 80, get("/large")), (onion.clone(), 80, post.into_vec())], 0, snow)?
+    let .Ok(done) = exchange(config, [(onion.clone(), 80u16, get("/")), (onion.clone(), 80, get("/large")), (onion.clone(), 80, post.into_vec())], 0, server)?
         else { fail Problem { what: "the client refused its own network" } }
     check("the onion service answered", body(done[0].answer) == std.bytes.of_str(tor.site.GREETING))?
     check("3 MB arrived intact on a second connection", body(done[1].answer) == tor.site.large())?
