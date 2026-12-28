@@ -120,7 +120,7 @@ Arterial seals messages and files with ML-KEM-768 and X25519 before Tor carries 
 - **Slow readers.** An app cannot ask the client to slow down incoming data.
 - **Forwarder.** `tor/pipe` serves up to 64 browsers and connects only to the one relay in its configuration. It has no limits per person.
 - **Apps.** The desktop can create [Tor communities](baseline.md#tor-communities) on a private network.
-- **Hosting.** The client can host one onion address, but the desktop does not use this yet. A descriptor's revision number shows the relays that store it this computer's clock. An introduction relay that stops answering without closing its circuit is not noticed until the point is replaced after 18 to 24 hours. The other two still take calls.
+- **Hosting.** In a Tor community every open tab hosts [its member's onion address](tor-hosting.md). A descriptor's revision number shows the relays that store it this computer's clock. An introduction relay that stops answering without closing its circuit is not noticed until the point is replaced after 18 to 24 hours. The other two still take calls.
 
 ## Private Snowflake interoperability experiment
 

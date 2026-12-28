@@ -27,14 +27,14 @@ function torPeers(tor, member, receive, told, changed) {
     leaving.get(id)?.(whole);
     leaving.delete(id);
   }
-  // What follows from one order waits until the earlier ones are done. Otherwise a late pause could undo the
-  // resume that came after it.
+  // What follows from one order waits until the earlier ones are done. Otherwise a resume could overtake the
+  // pause that came before it.
   function obey() {
     orders.push(...peerOrders.splice(0));
     if (busy) return;
     busy = true;
-    while (orders.length && !closed && !stopped) follow(orders.shift());
-    busy = false;
+    try { while (orders.length && !closed && !stopped) follow(orders.shift()); }
+    finally { busy = false; }
   }
   function follow({kind,about,flag,rev,ticket,bytes,name}) {
     const {client} = tor;

@@ -57,14 +57,13 @@ function torClient(config, carrier, changed, heard) {
           lent.push([p,x.length]);
           return [p,x.length];
         });
-        return tor[name](...flat);
-      } catch { lost(); }
-      finally {
+        const result = tor[name](...flat);
         for (const pair of lent) {
           bytes(...pair).fill(0);
           tor.blood_free(...pair);
         }
-      }
+        return result;
+      } catch { lost(); }
     }
     function event(kind,id,data) {
       if (gone) return;

@@ -62,8 +62,8 @@ blood=.toolchain/blood-0.0.24/blood
 - **Community link** in `web/link_tests.blood`. It starts from the community's signed transport record
   and checks which way the link opens. Then it follows one small and one large request, with the route
   changing at any time, and checks each deadline to the millisecond, for Standard and for Tor. A request
-  with no way out is held until the next route report, for at most a minute. If that report says both
-  connections work, the request leaves. Otherwise it ends as not sent, and the core asks again. Broken
+  with no way out is held until the next route report, for at most a minute. If that report says that
+  it can leave, it does. Otherwise it ends as not sent, and the core asks again. Broken
   cases: a Tor community uses another way, a lost route goes unseen, nobody watches the clock, and a
   packet that stayed counts as sent. News that a packet moves, or that nobody is left to answer, is
   covered too, and a link that ignores either is caught.
@@ -187,8 +187,12 @@ in one program, with a stand-in for Tor that can lose, delay and close connectio
 | `web/cargo_tests.blood` | A request that lost its connection goes out again, or its end is told. Large data keeps to its budget. A member's pile is bounded. Questions in turn reach everyone, a rare one too | Not sent again. A loss untold. The first member takes the whole budget. A frozen one keeps it. No budget. A pause ignored. Always the same tab asked. One circle for all questions |
 | `web/greeting_tests.blood` | No answer before everything is proved | An answer before the check. Another member's card. A card or signature that nobody checks |
 | `web/frames_tests.blood` | Small packets pass large ones, and packets arrive whole | One queue. A dropped packet joined to the next. A repeated number. Damage unseen |
-| `web/storm_tests.blood` | The same promises under random events | The second connection stays |
-| `tor/admission_tests.blood`, `tor/pause_tests.blood` | The host shows who calls, and holds back a sender | A pause forgotten |
+| `web/unkind_tests.blood` | One member cannot make the others wait for long: an answer in crumbs, a slow reader, a question ignored, a call refused again and again. Only a right greeting gets an answer | Any piece counts as progress. The others wait for a slow reader. Only one tab is asked. Late reports taken for new ones. Rests that never grow, or start again after any connection |
+| `web/storm_tests.blood` | One connection for every two, and every request ends, after random events. 12 samples | The second connection stays |
+| `tor/calls_tests.blood`, `tor/pause_tests.blood` | The host shows which member calls, and holds back a sender | A pause forgotten |
+
+Some mistakes are tried on the model only, because the real tab has no switch for them: one browser, the newest pushing others
+out, and the first member taking the whole budget. `web/check tor` and `tor/check-crowd` are not part of `./check`.
 
 `tor/check-crowd` puts the real Tor client and these connections on a private network, without a browser. It takes about two
 minutes. `TOR` and `TOR_GENCERT` name the standard programs, and `TESTNET_BASE` moves the ports.
