@@ -1,0 +1,95 @@
+/// A one-byte write, once. The receiver starts with no smux credit. Every
+/// timer turn lasts one retry interval. The peer may repeat its grant or ACK.
+namespace tor
+
+@derive(Copy, Eq, Hash, Show)
+priv struct SentByte {
+    grant: bool = false
+    written: bool = false
+    confirmed: bool = false
+    copies: u8 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv enum Transfer { Write, Grant, Ack, Timer, Replace }
+
+@derive(Copy)
+priv struct ByteModel {}
+
+impl verify.Named<Transfer> for ByteModel {
+    fn action_name(_m: Self, a: Transfer) -> str { "$a" }
+}
+
+impl verify.Model<SentByte, Transfer> for ByteModel {
+    fn init(_m: Self, mut out: Vec<SentByte>) { out.push(SentByte {}) }
+    fn actions(_m: Self, s: SentByte, mut out: Vec<Transfer>) {
+        if !s.written { out.push(.Write) }
+        if s.grant && s.written { out.push(.Ack) }
+        out.push(.Grant)
+        out.push(.Timer)
+        out.push(.Replace)
+    }
+    fn step(_m: Self, s: SentByte, a: Transfer) -> Option<SentByte> {
+        let n = s
+        n.grant = s.grant || a is .Grant
+        n.written = s.written || a is .Write
+        n.confirmed = s.confirmed || a is .Ack
+        let due = !s.grant || !s.written || a is .Timer | .Replace
+        n.copies = if due && n.grant && n.written && !n.confirmed { 1 } else { 0 }
+        .Some(n)
+    }
+}
+
+priv struct SendingByte { t: Tunnel, view: SentByte, now: u64, fault: Transfer }
+
+priv fn credit(seq: u8, size: u8) -> Vec<u8> {
+    let packet = segment(seq, [2u8,4,8,0,3,0,0,0,0,0,0,0,size,0,0,0])
+    packet[17] = 1
+    packet
+}
+
+impl verify.Sut<SentByte, Transfer> for SendingByte {
+    fn reset(mut b: Self) {
+        b.t = Tunnel.open([0u8; 12])
+        b.view = SentByte {}
+        b.now = 1
+        assert (try b.t.output([], 1)).is_ok()
+        assert (try b.t.receive(credit(0, if b.fault is .Grant { 1 } else { 0 }))).is_ok()
+        assert (try b.t.output([], 1)).is_ok()
+    }
+    fn apply(mut b: Self, a: Transfer) fails { verify.Refused } {
+        let data: Vec<u8> = []
+        match a {
+            .Write => { b.view.written = true; data.push(42) }
+            .Grant => { b.view.grant = true; assert (try b.t.receive(credit(1, 1))).is_ok() }
+            .Timer => if !(b.fault is .Timer) { b.now += 500 }
+            .Replace => b.t.replace_link()
+            .Ack => {
+                b.view.confirmed = true
+                let ack = segment(1, [])
+                ack[5] = 82
+                if !(b.fault is .Ack) { assert (try b.t.receive(ack)).is_ok() }
+            }
+        }
+        let .Ok(bytes) = try b.t.output(data, b.now) else { fail verify.Refused {} }
+        let at = if a is .Replace { 16u64 } else if a is .Grant { 25u64 } else { 0u64 }
+        b.view.copies = 0
+        while at < bytes.len() {
+            if at + 34 > bytes.len() || bytes[at + 5] != 81 || bytes[at + 13] != 1 || bytes[at + 33] != 42 { fail verify.Refused {} }
+            b.view.copies += 1
+            at += 34
+        }
+    }
+    fn observe(b: Self) -> SentByte { b.view }
+}
+
+test "a Snowflake write waits for credit and repeats until acknowledged" {
+    let spec = verify.spec<ByteModel, SentByte, Transfer>(ByteModel {})
+    let space = spec.explore(.{ name: "one byte", deadlock: true })
+    let b = SendingByte { t: Tunnel.open([0u8; 12]), view: SentByte {}, now: 1, fault: .Write }
+    spec.conform(space, mut b, .{ name: "one byte" })
+    for fault in [Transfer.Grant, .Timer, .Ack] {
+        b.fault = fault
+        verify.breaks("$fault", spec.try_conform(space, mut b, .{ name: "one byte" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

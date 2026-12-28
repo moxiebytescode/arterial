@@ -147,6 +147,31 @@ test "every three-packet stream transition buffers gaps and rejects foreign sess
     verify.breaks("ignore a lost piece", spec.try_conform(space, mut receiver, .{ name: "ordered" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
 }
 
+/// Independent ledger for the long replay. Each outgoing PUSH contains
+/// one complete smux frame. Only a contiguous prefix can become visible.
+priv struct Ledger { sizes: Vec<u64> = [], next: u64 = 0, delivered: u64 = 0 }
+
+priv fn Ledger.accept(mut l: Ledger, batch: [u8]) {
+    let at = 0u64
+    while at < batch.len {
+        let n = (batch[at] & 63).to_u64()
+        at += 1
+        if batch[at - 1] & 64 != 0 { n = n * 128 + batch[at].to_u64(); at += 1 }
+        let p = batch[at..at + n]
+        if p[4] == 81 {
+            let seq = p[12].to_u64() + 256 * p[13].to_u64()
+            assert p[14] == 0 && p[15] == 0 && seq < 8192
+            while l.sizes.len() <= seq { l.sizes.push(0) }
+            l.sizes[seq] = if p[25] == 2 { n - 32 + 1 } else { 1 }
+        }
+        at += n
+    }
+    while l.next < l.sizes.len() && l.sizes[l.next] > 0 {
+        l.delivered += l.sizes[l.next] - 1
+        l.next += 1
+    }
+}
+
 /// A pair of endpoints exchange data and credit. Discard the SYNs here since both
 /// endpoints are clients. Lose one batch in seven, reverse two and repeat one.
 test "a long Snowflake stream survives loss, repeats and reordering" {
@@ -159,6 +184,7 @@ test "a long Snowflake stream survives loss, repeats and reordering" {
     a.send_sn = 0
     b.send_sn = 0
     let expected = std.rand.stream_bytes(29, 4_000_000)
+    let model = Ledger {}
     let got: Vec<u8> = []
     let held: Vec<u8> = []
     let back: Vec<u8> = []
@@ -168,14 +194,19 @@ test "a long Snowflake stream survives loss, repeats and reordering" {
         let wire = a.output(expected[start..end], i * 100)?
         if i % 7 == 1 { held = move wire; continue }
         if i % 7 != 0 {
+            let before = got.len()
+            model.accept(wire)
             for j in 0..(wire.len() + 59999) / 60000 {
                 let part = wire[j * 60000..std.num.min(wire.len(), (j + 1) * 60000)]
                 got.push_bytes(b.receive(part)?)
             }
             if i % 7 == 2 {
+                assert got.len() == model.delivered
+                model.accept(held)
                 got.push_bytes(b.receive(held)?)
                 assert b.receive(held)?.is_empty()
             }
+            assert got.len() == model.delivered && got[before..] == expected[before..model.delivered]
         }
         back = b.output([], i * 100)?
         if i % 11 != 0 { assert a.receive(back)?.is_empty() }
