@@ -271,13 +271,15 @@ test "two communities that send files at once share one budget, and one alone ha
     // Without the division each would have a whole one.
     let broken = w.clone()
     for c in 0..2u64 {
-        broken.h.parts[c].peers.share = 1
+        broken.h.parts[c].peers.budget = BUDGET
         let given = broken.h.parts[c].peers.lines[0].written
         let _ = broken.h.parts[c].peers.step(.Pending { line: lines[c], bytes: 0, given }, broken.now, [1; 32])
     }
     assert broken.under_way() > BUDGET * 3 / 2
     // The first has sent everything, so the second may use what it left.
     while w.h.parts[0].peers.is_sending() { let given = w.h.parts[0].peers.lines[0].written; w.tell(.Line { line: lines[0], input: .Pending { line: lines[0], bytes: 0, given } }) }
+    let last = w.h.parts[0].peers.lines[0].written
+    w.tell(.Line { line: lines[0], input: .Pending { line: lines[0], bytes: 0, given: last } })
     let given = w.h.parts[1].peers.lines[0].written
     w.tell(.Line { line: lines[1], input: .Pending { line: lines[1], bytes: 0, given } })
     assert w.h.parts[1].peers.lines[0].owed() > BUDGET * 3 / 4
@@ -373,4 +375,75 @@ test "when Tor is lost, each community hears that nobody is left to answer its r
     w.sent = []
     w.tell(.Tor(false))
     for c in 0..2u64 { assert w.sent.contains((c + 1, .Gone(note(c, false, 0).id))) }
+}
+
+/// Both communities start a transfer before Tor reports any progress. On loss only requests need a notice.
+@derive(Copy, Eq, Hash, Show)
+struct Burst { sent: [bool; 2], waiting: [bool; 2], lost: bool, within: bool }
+@derive(Copy, Eq, Show)
+enum BurstAct { Send(u64, bool), Lose }
+@derive(Copy)
+struct Bursts {}
+impl verify.Named<BurstAct> for Bursts { fn action_name(_m: Self, a: BurstAct) -> str { "$a" } }
+impl verify.Model<Burst, BurstAct> for Bursts {
+    fn init(_m: Self, mut out: Vec<Burst>) { out.push(Burst { sent: [false, false], waiting: [false, false], lost: false, within: true }) }
+    fn actions(_m: Self, x: Burst, mut out: Vec<BurstAct>) {
+        if x.lost { return }
+        for i in 0..2u64 { if !x.sent[i] { out.push(.Send(i, true)); out.push(.Send(i, false)) } }
+        out.push(.Lose)
+    }
+    fn step(_m: Self, x: Burst, a: BurstAct) -> Option<Burst> {
+        if x.lost { return .None }
+        let n = x
+        match a {
+            .Send(i, reply) => { if x.sent[i] { return .None }; n.sent[i] = true; n.waiting[i] = !reply }
+            .Lose => { n.lost = true; n.waiting = [false, false] }
+        }
+        .Some(n)
+    }
+}
+
+@derive(Copy)
+enum BurstRule { Arterial, Separate, Untold }
+struct RealBurst { w: Yard, seen: Burst, rule: BurstRule }
+fn RealBurst.start(rule: BurstRule) -> RealBurst {
+    let w = Yard.new([[2], [3]], false)
+    for i in 0..2u64 { let _ = w.call(i, (2 + i).to_u8(), i) }
+    RealBurst { w, seen: Burst { sent: [false, false], waiting: [false, false], lost: false, within: true }, rule }
+}
+impl verify.Sut<Burst, BurstAct> for RealBurst {
+    fn reset(mut t: Self) { t = RealBurst.start(t.rule) }
+    fn apply(mut t: Self, a: BurstAct) fails { verify.Refused } {
+        match a {
+            .Send(i, reply) => {
+                let packet = note(i, reply, 240 * 1024)
+                let to: To = if reply { .One(t.w.h.parts[i].peers.seat_of(person((2 + i).to_u8()).id)) } else { .Everyone }
+                let taken = if t.rule is .Separate {
+                    t.w.h.parts[i].peers.send(to, !reply, packet, t.w.now).0
+                } else { t.w.h.send(i + 1, to, !reply, packet, t.w.now).0 }
+                t.seen.sent[i] = taken
+                t.seen.waiting[i] = taken && !reply
+                // One last frame can cross the limit.
+                t.seen.within = t.w.under_way() <= 262_144 + 33 * 498
+            }
+            .Lose => {
+                if t.rule is .Untold { for p in mut t.w.h.parts { p.address = 0 } }
+                t.w.tell(.Tor(false))
+                t.seen.lost = true
+                for i in 0..2u64 { if t.w.sent.contains((i + 1, .Gone(note(i, false, 0).id))) { t.seen.waiting[i] = false } }
+            }
+        }
+    }
+    fn observe(t: Self) -> Burst { t.seen }
+}
+
+test "requests and replies share the first burst, and losing Tor ends each wait" {
+    let spec = verify.spec<Bursts, Burst, BurstAct>(Bursts {})
+    let space = spec.explore(.{ name: "burst", deadlock: false })
+    let t = RealBurst.start(.Arterial)
+    spec.try_conform(space, mut t, .{ name: "burst" }).assert_proved()
+    for (what, rule) in [("a budget per community", BurstRule.Separate), ("loss before notices", .Untold)] {
+        t = RealBurst.start(rule)
+        verify.breaks(what, spec.try_conform(space, mut t, .{ name: "burst" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
 }
