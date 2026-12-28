@@ -72,6 +72,12 @@ blood=.toolchain/blood-0.0.24/blood
   twice, nobody watches the clock, and every connection counts as a good one. The model covers the
   decisions. That bytes arrive in order rests on the browser's WebSocket and Tor's own checks, and
   `web/check tor` tries a stalled and a damaged connection.
+- **Hardware keys** in `web/keys_tests.blood`. Two tabs, two keys of one profile, a third key and one that belongs to
+  another profile. Keys are added and removed, tabs unlock, write, export and import, a record is damaged, and a change
+  can stop before, during or after its write. The model has 465 states and 11,643 steps, and runs against the real rules
+  in `web/vault.blood` with a stand-in for encryption. Broken cases: either key alone cannot open, a removed key still
+  opens, a damaged profile opens, two keys open one profile twice, a change takes two writes, earlier exports are lost,
+  the key in use can be removed, and another profile's key can join.
 - **Directory** in `replay/directory_tests.blood`. Each of two members can
   publish, withdraw, read or be revoked. Conformance checks the real mailbox
   against nine states and 72 transitions. Snapshot refinement also checks the
@@ -148,6 +154,17 @@ Each copy must fail for its own reason, such as a relay that refuses an old revi
 Not checked on a real network: a silent relay, a member's proof, a descriptor published again after an hour, and a
 point replaced after 18 hours. Not checked at all: hosting for hours, in a browser, or on the public network.
 
+### Recorded behavior
+
+`replay/membership_tests.blood` holds what the page's JavaScript did before the rules for invites, community records and room
+updates moved to Blood: hashes of 43 values it made, and 88 values with its answer to each. Both sides used the same
+stand-ins for randomness and the post-quantum provider. Copies without the signature check, without the ban on volunteers in
+Tor communities, or without the check of the creator's authority must be caught. `web/gate_tests.blood` does the same for the
+gate's buttons.
+
+One difference is deliberate: Blood refuses a number written as `3.0`, and drops unknown fields when it writes a record again. No
+version of the page writes either.
+
 ## Real browsers
 
 `./check` ends with `web/check peers`, which drives the desktop in separate Chrome profiles. `web/check firefox` runs the
@@ -172,7 +189,10 @@ every copy is caught.
 page's policy names one script by its hash. In a copy without that rule both run, so the rule is what stops them. The edited
 copies above drop the rule too, since a changed script no longer matches the hash.
 
-The last check uses a stand-in for Tor and the exchange. The page code, the link and the core are the real ones.
+The passkeys part of `web/check peers` uses Chrome's simulated keys. It also runs a copy of the page that keeps the profile
+key when a key is removed. There the removed key must get in again, so the new profile key is what keeps it out.
+
+The last check in the table uses a stand-in for Tor and the exchange. The page code, the link and the core are the real ones.
 
 ## How the checks stay fast
 
@@ -201,7 +221,8 @@ On GitHub two more things apply. A release uses neither and runs everything from
 - In Firefox: passkeys, Tor communities, and the `interop` check.
 - macOS and Linux arm64. The launcher pins their compilers, but nobody has run them.
 - A single 100 MB file, sustained load for hours, many members, and slow or lossy real networks.
-- Failing disks, and a power loss while IndexedDB writes.
+- A real hardware security key. All key checks use simulated ones.
+- Failing disks, and a power loss while IndexedDB writes. A write that the browser refuses is covered.
 - The screens for a removed member and for a workspace with no route, in Chrome.
 - Screen readers.
 - Real network egress outside the page. Chrome's log shows the page's requests, not the browser's own.
