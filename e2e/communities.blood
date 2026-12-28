@@ -1,0 +1,307 @@
+/// Two communities in one profile, each with another tab in it. In both, the members are Ada and Grace and the
+/// room is #general. Copies of the page that mix the two must be caught.
+namespace arterial.e2e.communities
+
+const PASS: str = "synthetic vault only"
+const SITE: str = "http://localhost:17912/"
+
+pub fn run(chrome: str, page: str, dir: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    // `web/check` serves a page from an earlier version too, if there is one.
+    let earlier = std.sys.Fs.exists("$dir/../passkeys/earlier.html")?
+    let b = arterial.e2e.Browser.start(chrome, "$dir/profile", "Communities")?
+    defer b.quit()
+    let tabs = two(mut b, SITE, if earlier { "${SITE}earlier" } else { SITE })?
+    if earlier { std.sys.Stdio.eprintln("ok   a profile made by the earlier page opens, and takes a second community") }
+
+    if !hears_behind(mut b, tabs)? { fail arterial.e2e.Problem { what: "Lab heard nothing while Club was on screen" } }
+    truth(mut b, "only Lab has something new", "$UNREAD('Lab')===1 && $UNREAD('Club')===0 && !document.body.innerText.includes('from Lab')")?
+    sends(mut b, tabs.club, "from Club", "$dir/club", "CLUB FILE")?
+    b.switch_tab(tabs.ada)
+    b.wait_for("Club's file", "document.querySelector('#thread [data-testid=save]')")?
+    b.type_into("#text", "a draft for Club")?
+    if chrome_only(chrome) {
+        let _ = b.call("Emulation.setDeviceMetricsOverride", "{\"width\":1280,\"height\":800,\"deviceScaleFactor\":1,\"mobile\":false}")?
+        b.idle(300)?
+        b.screenshot("$dir/desktop.png")?
+        let _ = b.call("Emulation.clearDeviceMetricsOverride", "{}")?
+    }
+
+    show(mut b, "Lab")?
+    truth(mut b, "focus stays on the list", "document.activeElement.dataset.community===$SEAT('Lab').dataset.community")?
+    b.click("#nav-chat")?
+    b.click(".rooms [data-name=general]")?
+    b.wait_for("Lab's messages alone", "document.querySelector('#thread').innerText.includes('from Lab') && !document.body.innerText.includes('from Club')")?
+    truth(mut b, "Club's draft and unread count stay behind", "document.querySelector('#text').value==='' && $UNREAD('Lab')===0 && $UNREAD('Club')===0")?
+    sends(mut b, tabs.lab, "again from Lab", "$dir/lab", "LAB FILE")?
+    sends(mut b, tabs.club, "again from Club", "", "")?
+    b.switch_tab(tabs.ada)
+    b.wait_for("Lab's file", "document.querySelector('#thread [data-testid=save]')")?
+    b.wait_for("one new in Club", "$UNREAD('Club')===1 && $UNREAD('Lab')===0")?
+    show(mut b, "Club")?
+    b.wait_for("Club again, with its draft", "document.querySelector('#text').value==='a draft for Club' && document.querySelector('#thread').innerText.includes('again from Club') && !document.body.innerText.includes('from Lab') && $UNREAD('Club')===0")?
+    b.click("#send")?
+    b.wait_for("the answer", "document.querySelector('.mine[data-state=sent]') || document.querySelector('.mine [data-state=sent]')")?
+    b.switch_tab(tabs.club)
+    b.wait_for("Ada's answer in Club", "document.querySelector('#thread').innerText.includes('a draft for Club')")?
+    b.switch_tab(tabs.lab)
+    truth(mut b, "Lab did not get it", "!document.body.innerText.includes('a draft for Club')")?
+    std.sys.Stdio.eprintln("ok   both communities get messages and files in one tab, and count what is unread")
+
+    // The refusal names what to do, and nothing is added.
+    b.switch_tab(tabs.ada)
+    b.click("#addCommunity")?
+    b.type_into("#addTicket", tabs.ticket)?
+    b.wait_for("a community is added once", "document.querySelector('#addProblem').textContent.includes('already in that community')")?
+    b.click("#addSave")?
+    b.click("#closeAdding")?
+    b.wait_for("two communities", "document.querySelectorAll('#communities [data-community]').length===2")?
+
+    // A room list, a menu and a dialog at phone width.
+    if chrome_only(chrome) { phone(mut b, dir)? }
+
+    apart(mut b)?
+    std.sys.Stdio.eprintln("ok   saved entries of the two communities have nothing in common")
+    if earlier {
+        unlock(mut b, "${SITE}earlier")?
+        b.wait_for("the first community in the earlier page", "document.querySelector('[data-testid=join-status]').textContent==='Lab'")?
+        sends(mut b, tabs.lab, "for the earlier page", "", "")?
+        b.switch_tab(tabs.ada)
+        b.click("#nav-chat")?
+        b.click(".rooms [data-name=general]")?
+        b.wait_for("a message in the earlier page", "document.querySelector('#thread').innerText.includes('for the earlier page')")?
+        b.click("#lock")?
+        b.wait_for("a locked page", "document.querySelector('#gate')")?
+    }
+    unlock(mut b, SITE)?
+    b.wait_for("both after a reload", "document.querySelectorAll('#communities [data-community]').length===2 && $UNREAD('Club')===0")?
+    sends(mut b, tabs.club, "after the reload", "", "")?
+    b.switch_tab(tabs.ada)
+    b.wait_for("the count after a reload", "$UNREAD('Club')===1 && $UNREAD('Lab')===0", 60_000)?
+    show(mut b, "Club")?
+    b.click("#nav-chat")?
+    b.click(".rooms [data-name=general]")?
+    b.wait_for("everything in Club", "['from Club','a draft for Club','again from Club','after the reload'].every(t => document.querySelector('#thread').innerText.includes(t)) && !document.body.innerText.includes('from Lab')")?
+    apart(mut b)?
+    std.sys.Stdio.eprintln(if earlier { "ok   the earlier page opens the first of two communities and leaves the other as it was" } else { "ok   a reload opens both communities" })
+    if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "a page reported an error: ${b.errors[0]}" } }
+
+    let source = arterial.e2e.rules.any_script(std.text.from_utf8_lossy(std.sys.Fs.read(page)?))?
+    for (name, line, broken) in [
+        ("link", "sends.push(() => homes.get(at).transport(", "sends.push(() => front.transport("),
+        ("key", "Number(homes.get(at).signed(", "Number(front.signed("),
+    ] {
+        std.sys.Fs.write("$dir/$name.html", std.bytes.of_str(arterial.e2e.rules.swap(source, line, broken)?))?
+        let c = arterial.e2e.Browser.start(chrome, "$dir/$name", "Broken $name")?
+        defer c.quit()
+        let url = "file://$dir/$name.html"
+        let tabs = two(mut c, url, url)?
+        if hears_behind(mut c, tabs)? { fail arterial.e2e.Problem { what: "the check missed a page that uses the $name of the community on screen" } }
+    }
+    std.sys.Stdio.eprintln("ok   a page that uses the link or the keys of the community on screen for another is caught")
+    kinds(chrome, source, dir)?
+}
+
+/// Tor and Standard communities do not share a profile. The network here is a stand-in: `web/check tor` has a real one.
+fn kinds(chrome: str, source: str, dir: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    std.sys.Fs.write("$dir/kinds.html", std.bytes.of_str(arterial.e2e.rules.with_fake_tor(source)?))?
+    let url = "file://$dir/kinds.html"
+    let b = arterial.e2e.Browser.start(chrome, "$dir/kinds", "Kinds")?
+    defer b.quit()
+    let direct = create(mut b, url, "Lab", "Ada", "Grace", false)?
+    let standard = b.new_tab()?
+    let onion = create(mut b, url, "Club", "Grace", "Ada", true)?
+    refuses(mut b, direct, "This community connects directly", if chrome_only(chrome) { "$dir/refused.png" } else { "" })?
+    // Another Tor community is welcome. Its packets and those of the first share one connection here, and each
+    // community takes only its own.
+    b.click("[data-add=create]")?
+    b.type_into("#addTitle", "Third")?
+    b.type_into("#addName", "Grace")?
+    b.click("#addSave")?
+    b.wait_for("a second Tor community", "document.querySelector('[data-testid=join-status]')?.textContent==='Third' && document.querySelector('[data-link=online]') && document.querySelector('#torState')?.dataset.state==='connected' && typeof RTCPeerConnection==='undefined'")?
+    show(mut b, "Club")?
+    b.wait_for("the first one still online", "document.querySelector('[data-link=online]')")?
+    b.switch_tab(standard)
+    refuses(mut b, onion, "This community uses Tor", "")?
+    if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "a page reported an error: ${b.errors[0]}" } }
+    std.sys.Stdio.eprintln("ok   Tor and Standard communities refuse to share a window, and say what to do instead")
+}
+
+/// Pastes an invite of the other kind. The dialog stays open.
+fn refuses(mut b: arterial.e2e.Browser, ticket: str, words: str, shot: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    b.click("#me-add")?
+    b.type_into("#addTicket", ticket)?
+    let said = "document.querySelector('#addProblem').textContent.startsWith('$words') && document.querySelector('#addProblem').textContent.includes('make a separate profile')"
+    b.wait_for("the reason", said)?
+    if !shot.is_empty() { b.screenshot(shot)? }
+    let _ = b.eval("document.querySelector('#addProblem').textContent=''")?
+    b.click("#addSave")?
+    b.wait_for("the same reason for the button", "$said && document.querySelector('#adding').open && !document.querySelector('#communities [data-community]')")?
+}
+
+fn chrome_only(program: str) -> bool { !program.contains("firefox") }
+
+/// Ada's tab with both communities, and one tab of the other member in each. `ticket` is an invite to Club.
+struct Tabs { ada: str, lab: str, club: str, ticket: str }
+
+const SEAT: str = "(name => [...document.querySelectorAll('#communities [data-community]')].find(b => b.querySelector('.name').textContent===name))"
+const UNREAD: str = "(name => parseInt([...document.querySelectorAll('#communities [data-community]')].find(b => b.querySelector('.name').textContent===name)?.querySelector('.badge')?.textContent ?? 0))"
+
+/// Ada makes Lab with `first`, and joins Club with `url`.
+fn two(mut b: arterial.e2e.Browser, url: str, first: str) -> Tabs needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let to_lab = create(mut b, first, "Lab", "Ada", "Grace", false)?
+    if first != url {
+        // The invite dialog finishes closing after the click that closes it.
+        b.idle(200)?
+        b.click("#lock")?
+        b.wait_for("a locked page", "document.querySelector('#gate')")?
+        unlock(mut b, url)?
+    }
+    truth(mut b, "one community has no list", if first == url { "document.querySelector('#communities').childElementCount===0 && !document.querySelector('#communities').checkVisibility()" } else { "true" })?
+    let ada = b.new_tab()?
+    join(mut b, url, to_lab)?
+    let lab = b.new_tab()?
+    let ticket = create(mut b, url, "Club", "Grace", "Ada", false)?
+    let club = b.session.clone()
+    b.switch_tab(ada)
+    b.click("#me-add")?
+    b.type_into("#addTicket", ticket)?
+    b.wait_for("what the invite says", "document.querySelector('#addSeen').textContent==='Club. You join as Ada.'")?
+    b.click("#addSave")?
+    b.wait_for("Club on screen", "!document.querySelector('#adding').open && document.querySelector('[data-testid=join-status]').textContent==='Club' && $SEAT('Club').getAttribute('aria-current')==='true'")?
+    truth(mut b, "focus goes to the new community", "document.activeElement===$SEAT('Club')")?
+    b.wait_for("Club online", "document.querySelector('[data-link=online]')")?
+    b.click("#nav-chat")?
+    b.click(".rooms [data-name=general]")?
+    Tabs { ada, lab, club, ticket }
+}
+
+/// Whether a message in Lab reaches Ada while Club is on her screen.
+fn hears_behind(mut b: arterial.e2e.Browser, tabs: Tabs) -> bool needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    sends(mut b, tabs.lab, "from Lab", "", "")?
+    b.switch_tab(tabs.ada)
+    try { b.wait_for("a message behind", "$UNREAD('Lab')===1", 8_000)?; true } catch { arterial.e2e.Problem { .. } => false }
+}
+
+fn gate(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.visit(url)?
+    b.wait_for("the page", "document.body?.dataset.ready==='yes'")?
+}
+
+/// Makes a community with one more member, opens #general and returns that member's invite.
+fn create(mut b: arterial.e2e.Browser, url: str, title: str, me: str, other: str, tor: bool) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    gate(mut b, url)?
+    b.click("[data-mode=new]")?
+    b.type_into("#community", title)?
+    b.type_into("#myname", me)?
+    // Only a page with a Tor network asks.
+    let route = if tor { "useTor" } else { "useStandard" }
+    let _ = b.eval("document.querySelector('#$route').checkVisibility() && document.querySelector('#$route').click()")?
+    b.type_into("#pass", if title == "Lab" { PASS } else { "synthetic club pass" })?
+    b.click("#create")?
+    b.wait_for("the community", "document.querySelector('[data-link=online]')")?
+    b.click("#nav-chat")?
+    b.click("#inviteSomeone")?
+    b.type_into("#guest", other)?
+    b.click("#makeInvite")?
+    b.wait_for("an invite", "document.querySelector('#inviteName').textContent==='Invite $other'")?
+    let ticket = b.text("document.querySelector('#guestKey').value")?
+    b.click("#closeInvite")?
+    b.click(".rooms [data-name=general]")?
+    ticket
+}
+
+fn join(mut b: arterial.e2e.Browser, url: str, ticket: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    gate(mut b, url)?
+    b.click("[data-mode=join]")?
+    b.type_into("#ticket", ticket)?
+    b.wait_for("a good invite", "document.querySelector('#accept').checkVisibility()")?
+    b.type_into("#pass", "synthetic guest pass")?
+    b.click("#accept")?
+    b.wait_for("the community", "document.querySelector('[data-link=online]')")?
+    b.click("#nav-chat")?
+    b.click(".rooms [data-name=general]")?
+}
+
+fn unlock(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.visit("about:blank")?
+    gate(mut b, url)?
+    b.click("[data-mode=resume]")?
+    b.type_into("#pass", PASS)?
+    b.click("#resume")?
+    b.wait_for("the open profile", "document.querySelector('[data-link=online]')")?
+}
+
+/// Writes to #general in this tab, with a text file called notes.txt if there is one.
+fn sends(mut b: arterial.e2e.Browser, tab: str, words: str, path: str, file: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    b.switch_tab(tab)
+    if !file.is_empty() {
+        std.sys.Fs.make_dir_all(path)?
+        std.sys.Fs.write("$path/notes.txt", std.bytes.of_str(file))?
+        b.choose_file("#file", "$path/notes.txt")?
+    }
+    b.type_into("#text", words)?
+    b.click("#send")?
+    b.wait_for("the sent message", "document.querySelector('#text').value==='' && [...document.querySelectorAll('#thread .mine')].at(-1)?.innerText.includes(${arterial.e2e.quote(words)}) && !document.querySelector('#thread .mine [data-state=queued]')")?
+}
+
+fn show(mut b: arterial.e2e.Browser, name: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.eval("(() => { const seat = $SEAT('$name'); seat.focus(); seat.click(); })()")?
+    b.wait_for("$name on screen", "document.querySelector('[data-testid=join-status]').textContent==='$name' && $SEAT('$name').getAttribute('aria-current')==='true'")?
+}
+
+fn truth(mut b: arterial.e2e.Browser, what: str, js: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    if !(b.eval("Boolean($js)")?.as_bool() ?? false) { fail arterial.e2e.Problem { what: "$what: ${b.text("document.body.innerText")?}" } }
+}
+
+fn phone(mut b: arterial.e2e.Browser, dir: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let _ = b.call("Emulation.setDeviceMetricsOverride", "{\"width\":360,\"height\":640,\"deviceScaleFactor\":1,\"mobile\":true}")?
+    b.idle(300)?
+    b.screenshot("$dir/phone.png")?
+    let fits = "document.documentElement.scrollWidth<=360 && document.querySelector('#desktop').getBoundingClientRect().height>300 && document.querySelector('#addCommunity').getBoundingClientRect().right<=360"
+    truth(mut b, "the list fits a 360 pixel wide page", "$fits && $SEAT('Club').getBoundingClientRect().height>=44 && document.querySelector('[data-testid=join-status]').getBoundingClientRect().width>20")?
+    b.click("#addCommunity")?
+    b.idle(100)?
+    b.screenshot("$dir/phone-join.png")?
+    truth(mut b, "the dialog fits a 360 pixel wide page", "(() => { const d = document.querySelector('#adding'); return d.scrollWidth<=d.clientWidth && d.getBoundingClientRect().right<=360 && document.activeElement.id==='addTicket'; })()")?
+    b.click("[data-add=create]")?
+    b.idle(100)?
+    b.screenshot("$dir/phone-create.png")?
+    // A key press closes it and focus returns to the button that opened it.
+    for kind in ["keyDown", "keyUp"] { let _ = b.call("Input.dispatchKeyEvent", "{\"type\":\"$kind\",\"key\":\"Escape\",\"code\":\"Escape\",\"windowsVirtualKeyCode\":27}")? }
+    b.wait_for("the closed dialog", "!document.querySelector('#adding').open")?
+    let _ = b.call("Emulation.clearDeviceMetricsOverride", "{}")?
+    b.click("#addCommunity")?
+    b.idle(100)?
+    b.screenshot("$dir/join.png")?
+    b.click("#closeAdding")?
+}
+
+/// Reads Ada's saved profile the way the page does. What Lab saved has no word of Club, and the other way round.
+fn apart(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let found = b.text(r#"(async () => {
+        const utf8 = new TextEncoder();
+        const db = await new Promise(done => { const r = indexedDB.open('arterial-v2',1); r.onsuccess = () => done(r.result); });
+        const store = db.transaction('vaults').objectStore('vaults');
+        const read = r => new Promise(done => { r.onsuccess = () => done(r.result); });
+        const [ids,records] = await Promise.all([read(store.getAllKeys()),read(store.getAll())]);
+        db.close();
+        const material = await crypto.subtle.importKey('raw',utf8.encode('synthetic vault only'),'PBKDF2',false,['deriveKey']);
+        for (let i=0;i<ids.length;i++) {
+            const {salt,iv,data} = records[i];
+            const key = await crypto.subtle.deriveKey({name:'PBKDF2',hash:'SHA-256',salt,iterations:600000},material,{name:'AES-GCM',length:256},false,['decrypt']);
+            let entries;
+            try { entries = JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv,additionalData:utf8.encode(ids[i])},key,data))); }
+            catch { continue; }
+            const all = part => part.map(([,v]) => atob(v)).join('\n');
+            const club = entries.filter(([k]) => k.startsWith('community/')), lab = entries.filter(([k]) => !k.startsWith('community/'));
+            const places = new Set(club.map(([k]) => k.split('/')[1])).size;
+            const has = (part,words) => words.map(w => Number(all(part).includes(w))).join('');
+            return [places,has(lab,['from Lab','LAB FILE','from Club','CLUB FILE','Club']),has(club,['from Club','CLUB FILE','from Lab','LAB FILE'])].join(' ');
+        }
+        return 'no profile';
+    })()"#)?
+    if found != "1 11000 1100" { fail arterial.e2e.Problem { what: "saved entries are mixed: $found" } }
+}
