@@ -341,7 +341,7 @@ function paint(pane, html) {
   keepDrafts(el);
   const thread = el.id === "thread";
   const peer = thread && el.querySelector("ol")?.dataset.peer;
-  const atEnd = thread && el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+  const atEnd = thread && nearEnd(el);
 
   if (el === titlebar) centerWindow();
   const menuOpen = $("me")?.open;
@@ -367,7 +367,7 @@ function paint(pane, html) {
   if (active) land(active,focused,editMode ? "[data-act=files-edit][data-arg=" + editMode + "]" : "",chosen,
     el.id === "account" ? "#me > summary" : "",el.id === "dock" ? ".crumbs button:last-child" : "",el.id === "thread" ? el : "","#titlebar");
   if (caret !== null) $("file-search")?.setSelectionRange(caret, caret);
-  if (thread && (atEnd || peer !== el.querySelector("ol")?.dataset.peer)) el.scrollTop = el.scrollHeight;
+  if (thread && (atEnd || peer !== el.querySelector("ol")?.dataset.peer)) toNewest();
 }
 
 function keepDrafts(el) {
@@ -378,12 +378,17 @@ function keepDrafts(el) {
 
 // A phone’s keyboard shortens the conversation. The newest message stays in view if it was there.
 // A scroll that comes with a new height is the browser’s, not the person’s.
-let atNewest = true, height = 0;
+let atNewest = true, threadHeight = 0;
+const nearEnd = el => el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+function toNewest() {
+  atNewest = true;
+  $("thread").scrollTop = $("thread").scrollHeight;
+}
 $("thread").addEventListener("scroll", ({target:el}) => {
-  if (el.clientHeight === height) atNewest = el.scrollHeight - el.scrollTop - height < 80;
+  if (el.clientHeight === threadHeight) atNewest = nearEnd(el);
 });
 new ResizeObserver(([{target:el}]) => {
-  height = el.clientHeight;
+  threadHeight = el.clientHeight;
   if (atNewest) el.scrollTop = el.scrollHeight;
 }).observe($("thread"));
 
@@ -609,7 +614,7 @@ function sendPoll() {
   const keys = [...$("asking").querySelectorAll("[data-draft]")].map(box => "poll/" + box.dataset.draft);
   if (!act("poll",[$("ask").dataset.room,question,...answers].join("\x1f"))) return;
   for (const key of keys) drafts.delete(key);
-  $("thread").scrollTop = $("thread").scrollHeight;
+  toNewest();
   $("text")?.focus();
 }
 
@@ -635,7 +640,6 @@ document.addEventListener("click", (event) => {
     $("file-value")?.select?.();
   }
   if (action === "files-select" && arg) document.querySelector(".inspector .primary")?.focus({preventScroll:true});
-  if (action === "files-open") land(".inspector .primary");
   if (action === "files-dir") document.querySelector(".crumbs button:last-child")?.focus();
   if (action === "answers") $("asking").querySelector(".answer:last-of-type")?.focus();
   if (action === "poll-open") $("question")?.focus();
@@ -644,14 +648,15 @@ document.addEventListener("click", (event) => {
   if (before !== titlebar.firstElementChild) {
     if (titlebar.firstElementChild) {
       titlebar.focus({preventScroll:true});
-      if (titlebar.firstElementChild.dataset.app === "Chat") $("thread").scrollTop = $("thread").scrollHeight;
+      if (titlebar.firstElementChild.dataset.app === "Chat") toNewest();
     } else {
       const app = before?.dataset.app;
       const launcher = $("nav-" + ({Chat:"chat",Directory:"directory"}[app] ?? app));
       (launcher ?? $("nav-chat"))?.focus();
     }
   }
-  if (button.dataset.act === "talk") $("text")?.focus();
+  if (action === "files-open") land(".inspector .primary");
+  if (action === "talk") $("text")?.focus();
 });
 
 document.addEventListener("change", (event) => {
@@ -717,7 +722,7 @@ document.addEventListener("submit", async (event) => {
     if ($("ask-all")) $("ask-all").hidden = true;
     $("picked").textContent = "";
     $("remove-file").hidden = true;
-    $("thread").scrollTop = $("thread").scrollHeight;
+    toNewest();
     if (file && !await sending && form.isConnected && !$("text").value && !$("file").files.length) {
       $("text").value = words;
       stageFile(form.dataset.peer,file.name,file);

@@ -37,6 +37,7 @@ function progress(place,label) {
   if (!stopped && label && !preparing.has(place)) $("prepared").textContent = label.replace(/ · \d+%$/,"");
   if (label) preparing.set(place,label);
   else preparing.delete(place);
+  if (!stopped && !preparing.size) $("prepared").textContent = "";
   if (!stopped) $("preparing").textContent = Array.from(preparing.values()).at(-1) ?? "";
 }
 
