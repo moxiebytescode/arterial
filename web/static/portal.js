@@ -2,32 +2,28 @@
 // Every tab keeps a mailbox and serves the others: see mailbox/delivery.blood. This passes packets
 // between that module and the community link, and shows the community.
 const decoded = i => text.decode(outputs[i]);
-function connect(member, owner, auth) {
-  const roster = auth => [auth.catalog ? utf8.encode(auth.catalog.host) : auth.ticket,auth.board ?? empty];
-  const delivery = call("app_delivery",...roster(auth),auth.slot);
+function connect(auth) {
+  const {owner} = auth, member = auth.slot > 0;
+  const network = utf8.encode(torNetwork);
+  const delivery = call("app_delivery",auth.at);
   if (!delivery) throw Error("Could not open this tab’s mailbox.");
   signed = (...packet) => isSigned(auth,...packet);
   // Which request of this tab an answer belongs to.
   const asked = new Map();
-  const revision = () => auth.catalog?.rev ?? 0;
+  const revision = () => auth.rev;
   const policy = () => ({id:roomPacket,reply:true,rev:revision(),bytes:auth.packet});
   function publishPolicy() {
-    if (!auth.catalog || stopped) return;
+    if (!auth.rooms || stopped) return;
     link.send(0,EVERYONE,policy());
   }
-  function installRooms() {
-    if (auth.catalog && member && !call("app_rooms",tab,auth.board,auth.pairs,auth.slot))
-      throw Error("Could not install this room roster.");
-  }
-  async function apply(next, guest) {
-    if (stopped || next.catalog.rev <= revision()) return;
-    if (member && !call("app_rooms",tab,next.board,next.pairs,next.slot)) throw Error("Invalid room update.");
-    if (!call("app_delivery_admit",delivery,...roster(next))) return stop("Invalid roster","Reopen this workspace.");
-    auth = next;
-    saved.set("ticket",memberToken(next.record));
-    if (guest) saved.set("invite/"+next.keys.length,guest);
-    if (owner) saved.set("host",memberToken({slot:0,update:next.record.update}));
-    await persist();
+  // `outcome` is what Blood answered to a change. It has already put a good one into the core, the mailbox
+  // and the saved entries together.
+  async function changed(outcome) {
+    if (stopped) return;
+    if (outcome === 2) return stop("Invalid roster","Reopen this workspace.");
+    if (!outcome) throw refusal();
+    auth = membership(auth.at);
+    await durable;
     if (owner) {
       $("hostKey").value = text.decode(saved.get("host"));
       if ($("inviteSelect").value) $("inviteSelect").onchange();
@@ -37,15 +33,13 @@ function connect(member, owner, auth) {
   // Negotiate the signed roster before processing application frames. Revision
   // hints are untrusted. Only the pinned owner can advance the local policy.
   function sync(data, respond) {
-    if (!auth.catalog) return false;
+    if (!auth.rooms) return false;
     if (data.id === roomPacket) {
       if (data.rev < revision()) respond(policy());
-      if (!owner && data.rev > revision() && data.bytes.length <= 262144) {
-        try {
-          const update = JSON.parse(text.decode(data.bytes));
-          const next = readCommunity({...auth.record,update},auth);
-          apply(next).catch(crash);
-        } catch { /* Ignore invalid, stale or unrelated announcements. */ }
+      if (data.rev > revision()) {
+        const outcome = call("app_follow",auth.at,tab,delivery,data.bytes,network);
+        // Invalid, stale and unrelated announcements change nothing.
+        if (outcome) changed(outcome).catch(crash);
       }
       return true;
     }
@@ -86,7 +80,7 @@ function connect(member, owner, auth) {
     asked.delete(id);
     pass(tag,call("app_end",tab,delivery,tag));
   }
-  const link = communityLink(auth.tor ?? empty,{room:(auth.catalog ? roomSuite : suite) + "/" + decoded(3),workspace:decoded(3)},receive,showRoute);
+  const link = communityLink(auth.tor,{room:(auth.rooms ? "arterial-rooms-1/" : "arterial-pair-2/") + auth.workspace,workspace:auth.workspace},receive,showRoute);
   const tor = link.tor;
   function showRoute(state) {
     const chip = $("torState");
@@ -132,7 +126,7 @@ function connect(member, owner, auth) {
       $("links").querySelector("summary").focus();
     }
   });
-  $("role").textContent = decoded(4) + (member ? " · Member" : " · Volunteer");
+  $("role").textContent = auth.community + (member ? " · Member" : " · Volunteer");
   $("lock").onclick = async () => {
     link.close();
     stopped = true;
@@ -140,7 +134,7 @@ function connect(member, owner, auth) {
     await durable;
     location.reload();
   };
-  if (!auth.catalog && member) {
+  if (!auth.rooms && member) {
     $("connectNote").textContent = "This is an earlier two-person community. Create a new community to use rooms.";
   }
   if (owner) {
@@ -149,33 +143,28 @@ function connect(member, owner, auth) {
       $("copyState").textContent = "";
       $("manual").open = false;
       $("copyGuest").textContent = "Copy invite";
-      const name = auth.catalog ? auth.names[index-1] : decoded(10);
-      $("inviteName").textContent = "Invite " + name;
-      if (auth.catalog) {
-        const record = parseMember(saved.get("invite/"+index));
-        $("guestKey").value = text.decode(memberToken({...record,update:auth.record.update}));
-        $("inviteSelect").replaceChildren(...auth.names.slice(1).map((n,i) => new Option(n,String(i+2))));
-        $("inviteSelect").value = String(index);
-        $("invitePicker").hidden = auth.keys.length < 3;
-      } else $("guestKey").value = text.decode(saved.get("guest"));
+      $("inviteName").textContent = "Invite " + auth.names[index-1];
+      if (!call("app_invitation",auth.at,index)) return;
+      $("guestKey").value = decoded(0);
+      $("inviteSelect").replaceChildren(...auth.names.slice(1).map((n,i) => new Option(n,String(i+2))));
+      $("inviteSelect").value = String(index);
+      $("invitePicker").hidden = auth.names.length < 3;
       $("hostKey").value = text.decode(saved.get("host"));
     }
     $("inviteSelect").onchange = () => showInvite(Number($("inviteSelect").value));
-    if (auth.catalog) {
-      manageRooms(() => auth,apply);
-      if (auth.keys.length > 1) showInvite(auth.keys.length);
-    } else if (saved.has("guest")) showInvite(2);
+    if (auth.rooms) manageRooms(() => auth,(room,title,mask) =>
+      changed(call("app_change_room",auth.at,tab,delivery,utf8.encode(room),utf8.encode(title),mask,network)));
+    if (auth.names.length > 1) showInvite(auth.names.length);
     const dialog = $("invitations");
     document.body.dataset.owner = "yes";
-    const hasGuest = () => auth.catalog ? auth.keys.length > 1 : saved.has("guest");
-    const hasSpace = () => auth.catalog ? auth.keys.length < 8 : !hasGuest();
+    const hasGuest = () => auth.names.length > 1;
     function updateInvites() {
       $("backup").hidden = tor || !hasGuest();
       $("existingInvite").hidden = !hasGuest();
-      $("anotherGuest").hidden = !hasSpace();
+      $("anotherGuest").hidden = !auth.space;
     }
     function openInvites(share) {
-      const page = call("app_invite_page", Number(hasGuest()), Number(hasSpace()), Number(share));
+      const page = call("app_invite_page", Number(hasGuest()), Number(auth.space), Number(share));
       if (!page) return;
       $("links").open = false;
       $("share").hidden = page !== 2;
@@ -188,7 +177,7 @@ function connect(member, owner, auth) {
       dialog.scrollTop = 0;
       (page === 1 ? $("guest") : $("copyGuest")).focus();
     }
-    for (const label of dialog.querySelectorAll(".inviteCommunity")) label.textContent = decoded(4);
+    for (const label of dialog.querySelectorAll(".inviteCommunity")) label.textContent = auth.community;
     updateInvites();
     $("existingInvite").onclick = () => openInvites(true);
     $("anotherGuest").onclick = () => openInvites(false);
@@ -209,28 +198,10 @@ function connect(member, owner, auth) {
       $("inviteError").textContent = "";
       $("makeInvite").disabled = $("closeInvite").disabled = $("existingInvite").disabled = true;
       try {
-        if (!call("app_add_guest",auth.ticket,saved.get("authority"),utf8.encode(name)))
-          throw Error("Choose a name that isn’t already in this community.");
-        if (auth.catalog) {
-          const {next,guest} = extendCommunity(auth);
-          await apply(next,guest);
-          $("guest").value = "";
-          showInvite(auth.keys.length);
-        } else {
-          const [ticket,guest,host] = await provisionPair(saved.get("ticket"));
-          const next = await readPair(ticket);
-          if (!call("app_creator_mailbox", next.ticket) || !call("app_delivery_admit",delivery,...roster(next)) || stopped) throw Error("Could not update the mailbox.");
-          saved.set("ticket",ticket);
-          saved.set("guest",guest);
-          saved.set("host",host);
-          saved.delete("authority");
-          await persist();
-          if (stopped) return;
-          if (next.keys && !call("app_install_pair",tab,next.pair))
-            return stop("Reopen workspace","Unlock the saved profile to finish opening the invitation.");
-          auth = next;
-          showInvite(2);
-        }
+        await changed(call("app_add_member",auth.at,tab,delivery,utf8.encode(name),network));
+        if (stopped) return;
+        $("guest").value = "";
+        showInvite(auth.names.length);
         updateInvites();
         openInvites(true);
       } catch (error) {
@@ -288,12 +259,13 @@ function connect(member, owner, auth) {
     // Nothing here may be sealed without ML-KEM. Say so before the core refuses each message.
     if (!(auth.pair instanceof Uint8Array)) throw Error("This profile has no post-quantum keys. Nothing was opened.");
     // The signed record already pins the network. The saved pin is checked again on every reopening.
-    if (tor) launch(saved.has("onion-network") ? "" : decoded(5),true,torNetwork,auth.pair);
-    else launch(decoded(5), false, "", auth.pair);
-    installRooms();
+    if (tor) launch(saved.has("onion-network") ? "" : auth.invite,true,torNetwork,auth.pair);
+    else launch(auth.invite, false, "", auth.pair);
+    if (auth.rooms && !call("app_install_rooms",auth.at,tab)) throw Error("Could not install this room roster.");
+    if (vault.used) manageKeys(vault);
   }
   else {
-    $("status").textContent = decoded(4);
+    $("status").textContent = auth.community;
     $("people").innerHTML = "<div class='gate'><h1>Mailbox running</h1><p>Keep this tab open for offline delivery. Lock the profile to stop.</p></div>";
   }
 }
@@ -326,7 +298,7 @@ async function matchingProfiles(password) {
   const matches = [];
   for (const id of ids) {
     if (typeof id !== "string" || !id.startsWith("peer-v3/")) continue;
-    const snapshot = await transaction(undefined,false,id);
+    const snapshot = await transaction(id);
     if (!snapshot) continue;
     try {
       const key = await storageKey(password,snapshot.salt);
@@ -393,72 +365,50 @@ async function enter(action, selectedId = null) {
 }
 
 async function accessProfile(action,selectedId) {
-  if (action === "create" && !field("community")) return problem("Enter a community name.");
-  if (action === "create" && !field("myname")) return problem("Enter your display name.");
-  if (action === "accept" && $("preview").hidden) return problem("Paste a complete personal invite from your community’s creator.");
-  if (action === "volunteer" && $("volunteer").hidden) return problem("Paste the volunteer ticket from your community’s creator.");
-  if (action === "create" || action === "accept") {
-    const answer = networkStart();
-    if (answer === 0) return problem("Choose how members connect.");
-    if (answer === 1) return problem("Wait until Tor is connected.");
-  }
-  const useTor = $("useTor").checked;
+  const start = networkStart();
   const usingKey = !$("keyInfo").hidden;
   const oldName = !usingKey && action === "resume" && $("previous").open ? field("oldName") : "";
+  const invited = action === "volunteer" ? !$("volunteer").hidden : !$("preview").hidden;
+  const facts = [field("community"),field("myname"),invited,usingKey,generated,$("kept").checked,oldName || selectedId];
+  const step = call("app_gate",utf8.encode(action),facts.reduce((bits,fact,i) => bits | (fact ? 1 << i : 0),0),start,$("pass").value.length);
+  if (!step) return problem(decoded(31));
   let id = selectedId;
-  let pass;
+  let pass = $("pass").value;
   if (usingKey) {
-    const profile = await passkeyProfile(action !== "resume");
-    id = profile.id;
-    pass = profile.material;
-  } else {
-    pass = $("pass").value;
-    if (pass.length < 12) return problem("Use at least 12 characters.");
-    if (generated && action === "resume") return problem("Use the original password to unlock a saved profile.");
-    if (generated && !$("kept").checked) return problem("Save your generated password, then confirm you’ve saved it.");
-    if (action !== "resume") id = "peer-v3/" + crypto.randomUUID();
-    else if (!oldName && !id) {
-      $("hint").textContent = "Checking saved profiles…";
-      const matches = await matchingProfiles(pass);
-      $("hint").textContent = "";
-      switch (call("app_profile_route",matches.length)) {
-        case 0: return problem("No profile opened with that password. Use the original browser and address.");
-        case 1: id = matches[0].id; break;
-        case 2: return chooseProfile(matches);
-        default: throw Error("Could not select a profile.");
-      }
+    pass = await askKey(step === 1);
+    if (step === 1) {
+      call("app_key_slot",pass.id);
+      id = decoded(24);
+    } else {
+      await openDatabase();
+      if (!call("app_key_route",await savedKeys(),pass.id)) return problem(decoded(31));
+      id = decoded(24);
+    }
+  } else if (step === 1) id = "peer-v3/" + crypto.randomUUID();
+  else if (step === 3) {
+    $("hint").textContent = "Checking saved profiles…";
+    const matches = await matchingProfiles(pass);
+    $("hint").textContent = "";
+    switch (call("app_profile_route",matches.length)) {
+      case 0: return problem("No profile opened with that password. Use the original browser and address.");
+      case 1: id = matches[0].id; break;
+      case 2: return chooseProfile(matches);
+      default: throw Error("Could not select a profile.");
     }
   }
-  return unlock(oldName || id, pass, action !== "resume", async () => {
-    if (action === "create") {
-      const fields = ["community","myname"].map(field);
-      call("app_create", ...fields.map(v => utf8.encode(v)));
-      saved.set("ticket",createCommunity(useTor));
-      saved.set("authority",outputs[12]);
-      outputs[12] = null;
-      saved.set("public",outputs[7]);
-    } else if (action !== "resume") saved.set("ticket",utf8.encode(field("ticket")));
-    const auth = await readPair(saved.get("ticket"),saved.has("authority"));
-    const role = call("app_ticket", auth.ticket, Number(!!auth.onion));
-    const member = role === 1;
-    if (role && member !== (auth.slot !== 0)) throw Error("Wrong invite role.");
-    if (!role || (action === "volunteer" && member) || (action === "accept" && !member))
-      throw Error("Check that you used a personal invite for Join or a volunteer ticket for Host mailbox.");
-    const creator = saved.has("guest") || saved.has("authority");
-    const owner = member && creator && call("app_creator_mailbox", auth.ticket);
-    if (creator && !owner) throw Error("Could not verify the creator’s mailbox.");
-    if (!!owner !== (auth.slot === 1)) throw Error("Invalid creator credentials.");
-    if (action !== "resume") {
-      const name = member ? decoded(13) : "Mailbox";
-      saved.set("profile-label",utf8.encode(name + " · " + decoded(4)));
-      await persist(true);
-    }
-    connect(member, owner, auth);
+  const first = action === "create" ? field("community") : field("ticket");
+  const onion = Number($("useTor").checked);
+  return unlock(oldName || id, pass, step === 1, async () => {
+    const at = call("app_enter",utf8.encode(action),utf8.encode(first),utf8.encode(field("myname")),onion,utf8.encode(torNetwork));
+    if (!at) throw refusal();
+    await durable;
+    if (vault.used) rememberKey(vault.used);
+    connect(membership(at));
   }, id);
 }
 // Check a pasted ticket before asking the guest to create a profile. Keep the
-// input local and recheck on submit. Stale reads cannot replace a later paste.
-async function inspectInvite() {
+// input local and recheck on submit.
+function inspectInvite() {
   const value = field("ticket");
   $("ticketStatus").textContent = "";
   $("problem").textContent = "";
@@ -469,30 +419,25 @@ async function inspectInvite() {
   inviteTor = false;
   networkStart();
   if (!value || $("join").hidden) return;
-  try {
-    const auth = await readPair(utf8.encode(value));
-    if (!$("ticket") || field("ticket") !== value || $("join").hidden) return;
-    const kind = call("app_preview_guest", auth.ticket);
-    if (!kind || (kind === 2) !== (auth.slot === 0)) throw Error();
-    const hosting = kind === 2;
-    $("joinCommunity").textContent = decoded(4);
-    $("joinRole").textContent = hosting ? "Volunteer mailbox" : "Joining as ";
-    $("joinName").textContent = hosting ? "" : decoded(13);
-    inviteTor = !!auth.onion;
-    $("joinRoute").hidden = !inviteTor;
-    networkStart();
-    $("inviteEntry").hidden = true;
-    $("preview").hidden = false;
-    $("accept").hidden = hosting;
-    $("volunteer").hidden = !hosting;
-    $("ticketStatus").textContent = hosting
-      ? "This tab will store the private roster and encrypted deliveries. Keep it open to host."
-      : "Check the name and community, then choose your own password.";
-    if (!$("gate").inert) ($("keyInfo").hidden ? $("pass") : hosting ? $("volunteer") : $("accept")).focus();
-  } catch (error) {
-    if ($("ticket") && field("ticket") === value && !$("join").hidden)
-      $("ticketStatus").textContent = error.explained ? error.message : "Invite not recognized. Ask the creator to resend the full private invite.";
+  if (!call("app_preview_invite",utf8.encode(value),utf8.encode(torNetwork))) {
+    if (!stopped) $("ticketStatus").textContent = decoded(31);
+    return;
   }
+  const {community,name,volunteer:hosting,onion} = JSON.parse(decoded(24));
+  $("joinCommunity").textContent = community;
+  $("joinRole").textContent = hosting ? "Volunteer mailbox" : "Joining as ";
+  $("joinName").textContent = name;
+  inviteTor = onion;
+  $("joinRoute").hidden = !inviteTor;
+  networkStart();
+  $("inviteEntry").hidden = true;
+  $("preview").hidden = false;
+  $("accept").hidden = hosting;
+  $("volunteer").hidden = !hosting;
+  $("ticketStatus").textContent = hosting
+    ? "This tab will store the private roster and encrypted deliveries. Keep it open to host."
+    : "Check the name and community, then choose your own password.";
+  if (!$("gate").inert) ($("keyInfo").hidden ? $("pass") : hosting ? $("volunteer") : $("accept")).focus();
 }
 
 async function hasSavedProfile(prefix) {
@@ -515,8 +460,11 @@ function desktop() {
     el.innerHTML = '<svg aria-hidden="true" class="icon" viewBox="0 0 64 64"><use href="#icon-' + name + '"/></svg><span>' + name + '</span>';
     $("nav").append(el);
   }
+  let words;
   function method(key) {
     const returning = !$("returning").hidden;
+    call("app_gate_words",utf8.encode(returning ? "resume" : $("join").hidden ? "new" : "join"),Number(key));
+    words = JSON.parse(decoded(24));
     clearChoices();
     $("resume").hidden = !returning;
     $("problem").textContent = "";
@@ -525,11 +473,11 @@ function desktop() {
     $("keyLabel").hidden = !key;
     $("previous").hidden = key;
     $("passwordLabel").hidden = key;
-    $("switchMethod").textContent = key ? "Use a password instead" : "Use a passkey instead";
-    $("resume").textContent = key ? "Unlock with passkey" : "Unlock desktop";
-    $("keyHint").textContent = returning
-      ? "Choose the passkey for this browser’s saved profile."
-      : "Create a passkey on your device. You’ll need both the passkey and this browser’s data to return.";
+    $("intro").textContent = words.intro;
+    $("passwordLabel").textContent = words.password;
+    $("switchMethod").textContent = words.other;
+    $("resume").textContent = words.unlock;
+    $("keyHint").textContent = words.key;
     if (key) visibility(false);
   }
   $("switchMethod").onclick = () => {
@@ -547,12 +495,8 @@ function desktop() {
     for (const section of ["returning","resume"]) $(section).hidden = id !== "resume";
     const returning = id === "resume";
     method(returning && $("gate").dataset.preferKey === "yes");
-    $("intro").textContent = returning ? "Open a profile saved in this browser."
-      : id === "join" ? "Join a community with an invite from its creator."
-      : "Start alone and invite people later.";
-    $("passwordLabel").textContent = returning ? "Your password" : "Choose a password";
     $("passwordTools").hidden = returning;
-    $("hint").textContent = returning ? "" : "Save your password. It can’t be recovered.";
+    $("hint").textContent = words.hint;
     $("problem").textContent = "";
     if (returning && generated) {
       $("pass").value = "";
@@ -613,7 +557,7 @@ function desktop() {
     $("copyPass").hidden = !$("pass").value;
     generated = false;
     $("confirmSave").hidden = true;
-    $("hint").textContent = $("returning").hidden ? "Save your password. It can’t be recovered." : "";
+    $("hint").textContent = words.hint;
     $("problem").textContent = "";
   };
   $("reveal").onclick = () => visibility($("pass").type === "password");

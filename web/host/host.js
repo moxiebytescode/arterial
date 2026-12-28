@@ -68,16 +68,19 @@ let writes = [];
 let sends = [];
 let durable = Promise.resolve();
 
-// Only salt, nonce and authenticated ciphertext cross the storage boundary.
+// Only nonces, salts, credential IDs and authenticated ciphertext cross the storage boundary.
 // One snapshot binds the item index, pending jobs, keys and layout together.
-let vaultKey, salt, slot;
+// `vault` is the open profile: its record's name `id`, its `key`, and the `record` without the snapshot.
+// If a passkey or security key opened it, `used` is that credential's ID and `material` its secret.
+let vault;
 const random = n => crypto.getRandomValues(new Uint8Array(n));
 const field = id => $(id).value.trim();
-function transaction(snapshot, creating = false, id = slot) {
+const refusal = () => Error(decoded(31));
+function transaction(id, snapshot, creating = false) {
   return new Promise((resolve, reject) => {
     const tx = db.transaction("vaults", snapshot ? "readwrite" : "readonly", { durability: "strict" });
     const kv = tx.objectStore("vaults");
-    const req = snapshot ? (creating ? kv.add(snapshot, slot) : kv.put(snapshot, slot)) : kv.get(id);
+    const req = snapshot ? (creating ? kv.add(snapshot, id) : kv.put(snapshot, id)) : kv.get(id);
     tx.oncomplete = () => resolve(req.result);
     tx.onabort = () => reject(tx.error);
   });
@@ -94,13 +97,25 @@ async function openDatabase() {
 }
 
 async function storageKey(password, salt) {
-  if (password instanceof CryptoKey) {
-    return crypto.subtle.deriveKey({name:"HKDF",hash:"SHA-256",salt,info:utf8.encode("Arterial passkey snapshot v1/"+slot)},
-      password,{name:"AES-GCM",length:256},false,["encrypt","decrypt"]);
-  }
   const material = await crypto.subtle.importKey("raw", utf8.encode(password), "PBKDF2", false, ["deriveKey"]);
   return crypto.subtle.deriveKey({ name:"PBKDF2", hash:"SHA-256", salt, iterations:600000 },
     material, { name:"AES-GCM", length:256 }, false, ["encrypt", "decrypt"]);
+}
+
+const deriveFrom = (material, salt, use, extractable = false) =>
+  crypto.subtle.deriveKey({name:"HKDF",hash:"SHA-256",salt,info:utf8.encode(use)},material,
+    {name:"AES-GCM",length:256},extractable,["encrypt","decrypt"]);
+const importProfileKey = raw => crypto.subtle.importKey("raw",raw,"AES-GCM",false,["encrypt","decrypt"]);
+const wrapContext = (id, key) => utf8.encode("Arterial key wrap v1/"+id+"/"+key.toBase64());
+
+// The bytes of a key profile's key. With one key ever, they come from that key. Otherwise the record holds
+// them once for each key, wrapped. The caller clears them.
+async function profileKey({id,record,used,material}) {
+  if (!record.keys)
+    return new Uint8Array(await crypto.subtle.exportKey("raw",await deriveFrom(material,record.salt,"Arterial passkey snapshot v1/"+id,true)));
+  const wrap = record.keys.find(key => key.id.toBase64() === used.toBase64());
+  const key = await deriveFrom(material,wrap.salt,"Arterial key wrap v1/"+id);
+  return new Uint8Array(await crypto.subtle.decrypt({name:"AES-GCM",iv:wrap.iv,additionalData:wrapContext(id,used)},key,wrap.data));
 }
 
 async function readSnapshot(id, snapshot, key) {
@@ -108,38 +123,90 @@ async function readSnapshot(id, snapshot, key) {
   return JSON.parse(text.decode(plain));
 }
 
+async function sealSnapshot(id, key, plain) {
+  const iv = random(12);
+  return {iv,data:await crypto.subtle.encrypt({ name:"AES-GCM", iv, additionalData:utf8.encode(id) }, key, plain)};
+}
+const entriesNow = () => utf8.encode(JSON.stringify([...saved].map(([k,v]) => [k,v.toBase64()])));
+
+// `password` is what the person typed, or {id, material} of a passkey or security key.
 async function openStore(label, password, creating, profileId) {
   if (!crypto.subtle || !navigator.locks) throw Error("Use a local file, localhost or HTTPS.");
-  const passkey = profileId?.startsWith("peer-pk1/") ?? false;
-  if (passkey !== (password instanceof CryptoKey)) throw Error("Choose the unlock method used to create this profile.");
+  const passkey = typeof password !== "string";
+  if (passkey !== (profileId?.startsWith("peer-pk1/") ?? false)) throw Error("Choose the unlock method used to create this profile.");
   if (!label || (!passkey && password.length < 12)) throw Error("Enter a password of at least 12 characters.");
-  slot = profileId ?? new Uint8Array(await crypto.subtle.digest("SHA-256", utf8.encode("arterial-v2/" + label))).toHex();
+  const id = profileId ?? new Uint8Array(await crypto.subtle.digest("SHA-256", utf8.encode("arterial-v2/" + label))).toHex();
   await openDatabase();
-  const snapshot = await transaction();
-  if (creating && !call("app_access", 1, Number(snapshot !== undefined), 0)) throw Error("This profile already exists. Unlock it instead.");
-  if (!creating && snapshot === undefined) throw Error(passkey ? "This passkey has no profile here. Use the original browser, address and passkey." : "Profile not found in this browser. Check the original name.");
-  salt = snapshot ? snapshot.salt : random(16);
-  vaultKey = await storageKey(password, salt);
-  if (!creating) {
-    try {
-      const entries = await readSnapshot(slot, snapshot, vaultKey);
-      if (!call("app_access", 0, 1, 1)) throw Error();
-      for (const [k,v] of entries) saved.set(k, Uint8Array.fromBase64(v));
-    } catch {
-      throw Error(passkey ? "This passkey could not decrypt the profile. Nothing was changed." : "Wrong passphrase or damaged profile. Nothing was changed.");
-    }
-  }
+  const snapshot = await transaction(id);
+  const found = Number(snapshot !== undefined);
+  const mayOpen = verified => call("app_may_open",Number(creating),found,Number(verified),Number(passkey));
+  if ((creating || !found) && !mayOpen(false)) throw refusal();
+  const record = !found ? {salt:random(16)} : snapshot.keys ? {keys:snapshot.keys} : {salt:snapshot.salt};
+  const open = {id,record,fresh:creating};
+  if (passkey) Object.assign(open,{used:password.id,material:password.material});
+  let entries;
+  try {
+    if (passkey) {
+      const raw = await profileKey(open);
+      open.key = await importProfileKey(raw);
+      raw.fill(0);
+    } else open.key = await storageKey(password, record.salt);
+    if (found) entries = await readSnapshot(id, snapshot, open.key);
+  } catch (error) { if (!found || error.name === "NotSupportedError") throw error; }
+  if (found && !mayOpen(!!entries)) throw refusal();
+  for (const [k,v] of entries ?? []) saved.set(k, Uint8Array.fromBase64(v));
+  vault = open;
 }
 
-function persist(creating = false) {
-  const plain = utf8.encode(JSON.stringify([...saved].map(([k,v]) => [k,v.toBase64()])));
-  durable = durable.then(async () => {
-    const iv = random(12);
-    const data = await crypto.subtle.encrypt({ name:"AES-GCM", iv, additionalData:utf8.encode(slot) }, vaultKey, plain);
-    await transaction({ salt, iv, data }, creating);
-  });
+function persist() {
+  const plain = entriesNow();
+  const open = vault;
+  const creating = open.fresh;
+  open.fresh = false;
+  durable = durable.then(async () => transaction(open.id,{...open.record,...await sealSnapshot(open.id,open.key,plain)},creating));
   durable.catch(() => stop("Could not save profile", "The session stopped. Check available storage before reopening."));
   return durable;
+}
+
+// "Save encrypted" uses the profile key. Earlier ones stay inside the profile, 32 bytes each, so that
+// earlier exports still open.
+const EARLIER = "export-keys";
+
+// Gives the profile a new random key, wrapped for each of `ids`, in one write. Until that write commits the
+// old record stands, and after it a removed key opens nothing. `held` has {id, material} for each of `ids`.
+async function changeKeys(open, ids, held) {
+  const old = await profileKey(open);
+  const earlier = saved.get(EARLIER) ?? new Uint8Array();
+  const kept = new Uint8Array(earlier.length + 32);
+  kept.set(earlier);
+  kept.set(old,earlier.length);
+  old.fill(0);
+  // Set before the write is queued, so that every later snapshot has it too.
+  saved.set(EARLIER,kept);
+  const before = durable;
+  const work = before.then(async () => {
+    const raw = random(32);
+    const keys = await Promise.all(ids.map(async name => {
+      const {id,material} = held.find(key => key.id.toBase64() === name);
+      const salt = random(16), iv = random(12);
+      const wrapper = await deriveFrom(material,salt,"Arterial key wrap v1/"+open.id);
+      const data = await crypto.subtle.encrypt({name:"AES-GCM",iv,additionalData:wrapContext(open.id,id)},wrapper,raw);
+      return {id,salt,iv,data};
+    }));
+    const key = await importProfileKey(raw);
+    raw.fill(0);
+    await transaction(open.id,{keys,...await sealSnapshot(open.id,key,entriesNow())});
+    open.key = key;
+    open.record = {keys};
+  });
+  // Nothing was written if this fails, so the session goes on with the old key.
+  durable = before.then(() => work.catch(() => {}));
+  try { await work; }
+  catch (error) {
+    console.warn(error);
+    saved.set(EARLIER,earlier);
+    throw Error("Could not save the change, so nothing changed. Check this device’s free space and try again.");
+  }
 }
 
 function commit() {
@@ -280,10 +347,19 @@ const exportContext = utf8.encode("arterial attachment v1");
 async function download(name, bytes) {
   const iv = random(12);
   const body = utf8.encode(JSON.stringify([name,bytes.toBase64()]));
-  const data = await crypto.subtle.encrypt({name:"AES-GCM",iv,additionalData:exportContext},vaultKey,body);
+  const data = await crypto.subtle.encrypt({name:"AES-GCM",iv,additionalData:exportContext},vault.key,body);
   const url = URL.createObjectURL(new Blob([iv,data], { type:"application/octet-stream" }));
   Object.assign(document.createElement("a"), { href:url,download:"attachment.arterial" }).click();
   setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+async function openExport(open, bytes) {
+  const attempt = key => crypto.subtle.decrypt({name:"AES-GCM",iv:bytes.slice(0,12),additionalData:exportContext},key,bytes.slice(12));
+  const earlier = saved.get(EARLIER) ?? new Uint8Array();
+  for (let i=0;i<earlier.length;i+=32) {
+    try { return await attempt(await importProfileKey(earlier.slice(i,i+32))); } catch { /* Made with another key. */ }
+  }
+  return attempt(open.key);
 }
 
 // Import is the only path from the device into My Files. The active folder
@@ -298,9 +374,7 @@ async function importFile(input, file) {
     let name = file.name;
     let bytes = new Uint8Array(await file.arrayBuffer());
     if (encrypted) {
-      const plain = await crypto.subtle.decrypt({name:"AES-GCM",iv:bytes.slice(0,12),additionalData:exportContext},
-        vaultKey,bytes.slice(12));
-      const restored = JSON.parse(text.decode(plain));
+      const restored = JSON.parse(text.decode(await openExport(vault,bytes)));
       name = restored[0];
       bytes = Uint8Array.fromBase64(restored[1]);
     }
@@ -389,7 +463,22 @@ document.addEventListener("click", event => {
   focus.focus({preventScroll:true});
 });
 
+// The post-quantum provider is a second Wasm module. Each slice is a pointer and a length in Blood's memory.
+function quantum(name, inputs, results = []) {
+  try {
+    const made = pq(name,...inputs.map(slice => view(...slice)),...results.map(([,n]) => n));
+    if (!Array.isArray(made)) return Number(made);
+    made.forEach((bytes,i) => view(...results[i]).set(bytes));
+    return 1;
+  } catch { return 0; }
+}
+
 const env = {
+  host_pq_public: (s, sn, k, kn) => quantum("pq_public",[[s,sn]],[[k,kn]]),
+  host_pq_sign: (s, sn, m, mn, c, cn, o, on) => quantum("pq_sign",[[s,sn],[m,mn],[c,cn]],[[o,on]]),
+  host_pq_verify: (k, kn, m, mn, s, sn) => quantum("pq_verify",[[k,kn],[m,mn],[s,sn]]),
+  host_pq_encap: (s, sn, c, cn, t, tn, o, on) => quantum("pq_encap",[[s,sn],[c,cn]],[[t,tn],[o,on]]),
+  host_pq_decap: (s, sn, t, tn, o, on) => quantum("pq_decap",[[s,sn],[t,tn]],[[o,on]]),
   host_signed: (signer, frame, n, sign, sn) => Number(signed(signer, view(frame, n), view(sign, sn))),
   host_emit: (field, ptr, n) => { outputs[field] = view(ptr, n).slice(); },
   host_store_size: (k, kn) => BigInt(saved.get(string(k, kn))?.length ?? -1),
@@ -581,7 +670,7 @@ function unlock(label, password, create, ready, profileId = null) {
       await new Promise(() => {});
     } catch (error) {
       saved.clear();
-      vaultKey = null;
+      vault = null;
       problem(error.name === "NotSupportedError" && $("gate")
         ? "This browser lacks a required storage or encryption feature. Try a recent browser over HTTPS or localhost."
         : error.message);
