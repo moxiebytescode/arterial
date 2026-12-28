@@ -41,7 +41,7 @@ The network takes about a minute to agree on its first relay list. It uses ports
 
 ## Keep a private network running
 
-`tor/live DIR` runs the test network, its message exchange and its forwarder until you stop it. `tor/service install DIR` runs the same programs as a systemd service that starts with the computer and restarts after a failure. It needs `sudo`. `DIR` holds the network's keys and onion address, so keep it: communities cannot connect again without them. A resumed network starts from new relay lists. With the saved ones, an outage longer than eight minutes left the onion address unreachable for up to eight minutes more. `tor/check-resume` checks this against the standard Tor program. The service uses its own copy of the programs. Run `install` again after a rebuild. `tor/service remove` stops the service and leaves `DIR` alone.
+`tor/live DIR` runs the test network and its forwarder until you stop it. `tor/service install DIR` runs the same programs as a systemd service that starts with the computer and restarts after a failure. It needs `sudo`. `DIR` holds the network's keys and onion address, so keep it: communities cannot connect again without them. A resumed network starts from new relay lists. With the saved ones, an outage longer than eight minutes left the onion address unreachable for up to eight minutes more. `tor/check-resume` checks this against the standard Tor program. The service uses its own copy of the programs. Run `install` again after a rebuild. `tor/service remove` stops the service and leaves `DIR` alone.
 
 ## What the test covers
 
@@ -195,10 +195,8 @@ least 30 seconds for the next failure to reset the window. This policy
 applies to the integrated workspace. The standalone probe still stops
 after failure so that the test can inspect the outcome.
 
-Joining the message exchange over a working Tor connection is separate. Small and large packets have a
-connection each. When one ends or cannot open, [`web/static/exchange.js`](../web/static/exchange.js) tries again after 2 to 4
-seconds, for as long as Tor is up. These pauses do not grow. There is no time limit on the exchange's welcome after
-the connection opens. This part is not in Blood and has no model.
+The connections to other members' tabs over a working Tor connection are separate.
+[`web/peers.blood`](../web/peers.blood) decides them. See [members' tabs](tor-hosting.md).
 
 Run `./check` for the directory boundary and retry models. Their negative
 controls ignore exact expiry and reset the delay on every failure.

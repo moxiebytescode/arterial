@@ -1,53 +1,63 @@
-# Members' tabs host the Tor meeting point
+# Members' tabs host the community
 
-Status: agreed on 2026-12-27. The Tor client can host an address and call one. The desktop does not use this yet. Until then, Tor communities use the [exchange](../tor/pipe/exchange.blood) behind one onion address on the network's host.
+In a Tor community every open tab has its own onion address. The tabs call each other there, and no server passes packets between them. If no other member is online, messages wait.
 
-## Decision
-
-Each member's tab gets its own onion address and accepts connections from the other members. There is no shared address and no exchange.
-
-A shared address would need every member to hold its private key, and tabs would have to agree on which one answers as people come and go. With one address per member, a tab that closes takes only its own address away. The others are not affected.
+A shared address would need every member to hold its private key, and tabs would have to agree on which one answers as people come and go. With one address for each member, a tab that closes takes only its own address away.
 
 ## How it works
 
-1. The address comes from the member's public key in the signed roster and the community's shared secret. Any member can work out any other member's address. Only the owner can prove it.
-2. An open tab picks introduction relays, publishes its signed descriptor, and renews both.
-3. The tab dials the other members' addresses. If two tabs dial each other, they keep one connection.
-4. Packets keep today's seal and signatures. Delivery does not change.
+1. **Address.** It comes from the member's signing key on the signed roster and from the community's secret. Every member can work out the others' addresses. Only the owner can host one.
+2. **Hosting.** An open tab picks introduction relays, publishes its signed descriptor and renews both. It does so again after every new connection to Tor.
+3. **Who gets in.** A caller proves its key while it calls. The tab takes calls from keys on its roster, and a few from other keys, because a newcomer may be on a roster this tab has not seen. Then both sides greet each other. The caller shows its card, signed by the creator, and both prove their keys and the community's secret. Until that is done the caller gets no answer, and the connection closes.
+4. **One connection for each pair.** Everyone calls everyone. If two tabs call each other, the connection dialed by the lower member id stays, and that side closes the other one. A tab that cannot reach somebody waits 2, 4, 8 and up to 120 seconds, separately for each member.
+5. **Sending.** Small packets go before pieces of files. At most 256 KiB of file data is under way to all members together, so a message does not wait behind a whole file. A request whose connection ends goes out again on the next one, and the mailbox drops repeats.
+6. **Questions in turn.** An idle tab asks every second for missed mail and every five seconds for the directory. Someone who just came online is asked at once. After that it asks one tab at a time, in turn.
 
-If no other member is online, messages wait, as they do today.
-
-## What is built, and what is not
-
-| Part | Module | State |
+| Part | Decided in | Model and checks |
 | --- | --- | --- |
-| Blinded signing keys, the descriptor writer, the service side of the handshake | `tor/onion_key.blood`, `tor/descriptor.blood`, `tor/answer.blood` | Built |
-| When to publish, which points to hold, whom to admit | `tor/host.blood` | Built |
-| Introduction points, meeting a caller, accepting a stream | `tor/service.blood`, on the circuits of `tor/client.blood` | Built |
-| One connection for each pair of members, and dialing again | The community link's Tor adapter | Not built |
+| Address of a member | `core/policy.blood` | `core/policy_tests.blood` |
+| Whom to call, which connection stays, what goes first, limits | `web/peers.blood` | `web/peers_tests.blood`, `web/seats_tests.blood`, `web/cargo_tests.blood`, `web/storm_tests.blood` |
+| Greeting, and packets cut into frames | `web/greeting.blood`, `web/frames.blood` | `web/greeting_tests.blood`, `web/frames_tests.blood` |
+| Hosting in the Tor client | `tor/service.blood`, `tor/host.blood` | `tor/calls_tests.blood`, `tor/host_tests.blood`, `tor/admission_tests.blood` |
+| Which questions go in turn | `mailbox/delivery.blood` | `replay/helpers_tests.blood` |
+| The page | `web/static/peers.js`, `web/static/tor.js` | `web/check tor` |
 
-## Promises to model
+## Limits for each member
 
-- Two members who are both online and connected to Tor end up with exactly one working connection, whoever dials first and whoever leaves and returns.
-- A caller who lacks the community's secret gets no packet and learns nothing about the members.
-- A tab that closes never stops two other members from reaching each other.
+A member who sends faster than the tab can take, or keeps many connections open, cannot fill its memory.
 
-## Checks
+- Two browsers at the same time. A third waits until one of them has been silent for 30 seconds.
+- Two connections that are still greeting, for each key. Keys that are not on the roster share two together.
+- 64 waiting requests or 5 MiB for each browser. Four requests, one of them large, are worked on at once. Above that the tab stops reading from that connection, and Tor holds the sender back. A sender who ignores Tor's limit is cut off.
+- 20 MiB of the tab's own files at once.
 
-Done, see [the testing guide](testing.md#hosting-an-onion-address):
+One confirmation counts for the whole member. If a member has two browsers open, a message can show in only one of them.
 
-- The standard Tor program reaches a service hosted by this code, and this code's client does too.
-- The descriptor and handshake match recorded values from the standard program.
-- Broken copies are caught: a wrong blinded key, a descriptor that is not renewed, and a repeated introduction.
+## Measured
 
-Still to do:
+`tor/check-crowd` ran eight members with the real client in one program, on a private network on one computer, on 28 December 2026.
 
-- A broken copy in which both sides drop their duplicate connection.
-- `web/check tor` passes with the exchange switched off.
+| What | Result |
+| --- | --- |
+| Connections | 28, one for each pair, 2.9 s after opening. 19 s on a network that had just started |
+| Memory of the Tor client and the connections | About 1.0 MiB a tab, and 3.1 MiB after a file to everyone |
+| Idle traffic of one tab in an hour, both ways | 17 to 18 MB with no questions, 54 MB asking one tab in turn, 324 to 326 MB asking every tab |
+| A message to everyone, without a file | 48 ms in the middle, 93 ms at most |
+| The same during a 4 MiB file to everyone | 49 ms in the middle, 126 ms at most |
+| The same when the sender has 1 Mbit/s | 2.4 s in the middle, 3.2 s at most. The first copy of the file took 41 s |
+| A frozen tab | The others got the file in 12 s. They gave the frozen tab up after 61 s |
 
-## Open questions
+The 17 MB without questions are mostly relay lists. The test network makes a new one every 20 seconds, and the public network every hour. The table is why an idle tab asks one other tab in turn.
 
-- Reaching a member who just left can take a while, because their old descriptor remains for up to three hours. Dialing must back off without delaying the others.
-- Every tab holds more circuits than now. Measure the load with eight members, and on a phone.
-- Existing Tor communities pin the exchange's address. They need a signed move to the new way, or they keep the old one.
-- A member who opens one profile in two browsers would have two tabs with one address.
+## Not checked
+
+- The public Tor network, real distances, phones and battery savers. Chrome's Energy Saver may freeze a hidden tab, which then stops hosting until it is opened.
+- Eight members in browsers. The numbers above come from native programs.
+- Removing a member. A roster only grows, so nobody loses the right to call.
+- Reaching a member who just left can take a while, because their old descriptor remains for up to three hours. Nobody else waits for that.
+
+## Moving over
+
+Communities made before keep their records, invites and secret, and need nothing new. An earlier page knows only the old exchange, and this page never calls it. The two cannot meet, so every member has to reload. Messages that waited go out afterwards. `EARLIER=DIR web/check tor` checks this with the page that `DIR/web/bundle` builds.
+
+The network file still has an `onion` line from the time of the exchange. Every community pins that file, so it must not change.
