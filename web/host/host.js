@@ -534,8 +534,8 @@ const env = {
     sends.push(() => homes.get(at).transport(tag, bulk, bytes));
   },
   host_paint: (pane, html, n) => paint(pane, string(html, n)),
-  host_file(at,kind,name,n,place,p,count,peer,k) {
-    const args = [at,kind,string(name,n),string(place,p),Number(count),string(peer,k)];
+  host_file(at,kind,len,name,n,place,p,count,peer,k) {
+    const args = [at,string(kind,len),string(name,n),string(place,p),Number(count),string(peer,k)];
     queueMicrotask(() => readFile(...args).catch(() => fileProblem(at,"unreadable-file")));
   },
 };
@@ -613,7 +613,10 @@ document.addEventListener("change", (event) => {
     event.target.value = "";
     act("too-large", "");
   }
-  if ($("ask-all")) $("ask-all").hidden = !event.target.files.length;
+  if ($("ask-all")) {
+    $("ask-all").hidden = !event.target.files.length;
+    $("for-all").checked = false;
+  }
   $("picked").textContent = event.target.files[0]?.name ?? "";
   $("remove-file").hidden = !event.target.files.length;
 });
@@ -651,28 +654,27 @@ document.addEventListener("keydown", (event) => {
   event.target.form.requestSubmit();
 });
 
-let composing = false;
-
 document.addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (composing) return;
-  composing = true;
   const form = event.target;
   const file = $("file").files[0];
   const words = $("text").value;
   try {
-    const sent = file ? await writeFile(tab,file,form,words,true) : call("app_compose",tab,utf8.encode(words));
-    if (sent && form.isConnected) {
-      if ($("ask-all")) $("ask-all").hidden = true;
-      form.reset();
-      $("picked").textContent = "";
-      $("remove-file").hidden = true;
-      $("thread").scrollTop = $("thread").scrollHeight;
+    // Detach this draft while the browser reads the file. Typing and
+    // sending another message must not overwrite either draft.
+    const sending = file ? writeFile(tab,file,form,words,true) : call("app_compose",tab,utf8.encode(words));
+    if (!sending || !form.isConnected) return;
+    form.reset();
+    if ($("ask-all")) $("ask-all").hidden = true;
+    $("picked").textContent = "";
+    $("remove-file").hidden = true;
+    $("thread").scrollTop = $("thread").scrollHeight;
+    if (file && !await sending && form.isConnected && !$("text").value && !$("file").files.length) {
+      $("text").value = words;
+      stageFile(form.dataset.peer,file.name,file);
     }
   } catch {
     if (form.isConnected) act("unreadable-file", "");
-  } finally {
-    composing = false;
   }
 });
 

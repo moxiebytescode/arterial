@@ -16,7 +16,7 @@ Milestone 1 does not settle these. Each one needs an explicit design decision.
 
 ## Transport policy
 
-An invite fixes the policy to `Standard` or `TorOnly`. `Policy.route` is the only code that chooses a route, and `Client.send` is the only code that uses it. A page advertises the Tor route only for a community whose signed record names the network the page was built with. A build without a network has no Tor route and cannot send a TorOnly frame directly.
+An invite fixes the policy to `Standard` or `TorOnly`. `Policy.route` gates mailbox calls in `Client.send`. The signed transport record fixes the community link when it opens. Both mailbox calls and direct file requests use that link. A page advertises the Tor route only for a community whose signed record names the network the page was built with. A build without a network has no Tor route and cannot send a TorOnly frame directly.
 
 ## Several communities in one profile
 

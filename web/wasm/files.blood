@@ -60,7 +60,7 @@ pub fn app_file_next(tab: u64) -> bool needs { Host, Portal } {
     found
 }
 
-fn next_file(mut t: Tab) -> bool needs { Portal, arterial.port.Clock, arterial.port.Sealer } {
+fn next_file(mut t: Tab) -> bool needs { Portal, arterial.port.Clock, arterial.port.Sealer, arterial.port.Entropy } {
     let .Some(c) = t.shell.client else { return false }
     if !c.joined || c.link is .Removed { return false }
     let copies = t.shell.explorer.copies
@@ -68,9 +68,10 @@ fn next_file(mut t: Tab) -> bool needs { Portal, arterial.port.Clock, arterial.p
         let i = t.cursor % copies.len()
         t.cursor = i + 1
         let f = copies[i]
-        if f.owner == c.me.id || f.next().is_none() { continue }
-        let .Some(call) = f.ask(c) else { continue }
-        Portal.emit(32, f.place.hex())
+        if f.owner == c.me.id || !f.waiting() { continue }
+        let inbox = arterial.port.Entropy.key().to_id()
+        let .Some(call) = f.ask(c, inbox) else { continue }
+        Portal.emit(32, inbox.hex())
         Portal.emit(33, "$i")
         Portal.emit(34, call.sign(c.me))
         return true
@@ -97,19 +98,19 @@ pub fn app_give_file(tab: u64, post: u64, packet: [u8], disk: [u8]) -> u32 needs
 
 fn give_file(t: Tab, call: arterial.Call, disk: [u8]) -> u32 needs { Portal, arterial.port.Sealer } {
     let .Some(c) = t.shell.client else { return 0 }
-    let .Some((f, request)) = t.shell.explorer.requested(c, call) else { return 0 }
-    let plain = if request.index is .Some(i) {
-        if disk.len == 0 {
-            Portal.emit(32, f.place.hex())
+    match t.shell.explorer.answer(c, call, disk) {
+        .None => 0
+        .Some(.Read(place, i)) => {
+            Portal.emit(32, place.hex())
             Portal.emit(33, "$i")
-            return 2
+            2
         }
-        let .Some(data) = f.read(i, disk) else { return 0 }
-        data
-    } else { f.hashes.clone() }
-    let .Some(sealed) = arterial.web.reply_part(c, call, plain) else { return 0 }
-    Portal.emit(34, sealed)
-    1
+        .Some(.Send(inbox, sealed)) => {
+            Portal.emit(32, inbox.hex())
+            Portal.emit(34, sealed)
+            1
+        }
+    }
 }
 
 /// Returns 1 for a checked list or 2 for a part the browser must store first.
@@ -129,9 +130,10 @@ fn take_file(mut t: Tab, i: u64, call: arterial.Call, bytes: [u8]) -> u32 needs 
     let .Some(c) = t.shell.client else { return 0 }
     if i >= t.shell.explorer.copies.len() { return 0 }
     let f = t.shell.explorer.copies[i]
-    let .Some(request) = f.next() else { return 0 }
+    if !f.waiting() { return 0 }
     let .Some(data) = f.open_answer(c, call, bytes) else { return 0 }
-    if request.index is .Some(index) {
+    if !f.hashes.is_empty() {
+        let index = f.done
         let .Some(sealed) = f.store(index, data) else { return 0 }
         Portal.emit(32, f.place.hex())
         Portal.emit(33, "$index")
@@ -146,9 +148,8 @@ pub fn app_file_written(tab: u64, place: [u8], index: u64, ok: bool) needs { Hos
     let key = std.text.from_utf8_lossy(place)
     let t = std.hot.box_take<Tab>(tab)
     if t.shell.explorer.copies.find_index({ f => f.place.hex() == key && f.done == index }) is .Some(i) {
-        if ok { t.shell.explorer.copies[i].done += 1 }
-        else {
-            t.shell.explorer.copies[i].paused = true
+        t.shell.explorer.copies[i].written(ok)
+        if !ok {
             t.shell.notice = "Could not save this file. Free some browser storage and try again."
         }
         progress(mut t)
@@ -157,6 +158,6 @@ pub fn app_file_written(tab: u64, place: [u8], index: u64, ok: bool) needs { Hos
 }
 
 fn progress(mut t: Tab) needs { Host } {
-    provide { arterial.port.Store.Browser(t.space) } { let _ = try t.shell.explorer.save_copies() }
-    redraw(mut t)
+    provide { arterial.port.Store.Browser(t.space) } { assert (try t.shell.explorer.save_copies()).is_ok() }
+    t.paint()
 }
