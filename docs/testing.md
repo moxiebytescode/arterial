@@ -44,7 +44,9 @@ blood=.toolchain/blood-0.0.24/blood
 - **Files on several devices** in `web/shelves_tests.blood`. The owner and the reader have two devices each, and a helper
   is connected. The owner’s devices come and go while three devices ask for one file. Requests and answers cross the real
   connections in `web/peers.blood` and use the real authorization, sealing and storage code. Broken copies ask only the
-  owner’s first device, ask everyone, fill the reader’s other device, or keep the file from the owner’s own. The `devices` part of
+  owner’s first device, ask everyone, fill the reader’s other device, or keep the file from the owner’s own. A second model checks that a busy
+  device keeps only a reader’s newest request for a part. Its broken copy keeps the old ones. The choice of the next file in
+  `web/wasm/files.blood` is reached only by the browser checks. The `devices` part of
   the Standard checks and the `mesh` part of the Tor check close the first device and finish from the second, in Tor with a file half way.
 - Run `web/check tor tabs` for the transfer and reload checks in Chrome and Firefox on the private Tor network.
 - Run `web/check files` separately to transfer 256 MiB between Chrome profiles, reject one byte more, lock and reload partway through, send chat and compare the saved plaintext byte for byte. It reports elapsed times, renderer peak resident memory and the browser’s storage estimate.

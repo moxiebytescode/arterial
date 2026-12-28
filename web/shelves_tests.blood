@@ -83,20 +83,19 @@ fn Desks.ask(mut d: Desks, i: u64) needs { arterial.port.Clock, arterial.port.Se
     let which = (if d.on[0] { 1u64 } else { 0 }) + if d.on[1] { 2 } else { 0 }
     let w = d.towns[which].clone()
     let .Some(call) = d.shelves[i].copies[0].ask(d.clients[i], person(9).id) else { return }
-    let owner = person(1).id
+    let request = note(1, false, arterial.mailbox.HEAD)
+    request.bytes.push_bytes(call.sign(d.clients[i].me))
     let to: To = match d.slip {
-        .FirstDevice => .One(if w.tabs[i].p.seats.find({ s => s.member == owner }) is .Some(s) { s.id } else { 0 })
+        .FirstDevice => .One(if w.tabs[i].p.seats.find({ s => s.member == person(1).id }) is .Some(s) { s.id } else { 0 })
         .Everyone => .Everyone
-        _ => .Member(owner)
+        _ => To.of(0, false, request.bytes)
     }
-    let request = note(1, false, 1)
-    request.bytes = arterial.pack(call)
     let _ = w.post(i, to, false, request)
     w.flow()
     for t in 0..5u64 {
         for (seat, _, packet) in w.mail(t) {
             if t > 1 { d.astray = true }
-            let .Ok(heard) = try arterial.unpack<arterial.Call>(packet.bytes) else { assert false; return }
+            let .Ok(heard) = try arterial.Call.read_unverified(packet.bytes[arterial.mailbox.HEAD..]) else { assert false; return }
             let said = d.shelves[t].answer(d.clients[t], heard, [])
             if said is .Some(.Read(_, _)) { said = d.shelves[t].answer(d.clients[t], heard, d.disks[t]) }
             let .Some(.Send(_, sealed)) = said else { continue }
@@ -131,10 +130,7 @@ impl verify.Sut<Shelves, Fetching> for Desks {
                 .Take(i) => {
                     let item = d.clients[i].items[0]
                     let file = item.file ?? fail verify.Refused {}
-                    for j in 2..4u64 {
-                        if j == i || (d.slip is .FillsAll && i > 1) { d.shelves[j].choose(item, file, false) }
-                    }
-                    if i == 1 { d.shelves[1].choose(item, file, false) }
+                    for j in 1..4u64 { if j == i || (d.slip is .FillsAll && i > 1 && j > 1) { d.shelves[j].choose(item, file, false) } }
                 }
                 .Ask(i) => d.ask(i)
             }
@@ -161,4 +157,84 @@ test "any connected device of the owner that has a file gives it, and each devic
         d.slip = slip
         verify.breaks("$slip", spec.try_conform(space, mut d, .{ name: "files on several devices" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
     }
+}
+
+/// What one reader asks of a device that is still busy. 1 is a request for a part, 2 anything else.
+@derive(Copy, Eq, Hash, Show)
+struct DeskQueue { busy: u64, waits: [u8; 3] }
+@derive(Copy, Eq, Show)
+enum DeskStep { Part, Other, Done }
+@derive(Copy)
+struct QueueModel {}
+
+fn DeskQueue.add(mut s: DeskQueue, kind: u8) { for i in 0..3u64 { if s.waits[i] == 0 { s.waits[i] = kind; return } } }
+fn DeskQueue.drop(mut s: DeskQueue, at: u64) { for i in at..2u64 { s.waits[i] = s.waits[i + 1] }; s.waits[2] = 0 }
+
+impl verify.Named<DeskStep> for QueueModel { fn action_name(_m: Self, a: DeskStep) -> str { "$a" } }
+impl verify.Model<DeskQueue, DeskStep> for QueueModel {
+    fn init(_m: Self, mut out: Vec<DeskQueue>) { out.push(DeskQueue { busy: 0, waits: [0; 3] }) }
+    fn actions(m: Self, s: DeskQueue, mut out: Vec<DeskStep>) { for a in [DeskStep.Part, .Other, .Done] { if m.step(s, a).is_some() { out.push(a) } } }
+    fn step(_m: Self, s: DeskQueue, a: DeskStep) -> Option<DeskQueue> {
+        let n = s
+        match a {
+            .Part | .Other if s.busy < 4 => n.busy += 1
+            .Part => {
+                for i in 0..3u64 { if s.waits[i] == 1 { n.drop(i) } }
+                n.add(1)
+            }
+            .Other => {
+                let others = 0u64
+                for w in s.waits { if w == 2 { others += 1 } }
+                if others == 2 { return .None }
+                n.add(2)
+            }
+            .Done => {
+                if s.busy == 0 { return .None }
+                if s.waits[0] == 0 { n.busy -= 1 } else { n.drop(0) }
+            }
+        }
+        .Some(n)
+    }
+}
+
+struct RealDeskQueue { w: Town, asked: u64, hoards: bool }
+fn RealDeskQueue.new(hoards: bool) -> RealDeskQueue {
+    let w = Town.new([1, 2], [1, 2])
+    w.join(0, 1)
+    RealDeskQueue { w, asked: 100, hoards }
+}
+impl verify.Sut<DeskQueue, DeskStep> for RealDeskQueue {
+    fn reset(mut t: Self) { t = RealDeskQueue.new(t.hoards) }
+    fn apply(mut t: Self, a: DeskStep) fails { verify.Refused } {
+        if a is .Done {
+            if t.w.tabs[0].p.busy.is_empty() { fail verify.Refused {} }
+            let ticket = t.w.tabs[0].p.busy[0]
+            t.w.tell(0, .Served(ticket.ticket))
+            return
+        }
+        t.asked += 1
+        let packet = note(t.asked, false, arterial.mailbox.HEAD)
+        let op: arterial.Op = if a is .Part { .File { owner: person(1).id, sealed: std.slice.to_vec([0u8; 1300]) } } else { .Join }
+        packet.bytes.push_bytes(arterial.Call { workspace: workspace_key(90), from_id: person(2).id, at_ms: 1, op }.sign(person(2)))
+        let before: Vec<Packet> = [work.packet.clone() for work in t.w.tabs[0].p.seats[0].queue]
+        let _ = t.w.post(1, .Everyone, false, packet)
+        t.w.flow()
+        if t.hoards && a is .Part {
+            for old in before { if file_request(old.bytes).is_some() { t.w.tabs[0].p.seats[0].queue.push(Work { large: false, packet: old.clone() }) } }
+        }
+    }
+    fn observe(t: Self) -> DeskQueue {
+        let s = DeskQueue { busy: t.w.tabs[0].p.busy.len(), waits: [0; 3] }
+        for work in t.w.tabs[0].p.seats[0].queue { s.add(if file_request(work.packet.bytes).is_some() { 1 } else { 2 }) }
+        s
+    }
+}
+
+test "a busy device keeps only a reader's newest request for a part, and every other request" {
+    let spec = verify.spec<QueueModel, DeskQueue, DeskStep>(QueueModel {})
+    let space = spec.explore(.{ name: "waiting requests", deadlock: false })
+    let t = RealDeskQueue.new(false)
+    spec.try_conform(space, mut t, .{ name: "waiting requests" }).assert_proved()
+    t.hoards = true
+    verify.breaks("old parts are kept", spec.try_conform(space, mut t, .{ name: "waiting requests" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
 }

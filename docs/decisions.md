@@ -57,6 +57,8 @@ has the whole file answers. So if two have it, both send each part and the reade
 other devices see the entry in Chat and can download it too. Every device asks and stores for itself, and a choice to
 accept or decline stays on that device. A Shared folder lives on the device that shared the file. The page says so.
 Only that device sends its entry to people who join later, so nobody gets two.
+A device that is busy keeps only a reader’s newest request for a part. The slower of two owner devices then never
+works through parts the reader already has.
 
 ## Admins
 
