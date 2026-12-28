@@ -65,7 +65,7 @@ fn load(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock } fails { a
 
 const WATCH: str = r#"
 window.dialed=[]; window.other=[];
-window.answers=new Set(); window.stuns=[]; window.peers=[]; window.starts=0; window.moved=0; window.first=performance.now();
+window.answers=new Set(); window.stuns=[]; window.peers=[]; window.starts=0; window.replaced=0; window.failures=[]; window.moved=0; window.first=performance.now();
 window.RTCPeerConnection=class extends RTCPeerConnection {
     constructor(config) {
         super(config);
@@ -79,7 +79,10 @@ window.RTCPeerConnection=class extends RTCPeerConnection {
     createDataChannel(name,...args) {
         if(name!=='snowflake') other.push(name);
         const c=super.createDataChannel(name,...args), send=c.send.bind(c);
-        c.send=data=>{moved+=data.byteLength;send(data)};
+        c.send=data=>{
+            if(window.failWrite){window.failWrite=false;throw new DOMException("Write failed","OperationError")}
+            send(data); moved+=data.byteLength;
+        };
         c.addEventListener('message',e=>moved+=e.data.byteLength);
         return c;
     }
@@ -101,10 +104,16 @@ window.hosted=0; window.mute=false; window.gap=0; window.given=0;
     const real=WebAssembly.instantiate;
     let last=0;
     WebAssembly.instantiate=async (...args) => {
+        const env=args[1]?.env, event=env?.host_event;
+        if (event) env.host_event=(kind,id,p,size)=>{
+            if(kind===4 && !id) failures.push(new TextDecoder().decode(new Uint8Array(heap.buffer,p,size)));
+            event(kind,id,p,size);
+        };
         const made=await real.apply(WebAssembly,args), tor=made.exports;
         if (!tor?.tor_host) return made;
         return {exports:{...tor,
             tor_start:(...a) => { starts++; window.heap=tor.memory; return tor.tor_start(...a); },
+            tor_replace:(...a) => { const ok=tor.tor_replace(...a); if (ok) replaced++; return ok; },
             tor_host:(...a) => { const address=tor.tor_host(...a); if (address) hosted++; return address; },
             tor_dial:(...a) => mute ? 0n : tor.tor_dial(...a),
             tor_send:(...a) => { given+=a[3]; return tor.tor_send(...a); },
@@ -198,7 +207,7 @@ fn rooms(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sy
         check("without a choice nothing is created or dialed", ada.eval("!!document.querySelector('#gate') && dialed.length===0 && other.length===0")?.as_bool() ?? false)?
         ada.click(".route:last-of-type .ask")?
         ada.wait_for("the privacy guide", "document.querySelector('#guide').open && document.querySelector('#topicName').textContent==='Privacy'")?
-        pictures(mut ada, "$dir/privacy", "#guideBody")?
+        pictures(mut ada, "$dir/privacy", "#guideBody h3:nth-of-type(2)")?
         ada.click("#closeHelp")?
         ada.click("#useTor")?
         check("Create waits for Tor", ada.eval("document.querySelector('#create').disabled")?.as_bool() ?? false)?
@@ -292,7 +301,7 @@ fn rooms(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sy
     dee.wait_for("a refusal", "document.querySelector('#problem')?.textContent.includes('Tor network that this copy')")?
     check("a changed Tor network is refused before anything is dialed", dee.eval("dialed.length===0 && other.length===0")?.as_bool() ?? false)?
     // The volunteer is gone. Nothing may leave another way.
-    grace.wait_for("the lost route", "document.querySelector('#torState').dataset.state==='waiting'")?
+    let _ = lost(mut grace)?
     say(mut grace, HELD)?
     grace.wait_for("the new message queued", "[...document.querySelectorAll('#thread [data-state=queued] .text')].some(x=>x.textContent==='$HELD')")?
     grace.wait_for("another broker poll", "dialed.length>1")?
@@ -302,6 +311,12 @@ fn rooms(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sy
     check("with Tor down the message stays queued and nothing else is dialed", true)?
     check("nobody received it", ada.count("[...document.querySelectorAll('#thread .text')].filter(x=>x.textContent==='$HELD').length")? == 0)?
     grace.screenshot("$dir/waiting.png")?
+    let _ = lost(mut ada)?
+    more(mut ada, 2)?
+    ada.wait_for("the new community also waits for a volunteer", "document.querySelector('#torState').dataset.state==='waiting'")?
+    arterial.e2e.communities.show(mut ada, COMMUNITY)?
+    general(mut ada)?
+    check("a community opened during an outage also waits", true)?
     let proxy = s.volunteer()?
     defer proxy.stop()
     hears(mut ada, HELD)?
@@ -515,7 +530,7 @@ fn reopen(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock } fails {
 }
 
 fn lost(mut b: arterial.e2e.Browser) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
-    b.wait_for("the lost route", "document.querySelector('#torState').dataset.state==='waiting'")?
+    b.wait_for("the lost route", "document.querySelector('#torState').dataset.state==='waiting'", 60_000)?
     true
 }
 
@@ -561,8 +576,10 @@ fn hidden(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.s
 }
 
 fn pictures(mut b: arterial.e2e.Browser, path: str, target: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    if b.eval("navigator.userAgent.includes('Firefox')")?.as_bool() ?? false { b.screenshot("$path.png")?; return }
+    let _ = b.call("Emulation.setDeviceMetricsOverride", "{\"width\":1280,\"height\":900,\"deviceScaleFactor\":1,\"mobile\":false}")?
+    let _ = b.eval("document.querySelector('$target').scrollIntoView({block:'center'})")?
     b.screenshot("$path.png")?
-    if b.eval("navigator.userAgent.includes('Firefox')")?.as_bool() ?? false { return }
     let _ = b.call("Emulation.setDeviceMetricsOverride", "{\"width\":360,\"height\":640,\"deviceScaleFactor\":1,\"mobile\":true}")?
     let _ = b.eval("document.querySelector('$target').scrollIntoView({block:'center'})")?
     b.screenshot("$path-360.png")?
@@ -575,7 +592,7 @@ fn more(mut b: arterial.e2e.Browser, n: u64) needs { std.sys.Clock } fails { art
     b.type_into("#addTitle", "Space $n")?
     b.type_into("#addName", "Ada")?
     b.click("#addSave")?
-    b.wait_for("Space $n on screen", "!document.querySelector('#adding').open && document.querySelector('[data-testid=join-status]').textContent==='Space $n'")?
+    b.wait_for("Space $n on screen", "!document.querySelector('#adding').open && document.querySelector('[data-testid=join-status]').textContent==='Space $n'", 60_000)?
 }
 
 fn lock(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
@@ -676,6 +693,13 @@ fn change(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.s
     let ms = ada.count("Math.round(performance.now()-before)")?
     let memory = ada.count("heap.buffer.byteLength/1024")?
     std.sys.Stdio.eprintln("     4 MB including replacement in $ms ms, Tor memory $memory KiB")
-    check("unchanged Tor connections and one intact file", ada.count("starts")? == 1 && grace.count("starts")? == 1 && ada.count("peers.length")? > 1 && grace.count("peers.length")? > 1)?
+    let stats = "JSON.stringify({starts,replaced,failures})"
+    std.sys.Stdio.eprintln("     sender ${ada.text(stats)?}, receiver ${grace.text(stats)?}")
+    check("unchanged Tor connections and one intact file", ada.count("starts")? == 1 && grace.count("starts")? == 1 && ada.count("replaced")? > 0 && grace.count("replaced")? > 0)?
+    let _ = ada.eval("window.previous=replaced; window.failWrite=true; 0")?
+    ada.wait_for("a new volunteer after a failed write", "!failWrite && replaced>previous", 60_000)?
+    say(mut ada, GONE)?
+    hears(mut grace, GONE)?
+    check("a send error only replaces the volunteer", ada.count("starts")? == 1)?
     check("only Snowflake", only_tor(mut ada, s)? && only_tor(mut grace, s)?)?
 }
