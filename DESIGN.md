@@ -151,6 +151,8 @@ Use four rows in a full-height viewport (100dvh). The system bar and dock size t
 
 Use small gaps for related controls, 16px around groups and 20px along the sides of a conversation. Utilities use 26px by 32px padding.
 
+With two or more communities, a list of them takes a 184px column on the left. At 720px and below it is a row under the system bar that scrolls sideways.
+
 | Window | Regular width | Interior |
 | --- | --- | --- |
 | Profile access | Up to 500px or 94% | Two name fields side by side when creating a community |
@@ -182,11 +184,13 @@ Corners are square everywhere. Draw icons for Arterial in its 64-unit SVG view b
 
 **Dock.** Render the app list in `web/render.blood`. Use the same SVG from `web/host/index.html` in the dock and title bar. The dock adds a 14px by 3px underline to the current launcher. Locked launchers dim to 64% opacity. Show desktop sits before the available apps.
 
-**System bar and window.** The bar holds the community name, then icon buttons for connection, Tor, connections, lock, help and the member menu. Invitations live in Chat and Directory. The connection and Tor icons change shape with their state, and every icon button carries its state in its accessible name and tooltip. The member menu at the right edge shows the name and leads to the Directory listing, Settings, profile help and, for a profile that opens with a passkey or security key, **Unlock keys**. The title bar puts minimize, resize and close after the app name. Hide resize on small screens. Close turns red on hover.
+**System bar and window.** The bar holds the community name, then icon buttons for connection, Tor, connections, lock, help and the member menu. Invitations live in Chat and Directory. The connection and Tor icons change shape with their state, and every icon button carries its state in its accessible name and tooltip. The member menu at the right edge shows the name and leads to the Directory listing, Settings, **Add a community**, profile help and, for a profile that opens with a passkey or security key, **Unlock keys**. The title bar puts minimize, resize and close after the app name. Hide resize on small screens. Close turns red on hover.
 
 **Buttons and fields.** A stamp brightens on hover. A secondary action has a 1px border and fills with a warm gray on hover. Keyboard focus uses a 2px accent outline offset by 2px, flush against textareas. Profile access sets Create, Join and Unlock as tabs and underlines the pressed choice in red. Put labels above fields and errors beside the affected task.
 
 **Community access.** A fresh browser starts on Create. Saved profiles start on Unlock, and a guest tab opens Join once. Show the community and member name after a valid paste. Keep the password and key choices beside the same field label. Invite opens a separate dialog so the private invite stays apart from volunteer tickets.
+
+**Several communities.** The list appears with the second community. Each entry shows its name, the member’s name in it, and an unread count. Two communities with one name also show part of their keys. The system bar, the Connections panel, invitations and the room editor all name the community on screen. Add a community opens a dialog with Join and Create as tabs. A refusal sits under the invite and says what to do instead. Focus stays on the entry that was pressed.
 
 **Help.** Keep Help available in the system bar before and after unlock. Each app has a question mark in its title bar that opens the relevant topic without changing the app. Pair the topic list with a scrollable article. On narrow screens, use a native topic selector above the article.
 

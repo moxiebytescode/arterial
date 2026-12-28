@@ -77,6 +77,14 @@ blood=.toolchain/blood-0.0.24/blood
   model has 10 states and 80 steps, and says which members and rooms each revision shows. Broken cases: an unsigned update is
   followed, an older one takes a newer one back, and an update is not saved. The step that also puts an update into the core and
   the mailbox (`settle` in `web/wasm/exports.blood`) has no Blood test. The browser checks run it.
+- **Several communities** in `replay/communities_tests.blood`. One member's profile gets a second community. Both have a member
+  with the same name and the same rooms. The member adds, switches, reads, hears each community in front and behind, gets a packet of
+  the other one, locks and unlocks, and can be cut off before or after saving. The model has 262 states and 2,229 steps for each kind of
+  profile, and runs against the real rules for places, the core, the mailbox, the seal and the list. Broken cases: both
+  use the same entries, one seals with the other's keys, one mailbox has the other's roster, a packet goes to the
+  other, Tor and Standard share a window, one is added twice, messages count as read behind, a crash leaves half a community, and a reload
+  forgets the second. The joins between these parts in `web/wasm/exports.blood` and the page have no Blood test. The
+  browser checks run them.
 - **Hardware keys** in `web/keys_tests.blood`. Two tabs, two keys of one profile, a third key and one that belongs to
   another profile. Keys are added and removed, tabs unlock, write, export and import, a record is damaged, and a change
   can stop before, during or after its write. The model has 465 states and 11,643 steps, and runs against the real rules
@@ -196,6 +204,11 @@ copies above drop the rule too, since a changed script no longer matches the has
 The passkeys part of `web/check peers` uses Chrome's simulated keys. It also runs a copy of the page that keeps the profile
 key when a key is removed. There the removed key must get in again, so the new profile key is what keeps it out.
 
+The communities part of `web/check peers` runs two communities in one tab. It must fail for a copy that sends frames over the
+link of whichever community is on screen, and for one that checks signatures with that community's keys. With `EARLIER`, the
+profile starts in the earlier page, and that page opens it once more after the second community was added. Its Tor
+communities use a stand-in for the network.
+
 The last check in the table uses a stand-in for Tor and the exchange. The page code, the link and the core are the real ones.
 
 ## How the checks stay fast
@@ -222,6 +235,7 @@ On GitHub two more things apply. A release uses neither and runs everything from
 - Two physical computers in one community.
 - Delivery speed. The earlier measurements used the native node, which has been removed.
 - A browser with a visible window, and any browser other than Chrome and Firefox. Safari is one.
+- Two Tor communities in one tab over a real network, as a repeatable check. It was tried once by hand.
 - In Firefox: passkeys, Tor communities, and the `interop` check.
 - macOS and Linux arm64. The launcher pins their compilers, but nobody has run them.
 - A single 100 MB file, sustained load for hours, many members, and slow or lossy real networks.

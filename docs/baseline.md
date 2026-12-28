@@ -206,6 +206,16 @@ The [poll tests](../replay/polls_tests.blood) check every order of arrival for t
 
 The core and mailbox can still limit a signed package to one build and one room, and withdraw that permission. The former Polls app used this. No screen uses it now, and the page bundles no package. `replay/apps_tests.blood` and `mailbox/` keep its tests. A repeated grant cannot undo a withdrawal on a node that received it. The no-import Wasm sandbox has no CPU watchdog. Do not load arbitrary modules.
 
+## Several communities
+
+One profile can hold several communities. In the member menu, choose **Add a community** and paste an invite or create one. There is no second password. Every community stays connected while the tab is unlocked, so messages arrive in the ones that are not on screen. The list on the left switches between them and counts what is unread. After an unlock, the first community is on screen. As before, unread counts start at zero then.
+
+- **Saved apart.** The first community keeps its entries under the names that every profile used before. Each later one has the same names under `community/<its public key>/`. All of them are in one encrypted snapshot, so a change is saved whole or not at all. [`mailbox/profile.blood`](../mailbox/profile.blood) holds these rules.
+- **Connected apart.** Each has its own keys, roster, mailbox, link and channel name. The core marks every frame with its community, and the page gives it to that community’s link only.
+- **One kind.** [Tor and Standard communities do not share a profile](decisions.md#several-communities-in-one-profile).
+- **Older pages.** A profile with one community needs no conversion. An older page that opens a profile with several shows the first one and writes the others back unchanged.
+- **Shared by the profile:** the password or keys, and files made with **Save encrypted**. Such a file can be imported into any community of the profile.
+
 ## Local storage
 
 Each new password profile gets an independent random UUID. The display name and
@@ -290,7 +300,7 @@ Use the pinned Blood 0.0.24 compiler through the scripts. Set CHROME to a deskto
 | Command | Evidence |
 | --- | --- |
 | `./check` | Type check, lint, Blood tests, the encrypted test mount and `./web/check` |
-| `./web/check` | Three-member rooms, membership changes, room file digest, guest DMs, four profiles, manual direct channels, listing verification, a room poll with changed and offline votes, offline recovery after loss of first replica, two members paired without a volunteer, saved layout, wrong password, a damaged profile, a page that lost its post-quantum key, answers that wait for the save, a changed post-quantum signature, the revision on a held file |
+| `./web/check` | Three-member rooms, membership changes, room file digest, guest DMs, four profiles, manual direct channels, listing verification, a room poll with changed and offline votes, offline recovery after loss of first replica, two members paired without a volunteer, saved layout, wrong password, a damaged profile, a page that lost its post-quantum key, answers that wait for the save, a changed post-quantum signature, the revision on a held file, and a profile with two communities: both receive in one tab, unread counts, files, a reload, saved entries that stay apart, a 360-pixel page, and Tor and Standard refusing each other |
 | `./web/check passkeys` | Chrome virtual authenticator on localhost port 17912, missing PRF refusal, successful enrollment and decryption after lock, snapshot fields. A backup key: adding, unlocking with each, one lock for both, a used key, an old key and a full disk, removal, the removed key with its old wrap, exports from before each change. Also part of `./web/check` |
 | `./web/check firefox` | The checks of `./web/check` in Firefox, without passkeys |
 | `./web/check interop` | Embedded provider compatibility with Chrome Web Crypto |
@@ -300,7 +310,7 @@ Use the pinned Blood 0.0.24 compiler through the scripts. Set CHROME to a deskto
 | `./tor/check-resume` | The onion service of a restarted private network starts from a new relay list. A copy that keeps the saved lists is caught |
 | `SNOWFLAKE_SERVER=/path/to/snowflake-server ./tor/check-snow` | Isolated reference Snowflake v2.15.5 endpoint, wrong bridge pin, native and Chrome fetch |
 
-The finite models in `web/web_tests.blood`, `web/vault_tests.blood`, `web/keys_tests.blood`, `replay/membership_tests.blood`, `replay/community_tests.blood`, `replay/apps_tests.blood` and `replay/replicas_tests.blood` explore layout, vault admission, ticket roles, authority and two connected or disconnected stores. Each compares implementation transitions and requires a deliberately broken implementation to produce conformance drift. The replica model assumes delivery to each available store. Real transport is exercised separately. See [testing](testing.md) for delivery liveness, fairness, retry and revocation checks. These models do not verify cryptographic strength, browser internals, physical disk erasure or anonymity. Chrome checks are sampled flows on one Linux machine. No packet-level system egress audit, second physical device or production load test has run.
+The finite models in `web/web_tests.blood`, `web/vault_tests.blood`, `web/keys_tests.blood`, `replay/membership_tests.blood`, `replay/communities_tests.blood`, `replay/community_tests.blood`, `replay/apps_tests.blood` and `replay/replicas_tests.blood` explore layout, vault admission, ticket roles, authority and two connected or disconnected stores. Each compares implementation transitions and requires a deliberately broken implementation to produce conformance drift. The replica model assumes delivery to each available store. Real transport is exercised separately. See [testing](testing.md) for delivery liveness, fairness, retry and revocation checks. These models do not verify cryptographic strength, browser internals, physical disk erasure or anonymity. Chrome checks are sampled flows on one Linux machine. No packet-level system egress audit, second physical device or production load test has run.
 
 ### Local verification record
 
@@ -309,7 +319,7 @@ Blood, and profiles got a backup key. [`membership_tests.blood`](../replay/membe
 the previous JavaScript made and 88 that it accepted or refused, recorded before the move. All Blood tests passed, and so did
 `web/check` in its `peers`, `firefox`, `interop` and `tor` forms. A profile made by the previous page with a simulated key
 opened in this one, got a second key and lost the first. To repeat that, set `EARLIER` to a page built from an earlier
-version and run `web/check passkeys`. No real security key was tried.
+version and run `web/check passkeys`. `web/check peers` and `firefox` use it for a profile that gets a second community. No real security key was tried.
 
 Some entries below describe the native node and the onion fixture. Both were removed on 27 December 2026, and their commands no longer exist.
 
