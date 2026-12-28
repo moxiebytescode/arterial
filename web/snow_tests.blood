@@ -5,59 +5,98 @@ test "the broker gets no browser addresses and the pinned bridge is named" {
     assert !request.contains("private") && request.contains("session") && request.contains("pin") && request.starts_with("1.0\n")
 }
 
+/// Exercise negotiation one callback at a time. Advance to each deadline
+/// from just before it. Old events may arrive during any part of a retry.
 @derive(Copy, Eq, Hash, Show)
-priv struct Path { online: bool = false, passed: bool = false }
+priv enum SnowStage { Rest, Offer, Broker, Answer, Online }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Path { phase: SnowStage = .Rest, started: bool = false, passed: bool = false, drift: bool = false }
+
+@derive(Copy, Eq, Show)
+priv enum SnowNotice { Next, Timeout, Leave, Data, LateData, LateAnswer, LateClose }
 
 @derive(Copy)
 priv struct Volunteers {}
 
-impl verify.Named<u8> for Volunteers {
-    fn action_name(_m: Self, a: u8) -> str { ["connect", "leave", "bytes", "late bytes"][a.to_u64()].clone() }
+impl verify.Named<SnowNotice> for Volunteers {
+    fn action_name(_m: Self, a: SnowNotice) -> str { "$a" }
 }
 
-impl verify.Model<Path, u8> for Volunteers {
+impl verify.Model<Path, SnowNotice> for Volunteers {
     fn init(_m: Self, mut out: Vec<Path>) { out.push(Path {}) }
-    fn actions(_m: Self, _s: Path, mut out: Vec<u8>) { for i in 0..4u8 { out.push(i) } }
-    fn step(_m: Self, s: Path, a: u8) -> Option<Path> {
-        .Some(Path { online: a == 0 || (s.online && a != 1), passed: s.online && a == 2 })
+    fn actions(_m: Self, _s: Path, mut out: Vec<SnowNotice>) {
+        for a in [SnowNotice.Next, .Timeout, .Leave, .Data, .LateData, .LateAnswer, .LateClose] { out.push(a) }
+    }
+    fn step(_m: Self, s: Path, a: SnowNotice) -> Option<Path> {
+        let n = s
+        n.passed = s.phase is .Online && a is .Data
+        if a is .Next {
+            n.phase = match s.phase { .Rest => .Offer, .Offer => .Broker, .Broker => .Answer, .Answer | .Online => .Online }
+            if n.phase is .Online { n.started = true }
+        } else if a is .Leave | .Timeout { n.phase = .Rest }
+        .Some(n)
     }
 }
 
 priv struct Trial { snow: Snow, view: Path, fault: u8, now: u64, current: u32 }
 
-impl verify.Sut<Path, u8> for Trial {
+impl verify.Sut<Path, SnowNotice> for Trial {
     fn reset(mut t: Self) {
-        t.snow = Snow {}
+        t.snow = Snow.open()
         t.view = Path {}
-        t.now = 0
+        t.now = 1
         t.current = 0
     }
-    fn apply(mut t: Self, a: u8) fails { verify.Refused } {
+    fn apply(mut t: Self, a: SnowNotice) fails { verify.Refused } {
         t.view.passed = false
-        if a == 0 && !t.view.online {
-            t.now += 2000
-            t.current += 1
-            let _ = t.snow.step(0, 0, t.now)
-            let _ = t.snow.step(1, t.current, t.now)
-            let _ = t.snow.step(2, t.current, t.now)
-            t.view.online = t.snow.step(3, t.current, t.now) .ends_with("open")
-        } else if a == 1 {
-            if t.snow.step(4, t.current, t.now) == "close" { t.view.online = false }
-        } else if a >= 2 {
-            let old = a == 3 && t.fault != 1
-            t.view.passed = t.snow.step(5, if old { 0 } else { t.current }, t.now) == "read" || (t.fault == 2 && !t.view.online)
+        let id = t.current
+        let event = match a {
+            .Next => match t.view.phase {
+                .Rest => { t.now += 1000; 0u32 }
+                .Offer => 1
+                .Broker => 2
+                .Answer => 3
+                .Online => 6
+            }
+            .Timeout => {
+                if t.view.phase is .Rest { return }
+                let delay: u64 = if t.view.phase is .Online { 30000 } else { 15000 }
+                t.now += delay - 1
+                if !t.snow.step(0, 0, t.now).is_empty() { t.view.drift = true }
+                if t.fault != 2 { t.now += 1 }
+                0
+            }
+            .Leave | .LateClose => 4
+            .Data | .LateData => 5
+            .LateAnswer => 2
         }
+        if a is .LateData | .LateAnswer | .LateClose && t.fault != 1 { id = if id > 0 { id - 1 } else { 0 } }
+        let order = t.snow.step(event, id, t.now)
+        if order.starts_with("dial ") {
+            t.current += 1
+            if order != "dial ${t.current}" { t.view.drift = true }
+            t.view.phase = .Offer
+        } else if order == "poll" { t.view.phase = .Broker }
+        else if order == "answer" { t.view.phase = .Answer }
+        else if order == "close" { t.view.phase = .Rest }
+        else if order == "read" { t.view.passed = true }
+        else if order == "open" || order == "reopen" {
+            if t.view.started != (order == "reopen" && t.fault != 3) { t.view.drift = true }
+            t.view.phase = .Online
+            t.view.started = true
+        } else if !order.is_empty() { t.view.drift = true }
     }
     fn observe(t: Self) -> Path { t.view }
 }
 
 test "only the current volunteer carries bytes" {
-    let spec = verify.spec<Volunteers, Path, u8>(Volunteers {})
+    let spec = verify.spec<Volunteers, Path, SnowNotice>(Volunteers {})
     let space = spec.explore(.{ name: "volunteers", deadlock: true })
-    let t = Trial { snow: Snow {}, view: Path {}, fault: 0, now: 0, current: 0 }
+    let t = Trial { snow: Snow.open(), view: Path {}, fault: 0, now: 1, current: 0 }
     spec.conform(space, mut t, .{ name: "volunteers" })
-    for fault in 1..3u8 {
+    for (fault, reason) in [(1u8,"stale volunteer"), (2,"silent volunteer kept"), (3,"replacement starts Tor again")] {
         t.fault = fault
-        verify.breaks(if fault == 1 { "stale volunteer" } else { "direct fallback" }, spec.try_conform(space, mut t, .{ name: "volunteers" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+        verify.breaks(reason, spec.try_conform(space, mut t, .{ name: "volunteers" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
     }
 }

@@ -8,11 +8,16 @@ const PORT = 80;
 let torLine = null;
 function torOpen(changed) {
   if (!torLine) {
-    const line = torLine = {up:false,changed:new Set(),heard() {}};
+    const line = torLine = {up:false,paused:false,changed:new Set(),heard() {}};
     line.client = torClient(torNetwork,snowflake(torNetwork,globalThis.RTCPeerConnection),ready => {
       line.up = ready;
+      line.paused = false;
       for (const hears of line.changed) hears(ready);
-    },(...event) => line.heard(...event), paused => line.paused?.(paused));
+    },(...event) => line.heard(...event), paused => {
+      line.paused = paused;
+      line.onPause?.();
+      if ($("gate")) networkStart();
+    });
   }
   torLine.changed.add(changed);
   return torLine;

@@ -50,7 +50,11 @@ function snowflake(config, Peer) {
       close() { done = true; close(); },
       send(data) {
         if (channel?.readyState !== "open") return;
-        for (let i = 0; i < data.length; i += 16384) channel.send(data.subarray(i,i+16384));
+        // A send can fail before the browser reports a closed channel.
+        // Return from the Wasm import before reporting the failure.
+        try {
+          for (let i = 0; i < data.length; i += 16384) channel.send(data.subarray(i,i+16384));
+        } catch { queueMicrotask(channel.onerror); }
       }
     };
   };

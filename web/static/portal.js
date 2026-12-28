@@ -475,7 +475,7 @@ function networkStart() {
   const tor = !!torNetwork && choice === 2;
   if (tor) torOpen(networkStart);
   else torEnd();
-  const answer = call("app_network",Number(!!torNetwork),choice,Number(!!torLine?.up));
+  const answer = call("app_network",Number(!!torNetwork),choice,Number(!!torLine?.up && !torLine.paused));
   $("snowNote").hidden = !tor;
   $("snowNote").textContent = decoded(15);
   $("create").disabled = $("accept").disabled = answer === 1;
