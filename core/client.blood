@@ -18,7 +18,7 @@ pub struct ItemKey { pub from_id: Id, pub id: Id }
 pub fn ItemKey.path(key: ItemKey) -> str { "${key.from_id.hex()}-${key.id.hex()}" }
 
 @derive(Eq, bind.Pack)
-pub struct File { pub id: Id, pub name: str, pub size: u64 }
+pub struct File { pub id: Id, pub name: str, pub size: u64, pub root: Key, pub ask: bool = false, pub shared: bool = false, pub epoch: u64 = 0 }
 
 /// The plaintext inside a sealed message.
 @derive(Eq, bind.Pack)
@@ -52,11 +52,9 @@ pub enum ItemState {
     Sent
     /// Mine, and the node will never take it.
     Refused(Refusal)
-    /// Theirs, waiting for its attachment.
-    Fetching
     /// Theirs, complete.
     Received
-    /// Theirs, but it did not decrypt or its attachment is gone.
+    /// Theirs, but it did not decrypt.
     Broken
 }
 
@@ -82,8 +80,7 @@ priv struct Job {
     kind: Kind
     /// The timeline item this upload belongs to.
     item: ItemKey
-    /// For a message, the attachment that must be confirmed first.
-    after: Option<Id>
+
 }
 
 @derive(Copy)
@@ -97,7 +94,6 @@ priv enum Purpose {
     People
     Poll
     Upload { id: Id, lane: port.Lane }
-    Fetch(ItemKey)
     Confirm(ItemKey)
     Permit { build: Key, room: Option<Id> }
 }
@@ -205,8 +201,8 @@ priv fn Client.remember(mut c: Client, card: Entry) -> bool needs { port.Store }
 
 pub fn Client.queued(c: Client) -> u64 { c.uploads.len() }
 
-/// Saves a message for `to`, with an optional attachment, and starts sending it.
-pub fn Client.compose(mut c: Client, to: Id, text: str, file: Option<(str, Vec<u8>)>)
+/// Saves a message for `to`, with an optional file entry, and starts sending it.
+pub fn Client.compose(mut c: Client, to: Id, text: str, file: Option<File>)
     needs { port.Store, port.Clock, port.Entropy, port.Sealer, port.Transport } fails { ComposeError } {
     if text.trim().len() == 0 && file.is_none() { fail .Empty }
     c.post(to, text, file, .None, .None)?
@@ -214,7 +210,7 @@ pub fn Client.compose(mut c: Client, to: Id, text: str, file: Option<(str, Vec<u
 
 /// Only a room takes an `act`. A post that names a `build` comes from a package, which may only ask
 /// polls, in rooms this member allowed. Without one it is the member's own doing.
-pub fn Client.post(mut c: Client, to: Id, text: str, file: Option<(str, Vec<u8>)>, build: Option<Key>, act: Option<Act>)
+pub fn Client.post(mut c: Client, to: Id, text: str, file: Option<File>, build: Option<Key>, act: Option<Act>)
     needs { port.Store, port.Clock, port.Entropy, port.Sealer, port.Transport } fails { ComposeError } {
     if build is .Some(key) && !(c.may_post(key, to) && act is .Some(.Poll(_))) { fail .NoSuchPerson }
     let target: Option<RoomRef> = .None
@@ -229,12 +225,12 @@ pub fn Client.post(mut c: Client, to: Id, text: str, file: Option<(str, Vec<u8>)
     if recipients.len() == 0 || (act.is_some() && target.is_none()) { fail .NoSuchPerson }
     let id = port.Entropy.key().to_id()
     let key = ItemKey { from_id: c.me.id, id }
-    let attached: Option<File> = match file {
-        .Some((name, bytes)) => {
-            if bytes.len() + port.SEAL_OVERHEAD > MAX_BLOB { fail .FileTooLarge }
-            .Some(File { id: port.Entropy.key().to_id(), name: name.clone(), size: bytes.len() })
-        }
-        .None => .None
+    let attached = file.clone()
+    if attached is .Some(f) {
+        if f.size > MAX_FILE || !valid_filename(f.name) { fail .FileTooLarge }
+        let entry = f.clone()
+        if target is .Some(r) { entry.epoch = r.epoch }
+        attached = .Some(entry)
     }
     let order = c.next_order
     let item = Item { key, peer: to, order, at_ms: port.Clock.now_ms(), text: text.clone(), file: attached.clone(), state: .Queued }
@@ -243,27 +239,17 @@ pub fn Client.post(mut c: Client, to: Id, text: str, file: Option<(str, Vec<u8>)
     let staged: Vec<(Job, Vec<u8>)> = []
     for person in recipients {
         let message_id = if target.is_some() { port.Entropy.key().to_id() } else { id }
-        let copy = attached.clone()
-        let after: Option<Id> = .None
-        if file is .Some((_, bytes)) && attached is .Some(f) {
-            let blob = if target.is_some() { port.Entropy.key().to_id() } else { f.id }
-            after = .Some(blob)
-            copy = .Some(File { id: blob, name: f.name.clone(), size: f.size })
-            let job = Job { order: order * 2, to: person.id, id: blob, kind: .Blob, item: key, after: .None }
-            staged.push((job, c.prepare(job, person.box, bytes)?))
-        }
-        let content = Body { text: text.clone(), file: copy }
+        let content = Body { text: text.clone(), file: attached.clone() }
         let body = if target is .Some(r) {
             let out = std.bytes.of_str(if act.is_some() { "ARTROOM2" } else { "ARTROOM1" })
             out.push_bytes(if act is .Some(a) { pack(RoomAct { target: r, act: a.clone() }) } else { pack(RoomBody { target: r, body: content }) })
             out
         } else { pack(content) }
         if body.len() + port.SEAL_OVERHEAD > MAX_MESSAGE { fail .TextTooLong }
-        let job = Job { build, order: order * 2 + 1, to: person.id, id: message_id, kind: .Message, item: key, after }
+        let job = Job { build, order, to: person.id, id: message_id, kind: .Message, item: key }
         staged.push((job, c.prepare(job, person.box, body)?))
     }
     try {
-        if file is .Some((_, bytes)) && attached is .Some(f) { port.Store.put("file/${f.id.hex()}", bytes)? }
         for (job, sealed) in staged {
             port.Store.put("sealed/${job.id.hex()}", sealed)?
             if target is .Some(r) {
@@ -362,7 +348,6 @@ pub fn Client.reply(mut c: Client, tag: u64, bytes: [u8])
             c.listed = people.any({ p => p.id == c.me.id })
         }
         .Mail(letters) => for letter in letters { c.receive(letter)? }
-        .Blob(sealed) => if purpose is .Fetch(key) { c.attach(key, .Some(sealed))? }
         .Refused(why) => c.refused(purpose, why)?
         // Only a mailbox takes these. The host turns them into mail first.
         .Packets(_) => {}
@@ -389,7 +374,6 @@ priv fn Client.refused(mut c: Client, purpose: Purpose, why: Refusal)
                 c.settle(id, .Refused(why))?
             }
         }
-        .Fetch(key) if why is .Missing => c.attach(key, .None)?
         .Permit { build, room: .Some(room) } if !why.is_temporary() && !(why is .Denied) => {
             c.forbid(build, room)?
             c.drop_posts({ b, r => b == build && r == .Some(room) }, why)?
@@ -398,12 +382,9 @@ priv fn Client.refused(mut c: Client, purpose: Purpose, why: Refusal)
     }
 }
 
-/// Ends the upload `id`. A message decides its item's state. A refused attachment takes its
-/// message with it, because the recipient could never complete it.
 priv fn Client.settle(mut c: Client, id: Id, state: ItemState) needs { port.Store } fails { port.Unavailable } {
     let .Some(job) = c.uploads.find({ u => u.job.id == id }) else { return }
-    let ends_item = !(state is .Sent) || (job.job.kind is .Message &&
-        !c.uploads.any({ u => u.job.id != id && u.job.item == job.job.item }))
+    let ends_item = !(state is .Sent) || !c.uploads.any({ u => u.job.id != id && u.job.item == job.job.item })
     for up in c.uploads {
         if up.job.id == id || ends_item && up.job.item == job.job.item {
             let path = if up.target.is_some() { "room-upload" } else { "upload" }
@@ -427,7 +408,7 @@ priv fn Client.receive(mut c: Client, letter: Letter)
     if port.Store.get("item/${key.path()}")? is .None {
         let body = if c.remember(letter.sender)? { c.open_body(letter) } else { Option<Opened>.None }
         let state: ItemState = match body {
-            .Some(o) => if o.body.file.is_some() { .Fetching } else { .Received }
+            .Some(_) => .Received
             .None => .Broken
         }
         let Opened { body: shown, peer, act } = body ?? Opened { body: Body { text: "", file: .None }, peer: letter.sender.id }
@@ -443,14 +424,9 @@ priv fn Client.receive(mut c: Client, letter: Letter)
     c.advance(key)
 }
 
-/// Asks for the next thing an incoming item needs: its attachment, or a confirmation.
 priv fn Client.advance(mut c: Client, key: ItemKey) needs { port.Clock, port.Transport } {
-    let .Some(item) = c.items.find({ i => i.key == key }) else { return }
-    let blob: Option<Id> = if item.file is .Some(f) { .Some(f.id) } else { .None }
-    if item.state is .Fetching && blob is .Some(id) {
-        if !c.is_flying(.Fetch(key)) { c.send(.Fetch { from_id: key.from_id, id }, .Bulk, .Fetch(key)) }
-    } else if !c.is_flying(.Confirm(key)) {
-        c.send(.Ack(Receipt { from_id: key.from_id, id: key.id, blob }), .Chat, .Confirm(key))
+    if !c.is_flying(.Confirm(key)) {
+        c.send(.Ack(Receipt { from_id: key.from_id, id: key.id }), .Chat, .Confirm(key))
     }
 }
 
@@ -463,16 +439,9 @@ pub fn Client.offer(mut c: Client, letter: Letter)
     }
 }
 
-/// The same for the attachment `id` from `from_id`.
-pub fn Client.offer_file(mut c: Client, from_id: Id, id: Id, sealed: [u8])
-    needs { port.Store, port.Clock, port.Sealer, port.Transport } fails { port.Unavailable } {
-    let .Some(item) = c.items.find({ i => i.key.from_id == from_id && i.state is .Fetching && i.file is .Some(f) && f.id == id }) else { return }
-    if c.open_file(item, sealed).is_some() { c.attach(item.key, .Some(std.slice.to_vec(sealed)))? }
-}
-
 /// Confirms an item again, for a tab that still holds it.
 pub fn Client.confirm(mut c: Client, key: ItemKey) needs { port.Clock, port.Transport } {
-    if c.items.any({ i => i.key == key && !(i.state is .Fetching) }) { c.advance(key) }
+    if c.items.any({ i => i.key == key }) { c.advance(key) }
 }
 
 priv fn Client.open_body(c: Client, letter: Letter) -> Option<Opened> needs { port.Sealer } {
@@ -482,6 +451,7 @@ priv fn Client.open_body(c: Client, letter: Letter) -> Option<Opened> needs { po
         let r = (try unpack<RoomBody>(plain[8..])).ok()?
         let .Some(b) = c.board else { return .None }
         if !b.admits(r.target.id, r.target.epoch, letter.sender.id, c.me.id, false) { return .None }
+        if r.body.file is .Some(f) && (f.shared || f.size > MAX_FILE || !valid_filename(f.name) || f.epoch != r.target.epoch) { return .None }
         return .Some(Opened { body: r.body, peer: r.target.id })
     }
     if plain.len() >= 8 && plain[..8] == b"ARTROOM2" {
@@ -496,34 +466,15 @@ priv fn Client.open_body(c: Client, letter: Letter) -> Option<Opened> needs { po
         }
         return .Some(Opened { body: Body { text, file: .None }, peer: r.target.id, act: .Some(r.act) })
     }
-    .Some(Opened { body: (try unpack<Body>(plain)).ok()?, peer: letter.sender.id })
+    let body = (try unpack<Body>(plain)).ok()?
+    if body.file is .Some(f) && (f.size > MAX_FILE || !valid_filename(f.name) || f.epoch != 0) { return .None }
+    .Some(Opened { body, peer: letter.sender.id })
 }
 
-priv fn Client.open_file(c: Client, item: Item, sealed: [u8]) -> Option<Vec<u8>> needs { port.Sealer } {
-    let .Some(file) = item.file else { return .None }
-    let .Some(sender) = c.person(item.key.from_id) else { return .None }
-    let context = seal_context(c.invite.workspace, item.key.from_id, c.me.id, file.id, .Blob)
-    let .Some(plain) = open_payload(c.me, sender.box, context, sealed, std.num.min(file.size, MAX_BLOB - port.SEAL_OVERHEAD)) else { return .None }
-    if plain.len() == file.size { .Some(plain) } else { .None }
-}
-
-/// Completes the item `key` with its sealed attachment, or marks it broken without one.
-priv fn Client.attach(mut c: Client, key: ItemKey, sealed: Option<Vec<u8>>)
-    needs { port.Store, port.Clock, port.Sealer, port.Transport } fails { port.Unavailable } {
-    let .Some(item) = c.items.find({ i => i.key == key }) else { return }
-    let .Some(file) = item.file else { return }
-    let state: ItemState = .Broken
-    if sealed is .Some(bytes) && c.open_file(item, bytes) is .Some(plain) {
-        port.Store.put("file/${file.id.hex()}", plain)?
-        state = .Received
-    }
-    c.set_state(key, state)?
-    c.advance(key)
-}
-
-/// The bytes of an attachment this device holds.
-pub fn Client.file_bytes(_c: Client, id: Id) -> Option<Vec<u8>> needs { port.Store } fails { port.Unavailable } {
-    port.Store.get("file/${id.hex()}")?
+pub fn valid_filename(name: str) -> bool {
+    if name.trim().is_empty() || name.len() > 255 || name == "." || name == ".." || name.contains("/") || name.contains("\\") { return false }
+    for i in 0..name.len() { if name.byte(i) < 32 || name.byte(i) == 127 { return false } }
+    true
 }
 
 priv fn Client.is_flying(c: Client, purpose: Purpose) -> bool { c.flights.any({ f => f.purpose == purpose }) }
@@ -541,7 +492,6 @@ priv fn Client.pump(mut c: Client) needs { port.Store, port.Clock, port.Transpor
         return
     }
     c.upload_next(.Chat, now)
-    c.upload_next(.Bulk, now)
     if now >= c.next_people_ms && !c.is_flying(.People) {
         c.next_people_ms = now + PEOPLE_MS
         c.send(.Directory, .Chat, .People)
@@ -557,8 +507,7 @@ priv fn Client.upload_next(mut c: Client, lane: port.Lane, now_ms: u64) needs { 
     if c.flights.any({ f => f.purpose is .Upload { lane: l, .. } && l == lane }) { return }
     for i in 0..c.uploads.len() {
         let up = c.uploads[i]
-        let blocked = up.job.after is .Some(blob) && c.uploads.any({ u => u.job.id == blob })
-        if lane_of(up.job.kind) == lane && up.due_ms <= now_ms && !blocked {
+        if up.due_ms <= now_ms {
             let sealed = (try port.Store.get("sealed/${up.job.id.hex()}")).ok() ?? .None
             if sealed is .Some(bytes) {
                 let op: Op = if up.target is .Some(r) {
@@ -577,7 +526,6 @@ priv fn Client.upload_next(mut c: Client, lane: port.Lane, now_ms: u64) needs { 
     }
 }
 
-priv fn lane_of(kind: Kind) -> port.Lane { if kind is .Blob { .Bulk } else { .Chat } }
 
 /// The only place a request leaves the core: with no allowed route, nothing is sent.
 priv fn Client.send(mut c: Client, move op: Op, lane: port.Lane, purpose: Purpose) needs { port.Clock, port.Transport } {

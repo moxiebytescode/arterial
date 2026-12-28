@@ -7,9 +7,9 @@ namespace arterial.replay
 @derive(Copy, Eq, Hash, Show)
 pub enum Path { Direct, TorUp, TorDown }
 
-/// The sender's view. `Blob` and `Letter` are the upload still waiting for confirmation.
+/// The sender's view. `Letter` is the upload still waiting for confirmation.
 @derive(Copy, Eq, Hash, Show, verify.Statechart)
-pub enum Mine { Unwritten, Blob, Letter, Sent, Refused }
+pub enum Mine { Unwritten, Letter, Sent, Refused }
 
 /// The sender's one request, from leaving the device until its answer arrives or is lost.
 @derive(Copy, Eq, Hash, Show)
@@ -17,17 +17,17 @@ pub enum Out { Quiet, Asked, Taken, Denied, NoRecipient }
 
 /// A sealed upload the sender gave up on that is still travelling.
 @derive(Copy, Eq, Hash, Show)
-pub enum Stray { Nothing, Blob, Letter }
+pub enum Stray { Nothing, Letter }
 
 @derive(Copy, Eq, Hash, Show)
 pub enum Box { Absent, Held, Done }
 
 @derive(Copy, Eq, Hash, Show)
-pub enum Got { Nothing, Fetching, Complete }
+pub enum Got { Nothing, Complete }
 
 /// The recipient's one request.
 @derive(Copy, Eq, Hash, Show)
-pub enum In { Quiet, AskList, GotNone, GotLetter, AskBlob, GotBlob, AskConfirm, GotConfirm, Denied }
+pub enum In { Quiet, AskList, GotNone, GotLetter, AskConfirm, GotConfirm, Denied }
 
 @derive(Copy, Eq, Hash, Show)
 pub enum Revoked { Nobody, Sender, Recipient }
@@ -42,7 +42,6 @@ pub struct State {
     /// The sender's app knows it was removed, until it restarts.
     pub sender_cut: bool = false
     pub letter: Box = .Absent
-    pub blob: Box = .Absent
     pub open: bool = false
     pub got: Got = .Nothing
     /// Copies on the recipient's screen, counted up to 2.
@@ -135,7 +134,6 @@ pub fn broken_rules(s: State) -> Vec<str> {
     let broken: Vec<str> = []
     if s.shown > 1 { broken.push("shown_once") }
     if s.mine is .Sent && s.letter is .Absent { broken.push("sent_means_held") }
-    if s.mine is .Letter | .Sent && s.file && s.blob is .Absent { broken.push("attachment_goes_first") }
     if s.mine is .Refused && !(s.letter is .Absent) { broken.push("refused_means_absent") }
     if s.letter is .Done && !(s.got is .Complete) { broken.push("confirmed_means_saved") }
     if s.leaked { broken.push("tor_only") }
@@ -150,16 +148,16 @@ fn Delivery.next(m: Delivery, s: State, a: Act) -> Option<State> {
     match a {
         .Compose => {
             if !(s.mine is .Unwritten) { return .None }
-            n.mine = if s.file { .Blob } else { .Letter }
+            n.mine = .Letter
             if routed { m.ask(mut n) }
         }
         .Retry => {
-            if !(s.mine is .Blob | .Letter) || !(s.out is .Quiet) || s.sender_cut || !routed { return .None }
+            if !(s.mine is .Letter) || !(s.out is .Quiet) || s.sender_cut || !routed { return .None }
             m.ask(mut n)
         }
         .DeliverUpload => {
             if !(s.out is .Asked) { return .None }
-            n.out = m.store(mut n, s.mine is .Blob)
+            n.out = m.store(mut n)
         }
         .DropUpload => {
             if s.out is .Quiet { return .None }
@@ -169,22 +167,17 @@ fn Delivery.next(m: Delivery, s: State, a: Act) -> Option<State> {
         .Abandon => {
             if !(s.out is .Asked) || !(s.stray is .Nothing) { return .None }
             n.out = .Quiet
-            n.stray = if s.mine is .Blob { .Blob } else { .Letter }
+            n.stray = .Letter
         }
         .DeliverStray => {
             if s.stray is .Nothing { return .None }
-            let _ = m.store(mut n, s.stray is .Blob)
+            let _ = m.store(mut n)
             n.stray = .Nothing
         }
         .AnswerSender => match s.out {
             .Taken => {
                 n.out = .Quiet
-                if s.mine is .Blob {
-                    n.mine = .Letter
-                    if routed { m.ask(mut n) }
-                } else {
-                    n.mine = .Sent
-                }
+                n.mine = .Sent
             }
             .Denied => {
                 n.out = .Quiet
@@ -217,17 +210,15 @@ fn Delivery.next(m: Delivery, s: State, a: Act) -> Option<State> {
             if s.path is .TorDown { n.leaked = true }
         }
         .DeliverInward => {
-            if s.revoked is .Recipient && s.inward is .AskList | .AskBlob | .AskConfirm {
+            if s.revoked is .Recipient && s.inward is .AskList | .AskConfirm {
                 n.inward = .Denied
                 return .Some(n)
             }
             match s.inward {
                 .AskList => n.inward = if s.letter is .Held { .GotLetter } else { .GotNone }
-                .AskBlob => n.inward = .GotBlob
                 .AskConfirm => {
                     n.inward = .GotConfirm
                     n.letter = .Done
-                    if s.file { n.blob = .Done }
                 }
                 _ => return .None
             }
@@ -239,10 +230,6 @@ fn Delivery.next(m: Delivery, s: State, a: Act) -> Option<State> {
         .AnswerReader => match s.inward {
             .GotNone => n.inward = .Quiet
             .GotLetter => m.read(mut n)
-            .GotBlob => {
-                n.got = .Complete
-                n.inward = .AskConfirm
-            }
             .GotConfirm => {
                 n.inward = .Quiet
                 if m.mutant is .ConfirmFirst { m.show(mut n) }
@@ -279,16 +266,16 @@ priv fn Delivery.ask(m: Delivery, mut n: State) {
 }
 
 /// The node receives one upload and says what it would answer.
-priv fn Delivery.store(m: Delivery, mut n: State, is_blob: bool) -> Out {
+priv fn Delivery.store(m: Delivery, mut n: State) -> Out {
+    let slot = n.letter
     if n.revoked is .Sender && !(m.mutant is .OpenDoor) { return .Denied }
-    let slot = if is_blob { n.blob } else { n.letter }
     let forgets = m.mutant is .Forgetful | .FreshId && slot is .Done
     let known = !(slot is .Absent) && !forgets
     if known && !(m.mutant is .RefuseHeld) { return .Taken }
     if n.revoked is .Recipient { return .NoRecipient }
     if known { return .Taken }
     if n.revoked is .Sender { n.intruded = true }
-    if is_blob { n.blob = .Held } else { n.letter = .Held }
+    n.letter = .Held
     .Taken
 }
 
@@ -300,10 +287,10 @@ priv fn Delivery.read(m: Delivery, mut n: State) {
     }
     let repeats = m.mutant is .Forgetful | .FreshId && n.got is .Complete
     if n.got is .Nothing || repeats { m.show(mut n) }
-    n.inward = if n.got is .Fetching { .AskBlob } else { .AskConfirm }
+    n.inward = .AskConfirm
 }
 
 priv fn Delivery.show(_m: Delivery, mut n: State) {
     if n.shown < 2 { n.shown += 1 }
-    n.got = if n.file { .Fetching } else { .Complete }
+    n.got = .Complete
 }
