@@ -15,6 +15,9 @@ pub enum Event {
     /// A caller opened a connection to the address this client hosts. It works like one from `connect`.
     /// `caller` is the member key the caller proved to have, or zero.
     Incoming { conn: u64, caller: [u8; 32] }
+    /// The far side took more of what this side sent. `bytes` may still be on their way, up to 24,402 of them
+    /// for good, because Tor reports only every 50 cells.
+    Pending { conn: u64, bytes: u64 }
     /// Whether callers can find the hosted address: both descriptors are stored and name a working point.
     Found(bool)
 }
@@ -37,6 +40,8 @@ const SILENT_MS: u64 = 300_000
 /// How long the whole directory may take.
 const DIRECTORY_MS: u64 = 60_000
 const DIRECTORY_RETRY_MS: u64 = 3_000
+/// Data cells that one stream may have on its way.
+const WINDOW: u64 = 500
 const MAX_DOCUMENT: u64 = 16 * 1024 * 1024
 /// Microdescriptors asked for in one request. Public relays close a circuit that sends more than 60
 /// directory requests at once, and expect clients to ask for 500 relays at a time.
@@ -65,7 +70,9 @@ struct Stream {
     outbox: Vec<u8>
     sent: u64
     credit: u64
-    received: u64
+    /// Data cells the far side may still send. A paused stream lets this run out.
+    room: u64
+    paused: bool
 }
 
 struct Circuit {
@@ -334,6 +341,18 @@ pub fn Client.waiting(c: Client, conn: u64) -> u64 {
     n
 }
 
+/// Takes nothing more from a connection, or goes on. What the far side's window still allows arrives anyway:
+/// at most 500 cells. A far side that sends more loses the connection.
+pub fn Client.pause(mut c: Client, conn: u64, on: bool) {
+    for i in 0..c.circuits.len() {
+        if c.circuits[i].dead || !c.circuits[i].goal.carries(conn) { continue }
+        for s in 0..c.circuits[i].streams.len() {
+            c.circuits[i].streams[s].paused = on
+            c.make_room(i, s)
+        }
+    }
+}
+
 pub fn Client.close(mut c: Client, conn: u64) {
     c.drop_circuits(conn)
     c.conns.retain({ x => x.id != conn })
@@ -439,8 +458,13 @@ fn Client.relay_cell(mut c: Client, i: u64, cell: RelayCell) fails { Bad } {
             c.flush(i)
         }
         5 => {
-            for s in mut c.circuits[i].streams { if s.id == cell.stream && s.credit <= 450 { s.credit += 50 } }
+            for s in mut c.circuits[i].streams { if s.id == cell.stream && s.credit <= WINDOW - 50 { s.credit += 50 } }
             c.flush(i)
+            for s in c.circuits[i].streams {
+                if s.id == cell.stream && s.job is .Connection(conn) {
+                    c.events.push(.Pending { conn, bytes: s.outbox.len() - s.sent + (WINDOW - s.credit) * RELAY_DATA })
+                }
+            }
         }
         15 => {
             let at = c.circuits[i].hops.len()
@@ -628,7 +652,7 @@ fn Client.route(mut c: Client, target: Relay) -> Option<Vec<Relay>> {
 fn Client.begin(mut c: Client, i: u64, job: Job, command: u8, address: str, move outbox: Vec<u8>) {
     let id = c.circuits[i].next_stream
     c.circuits[i].next_stream += 1
-    c.circuits[i].streams.push(Stream { id, job, is_open: false, body: [], outbox, sent: 0, credit: 500, received: 0 })
+    c.circuits[i].streams.push(Stream { id, job, is_open: false, body: [], outbox, sent: 0, credit: WINDOW, room: WINDOW, paused: false })
     let _ = c.relay_send(i, command, id, address)
 }
 
@@ -686,8 +710,9 @@ fn Client.stream_cell(mut c: Client, i: u64, cell: RelayCell) fails { Bad } {
         }
         2 => {
             if !c.circuits[i].streams[s].is_open { fail Bad { why: "data before the stream opened" } }
-            c.circuits[i].streams[s].received += 1
-            if c.circuits[i].streams[s].received % 50 == 0 { let _ = c.relay_send(i, 5, cell.stream, "") }
+            if c.circuits[i].streams[s].room == 0 { fail Bad { why: "the far side sent more than its window" } }
+            c.circuits[i].streams[s].room -= 1
+            c.make_room(i, s)
             if job is .Connection(conn) {
                 c.events.push(.Data { conn, bytes: cell.data.clone() })
             } else {
@@ -708,6 +733,14 @@ fn Client.stream_cell(mut c: Client, i: u64, cell: RelayCell) fails { Bad } {
                 }
             }
         }
+    }
+}
+
+/// Lets the far side send more, unless the stream is paused.
+fn Client.make_room(mut c: Client, i: u64, s: u64) {
+    while !c.circuits[i].streams[s].paused && c.circuits[i].streams[s].room <= WINDOW - 50 {
+        c.circuits[i].streams[s].room += 50
+        let _ = c.relay_send(i, 5, c.circuits[i].streams[s].id, "")
     }
 }
 
