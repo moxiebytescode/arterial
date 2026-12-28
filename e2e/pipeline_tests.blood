@@ -1,0 +1,53 @@
+/// Each browser must execute every scenario once. Only Chrome can simulate a security key.
+namespace arterial.e2e
+
+priv const SCENARIOS: [str; 11] = ["focus", "keyless", "scripts", "rooms", "tabs", "direct", "devices", "rules", "communities", "admins", "passkeys"]
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Scenario { firefox: bool, index: u64 }
+@derive(Copy, Eq, Hash, Show)
+priv struct Runs { asked: Option<Scenario> = .None, count: u64 = 0 }
+@derive(Copy)
+priv struct Suite {}
+impl verify.Named<Scenario> for Suite { fn action_name(_m: Self, a: Scenario) -> str { "$a" } }
+impl verify.Model<Runs, Scenario> for Suite {
+    fn init(_m: Self, mut out: Vec<Runs>) { out.push(Runs {}) }
+    fn actions(_m: Self, s: Runs, mut out: Vec<Scenario>) {
+        if s.asked.is_some() { return }
+        for firefox in [false, true] { for index in 0..11u64 { out.push(Scenario { firefox, index }) } }
+    }
+    fn step(_m: Self, s: Runs, a: Scenario) -> Option<Runs> {
+        if s.asked.is_some() { return .None }
+        .Some(Runs { asked: .Some(a), count: if a.firefox && SCENARIOS[a.index] == "passkeys" { 0 } else { 1 } })
+    }
+}
+
+priv struct Plan { text: str, seen: Runs = Runs {} }
+impl verify.Sut<Runs, Scenario> for Plan {
+    fn reset(mut p: Self) { p.seen = Runs {} }
+    fn apply(mut p: Self, a: Scenario) fails { verify.Refused } {
+        p.seen.asked = .Some(a)
+        for line in p.text.lines() {
+            let words = line.split(" ")
+            if words.len() < 2 || words[0] != "Chrome" && words[0] != "Firefox" { fail verify.Refused {} }
+            for i in 1..words.len() {
+                if !SCENARIOS.any({ name => name == words[i] }) { fail verify.Refused {} }
+                if (words[0] == "Firefox") == a.firefox && words[i] == SCENARIOS[a.index] { p.seen.count += 1 }
+            }
+        }
+    }
+    fn observe(p: Self) -> Runs { p.seen }
+}
+
+test "the browser jobs run the whole suite exactly once per supported browser" {
+    let text = provide { std.sys.Host } { std.text.from_utf8_lossy(std.sys.Fs.read(".github/browser-plan")?) }
+    let spec = verify.spec<Suite, Runs, Scenario>(Suite {})
+    let space = spec.explore(.{ name: "browser jobs", deadlock: false })
+    assert space.generated_edges() == 22
+    let p = Plan { text: text.clone() }
+    spec.try_conform(space, mut p, .{ name: "browser jobs" }).assert_proved()
+    for fault in ["", " direct direct"] {
+        p.text = text.replace(" direct", fault)
+        verify.breaks("lost or repeated direct check", spec.try_conform(space, mut p, .{ name: "browser jobs" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

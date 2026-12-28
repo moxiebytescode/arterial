@@ -385,14 +385,27 @@ so there is no comparable full-suite baseline. Public Tor was outside this run.
 
 ### GitHub
 
-On GitHub two more things apply. A release uses neither and runs everything from scratch.
+Every run checks secrets, scripts, types, lint, both Blood test modes and both
+browsers. Blood verdict reuse is off. Main saves compiled artifacts, pull requests
+can restore them, and version tags start from scratch.
 
-- **A job that passed is not run again while its inputs are the same.** The inputs are every tracked file except
-  Markdown, and the runner image, which supplies Clang, LLD, the browsers and FUSE. The compiler, the packages and the other
-  downloads are pinned in those files. `Secrets and scripts` always runs.
-- **Blood's build cache is kept between runs.** Blood names each entry by the hash of the sources, compiler and flags
-  that made it, and rebuilds whatever changed. Main saves the cache after a merge. Pull requests read it and cannot
-  write it.
+The build job runs the policy checks and packages the plain page with the three
+browser drivers. Each browser job verifies the archive digest before extracting
+it and runs its scenarios in a separate encrypted mount. Each line of
+`.github/browser-plan` starts a job. The scenarios on a line share a loopback
+server, with at most two Firefox scenarios at a time. More jobs can reduce
+elapsed time at the cost of more runner minutes and possible queueing.
+
+`e2e/pipeline_tests.blood` checks all 22 browser and scenario combinations
+against the plan. Every supported pair occurs exactly once. Only Chrome runs
+the passkey check. Copies missing or repeating the direct connection scenario
+must fail. GitHub runs the generated matrix with fail-fast disabled. The
+required Chrome and Firefox checks both wait for the entire matrix.
+
+For a tag, the independent release build runs alongside verification. The draft
+job requires both to succeed. It compares the release page with the SHA-256
+of the browser-tested page and checks the attached checksum before creating
+the draft. Only that job can write to the repository. It has no checkout.
 
 ## Not covered
 
