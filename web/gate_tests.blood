@@ -1,0 +1,89 @@
+namespace arterial.web
+
+/// What the page did for each press before these rules moved here, read from web/static/portal.js at commit 9c81a33.
+priv fn presses() -> Vec<(GateForm, GateStep)> {
+    let full = GateForm { action: "create", community: true, name: true, invited: true, password_len: 12, kept: true }
+    let short = GateStep.Stop("Use at least 12 characters.")
+    let unsaved = GateStep.Stop("Save your generated password, then confirm you’ve saved it.")
+    [
+        (GateForm { action: "create" }, .Stop("Enter a community name."))
+        (GateForm { action: "create", community: true }, .Stop("Enter your display name."))
+        (GateForm { action: "accept", password_len: 12 }, .Stop("Paste a complete personal invite from your community’s creator."))
+        (GateForm { action: "volunteer", password_len: 12 }, .Stop("Paste the volunteer ticket from your community’s creator."))
+        (GateForm { start: .Choose, ..full.clone() }, .Stop("Choose how members connect."))
+        (GateForm { start: .Wait, ..full.clone() }, .Stop("Wait until Tor is connected."))
+        (GateForm { action: "accept", start: .Wait, ..full.clone() }, .Stop("Wait until Tor is connected."))
+        (GateForm { action: "volunteer", start: .Wait, ..full.clone() }, .Create)
+        (GateForm { action: "resume", start: .Wait, ..full.clone() }, .Search)
+        (GateForm { password_len: 11, ..full.clone() }, short.clone())
+        (GateForm { action: "resume", password_len: 11 }, short)
+        (GateForm { generated: true, kept: false, ..full.clone() }, unsaved.clone())
+        (GateForm { action: "accept", generated: true, kept: false, ..full.clone() }, unsaved)
+        (GateForm { generated: true, ..full.clone() }, .Create)
+        (GateForm { action: "resume", generated: true, ..full.clone() }, .Stop("Use the original password to unlock a saved profile."))
+        (full.clone(), .Create)
+        (GateForm { action: "accept", ..full.clone() }, .Create)
+        (GateForm { key: true, password_len: 0, ..full.clone() }, .Create)
+        (GateForm { action: "resume", password_len: 12 }, .Search)
+        (GateForm { action: "resume", password_len: 12, chosen: true }, .Open)
+        (GateForm { action: "resume", key: true }, .Open)
+    ]
+}
+
+/// How many presses a copy of the rule answers differently.
+priv fn missed(rule: GateForm -> GateStep) -> u64 { presses().filter({ press => rule(press.0) != press.1 }).len() }
+
+test "each button of the gate asks for what is missing, then creates, opens or searches" {
+    assert missed(gate_step) == 0
+    // Copies with one rule gone.
+    assert missed({ f => gate_step(GateForm { kept: true, ..f.clone() }) }) == 2
+    assert missed({ f => gate_step(GateForm { start: .Go, ..f.clone() }) }) == 3
+    assert missed({ f => gate_step(GateForm { invited: true, ..f.clone() }) }) == 2
+    assert missed({ f => gate_step(GateForm { chosen: true, ..f.clone() }) }) == 2
+}
+
+test "the gate and the key prompt say that security keys work and what to do when one is too old" {
+    for mode in ["new", "join", "resume"] {
+        assert gate_words(mode, false).other == "Use a passkey or security key"
+        assert gate_words(mode, true).key.contains("security key")
+        assert gate_words(mode, true).hint.is_empty() == (mode == "resume")
+    }
+    for new_profile in [true, false] {
+        let words = key_problem("", new_profile)
+        assert words.contains("hmac-secret") && words.contains("too old") && words.contains("Try a newer key")
+        assert words.contains("password") == new_profile
+        assert key_problem("InvalidStateError", new_profile) == KeyRefusal.Taken.words()
+    }
+    // With one key there is nothing to remove, and with two there is no room for a third.
+    assert key_page(1, false).contains("id='addKey'") && !key_page(1, false).contains("id='removeKey'")
+    assert !key_page(2, false).contains("id='addKey'") && key_page(2, false).contains("id='removeKey'")
+}
+
+test "a record says why it stays closed" {
+    for (create, record, key, words) in [
+        (true, Record.Absent, true, ""), (false, .Verified, false, "")
+        (true, .Damaged, false, "already exists"), (true, .Verified, true, "already exists")
+        (false, .Absent, true, "This key doesn’t open a profile here"), (false, .Absent, false, "Profile not found")
+        (false, .Damaged, true, "could not decrypt"), (false, .Locked, false, "Wrong passphrase or damaged profile")
+    ] {
+        let said = open_problem(create, record, key)
+        assert said.is_none() == words.is_empty()
+        assert (said ?? "").contains(words)
+    }
+}
+
+test "a shelf with damaged keys keeps the profile and opens it with none" {
+    let id = Vec.filled<u8>(20, 7)
+    let slot = key_slot(id)
+    let good = std.enc.base64_str(id, .Standard)
+    let one = read_shelf("[{\"slot\":\"$slot\",\"keys\":null},{\"slot\":\"peer-pk1/other\",\"keys\":[\"!\"]}]")
+    assert one.len() == 2 && key_route(one, id) == .Some(slot.clone())
+    let damaged = read_shelf("[{\"slot\":\"$slot\",\"keys\":[\"!\"]}]")
+    assert damaged.len() == 1 && key_route(damaged, id) == .None
+    // Its name still belongs to the key that made it, so that key cannot join another profile.
+    assert (try add_key(damaged, "peer-pk1/other", [9], id)).ok().is_none()
+    // Two profiles with one key: never pick one.
+    let twice = read_shelf("[{\"slot\":\"$slot\",\"keys\":null},{\"slot\":\"peer-pk1/other\",\"keys\":[\"$good\"]}]")
+    assert key_route(twice, id) == .None
+    assert read_shelf("not a list").is_empty()
+}

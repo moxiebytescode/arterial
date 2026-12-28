@@ -38,3 +38,107 @@ pub fn profile_route(matches: u32) -> ProfileRoute {
 pub fn passkey_ready(flags: u32, secret_bytes: u32, id_bytes: u32) -> bool {
     (flags & 5) == 5 && secret_bytes == 32 && id_bytes > 0 && id_bytes <= 1023
 }
+
+/// The most keys that open one profile: the first and a backup.
+pub const MAX_KEYS: u64 = 2
+
+/// What the page can see of a saved key profile without opening it. `keys` holds the public credential IDs.
+/// `.None` is a profile that never had a second key: its name comes from its only key.
+pub struct KeyProfile { pub slot: str, pub keys: Option<Vec<Vec<u8>>> }
+
+/// Where a profile made with this key is saved. It keeps that name when its keys change.
+pub fn key_slot(id: [u8]) -> str { "peer-pk1/${std.enc.hex_str(std.crypto.sha256(id))}" }
+
+@derive(std.Json)
+priv struct KeyRow { slot: str, keys: Option<Vec<str>> }
+
+/// Reads the page's list. A profile whose keys cannot be read keeps its name and opens with none.
+pub fn read_shelf(text: str) -> Vec<KeyProfile> {
+    let .Some(rows) = (try std.json.decode<Vec<KeyRow>>(text)).ok() else { return [] }
+    let out: Vec<KeyProfile> = []
+    for row in rows {
+        let keys: Option<Vec<Vec<u8>>> = .None
+        if row.keys is .Some(texts) {
+            let ids: Vec<Vec<u8>> = []
+            for t in texts { if (try std.enc.base64_decode_vec(t, .Standard)).ok() is .Some(id) { ids.push(id) } }
+            keys = .Some(ids)
+        }
+        out.push(KeyProfile { slot: row.slot.clone(), keys })
+    }
+    out
+}
+
+priv fn KeyProfile.has(p: KeyProfile, id: [u8]) -> bool {
+    match p.keys { .None => p.slot == key_slot(id), .Some(ids) => ids.any({ k => k.view_of() == id }) }
+}
+
+/// The one profile this key opens. Every key of a profile leads to one name, so they all take the same lock.
+pub fn key_route(saved: Vec<KeyProfile>, id: [u8]) -> Option<str> {
+    let found = saved.filter({ p => p.has(id) })
+    if found.len() == 1 { .Some(found[0].slot.clone()) } else { .None }
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeyRefusal { Taken, Full, InUse, Unknown }
+
+pub struct KeyRefused { pub why: KeyRefusal }
+
+pub fn KeyRefusal.words(why: KeyRefusal) -> str {
+    match why {
+        .Taken => "This key already opens a profile in this browser. Use a different key."
+        .Full => "This profile already has two keys. Remove one first."
+        .InUse => "You unlocked with this key, so it stays. To remove it, lock the profile and unlock it with the other key."
+        .Unknown => "That key is not part of this profile. Lock the profile, unlock it and try again."
+    }
+}
+
+/// What to say when the browser ends a key prompt. `failure` is the name of its error, or empty when the key
+/// answered without a usable secret. `new_profile` offers a password, which cannot join a key profile.
+pub fn key_problem(failure: str, new_profile: bool) -> str {
+    match failure {
+        "NotAllowedError" | "AbortError" => "No key was used. Try again and follow your browser’s prompt. If it says your security key can’t be used, the key may be too old."
+        "InvalidStateError" => KeyRefusal.Taken.words()
+        _ => {
+            let other = if new_profile { " Try a newer key or another passkey, or choose a password." } else { " Try a newer key or another passkey." }
+            "This key can’t encrypt a profile. It lacks the PRF feature, called hmac-secret on security keys, so it may be too old.$other"
+        }
+    }
+}
+
+/// Why a saved record does not open, or `.None` if it does.
+pub fn open_problem(create: bool, record: Record, key: bool) -> Option<str> {
+    if vault_access(create, record) { return .None }
+    if create { return .Some("This profile already exists. Unlock it instead.") }
+    .Some(match record {
+        .Absent => if key { "This key doesn’t open a profile here. If it offers more than one Arterial entry, try another one. Otherwise use the original browser and address, and a key you haven’t removed." }
+            else { "Profile not found in this browser. Check the original name." }
+        _ => if key { "This key could not decrypt the profile. Nothing was changed." } else { "Wrong passphrase or damaged profile. Nothing was changed." }
+    })
+}
+
+/// The keys of profile `slot` once `new` is added. The page then draws a new profile key and wraps it for
+/// each of them, in one write.
+pub fn add_key(saved: Vec<KeyProfile>, slot: str, used: [u8], new: [u8]) -> Vec<Vec<u8>> fails { KeyRefused } {
+    if new.len == 0 || new.len > 1023 { fail KeyRefused { why: .Unknown } }
+    if saved.any({ p => p.has(new) || p.slot == key_slot(new) }) { fail KeyRefused { why: .Taken } }
+    let keys = held_keys(saved, slot, used)?
+    if keys.len() >= MAX_KEYS { fail KeyRefused { why: .Full } }
+    keys.push(std.slice.to_vec(new))
+    keys
+}
+
+/// The keys that stay. The key in use always stays, so the last one cannot go, and the one that stays has
+/// just been shown to work.
+pub fn remove_key(saved: Vec<KeyProfile>, slot: str, used: [u8], gone: [u8]) -> Vec<Vec<u8>> fails { KeyRefused } {
+    let keys = held_keys(saved, slot, used)?
+    if gone == used { fail KeyRefused { why: .InUse } }
+    let left = keys.filter({ k => k.view_of() != gone })
+    if left.len() == keys.len() { fail KeyRefused { why: .Unknown } }
+    left
+}
+
+/// The keys of the open profile, if the one in use is still among them.
+priv fn held_keys(saved: Vec<KeyProfile>, slot: str, used: [u8]) -> Vec<Vec<u8>> fails { KeyRefused } {
+    let .Some(i) = saved.find_index({ p => p.slot == slot && p.has(used) }) else { fail KeyRefused { why: .Unknown } }
+    match saved[i].keys { .None => [std.slice.to_vec(used)], .Some(ids) => ids.clone() }
+}

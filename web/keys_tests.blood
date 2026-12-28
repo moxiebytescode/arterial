@@ -1,0 +1,216 @@
+/// One profile and its hardware keys, in two tabs. The model knows only which keys should open the profile.
+/// The stand-in for the page has storage, locks and encryption, where a sealed thing is the number of the key
+/// that opens it, and asks the real rules in vault.blood what to do.
+namespace arterial.web
+
+/// Ada's key made the profile. Two more can join later. Zoe's belongs to another profile in this browser.
+@derive(Copy, Eq, Hash, Show)
+enum Who { Ada, Backup, Third, Zoe }
+
+const KEYS: [Who; 4] = [.Ada, .Backup, .Third, .Zoe]
+
+fn Who.at(w: Who) -> u32 { match w { .Ada => 0, .Backup => 1, .Third => 2, .Zoe => 3 } }
+fn Who.bit(w: Who) -> u32 { 1u32 << w.at() }
+fn Who.id(w: Who) -> Vec<u8> { Vec.filled<u8>(20, w.at().to_u8() + 1) }
+
+/// When the browser dies during a change. `Halfway` is after the first of several writes, if there are several.
+@derive(Copy, Eq, Hash, Show)
+enum Death { Never, Before, Halfway, After }
+
+@derive(Copy, Eq, Hash, Show)
+enum KeyAct {
+    Unlock { tab: u64, key: Who }
+    Lock(u64)
+    /// An ordinary save.
+    Write(u64)
+    Add { tab: u64, key: Who, death: Death }
+    Remove { tab: u64, key: Who, death: Death }
+    /// "Save encrypted", and later "Open encrypted".
+    Export(u64)
+    Import(u64)
+    Damage
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum Reply { Quiet, Opened, Shut, Busy, Done, Refused }
+
+/// `opens` has one bit for each key that opens what is stored now, by any means: through the page, or with
+/// everything that key could ever read.
+@derive(Copy, Eq, Hash, Show)
+struct Ring { opens: u32, gone: u32, tabs: [Option<Who>; 2], damaged: bool, exported: bool, reply: Reply }
+
+@derive(Copy)
+struct KeyRing {}
+
+impl verify.Named<KeyAct> for KeyRing { fn action_name(_m: Self, a: KeyAct) -> str { "$a" } }
+
+impl verify.Model<Ring, KeyAct> for KeyRing {
+    fn init(_m: Self, mut out: Vec<Ring>) { out.push(Ring { opens: 1, gone: 0, tabs: [.None; 2], damaged: false, exported: false, reply: .Quiet }) }
+    fn actions(_m: Self, s: Ring, mut out: Vec<KeyAct>) {
+        for tab in 0..2u64 {
+            if s.tabs[tab].is_none() { for key in [Who.Ada, .Backup, .Third] { out.push(.Unlock { tab, key }) }; continue }
+            out.push(.Lock(tab))
+            out.push(.Write(tab))
+            out.push(if s.exported { .Import(tab) } else { .Export(tab) })
+            for key in KEYS {
+                for death in [Death.Never, .Before, .Halfway, .After] {
+                    // A removed key that is registered again is a new credential, so it is not the same key.
+                    if s.gone & key.bit() == 0 { out.push(.Add { tab, key, death }) }
+                    if key != Who.Zoe { out.push(.Remove { tab, key, death }) }
+                }
+            }
+        }
+        if s.tabs[0].is_none() && s.tabs[1].is_none() && !s.damaged { out.push(.Damage) }
+    }
+    /// What must hold whatever happens: some key opens the profile, no removed one does, and one tab has it.
+    fn check(_m: Self, s: Ring, mut broken: Vec<verify.FailureId>) {
+        if s.opens == 0 { broken.push(verify.FailureId.invariant("no key opens the profile", .Custom("broken"))) }
+        if s.opens & s.gone != 0 { broken.push(verify.FailureId.invariant("a removed key opens the profile", .Custom("broken"))) }
+        if s.tabs[0].is_some() && s.tabs[1].is_some() { broken.push(verify.FailureId.invariant("the profile is open twice", .Custom("broken"))) }
+    }
+    fn step(_m: Self, s: Ring, a: KeyAct) -> Option<Ring> {
+        let n = Ring { reply: .Done, ..s }
+        match a {
+            .Unlock { tab, key } => {
+                if s.opens & key.bit() == 0 { n.reply = .Shut }
+                else if s.tabs[1 - tab].is_some() { n.reply = .Busy }
+                else if s.damaged { n.reply = .Shut }
+                else { n.tabs[tab] = .Some(key); n.reply = .Opened }
+            }
+            .Lock(tab) => n.tabs[tab] = .None
+            .Write(_) => {}
+            .Export(_) => n.exported = true
+            .Import(_) => n.reply = .Opened
+            .Damage => n.damaged = true
+            .Add { tab, key, death } => {
+                if key is .Zoe || s.opens & key.bit() != 0 || s.opens.popcount() == 2 { n.reply = .Refused; return .Some(n) }
+                if death is .Never | .After { n.opens = s.opens | key.bit() }
+                if !(death is .Never) { n.tabs[tab] = .None }
+            }
+            .Remove { tab, key, death } => {
+                if s.tabs[tab] == .Some(key) || s.opens & key.bit() == 0 { n.reply = .Refused; return .Some(n) }
+                if death is .Never | .After { n.opens = s.opens & ~key.bit(); n.gone = s.gone | key.bit() }
+                if !(death is .Never) { n.tabs[tab] = .None }
+            }
+        }
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum KeySlip { Nothing, OneWrap, SameProfileKey, OpensDamaged, LockPerKey, TwoWrites, ForgetsExports, RemovesAny, TakesAny }
+
+/// Each number is one secret key. Ada's first profile is sealed straight with 0, from her hardware key.
+struct Stored { slot: str, wraps: Option<Vec<(Vec<u8>, u64)>>, sealed: u64, older: Vec<u64>, damaged: bool }
+
+/// What a tab holds in memory.
+struct OpenTab { key: Who, slot: str, lock: str, profile: u64, older: Vec<u64> }
+
+struct Page { disk: Stored, tabs: Vec<Option<OpenTab>>, learned: Vec<Vec<u64>>, drawn: u64, export: Option<u64>, gone: u32, reply: Reply, slip: KeySlip }
+
+fn Page.start(slip: KeySlip) -> Page {
+    Page { disk: Stored { slot: key_slot(Who.Ada.id()), wraps: .None, sealed: 0, older: [], damaged: false }, tabs: [.None, .None]
+        learned: [[0], [], [], []], drawn: 0, export: .None, gone: 0, reply: .Quiet, slip }
+}
+
+fn Page.shelf(p: Page) -> Vec<KeyProfile> {
+    let keys: Option<Vec<Vec<u8>>> = if p.disk.wraps is .Some(w) { .Some([id.clone() for (id, _) in w]) } else { .None }
+    [KeyProfile { slot: key_slot(Who.Zoe.id()), keys: .None }, KeyProfile { slot: p.disk.slot.clone(), keys }]
+}
+
+/// The profile key that `who` can take out of the record, if the record holds it for them.
+fn Page.unwrap(p: Page, who: Who) -> Option<u64> {
+    let .Some(wraps) = p.disk.wraps else { return if who is .Ada { .Some(0) } else { .None } }
+    for (id, key) in wraps { if id == who.id() { return .Some(key) } }
+    .None
+}
+
+/// Everyone who can read a record keeps every profile key it ever gave them.
+fn Page.learn(mut p: Page) {
+    for who in KEYS { if p.unwrap(who) is .Some(key) { p.learned[who.at().to_u64()].push(key) } }
+}
+
+fn Page.unlock(mut p: Page, tab: u64, who: Who) -> Reply {
+    let .Some(slot) = key_route(p.shelf(), who.id()) else { return .Shut }
+    let lock = if p.slip is .LockPerKey { key_slot(who.id()) } else { slot.clone() }
+    if p.tabs[1 - tab] is .Some(other) && other.lock == lock { return .Busy }
+    let .Some(profile) = p.unwrap(who) else { return .Shut }
+    let record: Record = if p.disk.damaged && !(p.slip is .OpensDamaged) { .Damaged } else if p.disk.sealed != profile { .Locked } else { .Verified }
+    if !vault_access(false, record) { return .Shut }
+    p.tabs[tab] = .Some(OpenTab { key: who, slot, lock, profile, older: p.disk.older.clone() })
+    .Opened
+}
+
+/// Draws a profile key, wraps it for `keys` and writes the record once. The old key stays inside for exports.
+fn Page.rekey(mut p: Page, tab: u64, keys: Vec<Vec<u8>>, death: Death) {
+    let .Some(t) = p.tabs[tab].clone() else { return }
+    if death is .Before || (death is .Halfway && !(p.slip is .TwoWrites)) { p.tabs[tab] = .None; return }
+    let fresh = t.profile
+    if !(p.slip is .SameProfileKey) || p.disk.wraps.is_none() { p.drawn += 1; fresh = p.drawn }
+    let older = t.older.clone()
+    if !(p.slip is .ForgetsExports) { older.push(t.profile) }
+    let wraps = [(id.clone(), fresh) for id in keys]
+    if p.slip is .OneWrap { wraps = [(keys[keys.len() - 1].clone(), fresh)] }
+    p.disk.sealed = fresh
+    p.disk.older = older.clone()
+    if death is .Halfway { p.tabs[tab] = .None; return }
+    p.disk.wraps = .Some(wraps)
+    p.learn()
+    p.tabs[tab] = if death is .After { .None } else { .Some(OpenTab { profile: fresh, older, ..t }) }
+}
+
+impl verify.Sut<Ring, KeyAct> for Page {
+    fn reset(mut p: Self) { p = Page.start(p.slip) }
+    fn apply(mut p: Self, a: KeyAct) fails { verify.Refused } {
+        p.reply = match a {
+            .Unlock { tab, key } => p.unlock(tab, key)
+            .Lock(tab) => { p.tabs[tab] = .None; .Done }
+            .Write(tab) => { if p.tabs[tab] is .Some(t) { p.disk.sealed = t.profile; p.disk.older = t.older.clone() }; .Done }
+            .Export(tab) => { if p.tabs[tab] is .Some(t) { p.export = .Some(t.profile) }; .Done }
+            .Import(tab) => if p.tabs[tab] is .Some(t) && p.export is .Some(made) && (t.profile == made || t.older.contains(made)) { .Opened } else { .Shut }
+            .Damage => { p.disk.damaged = true; .Done }
+            .Add { tab, key, death } => {
+                let .Some(t) = p.tabs[tab].clone() else { return }
+                let now = (try add_key(p.shelf(), t.slot, t.key.id(), key.id())).ok()
+                if now.is_none() && p.slip is .TakesAny && key is .Zoe && p.unwrap(.Backup).is_none() && p.unwrap(.Third).is_none() { now = .Some([t.key.id(), key.id()]) }
+                if now is .Some(keys) { p.rekey(tab, keys, death); .Done } else { .Refused }
+            }
+            .Remove { tab, key, death } => {
+                let .Some(t) = p.tabs[tab].clone() else { return }
+                let now = (try remove_key(p.shelf(), t.slot, t.key.id(), key.id())).ok()
+                if now.is_none() && p.slip is .RemovesAny && t.key == key { now = .Some([]) }
+                if now is .Some(keys) {
+                    if !(death is .Before | .Halfway) { p.gone = p.gone | key.bit() }
+                    p.rekey(tab, keys, death)
+                    .Done
+                } else { .Refused }
+            }
+        }
+    }
+    fn observe(p: Self) -> Ring {
+        let opens: u32 = 0
+        for who in [Who.Ada, .Backup, .Third, .Zoe] {
+            if p.learned[who.at().to_u64()].contains(p.disk.sealed) { opens = opens | who.bit() }
+        }
+        let tabs: [Option<Who>; 2] = [.None; 2]
+        for i in 0..2u64 { if p.tabs[i] is .Some(t) { tabs[i] = .Some(t.key) } }
+        Ring { opens, gone: p.gone, tabs, damaged: p.disk.damaged, exported: p.export.is_some(), reply: p.reply }
+    }
+}
+
+test "either key opens the profile alone, and a removed key opens nothing stored later" {
+    let spec = verify.spec<KeyRing, Ring, KeyAct>(KeyRing {})
+    let space = spec.explore(.{ name: "hardware keys", deadlock: true })
+    assert space.states_len() == 465 && space.generated_edges() == 11643
+    let page = Page.start(.Nothing)
+    spec.try_conform(space, mut page, .{ name: "hardware keys" }).assert_proved()
+    for (slip, what) in [
+        (KeySlip.OneWrap, "either key alone cannot open"), (.SameProfileKey, "a removed key still opens")
+        (.OpensDamaged, "a damaged profile opens"), (.LockPerKey, "one profile is open twice through two keys")
+        (.TwoWrites, "a crash between two writes loses the profile"), (.ForgetsExports, "earlier exports no longer open")
+        (.RemovesAny, "the key in use, or the last one, is removed"), (.TakesAny, "the key of another profile is taken")
+    ] {
+        let broken = Page.start(slip)
+        verify.breaks(what, spec.try_conform(space, mut broken, .{ name: "hardware keys" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
