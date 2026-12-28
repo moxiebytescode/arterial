@@ -514,7 +514,7 @@ async function enter(action, selectedId = null) {
     else if (gate.isConnected) {
       // On to what is still missing, or else the password.
       const unset = {radio:() => !gate.querySelector("[name=route]:checked"),checkbox:box => !box.checked};
-      const missing = [...gate.querySelectorAll("input,textarea")].find(box => box.checkVisibility() && (unset[box.type] ?? (() => !box.value))(box));
+      const missing = [...gate.querySelectorAll("input,textarea")].find(box => box.checkVisibility() && (unset[box.type] ?? (() => !box.value.trim()))(box));
       land(missing,"#pass",pressed);
     }
   }
