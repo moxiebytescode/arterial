@@ -1,0 +1,262 @@
+/// `tor.crowd CLIENT_CONF PART`, on a network from tor/testnet. The parts may run on one network at once.
+/// `guests` checks who gets in, and `load` what one bad member or a frozen tab can do. `eight` measures a
+/// full room, and `slow` one whose sender has a slow line.
+namespace tor.crowd
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            if args.len() != 2 { fail Problem { what: "usage: tor.crowd CLIENT_CONF guests | load | eight | slow" } }
+            let config = (try std.text.from_utf8(std.sys.Fs.read(args[0])?)).ok() ?? fail Problem { what: "${args[0]} is not text" }
+            let c = Crowd.new(config, args[1])?
+            let problem = c.part(args[1])
+            c.end()
+            if problem is .Some(what) { fail Problem { what: what.clone() } }
+            say("PASS ${args[1]}")
+            0
+        } catch {
+            Problem { what } => { say("FAIL $what"); 1 }
+            std.sys.IoError { path, kind } => { say("FAIL $kind at $path"); 1 }
+        }
+    }
+}
+
+/// Runs one part and returns what went wrong.
+fn Crowd.part(mut c: Crowd, name: str) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
+    try {
+        if name == "eight" { c.eight()? } else if name == "slow" { c.slow()? } else if name == "guests" { c.guests()? } else if name == "load" { c.load()? } else { fail Problem { what: "there is no part $name" } }
+        .None
+    } catch {
+        Problem { what } => .Some(what.clone())
+        tor.Bad { why } => .Some(why.clone())
+        std.sys.IoError { path, kind } => .Some("$kind at $path")
+    }
+}
+
+fn full_roster(town: str, count: u64) -> Vec<arterial.Entry> {
+    let out: Vec<arterial.Entry> = []
+    for n in 1..count + 1 { out.push(card_of(town, n, town)) }
+    out
+}
+
+/// Whether everybody who is awake has exactly one connection with everybody else.
+fn Crowd.is_whole(c: Crowd, who: Vec<u64>) -> bool {
+    who.all({ i => c.people[i].ready && c.people[i].peers.count() == who.len() - 1 && c.people[i].open.len() == who.len() - 1 })
+}
+
+/// Waits until everybody is connected once and stays so for two seconds. Returns how long it took.
+fn Crowd.gather(mut c: Crowd, who: Vec<u64>, seconds: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem, tor.Bad, std.sys.IoError } {
+    let start = now_ms()
+    let since = 0u64
+    while now_ms() < start + seconds * 1000 {
+        c.run(100)?
+        if !c.is_whole(who) { since = 0; continue }
+        if since == 0 { since = now_ms() }
+        if now_ms() >= since + 2000 { return since - start }
+    }
+    for i in who { say("     ${c.people[i].name}: ${c.people[i].peers.count()} tabs, ${c.people[i].open.len()} connections; closed: ${std.text.join(c.people[i].hung, ", ")}") }
+    fail Problem { what: "not everybody had one connection with everybody within $seconds s" }
+}
+
+/// Memory of this program in KiB, or 0 where the system does not say.
+fn memory() -> u64 needs { std.sys.Fs } {
+    let text = std.text.from_utf8_lossy((try std.sys.Fs.read("/proc/self/statm")).ok() ?? [])
+    let words = text.split(" ")
+    if words.len() < 2 { return 0 }
+    ((try std.num.parse_u64(words[1])).ok() ?? 0) * 4
+}
+
+/// Sends a short message to everybody each `every` ms, and returns how long each took to each reader.
+fn Crowd.chat(mut c: Crowd, i: u64, every: u64, ms: u64) -> Vec<u64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem, tor.Bad, std.sys.IoError } {
+    let sent: Vec<(str, u64)> = []
+    let until = now_ms() + ms
+    while now_ms() < until {
+        let at = now_ms()
+        let (id, taken) = c.post(i, .Everyone, false, 9, REQUEST)?
+        if taken { sent.push((id, at)) }
+        c.run(every)?
+    }
+    c.run(5000)?
+    let out: Vec<u64> = []
+    for (id, at) in sent {
+        for j in 0..c.people.len() {
+            if j == i || !c.people[j].awake { continue }
+            out.push(if c.people[j].got.find({ g => g.id == id }) is .Some(g) { g.at - at } else { 99_999 })
+        }
+    }
+    std.slice.sort(mut out)
+    out
+}
+fn spread(times: Vec<u64>) -> str {
+    if times.is_empty() { return "nothing was sent" }
+    "middle ${times[times.len() / 2]} ms, 95% within ${times[times.len() * 95 / 100]} ms, longest ${times[times.len() - 1]} ms"
+}
+
+fn Crowd.traffic(c: Crowd) -> u64 { let n = 0u64; for p in c.people { n += p.up + p.down }; n }
+
+const FILE: u64 = 4 * 1024 * 1024
+
+const EVERYBODY: [u64; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
+/// Eight members come, and find each other.
+fn Crowd.fill(mut c: Crowd, town: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem, tor.Bad, std.sys.IoError } {
+    let roster = full_roster(town, 8)
+    for n in 1..9u64 { let _ = c.enter("member $n", seed_of(town, n), roster)? }
+    c.gather(EVERYBODY.to_vec(), 60)?
+}
+
+fn Crowd.eight(mut c: Crowd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs } fails { Problem, tor.Bad, std.sys.IoError } {
+    let before = memory()
+    let took = c.fill("eight")?
+    let all = EVERYBODY.to_vec()
+    let ends = 0u64
+    for p in c.people { ends += p.open.len() }
+    check("eight members have ${ends / 2} connections, one for every two, $took ms after they opened their tabs", ends == 56)?
+    say("     memory for each tab: ${(memory() - before) / 8} KiB")
+
+    // An idle room: nothing, then one other tab in turn, then everybody.
+    let quiet = 0u64
+    for (what, polls) in [("no questions", Polls.None), ("one tab in turn", .Turn), ("every tab", .Everyone)] {
+        for i in all { c.people[i].polls = polls }
+        c.run(2000)?
+        let (from, at) = (c.traffic(), now_ms())
+        c.run(15_000)?
+        let hourly = (c.traffic() - from) * 3_600 / (now_ms() - at) / 8 / 1000
+        say("     an idle tab moves $hourly MB an hour with $what for mail once a second")
+        if polls is .None { quiet = hourly }
+    }
+    for i in all { c.people[i].polls = .None }
+    c.run(1000)?
+    check("everybody still has one connection with everybody", c.is_whole(all))?
+
+    say("     a message without a file: ${spread(c.chat(0, 250, 3000)?)}")
+    let start = now_ms()
+    let (id, taken) = c.post(0, .Everyone, true, 7, FILE)?
+    check("a file of 4 MiB leaves", taken)?
+    say("     a message during a file: ${spread(c.chat(0, 250, 3000)?)}")
+    while c.arrived(id) < 7 && now_ms() < start + 60_000 { c.run(200)? }
+    let times: Vec<u64> = []
+    for p in c.people { for g in p.got { if g.id == id && !g.reply { times.push(g.at - start) } } }
+    std.slice.sort(mut times)
+    check("each of the seven got the file once, the first after ${times[0]} ms and the last after ${times[times.len() - 1]} ms", times.len() == 7)?
+    check("the request ended when all had answered", c.people[0].said.any({ s => s.0 == "gone" && s.1 == id }))?
+    say("     memory for each tab after a file to everybody: ${(memory() - before) / 8} KiB")
+}
+
+/// A file from somebody with 1 Mbit/s to the network, for long enough to finish the first copy.
+fn Crowd.slow(mut c: Crowd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem, tor.Bad, std.sys.IoError } {
+    let _ = c.fill("slow")?
+    c.people[0].rate = 125_000
+    let slow = now_ms()
+    let (second, _) = c.post(0, .Everyone, true, 7, FILE)?
+    let delays = c.chat(0, 2000, 44_000)?
+    say("     a message during a file at 1 Mbit/s: ${spread(delays)}")
+    let left = 0u64
+    for s in c.people[0].said { if s.0 == "left" && s.1 == second { left = s.2 - slow } }
+    check("at 1 Mbit/s the first copy was out after $left ms", left > 0)?
+    // What may stand before a message: the budget, and what Tor does not report on seven lines.
+    check("no message waited longer than 256 KiB and seven unreported windows take", delays[delays.len() - 1] < 4_500)?
+}
+
+fn Crowd.arrived(c: Crowd, id: str) -> u64 { let n = 0u64; for p in c.people { if p.got.any({ g => g.id == id && !g.reply }) { n += 1 } }; n }
+
+fn Crowd.guests(mut c: Crowd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem, tor.Bad, std.sys.IoError } {
+    let town = "guests"
+    let roster = full_roster(town, 4)
+    for n in 1..5u64 { let _ = c.enter("member $n", seed_of(town, n), roster)? }
+    let took = c.gather([0, 1, 2, 3], 60)?
+    check("four members have one connection for every two after $took ms", true)?
+
+    // Somebody with the community's record and a card that another workspace signed.
+    let forged: Vec<arterial.Entry> = [card_of(town, 50, "elsewhere"), roster[0].clone()]
+    let stranger = c.enter("a stranger", seed_of(town, 50), forged)?
+    // A member whom the others' rosters do not have yet.
+    let larger = roster.clone()
+    larger.push(card_of(town, 5, town))
+    let newcomer = c.enter("a newcomer", seed_of(town, 5), larger)?
+    let took = c.gather([0, 1, 2, 3, newcomer], 40)?
+    check("a newcomer is connected with all four after $took ms", true)?
+    let (id, taken) = c.post(newcomer, .Everyone, false, 9, REQUEST)?
+    c.run(2000)?
+    check("everybody answers the newcomer", taken && c.people[newcomer].got.filter({ g => g.reply && g.id == id }).len() == 4)?
+    let tried = 0u64
+    while c.people[stranger].ended < 2 && tried < 200 { c.run(100)?; tried += 1 }
+    check("a stranger with an unknown key was cut off ${c.people[stranger].ended} times and got no byte", c.people[stranger].ended >= 2 && c.people[stranger].heard == 0)?
+    c.people[stranger].awake = false
+
+    // Member 2 calls member 1 without end and says nothing. Meanwhile member 3 loses Tor and comes back.
+    let rude = c.enter("member 2 without manners", seed_of(town, 2), roster)?
+    c.people[rude].guided = false
+    let ready = 0u64
+    while !c.people[rude].ready && ready < 200 { c.run(100)?; ready += 1 }
+    let factor = arterial.onion_factor(c.record, roster[0].sign)
+    let calls = 0u64
+    let most = 0u64
+    c.relink(2)?
+    let start = now_ms()
+    let back = 0u64
+    while back == 0 && now_ms() < start + 30_000 {
+        if c.dial(rude, roster[0].sign, factor) > 0 { calls += 1 }
+        c.run(100)?
+        let theirs = c.people[0].callers.filter({ x => x.1 == roster[1].sign && c.people[0].open.contains(x.0) }).len()
+        most = std.num.max(most, theirs)
+        if c.people[2].peers.count() == 4 { back = now_ms() - start }
+    }
+    check("while one member called $calls times, another came back to all four after $back ms", back > 0 && back < 10_000)?
+    // Two that say nothing, and the one of their proper tab.
+    check("and the tab that was called held at most $most connections under that key", most <= 3)?
+    c.people[rude].awake = false
+    let took = c.gather([0, 1, 2, 3, newcomer], 60)?
+    check("afterwards everybody has one connection again, after $took ms", true)?
+
+    // A second browser of member 2, then a third.
+    let second = c.enter("member 2 in a second browser", seed_of(town, 2), larger)?
+    let took = c.gather([0, 1, 2, 3, newcomer, second], 90)?
+    check("two browsers of one member have one connection with everybody and each other after $took ms", true)?
+    let third = c.enter("member 2 in a third browser", seed_of(town, 2), larger)?
+    c.run(8000)?
+    check("a third browser gets no place while the other two are there", c.people[0].peers.count() == 5 && c.people[second].peers.count() == 5 && c.people[1].peers.count() == 5)?
+    c.people[third].awake = false
+}
+
+/// One member sends too much, and one tab freezes.
+fn Crowd.load(mut c: Crowd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem, tor.Bad, std.sys.IoError } {
+    let roster = full_roster("load", 5)
+    for n in 1..6u64 { let _ = c.enter("member $n", seed_of("load", n), roster)? }
+    let _ = c.gather([0, 1, 2, 3, 4], 60)?
+
+    // Member 4 sends far more than the page of member 1 takes.
+    c.people[0].works = false
+    let posted = 0u64
+    for n in 0..400u64 {
+        let (_, yes) = c.post(3, .One(c.people[3].peers.seat_of(roster[0].id)), false, 9, 100_000)?
+        if yes { posted += 1 }
+        if n % 20 == 0 { c.run(50)? }
+    }
+    c.run(5000)?
+    let held = c.people[0].peers.held()
+    check("a page that stops working holds ${held / 1024} KiB of the ${posted * 100_000 / 1024} KiB one member sent, and works on ${c.people[0].work.len()}", held > 4 * 1024 * 1024 && held < 11 * 1024 * 1024 && c.people[0].work.len() == 4)?
+    let (id, _) = c.post(1, .One(c.people[1].peers.seat_of(roster[0].id)), false, 9, REQUEST)?
+    c.run(2000)?
+    check("another member's request still gets through", c.people[0].work.any({ w => w.2 == id }))?
+    c.people[0].works = true
+    let waited = 0u64
+    while c.people[0].got.filter({ g => g.size == 100_000 }).len() < posted && waited < 300 {
+        for (seat, ticket, id) in std.mem.take(mut c.people[0].work) { c.serve(0, seat, ticket, id, 9)? }
+        c.run(100)?
+        waited += 1
+    }
+    check("when the page works again, all $posted arrive", c.people[0].got.filter({ g => g.size == 100_000 }).len() == posted)?
+
+    // Member 4's tab freezes. A file still reaches the others, and the frozen one is given up.
+    c.people[3].awake = false
+    let start = now_ms()
+    let (id, _) = c.post(0, .Everyone, true, 7, FILE)?
+    while c.arrived(id) < 3 && now_ms() < start + 60_000 { c.run(100)? }
+    check("a file reaches the other three within ${now_ms() - start} ms although one tab is frozen", c.arrived(id) == 3)?
+    let frozen = now_ms()
+    while c.people[0].peers.count() > 3 && now_ms() < frozen + 90_000 { c.run(500)? }
+    check("the frozen tab is given up after ${(now_ms() - start) / 1000} s", c.people[0].peers.count() == 3)?
+}

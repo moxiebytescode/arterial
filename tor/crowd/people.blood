@@ -1,0 +1,311 @@
+/// The people of a crowd, each with a Tor client, the connections between tabs, and a page that answers.
+namespace tor.crowd
+
+struct Problem { what: str }
+
+fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+fn check(what: str, ok: bool) needs { std.sys.Stdio } fails { Problem } {
+    if !ok { fail Problem { what: what.clone() } }
+    say("ok   $what")
+}
+fn now_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000 }
+
+/// What a page asks the others while nobody types.
+@derive(Copy, Eq)
+enum Polls { None, Everyone, Turn }
+
+/// A packet that reached a page. `from` is the seat it came from.
+struct Got { at: u64, from: u64, id: str, reply: bool, size: u64 }
+
+struct Person {
+    name: str
+    seed: arterial.Key
+    peers: arterial.web.Peers
+    client: tor.Client
+    /// The socket, by its place in the list.
+    socket: u64
+    /// Off: the program does nothing for this person, like a frozen tab.
+    awake: bool
+    /// The page answers at once. Otherwise requests pile up in `work`.
+    works: bool
+    work: Vec<(u64, u64, str)>
+    /// `peers` decides about connections. Without it a check drives the client by hand.
+    guided: bool
+    orders: Vec<arterial.web.PeerOrder>
+    obeying: bool
+    ready: bool
+    open: Vec<u64>
+    /// Who called, for each connection that came in.
+    callers: Vec<(u64, arterial.Key)>
+    got: Vec<Got>
+    /// `left`, `moving` and `gone`, with the packet's id.
+    said: Vec<(str, str, u64)>
+    hung: Vec<str>
+    /// Connections this person asked for, the bytes that came back on them, and how many connections ended.
+    asked: Vec<u64>
+    heard: u64
+    ended: u64
+    polls: Polls
+    list_ms: u64
+    people_ms: u64
+    /// Bytes a second towards the network, or 0 for no limit.
+    rate: u64
+    tokens: u64
+    paid_ms: u64
+    out: Vec<u8>
+    up: u64
+    down: u64
+}
+
+linear struct Crowd {
+    config: str
+    record: Vec<u8>
+    workspace: arterial.Key
+    people: Vec<Person>
+    sockets: Vec<std.os.Fd>
+    poller: std.sys.Poller
+    last: u64
+    ticked_ms: u64
+}
+
+const PORT: u16 = 80
+
+fn entropy() -> [u8; 32] needs { std.sys.Random } fails { Problem } {
+    key32((try std.sys.Random.bytes(32)).ok() ?? fail Problem { what: "no randomness" })
+}
+fn key32(bytes: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..std.num.min(bytes.len, 32) { out[i] = bytes[i] }
+    out
+}
+
+/// The member `n` of the community `town`. Other towns have other keys and another record.
+fn seed_of(town: str, n: u64) -> arterial.Key { arterial.Key { raw: std.crypto.sha256("crowd $town member $n") } }
+fn card_of(town: str, n: u64, workspace: str) -> arterial.Entry {
+    arterial.Entry.certify(arterial.Identity.from_seed(seed_of(town, n)), "Member $n", arterial.Key { raw: std.crypto.sha256("crowd $workspace workspace") })
+}
+
+fn Crowd.new(config: str, town: str) -> Crowd needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    Crowd {
+        config: config.clone(), record: arterial.tor_record(std.bytes.of_str(config), arterial.Key { raw: std.crypto.sha256("crowd $town record") })
+        workspace: arterial.Key { raw: std.crypto.ed25519_public(std.crypto.sha256("crowd $town workspace")) }
+        people: [], sockets: Vec.new_linear<std.os.Fd>(), poller: std.sys.Poll.open()?, last: 0, ticked_ms: now_ms()
+    }
+}
+
+fn Crowd.end(move c: Crowd) needs { std.sys.Net, std.sys.Poll } {
+    let Crowd { sockets, poller, .. } = move c
+    for fd in move sockets { std.sys.Net.close_quiet(move fd) }
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+/// A tab opens. `roster` holds the cards it knows, its own among them.
+fn Crowd.enter(mut c: Crowd, name: str, seed: arterial.Key, roster: Vec<arterial.Entry>) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Problem, tor.Bad, std.sys.IoError } {
+    let peers = arterial.web.Peers.open(seed, c.workspace, c.record, roster) ?? fail Problem { what: "$name has no card" }
+    let (client, socket) = c.link(c.people.len())?
+    c.people.push(Person {
+        name: name.clone(), seed, peers, client, socket, awake: true, works: true, work: [], guided: true, orders: [], obeying: false, ready: false, open: [], callers: [], got: [], said: [], hung: [],
+        asked: [], heard: 0, ended: 0, polls: .None, list_ms: 0, people_ms: 0, rate: 0, tokens: 0, paid_ms: now_ms(), out: [], up: 0, down: 0,
+    })
+    c.people.len() - 1
+}
+
+/// A new TCP connection to the entry relay, and a new Tor client on it.
+fn Crowd.link(mut c: Crowd, who: u64) -> (tor.Client, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Problem, tor.Bad, std.sys.IoError } {
+    let config = tor.Config.parse(c.config)?
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(config.entry_addr), config.entry_port), .None)?
+    let registered = try std.sys.Poll.register(mut c.poller, fd.borrow().raw_fd(), std.sys.Token { raw: who }, std.sys.Interest.of(.Readable))
+    if registered is .Err(e) { std.sys.Net.close_quiet(move fd); fail std.sys.IoError { kind: e.kind, path: "" } }
+    c.sockets.push_linear(move fd)
+    (tor.Client.start(config, entropy()?, now_ms()), c.sockets.len_linear() - 1)
+}
+
+/// The tab's connection to Tor is replaced, as after a lost forwarder.
+fn Crowd.relink(mut c: Crowd, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem, tor.Bad, std.sys.IoError } {
+    let _ = try std.sys.Poll.deregister(mut c.poller, c.sockets.view_linear()[c.people[i].socket].borrow().raw_fd())
+    let _ = try std.sys.Net.shutdown_write(c.sockets.view_linear()[c.people[i].socket])
+    let (client, socket) = c.link(i)?
+    c.people[i].client = client
+    c.people[i].socket = socket
+    c.people[i].ready = false
+    c.people[i].open = []
+    c.people[i].asked = []
+    c.people[i].callers = []
+    c.people[i].out = []
+    c.feed(i, .Tor(false))?
+}
+
+fn Crowd.id(mut c: Crowd) -> str {
+    c.last += 1
+    "00000000-0000-4000-8000-${100_000_000_000 + c.last}"
+}
+
+/// Sends a packet as the page would. False if nobody could take it.
+fn Crowd.post(mut c: Crowd, i: u64, to: arterial.web.To, large: bool, rev: u64, size: u64) -> (str, bool)
+    needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let id = c.id()
+    let packet = arterial.web.Packet { id: id.clone(), reply: false, rev, bytes: std.rand.stream_bytes(c.last, size) }
+    let (taken, orders) = c.people[i].peers.send(to, large, packet, now_ms())
+    c.obey(i, orders)?
+    (id, taken)
+}
+
+fn Crowd.feed(mut c: Crowd, i: u64, move input: arterial.web.PeerInput) needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let orders = c.people[i].peers.step(move input, now_ms(), entropy()?)
+    c.obey(i, orders)?
+}
+
+/// Does what `peers` ordered, in order. What follows from one order waits until the earlier ones are done, or a
+/// pause could overtake the resume that came before it.
+fn Crowd.obey(mut c: Crowd, i: u64, orders: Vec<arterial.web.PeerOrder>) needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    for order in orders { c.people[i].orders.push(order.clone()) }
+    if c.people[i].obeying { return }
+    c.people[i].obeying = true
+    while c.people[i].orders.try_remove(0) is .Some(order) {
+        match order {
+            .Host { seed, factor, callers } => {
+                let keys: Vec<[u8; 32]> = []
+                for k in callers { keys.push(k.raw) }
+                c.people[i].client.host(tor.OnionKey.member(seed.raw, factor.raw), PORT, .Listed(keys))
+            }
+            .Callers(callers) => {
+                let keys: Vec<[u8; 32]> = []
+                for k in callers { keys.push(k.raw) }
+                c.people[i].client.callers(keys)
+            }
+            .Dial { member, key, factor } => {
+                let conn = c.dial(i, key, factor)
+                c.feed(i, .Dialed { member, line: conn })?
+            }
+            .Write { line, bytes } => if !c.people[i].client.send(line, bytes) {
+                c.people[i].client.close(line)
+                c.people[i].open.retain({ x => x != line })
+                c.feed(i, .Closed(line))?
+            }
+            .Hang { line, why } => {
+                c.people[i].hung.push(why.clone())
+                c.people[i].client.close(line)
+                c.people[i].open.retain({ x => x != line })
+            }
+            .Pause { line, on } => c.people[i].client.pause(line, on)
+            .Deliver { seat, ticket, packet, .. } => {
+                c.people[i].got.push(Got { at: now_ms(), from: seat, id: packet.id.clone(), reply: packet.reply, size: packet.bytes.len() })
+                if ticket > 0 {
+                    if c.people[i].works { c.serve(i, seat, ticket, packet.id, packet.rev)? } else { c.people[i].work.push((seat, ticket, packet.id.clone())) }
+                }
+            }
+            .Left(id) => c.people[i].said.push(("left", id.clone(), now_ms()))
+            .Moving(id) => c.people[i].said.push(("moving", id.clone(), now_ms()))
+            .Gone(id) => {
+                c.people[i].said.push(("gone", id.clone(), now_ms()))
+                let more = c.people[i].peers.forget(id, now_ms())
+                c.obey(i, more)?
+            }
+        }
+    }
+    c.people[i].obeying = false
+}
+
+/// The page did what was asked and answers. A `List` has mostly nothing to give, a `Directory` a card for each member.
+fn Crowd.serve(mut c: Crowd, i: u64, seat: u64, ticket: u64, id: str, rev: u64) needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let size: u64 = if rev == LIST { 10 } else if rev == PEOPLE { 2000 } else { 60 }
+    let packet = arterial.web.Packet { id: id.clone(), reply: true, rev, bytes: std.rand.stream_bytes(ticket, size) }
+    let (_, orders) = c.people[i].peers.send(.One(seat), false, packet, now_ms())
+    c.obey(i, orders)?
+    c.feed(i, .Served(ticket))?
+}
+
+const LIST: u64 = 1
+const PEOPLE: u64 = 2
+/// A request with its post-quantum signature.
+const REQUEST: u64 = 3_500
+
+fn Crowd.dial(mut c: Crowd, i: u64, key: arterial.Key, factor: arterial.Key) -> u64 needs { std.sys.Clock } {
+    if !c.people[i].client.is_ready() { return 0 }
+    let onion = tor.Onion.member(key.raw, factor.raw) ?? return 0
+    let conn = c.people[i].client.connect(onion, PORT, now_ms(), 1, .Some(tor.Pass.of(arterial.Identity.from_seed(c.people[i].seed).sign_secret.raw, onion)))
+    c.people[i].asked.push(conn)
+    conn
+}
+
+/// Moves bytes for up to `ms`, and passes the time once a second.
+fn Crowd.run(mut c: Crowd, ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem, tor.Bad, std.sys.IoError } {
+    let until = now_ms() + ms
+    let polled: Vec<std.sys.PollEvent> = []
+    let into = std.bytes.Bytes.new()
+    loop {
+        let tick = now_ms() >= c.ticked_ms + 1000
+        if tick { c.ticked_ms = now_ms() }
+        for i in 0..c.people.len() {
+            if !c.people[i].awake { continue }
+            if tick { c.people[i].client.tick(now_ms())?; c.feed(i, .Tick)?; c.poll_mail(i)? }
+            c.hear(i)?
+            c.pump(i)?
+        }
+        if now_ms() >= until { return }
+        polled.clear()
+        let _ = std.sys.Poll.wait(mut c.poller, mut polled, .Some(5_000_000))?
+        for event in polled {
+            let i = event.token.raw
+            if !c.people[i].awake { continue }
+            into.clear()
+            let n = std.sys.Net.recv_upto(c.sockets.view_linear()[c.people[i].socket], mut into, 65536)?
+            if n == 0 { fail Problem { what: "the relay closed the link of ${c.people[i].name}" } }
+            c.people[i].down += n
+            c.people[i].client.receive(into, now_ms())?
+            c.hear(i)?
+            c.pump(i)?
+        }
+    }
+}
+
+fn Crowd.poll_mail(mut c: Crowd, i: u64) needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    let to: arterial.web.To = match c.people[i].polls { .None => return, .Everyone => .Everyone, .Turn => .Turn }
+    let _ = c.post(i, to, false, LIST, REQUEST)?
+    if now_ms() >= c.people[i].people_ms + 5000 {
+        c.people[i].people_ms = now_ms()
+        let _ = c.post(i, to, false, PEOPLE, REQUEST)?
+    }
+}
+
+/// Passes on what the Tor client heard.
+fn Crowd.hear(mut c: Crowd, i: u64) needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Problem } {
+    for event in c.people[i].client.take_events() {
+        let guided = c.people[i].guided
+        match event {
+            .Ready => { c.people[i].ready = true; if guided { c.feed(i, .Tor(true))? } }
+            .Connected(conn) => { c.people[i].open.push(conn); if guided { c.feed(i, .Opened(conn))? } }
+            .Incoming { conn, caller } => { c.people[i].open.push(conn); c.people[i].callers.push((conn, arterial.Key { raw: caller })); if guided { c.feed(i, .Incoming { line: conn, caller: arterial.Key { raw: caller } })? } }
+            .Data { conn, bytes } => { if c.people[i].asked.contains(conn) { c.people[i].heard += bytes.len() }; if guided { c.feed(i, .Bytes { line: conn, bytes: bytes.clone() })? } }
+            .Pending { conn, bytes } => if guided { c.feed(i, .Pending { line: conn, bytes })? }
+            .Closed(conn) | .Failed { conn, .. } => {
+                c.people[i].open.retain({ x => x != conn })
+                c.people[i].ended += 1
+                if guided { c.feed(i, .Closed(conn))? }
+            }
+            .Found(_) => {}
+        }
+    }
+}
+
+/// Writes what the client has for the relay, as fast as this person's line allows.
+fn Crowd.pump(mut c: Crowd, i: u64) needs { std.sys.Net, std.sys.Clock } fails { tor.Bad, std.sys.IoError } {
+    let bytes = c.people[i].client.output()?
+    c.people[i].out.push_bytes(bytes)
+    let have = c.people[i].out.len()
+    if have == 0 { return }
+    let n = have
+    if c.people[i].rate > 0 {
+        let now = now_ms()
+        // At most a tenth of a second is saved up.
+        c.people[i].tokens = std.num.min(c.people[i].tokens + (now - c.people[i].paid_ms) * c.people[i].rate / 1000, c.people[i].rate / 10)
+        c.people[i].paid_ms = now
+        n = std.num.min(have, c.people[i].tokens)
+        c.people[i].tokens -= n
+    }
+    if n == 0 { return }
+    std.sys.Net.send(c.sockets.view_linear()[c.people[i].socket], c.people[i].out[..n])?
+    c.people[i].up += n
+    c.people[i].out = if n == have { [] } else { std.slice.to_vec(c.people[i].out[n..]) }
+}
