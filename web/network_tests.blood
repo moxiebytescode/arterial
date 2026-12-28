@@ -1,0 +1,92 @@
+/// Which network files a build takes. The model knows only where each address is, the word, and who builds.
+namespace arterial.web
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Spot { Here, Home, Name, World }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct BuildCase { entry: Spot, broker: Spot, secure: bool, stun: Spot, second: Spot, word: bool, supervised: bool }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Built { asked: Option<BuildCase>, page: Option<Reach> }
+
+priv const SPOTS: [Spot; 4] = [.Here, .Home, .Name, .World]
+
+@derive(Copy)
+priv struct Builds {}
+
+impl verify.Named<BuildCase> for Builds { fn action_name(_m: Self, a: BuildCase) -> str { "$a" } }
+impl verify.Model<Built, BuildCase> for Builds {
+    fn init(_m: Self, mut out: Vec<Built>) { out.push(Built { asked: .None, page: .None }) }
+    fn actions(_m: Self, s: Built, mut out: Vec<BuildCase>) {
+        if s.asked.is_some() { return }
+        for entry in SPOTS { for broker in SPOTS { for stun in SPOTS { for second in SPOTS {
+            for n in 0..8u64 { out.push(BuildCase { entry, broker, stun, second, secure: n & 1 == 1, word: n & 2 == 2, supervised: n & 4 == 4 }) }
+        } } } }
+    }
+    fn step(_m: Self, s: Built, a: BuildCase) -> Option<Built> {
+        if s.asked.is_some() { return .None }
+        let here = !a.secure
+        let world = a.secure
+        for spot in [a.entry, a.broker, a.stun, a.second] {
+            if spot != .Here { here = false }
+            if spot != .World { world = false }
+        }
+        let page: Option<Reach> = if here && !a.word { .Some(.Private) } else if world && a.word && !a.supervised { .Some(.Public) } else { .None }
+        .Some(Built { asked: .Some(a), page })
+    }
+}
+
+@derive(Copy, Eq)
+priv enum BuildSlip { Nothing, NoWord, NobodyWatches, OnlyEntry }
+
+priv struct BuildDesk { slip: BuildSlip, seen: Built }
+
+/// The names and addresses are the ones reserved for documents.
+priv fn spot_text(s: Spot) -> str { match s { .Here => "127.0.0.1", .Home => "192.168.1.9", .Name => "localhost", .World => "198.51.100.7" } }
+
+priv fn BuildCase.file(a: BuildCase, slip: BuildSlip) -> str {
+    let (broker, stun, second) = if slip is .OnlyEntry { (a.entry, a.entry, a.entry) } else { (a.broker, a.stun, a.second) }
+    let open = "${spot_text(broker)}:8080"
+    let host = if broker is .World { "broker.example.org" } else { spot_text(broker) }
+    "authority 0000000000000000000000000000000000000001\nentry ${spot_text(a.entry)}:9001 key\nonion x\nbridge ${"ab".repeat(20)}\nbroker ${if a.secure { "https://$host/" } else { open }}\nstun ${spot_text(stun)}:3478\nstun ${spot_text(second)}:3478\n"
+}
+
+impl verify.Sut<Built, BuildCase> for BuildDesk {
+    fn reset(mut d: Self) { d.seen = Built { asked: .None, page: .None } }
+    fn apply(mut d: Self, a: BuildCase) fails { verify.Refused } {
+        if d.seen.asked.is_some() { fail verify.Refused {} }
+        let word = if a.word || d.slip is .NoWord && a.entry is .World { "public" } else { "" }
+        let made = try TorNetwork.for_build(a.file(d.slip), word, a.supervised && d.slip != .NobodyWatches)
+        d.seen = Built { asked: .Some(a), page: if made is .Ok(n) { .Some(n.reach) } else { .None } }
+    }
+    fn observe(d: Self) -> Built { d.seen }
+}
+
+test "only a build with the word takes a public network, and no check, release or CI run does" {
+    let spec = verify.spec<Builds, Built, BuildCase>(Builds {})
+    let space = spec.explore(.{ name: "builds", deadlock: false })
+    assert space.states_len() == 1 + 2048
+    let d = BuildDesk { slip: .Nothing, seen: Built { asked: .None, page: .None } }
+    spec.try_conform(space, mut d, .{ name: "builds" }).assert_proved()
+    for (slip, why) in [(BuildSlip.NoWord, "an ordinary build takes a public file"), (.NobodyWatches, "a check builds for the public network"),
+        (.OnlyEntry, "only the entry is looked at")] {
+        d.slip = slip
+        verify.breaks(why, spec.try_conform(space, mut d, .{ name: "builds" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "a network file has each part once, and no address can add to the page's policy" {
+    let good = "authority 1\nentry 198.51.100.7:443 key\nbridge ${"0A".repeat(20)}\nbroker https://broker.example.org/\nstun stun.example.org:3478\nstun stun.example.net:3478\n"
+    let n = TorNetwork.read(good)?
+    assert n == TorNetwork { reach: .Public, broker: "https://broker.example.org/client", stun: ["stun:stun.example.org:3478", "stun:stun.example.net:3478"], bridge: "0A".repeat(20) }
+    for part in ["authority 1\n", "entry 198.51.100.7:443 key\n", "bridge ${"0A".repeat(20)}\n", "broker https://broker.example.org/\n"] {
+        assert (try TorNetwork.read(good.replace(part, ""))).is_err()
+        if part != "authority 1\n" { assert (try TorNetwork.read("$good$part")).is_err() }
+    }
+    for host in ["a.example; script-src *", "a.example' b", "a.example/x", "user@a.example", "A.EXAMPLE", "a.example:444", "localhost", "x.localhost", "10.0.0.1", "127.1", "0x7f.1", "0177.0.0.1", "a.example.", ""] {
+        assert (try TorNetwork.read(good.replace("broker.example.org", host))).is_err()
+    }
+    assert (try TorNetwork.read(good.replace("stun.example.net:3478", "stun.example.net"))).is_err()
+    assert (try TorNetwork.for_build(good, "Public", false)).is_err()
+}
