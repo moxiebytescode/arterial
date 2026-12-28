@@ -156,7 +156,7 @@ priv fn people(s: Shell, mut m: Markup) {
     }
     match s.app {
         .Chat => contacts(s, mut m)
-        .Directory => directory(c, mut m)
+        .Directory => directory(s, c, mut m)
     }
 }
 
@@ -164,7 +164,7 @@ priv fn gate(mut m: Markup, title: str, words: str) {
     m.raw("<div class='gate'><h1>$title</h1><p>$words</p></div>")
 }
 
-priv fn directory(c: arterial.Client, mut m: Markup) {
+priv fn directory(s: Shell, c: arterial.Client, mut m: Markup) {
     m.raw("<div class='directory'><div class='heading'><h1>Community directory</h1>$INVITE</div><p>Find people who chose to share a profile. Joining a community doesn’t list you here.</p><div class='listing'><div><h2>")
     m.raw(if c.listed { "You are listed" } else { "You are not listed" })
     m.raw("</h2><p>")
@@ -172,7 +172,9 @@ priv fn directory(c: arterial.Client, mut m: Markup) {
         else { "Listing yourself shows your name and public keys to members of this workspace." })
     m.raw("</p></div><button id='publish' data-act='publish' data-arg='${!c.listed}' data-testid='publish' data-listed='${c.listed}'")
     m.raw(if c.listed { ">Remove my listing" } else { " class='primary'>List me" })
-    m.raw("</button></div><h2>People</h2>")
+    m.raw("</button></div>")
+    admins(s, c, mut m)
+    m.raw("<h2>People</h2>")
     if c.people.len() == 0 {
         m.raw("<p class='empty'>Nobody else is listed yet. People appear here once they list themselves.</p></div>")
         return
@@ -182,7 +184,7 @@ priv fn directory(c: arterial.Client, mut m: Markup) {
         let id = p.id.hex()
         m.raw("<li><span class='who'><span class='name'>")
         m.name(p.name)
-        m.raw("</span><code>${short_id(p.id)}</code></span><button id='message-$id' data-act='talk' data-arg='$id' data-testid='message' data-name='")
+        m.raw("</span>${role(s, c, p.id)}<code>${short_id(p.id)}</code></span><button id='message-$id' data-act='talk' data-arg='$id' data-testid='message' data-name='")
         m.text(p.name)
         m.raw("'>Message<span class='sr'> ")
         m.name(p.name)
@@ -191,8 +193,36 @@ priv fn directory(c: arterial.Client, mut m: Markup) {
     m.raw("</ul></div>")
 }
 
-/// Only the creator can invite, and only the page knows whether this tab holds the creator's key.
-/// style.css hides this until `data-owner` says so.
+priv fn role(s: Shell, c: arterial.Client, id: arterial.Id) -> str {
+    let creator = if c.board is .Some(b) { b.members[0].id == id } else { false }
+    if creator { "<span class='role'>Creator</span>" } else if s.admins.contains(id) { "<span class='role'>Admin</span>" } else { "" }
+}
+
+/// Everyone sees who the admins are, listed or not. The creator sees every member here, to choose from.
+priv fn admins(s: Shell, c: arterial.Client, mut m: Markup) {
+    let .Some(b) = c.board else { return }
+    let creator = b.members[0].id == c.me.id
+    if s.admins.is_empty() && !(creator && b.members.len() > 1) { return }
+    m.raw("<h2>Admins</h2><p>Admins can invite people and manage rooms while the creator is away.</p><ul class='cards' id='admins'>")
+    for p in b.members {
+        let is_admin = s.admins.contains(p.id)
+        if !creator && !is_admin && p.id != b.members[0].id { continue }
+        m.raw("<li><span class='who'><span class='name'>")
+        m.name(p.name)
+        m.raw("</span>${role(s, c, p.id)}</span>")
+        if creator && p.id != c.me.id {
+            m.raw("<button data-appoint='${p.id.hex()}' data-on='${!is_admin}'>")
+            m.raw(if is_admin { "Remove admin" } else { "Make admin" })
+            m.raw("<span class='sr'> ")
+            m.name(p.name)
+            m.raw("</span></button>")
+        }
+        m.raw("</li>")
+    }
+    m.raw("</ul>")
+}
+
+/// Only the creator and admins can invite. style.css hides this until `data-manages` says so.
 priv const INVITE: str = "<button id='inviteSomeone' class='invite' aria-label='Invite someone'>+ Invite</button>"
 
 /// Enough of an id to tell two people with one name apart.
@@ -206,7 +236,7 @@ priv fn contacts(s: Shell, mut m: Markup) {
     m.raw("<div class='contacts$picked'><div class='heading'><h1>Conversations</h1>$INVITE</div>")
     if s.client is .Some(client) && client.board is .Some(b) {
         m.raw("<div class='room-label'>Rooms")
-        if b.members[0].id == client.me.id {
+        if s.manages(client) {
             m.raw("<button id='newRoom' aria-label='Create room'>+ New</button>")
         }
         m.raw("</div><ul class='rooms'>")
@@ -262,7 +292,7 @@ priv fn thread(s: Shell, mut m: Markup) {
         m.raw(" · ${members.len()} · ")
         m.text(std.text.join(members, ", "))
         m.raw("</p></div>")
-        if r.private_room && b.members[0].id == c.me.id {
+        if r.private_room && s.manages(c) {
             m.raw("<button id='roomAccess' data-room='${peer.hex()}' data-mask='${r.epochs[n-1]}'>Members</button>")
         }
     } else {
@@ -394,9 +424,9 @@ priv fn composer(s: Shell, mut m: Markup) {
     if c.board is .Some(b) && c.room(peer) is .Some(r) &&
         !b.members.any({ p => p.id != c.me.id && b.includes(r, p.id, r.epochs.len()) }) {
         m.raw("<div class='solo-room'>Only you are here. ")
-        if b.members[0].id == c.me.id && b.members.len() == 1 {
+        if s.manages(c) && b.members.len() == 1 {
             m.raw("<button id='inviteFromChat'>Invite someone</button>")
-        } else { m.raw("The creator can add another member to this room.") }
+        } else { m.raw("The creator or an admin in this room can add another member.") }
         m.raw("</div>")
         return
     }
@@ -409,6 +439,20 @@ priv fn composer(s: Shell, mut m: Markup) {
 }
 
 priv fn notice(s: Shell, mut m: Markup) {
+    if s.gone.len() > 0 {
+        m.raw("<p data-testid='gone'>${s.gone}</p>")
+        return
+    }
+    if s.lost.len() > 0 {
+        m.raw("<div data-testid='lost'>")
+        for words in s.lost {
+            m.raw("<p>")
+            m.text(words)
+            m.raw("</p>")
+        }
+        m.raw("</div><button id='readLost'>Dismiss</button>")
+        return
+    }
     if s.notice.len() == 0 { return }
     m.raw("<p data-testid='notice'>")
     m.text(s.notice)

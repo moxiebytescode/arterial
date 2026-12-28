@@ -1,4 +1,4 @@
-// mailbox/membership.blood reads, checks and changes communities. This only shows the room editor.
+// mailbox/membership.blood reads, checks and changes communities. This only shows the editors.
 const roomPacket = "00000000-0000-0000-0000-000000000000";
 
 // What Blood says about the membership `at` after opening or changing it.
@@ -6,7 +6,8 @@ function membership(at) {
   if (!call("app_facts",at)) throw refusal();
   const all = outputs[27], keys = [];
   for (let i=0;i<all.length;i+=1952) keys.push(all.subarray(i,i+1952));
-  return {...JSON.parse(decoded(24)),at,keys,sign:outputs[25],pair:outputs[26],packet:outputs[28],tor:outputs[29]};
+  const facts = JSON.parse(decoded(24));
+  return {...facts,rev:facts.mark || facts.rev,at,keys,sign:outputs[25],pair:outputs[26],packet:outputs[28],tor:outputs[29]};
 }
 
 function manageRooms() {
@@ -17,6 +18,8 @@ function manageRooms() {
     const {auth} = front;
     const editing = button.id === "roomAccess";
     dialog.dataset.room = button.dataset.room || "";
+    // The boxes stand for places in the list of members as it is now.
+    dialog.dataset.seen = String(auth.rev);
     $("roomCommunity").textContent = titleOf(front);
     $("roomEditorTitle").textContent = editing ? "Manage room members" : "Create room";
     $("roomTitle").value = "";
@@ -30,9 +33,10 @@ function manageRooms() {
       const box = document.createElement("input");
       box.type = "checkbox";
       box.value = String(1 << i);
-      box.checked = i === 0 || !!(Number(button.dataset.mask) & (1 << i));
-      box.disabled = i === 0;
-      row.append(box,document.createTextNode(name + (i === 0 ? " (you)" : "")));
+      const own = i === auth.slot-1;
+      box.disabled = own || i === 0;
+      box.checked = box.disabled || !!(Number(button.dataset.mask) & (1 << i));
+      row.append(box,document.createTextNode(name + (own ? " (you)" : i === 0 ? " (creator)" : "")));
       $("roomMembers").append(row);
     });
     $("roomError").textContent = "";
@@ -48,12 +52,40 @@ function manageRooms() {
     const home = front;
     try {
       const mask = $("roomPrivate").checked ? [...$("roomMembers").querySelectorAll(":checked")].reduce((m,x) => m | Number(x.value),0) : 0;
-      await home.changeRoom(dialog.dataset.room,$("roomTitle").value.trim(),mask);
+      await home.changeRoom(dialog.dataset.room,$("roomTitle").value.trim(),mask,dialog.dataset.seen);
       // The person may have closed this and opened another community while it was saved.
       if (home !== front) return;
       dialog.close();
       if (!dialog.dataset.room) document.querySelector(".rooms li:last-child button")?.click();
     } catch (error) { $("roomError").textContent = error.message; }
     finally { $("roomSave").disabled = false; }
+  };
+}
+
+// The creator makes and removes admins. An admin reads which of their changes did not count.
+function manageAdmins() {
+  const dialog = $("adminEditor");
+  let home, who, on;
+  document.addEventListener("click", event => {
+    if (event.target.closest("#readLost")) front.readLost().catch(crash);
+    const button = event.target.closest("[data-appoint]");
+    if (!button) return;
+    home = front, who = button.dataset.appoint, on = button.dataset.on === "true";
+    if (!call("app_appoint_words",home.at,utf8.encode(who),Number(on))) return;
+    const words = JSON.parse(decoded(24));
+    $("adminTitle").textContent = words.title;
+    $("adminLines").replaceChildren(...words.lines.map(line => Object.assign(document.createElement("p"),{textContent:line})));
+    $("adminSave").textContent = words.button;
+    $("adminError").textContent = "";
+    dialog.showModal();
+  });
+  $("adminCancel").onclick = () => dialog.close();
+  $("adminSave").onclick = async () => {
+    $("adminSave").disabled = true;
+    try {
+      await home.appoint(who,on);
+      dialog.close();
+    } catch (error) { $("adminError").textContent = error.message; }
+    finally { $("adminSave").disabled = false; }
   };
 }

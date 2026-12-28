@@ -10,7 +10,7 @@ let switcher;
 // Opens community `at`: its membership, its mailbox and its link. All that belongs to it stays in here.
 function connect(at) {
   let auth = membership(at);
-  const {owner, place} = auth, member = auth.slot > 0;
+  const {place} = auth, member = auth.slot > 0;
   const network = utf8.encode(torNetwork);
   const delivery = call("app_delivery",at);
   if (!delivery) throw Error("Could not open this tab’s mailbox.");
@@ -32,23 +32,19 @@ function connect(at) {
     if (!outcome) throw refusal();
     auth = membership(at);
     await durable;
-    if (owner && front === home) {
-      $("hostKey").value = text.decode(saved.get(place + "host"));
-      if ($("inviteSelect").value) $("inviteSelect").onchange();
-    }
+    if (front === home) showRole(home);
     publishPolicy();
   }
   // Negotiate the signed roster before processing application frames. Revision
-  // hints are untrusted. Only the pinned owner can advance the local policy.
+  // hints are untrusted. Blood checks what the other tab knows and says which of the two is behind.
   function sync(data, respond) {
     if (!auth.rooms) return false;
     if (data.id === roomPacket) {
-      if (data.rev < revision()) respond(policy());
-      if (data.rev > revision()) {
-        const outcome = call("app_follow",at,tab,delivery,data.bytes,network);
-        // Invalid, stale and unrelated announcements change nothing.
-        if (outcome) changed(outcome).catch(crash);
-      }
+      if (data.rev === revision()) return true;
+      const outcome = call("app_follow",at,tab,delivery,data.bytes,network);
+      if (outcome === 3) respond(policy());
+      // Invalid and unrelated announcements change nothing.
+      else if (outcome) changed(outcome).catch(crash);
       return true;
     }
     if (data.rev !== revision()) {
@@ -101,7 +97,9 @@ function connect(at) {
     onionSend: link.tor ? request : lost,
     transport: link.tor ? lost : request,
     addMember: name => changed(call("app_add_member",at,tab,delivery,utf8.encode(name),network)),
-    changeRoom: (room, title, mask) => changed(call("app_change_room",at,tab,delivery,utf8.encode(room),utf8.encode(title),mask,network)),
+    changeRoom: (room, title, mask, seen) => changed(call("app_change_room",at,tab,delivery,utf8.encode(room),utf8.encode(title),mask,utf8.encode(seen),network)),
+    appoint: (who, on) => changed(call("app_appoint",at,tab,delivery,utf8.encode(who),Number(on),network)),
+    readLost: () => changed(call("app_read_lost",at,tab,delivery)),
     start() {
       if (!member) return;
       // Nothing here may be sealed without ML-KEM. Say so before the core refuses each message.
@@ -149,8 +147,6 @@ function showRoute(state) {
 function showConnections(home) {
   const {auth, member, tor} = home, title = titleOf(home);
   $("links").open = false;
-  if (auth.owner) document.body.dataset.owner = "yes";
-  else delete document.body.dataset.owner;
   $("role").textContent = title + (auth.owner ? " · Mailbox running in this tab" : member ? " · Member" : " · Volunteer");
   $("connectNote").textContent = tor
     ? "This community only uses the private Tor network. Members can join from any device that can open this page. Every open tab helps deliver. If nobody else is here, messages wait."
@@ -159,11 +155,8 @@ function showConnections(home) {
   $("inviteSelect").replaceChildren();
   $("guestKey").value = $("hostKey").value = $("copyState").textContent = "";
   for (const label of $("invitations").querySelectorAll(".inviteCommunity")) label.textContent = title;
-  $("backup").hidden = true;
-  if (auth.owner) {
-    if (auth.names.length > 1) showInvite(auth.names.length);
-    updateInvites();
-  }
+  showRole(home);
+  if (auth.invites.length) showInvite(auth.invites.at(-1));
   const listing = auth.owner && saved.get(auth.place + "public");
   $("my-listing").hidden = !listing;
   $("publish-list").replaceChildren();
@@ -176,6 +169,24 @@ function showConnections(home) {
   for (const [k,v] of saved) if (k.startsWith(auth.place + "listing/")) showListing(v);
 }
 
+// What this member may do can change while the community is on screen.
+function showRole({auth, tor}) {
+  if (auth.manages) document.body.dataset.manages = "yes";
+  else delete document.body.dataset.manages;
+  $("backup").hidden = tor || !auth.owner || auth.names.length < 2;
+  if (auth.owner) $("hostKey").value = text.decode(saved.get(auth.place + "host"));
+  $("existingInvite").hidden = !auth.invites.length;
+  $("anotherGuest").hidden = !auth.space || !auth.manages;
+  const shown = Number($("inviteSelect").value);
+  if (auth.invites.includes(shown)) showInvite(shown);
+  else if (shown) {
+    // Another change came first, or the role ended. The notice says so.
+    $("inviteSelect").replaceChildren();
+    $("guestKey").value = "";
+    if (!$("share").hidden) $("invitations").close();
+  }
+}
+
 function showInvite(index) {
   const {auth} = front;
   $("copyState").textContent = "";
@@ -184,24 +195,16 @@ function showInvite(index) {
   $("inviteName").textContent = "Invite " + auth.names[index-1];
   if (!call("app_invitation",auth.at,index)) return;
   $("guestKey").value = decoded(0);
-  $("inviteSelect").replaceChildren(...auth.names.slice(1).map((n,i) => new Option(n,String(i+2))));
+  $("inviteSelect").replaceChildren(...auth.invites.map(slot => new Option(auth.names[slot-1],String(slot))));
   $("inviteSelect").value = String(index);
-  $("invitePicker").hidden = auth.names.length < 3;
-  $("hostKey").value = text.decode(saved.get(auth.place + "host"));
-}
-
-function updateInvites() {
-  const {auth,tor} = front, hasGuest = auth.names.length > 1;
-  $("backup").hidden = tor || !hasGuest;
-  $("existingInvite").hidden = !hasGuest;
-  $("anotherGuest").hidden = !auth.space;
+  $("invitePicker").hidden = auth.invites.length < 2;
 }
 
 function manageInvites() {
   const dialog = $("invitations");
   function openInvites(share) {
     const {auth} = front;
-    const page = call("app_invite_page", Number(auth.names.length > 1), Number(auth.space), Number(share));
+    const page = call("app_invite_page", Number(auth.invites.length > 0), Number(auth.space), Number(share));
     if (!page) return;
     $("links").open = false;
     $("share").hidden = page !== 2;
@@ -209,7 +212,7 @@ function manageInvites() {
     $("inviteTitle").textContent = page === 2 ? "Invite ready" : "Invite someone";
     $("inviteError").textContent = "";
     $("guest").value = "";
-    if (page === 2) showInvite(Number($("inviteSelect").value) || 2);
+    if (page === 2) showInvite(Number($("inviteSelect").value) || auth.invites.at(-1));
     if (!dialog.open) dialog.showModal();
     dialog.scrollTop = 0;
     (page === 1 ? $("guest") : $("copyGuest")).focus();
@@ -218,7 +221,7 @@ function manageInvites() {
   $("existingInvite").onclick = () => openInvites(true);
   $("anotherGuest").onclick = () => openInvites(false);
   document.addEventListener("click", event => {
-    if (front.auth.owner && event.target.closest("#inviteSomeone,#inviteFromChat")) openInvites(false);
+    if (front.auth.manages && event.target.closest("#inviteSomeone,#inviteFromChat")) openInvites(false);
   });
   $("guest").oninput = () => { $("inviteError").textContent = ""; };
   $("guest").onkeydown = event => {
@@ -240,7 +243,6 @@ function manageInvites() {
       if (stopped || home !== front) return;
       $("guest").value = "";
       showInvite(front.auth.names.length);
-      updateInvites();
       openInvites(true);
     } catch (error) {
       if (!stopped) $("inviteError").textContent = error.message;
@@ -368,6 +370,7 @@ function openProfile(ats) {
   $("import-list").onclick = importListings;
   manageInvites();
   manageRooms();
+  manageAdmins();
   if (first.member) manageCommunities();
   for (const home of opened) home.start();
   if (stopped) return;
