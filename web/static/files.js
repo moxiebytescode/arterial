@@ -50,23 +50,28 @@ async function writeFile(at,file,element,value,chat,shared = false) {
 }
 
 async function readFile(at,kind,name,place,count,peer) {
-  if (kind===5) return durable.then(() => eraseParts(place));
+  if (kind==="erase") return durable.then(() => eraseParts(place));
   const pane = $("file-preview");
-  if (kind===2 && !confirm("Anyone with access to the saved copy can read it. Save without encryption?")) return;
+  if (kind==="plain" && !confirm("Anyone with access to the saved copy can read it. Save without encryption?")) return;
   const pieces = [];
   for (let i=0; i<count; i++) {
     const bytes = await recordPart(place,i);
-    if (stopped || at!==tab || (kind===0 && !pane?.isConnected)) return;
+    if (stopped || at!==tab || (kind==="preview" && !pane?.isConnected)) return;
     if (!bytes || !call("app_read_file",at,utf8.encode(place),BigInt(i),bytes)) throw Error();
     pieces.push(new Blob([outputs[34]]));
   }
   const file = new File(pieces,name,{type:"application/octet-stream"});
-  if (kind===1) return stageFile(peer,name,file);
-  if (kind===2) return saveBlob(file,name);
-  if (kind===4) return writeFile(at,file,$("dock"),"",false,true);
+  if (kind==="stage") return stageFile(peer,name,file);
+  if (kind==="plain") return saveBlob(file,name);
+  if (kind==="publish") return writeFile(at,file,$("dock"),"",false,true);
+  if (kind==="copy") {
+    const explorer = document.querySelector(".explorer");
+    if (explorer) return writeFile(at,file,explorer,explorer.dataset.dir,false);
+    return;
+  }
   const bytes = new Uint8Array(await file.arrayBuffer());
   if (stopped || tab!==at) return;
-  if (kind===3) return download(name,bytes);
+  if (kind==="encrypted") return download(name,bytes);
   if (pane?.isConnected) previewFile(bytes);
 }
 
@@ -83,11 +88,11 @@ function fileLink(link, auth, tab, post, revision) {
   let pending;
   async function next() {
     if (pending || !tab() || !call("app_file_next",tab())) return;
-    const id = crypto.randomUUID(), frame = outputs[34], index = BigInt(decoded(33));
+    const id = crypto.randomUUID(), inbox = decoded(32), frame = outputs[34], index = BigInt(decoded(33));
     const work = pending = {id,frame,index};
     const bytes = await signRequest(auth(),frame);
     if (stopped) return;
-    await link.send(0,{id,bytes,file:true,get rev() { return revision(); }});
+    await link.send(0,{id,bytes,file:true,inbox,get rev() { return revision(); }});
     if (pending===work && !work.writing) pending = null;
   }
   async function answer(data) {
@@ -113,9 +118,9 @@ function fileLink(link, auth, tab, post, revision) {
       const disk = await recordPart(decoded(32),Number(decoded(33)));
       if (!disk || call("app_give_file",tab(),post,data.bytes,disk)!==1) return;
     }
-    const bytes = outputs[34];
+    const bytes = outputs[34], inbox = decoded(32);
     await durable;
-    if (!stopped) respond({id:data.id,reply:true,file:true,rev:revision(),bytes});
+    if (!stopped) respond({id:data.id,reply:true,file:true,inbox,rev:revision(),bytes});
   }
   return {next,answer,serve};
 }

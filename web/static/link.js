@@ -72,7 +72,7 @@ function localBus({room,workspace}, receive) {
   const inbox = id => new BroadcastChannel(room + "/reply/" + id);
   channel.onmessage = ({data}) => receive(data,reply => {
     if (!reply.file) return channel.postMessage(reply);
-    const to = inbox(reply.id);
+    const to = inbox(reply.inbox);
     to.postMessage(reply);
     to.close();
   });
@@ -80,11 +80,12 @@ function localBus({room,workspace}, receive) {
   return {
     send(bulk, packet) {
       if (packet.file) {
-        const replies = inbox(packet.id);
+        const replies = inbox(packet.inbox);
         waiting.set(packet.id,replies);
         replies.onmessage = ({data}) => receive(data,() => {});
       }
-      channel.postMessage(packet);
+      const {id,bytes,file,rev} = packet;
+      channel.postMessage({id,bytes,file,rev});
       direct.send(packet);
       return true;
     },
