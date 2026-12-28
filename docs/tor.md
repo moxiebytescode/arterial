@@ -48,10 +48,32 @@ The network takes about a minute to agree on its first relay list. It uses ports
 - **Native client.** It loads the directory, gets a page from an onion service, and moves 3 MB down and 1.5 MB up at the same time without damage. It gives a reason when an address is not served.
 - **Refusals.** It refuses an entry relay with the wrong key, and a relay list that one of three authorities signed.
 - **A network that is not ready.** The client keeps asking for up to a minute when the entry relay is busy or lists too few relays. A forged list still ends the connection at once.
-- **Lost relays.** Two of the eight relays are killed while a client keeps connecting. The client builds new paths. A connection that meets a dead relay can take 15 seconds longer.
+- **Lost relays.** Two of the eight relays are killed while a client keeps connecting. The client builds new paths. Every connection must be answered. One that meets a dead relay can take 15 seconds longer.
 - **One local file in Chrome.** The whole client is one HTML file opened from disk. It reaches the onion service. The forwarder's record of the traffic contains no onion address, request, or answer. The page contacts nothing else.
 - **Failures in Chrome.** Without the forwarder, the page stops. When the forwarder changes one bit, the page notices and stops.
 - **Hostile input.** Unit tests feed random and damaged bytes to every parser. The client must refuse them without crashing.
+
+## Hosting an onion address
+
+The same client can host one onion address on the circuits it already has. `Client.host` starts it, and the events `Incoming`, `Data` and `Closed` report its callers.
+
+- It keeps three introduction points, each at a different relay from its directory and never at its first relay. It replaces a point that is lost or worn out.
+- It publishes two signed descriptors, for the present time period and its neighbour, and publishes again when a point, the period or a responsible relay changes. The revision number is the time in seconds, so a tab that starts again replaces its old descriptor at once.
+- It accepts one connection for each call, and only on its own port. Anything else ends the circuit.
+- A caller can prove a member key inside the sealed part of the introduction, where relays cannot see it. If only listed keys may call, a call without a proved key gets no answer. A key that is proved but not listed shares two places with all others like it, and the event names that key. The program must decide whether to talk to it. Each member has three places for unfinished calls, so nobody can fill another member's.
+- It meets callers only at relays from its own directory, and never at its own bridge.
+
+The calling side changed too. It uses only introduction points that its own directory lists. It keeps one key for each attempt, so a call still connects if the relay passed it on and the acknowledgment got lost. It starts up to eight attempts within 45 seconds, with growing pauses, instead of three.
+
+`tor/check-host` checks this on private networks against the standard Tor program:
+
+```sh
+TOR=/path/to/tor TOR_GENCERT=/path/to/tor-gencert tor/check-host network
+TOR=/path/to/tor TOR_GENCERT=/path/to/tor-gencert tor/check-host host
+TOR=/path/to/tor TOR_GENCERT=/path/to/tor-gencert tor/check-host long
+```
+
+`network` checks the test networks without our client. `host` checks our host, and `long` watches it while the time period changes. [What each one covers](testing.md#hosting-an-onion-address) is in the testing guide.
 
 ## Check against the public directory
 
@@ -96,7 +118,7 @@ Arterial seals messages and files with ML-KEM-768 and X25519 before Tor carries 
 - **Slow readers.** An app cannot ask the client to slow down incoming data.
 - **Forwarder.** `tor/pipe` serves up to 64 browsers and connects only to the one relay in its configuration. It has no limits per person.
 - **Apps.** The desktop can create [Tor communities](baseline.md#tor-communities) on a private network.
-- **Direction.** The client opens connections to onion services. It cannot host one.
+- **Hosting.** The client can host one onion address, but the desktop does not use this yet. A descriptor's revision number shows the relays that store it this computer's clock. An introduction relay that stops answering without closing its circuit is not noticed until the point is replaced after 18 to 24 hours. The other two still take calls.
 
 ## Private Snowflake interoperability experiment
 

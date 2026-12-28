@@ -1,6 +1,6 @@
 # Members' tabs host the Tor meeting point
 
-Status: agreed on 2026-12-27, not built. Until then, Tor communities use the [exchange](../tor/pipe/exchange.blood) behind one onion address on the network's host.
+Status: agreed on 2026-12-27. The Tor client can host an address and call one. The desktop does not use this yet. Until then, Tor communities use the [exchange](../tor/pipe/exchange.blood) behind one onion address on the network's host.
 
 ## Decision
 
@@ -17,13 +17,14 @@ A shared address would need every member to hold its private key, and tabs would
 
 If no other member is online, messages wait, as they do today.
 
-## What has to be built
+## What is built, and what is not
 
-| Part | Module |
-| --- | --- |
-| Blinded signing keys, the descriptor writer, the service side of the handshake | `tor/`, beside the client code that reads and checks them |
-| Introduction points, meeting a caller, accepting a stream | `tor/`, on the client's existing circuits |
-| One connection for each pair of members, and dialing again | The community link's Tor adapter |
+| Part | Module | State |
+| --- | --- | --- |
+| Blinded signing keys, the descriptor writer, the service side of the handshake | `tor/onion_key.blood`, `tor/descriptor.blood`, `tor/answer.blood` | Built |
+| When to publish, which points to hold, whom to admit | `tor/host.blood` | Built |
+| Introduction points, meeting a caller, accepting a stream | `tor/service.blood`, on the circuits of `tor/client.blood` | Built |
+| One connection for each pair of members, and dialing again | The community link's Tor adapter | Not built |
 
 ## Promises to model
 
@@ -33,9 +34,15 @@ If no other member is online, messages wait, as they do today.
 
 ## Checks
 
+Done, see [the testing guide](testing.md#hosting-an-onion-address):
+
 - The standard Tor program reaches a service hosted by this code, and this code's client does too.
 - The descriptor and handshake match recorded values from the standard program.
-- Broken copies that must be caught: a wrong blinded key, a descriptor that is not renewed, a repeated introduction, and both sides dropping their duplicate connection.
+- Broken copies are caught: a wrong blinded key, a descriptor that is not renewed, and a repeated introduction.
+
+Still to do:
+
+- A broken copy in which both sides drop their duplicate connection.
 - `web/check tor` passes with the exchange switched off.
 
 ## Open questions
