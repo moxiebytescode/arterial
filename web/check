@@ -6,7 +6,7 @@ case "$mode" in peers|firefox|interop|passkeys|tor) ;; *) echo "usage: web/check
 if [ -z "${ARTERIAL_MOUNT:-}" ]; then
   vault=$(mktemp -d)
   trap 'rm -rf "$vault"' EXIT
-  ./encrypted-run "$vault" --ephemeral web/check "$mode"
+  ./encrypted-run "$vault" --ephemeral web/check "$@"
   exit 0
 fi
 dir=$ARTERIAL_MOUNT
@@ -18,17 +18,45 @@ else
   browser=${CHROME:-$(command -v google-chrome || command -v chromium)}
 fi
 if [ "$mode" = tor ]; then
+  # Without another word: the parts that end soon, at the same time. `web/check tor hidden` takes eight minutes.
+  # EARLIER names an earlier version's directory. A community made with its page must work in this one.
+  parts=${2:-rooms tabs}
+  [ -z "${EARLIER:-}" ] || parts="$parts earlier"
+  export TESTNET_BASE="${TESTNET_BASE:-17000}"
   trap 'tor/testnet stop "$dir/net"' EXIT
-  tor/testnet start "$dir/net" 17910 >/dev/null
+  tor/testnet start "$dir/net" $((TESTNET_BASE + 910)) >/dev/null
   "$blood" build tor.pipe.main -o build/tor-pipe
-  "$blood" build tor.pipe.exchange.main -o build/tor-exchange
   "$blood" build arterial.e2e.community.main -o build/community
-  web/bundle "" "$dir/plain.html"
-  web/bundle "$dir/net/client.conf" "$dir/tor.html"
-  # The same network with another entry relay. A saved community must refuse it.
-  sed 's/^entry 127.0.0.1:17004 /entry 127.0.0.1:17005 /' "$dir/net/client.conf" >"$dir/changed.conf"
-  web/bundle "$dir/changed.conf" "$dir/changed.html"
-  build/community "$browser" "$dir/tor.html" "$dir/plain.html" "$dir/changed.html" "$dir/net/client.conf" "$dir/run"
+  port=$((TESTNET_BASE + 800))
+  for part in $parts; do
+    pages=$dir/$part
+    mkdir -p "$pages"
+    { cat "$dir/net/client.conf"; echo "forwarder 127.0.0.1:$port"; } >"$pages/client.conf"
+    web/bundle "$pages/client.conf" "$pages/tor.html"
+    case "$part" in
+      rooms)
+        web/bundle "" "$pages/plain.html"
+        # The same network with another entry relay. A saved community must refuse it.
+        sed "s/^entry 127.0.0.1:$((TESTNET_BASE + 4)) /entry 127.0.0.1:$((TESTNET_BASE + 5)) /" "$pages/client.conf" >"$pages/changed.conf"
+        web/bundle "$pages/changed.conf" "$pages/changed.html" ;;
+      earlier) "$EARLIER/web/bundle" "$pages/client.conf" "$pages/earlier.html" ;;
+    esac
+    echo "$port" >"$pages/port"
+    port=$((port + 1))
+  done
+  for part in $parts; do
+    pages=$dir/$part
+    build/community "$part" "$browser" "$pages" "$pages/client.conf" "$(cat "$pages/port")" "$pages/run" 2>"$pages.log" &
+    eval "pid_$part=$!"
+  done
+  failed=
+  for part in $parts; do
+    eval "wait \"\$pid_$part\"" || failed="$failed $part"
+    echo "--- $part"
+    cat "$dir/$part.log"
+  done >&2
+  [ -z "$failed" ] || { echo "FAIL$failed" >&2; exit 1; }
+  echo "PASS tor" >&2
   exit
 fi
 web/bundle

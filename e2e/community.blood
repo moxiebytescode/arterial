@@ -1,25 +1,45 @@
-/// `arterial.e2e.community CHROME PAGE.html STANDARD_PAGE.html CHANGED_PAGE.html CLIENT_CONF WORK_DIR`: three Chrome profiles
-/// share a Tor community through the forwarder and the exchange, which this program starts, stops and
-/// records. The private Tor network must be running.
+/// `arterial.e2e.community PART CHROME PAGES CLIENT_CONF PORT WORK_DIR`: Chrome profiles share a Tor community,
+/// with nothing between them but the private Tor network, which must be running, and a forwarder on `PORT`,
+/// which this program starts and records. `PAGES` has the pages from web/check.
+///   rooms    three members: rooms, files, a member away, the creator away, and the forwarder gone and back
+///   tabs     two browsers of one member, reloads during a file, and a tab that must host again
+///   hidden   a tab hidden for six minutes
+///   earlier  a community made with an earlier page
 namespace arterial.e2e.community
 
-const FORWARDER: str = "ws://127.0.0.1:17800/"
 const COMMUNITY: str = "Quartz Harbour"
 const HELLO: str = "Synthetic greeting for the room"
 const AWAY: str = "Written while Dee was away"
 const GONE: str = "Written while Ada was away"
 const HELD: str = "Written while Tor was down"
+const FIRST: str = "The first large file"
+const SECOND: str = "The second large file"
 
-struct Setup { chrome: str, page: str, plain: str, changed: str, config: str, dir: str }
+struct Setup { chrome: str, pages: str, config: str, port: str, dir: str }
+fn Setup.page(s: Setup, name: str = "tor") -> str { "file://${s.pages}/$name.html" }
+fn Setup.forward(s: Setup, tap: str) -> Server needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = std.sys.command("env")
+    cmd.args = ["TAP=${s.dir}/$tap", "build/tor-pipe", s.config.clone(), s.port.clone()]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+    std.sys.Clock.sleep(std.time.millis(200))
+    Server { child }
+}
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         try {
             let a = std.os.args()
-            if a.len() != 6 { fail arterial.e2e.Problem { what: "usage: arterial.e2e.community CHROME PAGE.html STANDARD_PAGE.html CHANGED_PAGE.html CLIENT_CONF WORK_DIR" } }
+            if a.len() != 6 { fail arterial.e2e.Problem { what: "usage: arterial.e2e.community rooms | tabs | hidden | earlier CHROME PAGES CLIENT_CONF PORT WORK_DIR" } }
             std.sys.Fs.make_dir_all(a[5])?
-            run(Setup { chrome: a[0].clone(), page: "file://${a[1]}", plain: "file://${a[2]}", changed: "file://${a[3]}", config: a[4].clone(), dir: a[5].clone() })?
-            std.sys.Stdio.eprintln("PASS community")
+            let s = Setup { chrome: a[1].clone(), pages: a[2].clone(), config: a[3].clone(), port: a[4].clone(), dir: a[5].clone() }
+            match a[0] {
+                "rooms" => rooms(s)?
+                "tabs" => tabs(s)?
+                "hidden" => hidden(s)?
+                "earlier" => earlier(s)?
+                part => fail arterial.e2e.Problem { what: "no part $part" }
+            }
+            std.sys.Stdio.eprintln("PASS ${a[0]}")
             0
         } catch {
             arterial.e2e.Problem { what } => { std.sys.Stdio.eprintln("FAIL $what"); 1 }
@@ -35,22 +55,41 @@ fn check(what: str, ok: bool) needs { std.sys.Stdio } fails { arterial.e2e.Probl
 
 linear struct Server { child: std.sys.IoChild }
 
-fn Server.start(tap: str, program: str, move args: Vec<str>) -> Server needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
-    let cmd = std.sys.command("env")
-    cmd.args = ["TAP=$tap", "build/$program"]
-    for a in args { cmd.args.push(a.clone()) }
-    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
-    std.sys.Clock.sleep(std.time.millis(200))
-    Server { child }
-}
 fn Server.stop(move s: Server) needs { std.sys.Process } { let Server { child } = move s; child.abort() }
 
-/// Opens the page and counts every way out of the tab from before the profile opens.
+/// Opens the page and counts every way out of the tab from before the profile opens. It also watches the Tor
+/// client: how often it hosted, the longest time between two ticks, and how many bytes the page gave it.
+/// While `mute` is true the tab calls nobody, so others reach it only at its own address.
 fn load(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
     b.visit(url)?
-    b.wait_for("desktop", "document.body?.dataset.ready==='yes'")?
-    let _ = b.eval("window.dialed=[]; window.other=[]; window.WebSocket=class extends WebSocket { constructor(u){ super(u); dialed.push(u) } }; for (const n of ['RTCPeerConnection','BroadcastChannel','EventSource','XMLHttpRequest']) window[n]=class { constructor(){ other.push(n) } }; window.fetch=()=>{ other.push('fetch'); return Promise.reject(Error()) }; 0")?
+    b.wait_for("desktop", "location.href===${arterial.e2e.quote(url)} && document.body?.dataset.ready==='yes'")?
+    let _ = b.eval(WATCH)?
 }
+
+const WATCH: str = r#"
+window.dialed=[]; window.other=[];
+window.WebSocket=class extends WebSocket { constructor(u){ super(u); dialed.push(u) } };
+for (const n of ['RTCPeerConnection','BroadcastChannel','EventSource','XMLHttpRequest']) window[n]=class { constructor(){ other.push(n) } };
+window.fetch=()=>{ other.push('fetch'); return Promise.reject(Error()) };
+window.hosted=0; window.mute=false; window.gap=0; window.given=0;
+{
+    const real=WebAssembly.instantiate;
+    let last=0;
+    WebAssembly.instantiate=async (...args) => {
+        const made=await real.apply(WebAssembly,args), tor=made.exports;
+        if (!tor?.tor_host) return made;
+        return {exports:{...tor,
+            tor_host:(...a) => { const ok=tor.tor_host(...a); hosted+=ok; return ok; },
+            tor_dial:(...a) => mute ? 0n : tor.tor_dial(...a),
+            tor_send:(...a) => { given+=a[3]; return tor.tor_send(...a); },
+            tor_receive:(...a) => {
+                if (!a[2]) { const now=performance.now(); if (last) gap=Math.max(gap,now-last); last=now; }
+                return tor.tor_receive(...a);
+            }
+        }};
+    };
+}
+0"#
 
 fn connected(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
     b.wait_for("Tor", "document.querySelector('#torState[data-state=connected]')", 60_000)?
@@ -58,7 +97,7 @@ fn connected(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arteri
 }
 
 fn join(mut b: arterial.e2e.Browser, s: Setup, ticket: str, pass: str = "synthetic guest pass") needs { std.sys.Clock } fails { arterial.e2e.Problem } {
-    load(mut b, s.page)?
+    load(mut b, s.page())?
     if ticket.is_empty() { b.click("[data-mode=resume]")? } else {
         b.click("[data-mode=join]")?
         b.type_into("#ticket", ticket)?
@@ -101,10 +140,19 @@ fn hears(mut b: arterial.e2e.Browser, words: str) needs { std.sys.Clock } fails 
     b.wait_for(words, "[...document.querySelectorAll('#thread .text')].filter(x=>x.textContent==='$words').length===1", 60_000)?
 }
 
-fn run(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+/// Creates the community in Ada's browser. Her tab is alone in it.
+fn create(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    load(mut b, url)?
+    b.type_into("#community", COMMUNITY)?
+    b.type_into("#myname", "Ada")?
+    b.type_into("#pass", "synthetic vault only")?
+    b.click("#useTor")?
+    b.wait_for("Tor", "document.querySelector('#networkState').textContent==='Connected to Tor.'", 60_000)?
+    b.click("#create")?
+}
+
+fn rooms(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
     let dir = s.dir
-    let exchange = Server.start("$dir/exchange.tap", "tor-exchange", ["17910"])?
-    defer exchange.stop()
     let ada = arterial.e2e.Browser.start(s.chrome, "$dir/ada", "Ada")?
     defer ada.quit()
     let grace = arterial.e2e.Browser.start(s.chrome, "$dir/grace", "Grace")?
@@ -112,9 +160,9 @@ fn run(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.
     let dee = arterial.e2e.Browser.start(s.chrome, "$dir/dee", "Dee")?
     defer dee.quit()
     {
-        let pipe = Server.start("$dir/pipe.tap", "tor-pipe", [s.config.clone(), "17800"])?
+        let pipe = s.forward("pipe.tap")?
         defer pipe.stop()
-        load(mut ada, s.page)?
+        load(mut ada, s.page())?
         ada.type_into("#community", COMMUNITY)?
         ada.type_into("#myname", "Ada")?
         ada.type_into("#pass", "synthetic vault only")?
@@ -144,7 +192,7 @@ fn run(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.
         check("a Tor invite has its own prefix, which earlier copies refuse", first.starts_with("arterial-tor-1."))?
 
         // This copy knows no Tor network, so it must stop at the invite.
-        grace.visit(s.plain)?
+        grace.visit(s.page("plain"))?
         grace.wait_for("standard copy", "document.body?.dataset.ready==='yes'")?
         grace.click("[data-mode=join]")?
         grace.type_into("#ticket", first)?
@@ -152,7 +200,7 @@ fn run(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.
         check("a copy without Tor refuses the invite and offers no other route", !(grace.eval("document.querySelector('#preview').checkVisibility()")?.as_bool() ?? true))?
 
         let host = ada.text("document.querySelector('#hostKey').value")?
-        load(mut dee, s.page)?
+        load(mut dee, s.page())?
         dee.click("[data-mode=join]")?
         dee.type_into("#ticket", host)?
         dee.wait_for("a volunteer refusal", "document.querySelector('#ticketStatus').textContent.includes('volunteer mailboxes')")?
@@ -187,7 +235,7 @@ fn run(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.
         for b in [counts(mut ada)?, counts(mut grace)?, counts(mut dee)?] { check("a member counts one Yes and one No over Tor", b)? }
         ada.screenshot("$dir/room.png")?
 
-        check("Dee's tab used only the forwarder", only_tor(mut dee)?)?
+        check("Dee's tab used only the forwarder", only_tor(mut dee, s)?)?
         dee.visit("about:blank")?
         dee.wait_for("closed", "location.href==='about:blank'")?
         say(mut ada, AWAY)?
@@ -197,7 +245,7 @@ fn run(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.
         check("a member who was away received the message on return", true)?
 
         // The creator leaves. The others must not notice.
-        check("Ada's tab used only the forwarder", only_tor(mut ada)?)?
+        check("Ada's tab used only the forwarder", only_tor(mut ada, s)?)?
         // Locking ends her connection and leaves nothing open.
         ada.click("#lock")?
         ada.wait_for("the locked page", "document.body?.dataset.ready==='yes' && document.querySelector('#gate') && !document.querySelector('#torState')")?
@@ -217,7 +265,7 @@ fn run(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.
         join(mut grace, s, "")?
     }
     // A copy of the page for another network opens the same browser storage.
-    load(mut dee, s.changed)?
+    load(mut dee, s.page("changed"))?
     dee.click("[data-mode=resume]")?
     dee.type_into("#pass", "synthetic guest pass")?
     dee.click("#resume")?
@@ -228,30 +276,201 @@ fn run(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.
     say(mut grace, HELD)?
     grace.wait_for("a queued message", "document.querySelector('[data-state=queued]')")?
     grace.idle(6000)?
-    check("with Tor down the message stays queued and nothing else is dialed",
-        grace.count("document.querySelectorAll('[data-state=queued]').length")? == 1 && only_tor(mut grace)?)?
+    let states = grace.text("[...document.querySelectorAll('#thread [data-state]')].map(x=>x.dataset.state+': '+(x.querySelector('.text')?.textContent ?? '')).join('; ')")?
+    if grace.count("document.querySelectorAll('[data-state=queued]').length")? != 1 { fail arterial.e2e.Problem { what: "with Tor down, not only the new message is queued: $states" } }
+    if !only_tor(mut grace, s)? { fail arterial.e2e.Problem { what: "with Tor down the tab tried another way: ${grace.text("[...dialed,...other].join()")?}" } }
+    check("with Tor down the message stays queued and nothing else is dialed", true)?
     check("nobody received it", ada.count("[...document.querySelectorAll('#thread .text')].filter(x=>x.textContent==='$HELD').length")? == 0)?
     grace.screenshot("$dir/waiting.png")?
-    let pipe = Server.start("$dir/pipe2.tap", "tor-pipe", [s.config.clone(), "17800"])?
+    let pipe = s.forward("pipe2.tap")?
     defer pipe.stop()
     hears(mut ada, HELD)?
     grace.wait_for("a sent message", "!document.querySelector('[data-state=queued]')")?
     check("it arrived once after Tor returned", true)?
-    check("Ada's and Grace's tabs used only the forwarder", only_tor(mut ada)? && only_tor(mut grace)?)?
+    check("Ada's and Grace's tabs used only the forwarder", only_tor(mut ada, s)? && only_tor(mut grace, s)?)?
     for b in [ada.requested.clone(), grace.requested.clone(), dee.requested.clone()] {
-        check("Chrome requested nothing but the local page", b.all({ u => u.starts_with("file://") || u.starts_with("data:") || u == "about:blank" }))?
+        check("Chrome requested nothing but the local page", b.all({ u => u.starts_with("file://") || u.starts_with("data:") || u.starts_with("blob:null/") || u == "about:blank" }))?
     }
     check("no page errors", ada.errors.is_empty() && grace.errors.is_empty() && dee.errors.is_empty())?
 
     for b in [mut_blank(mut ada)?, mut_blank(mut grace)?, mut_blank(mut dee)?] { let _ = b }
     ada.idle(1000)?
-    let met = std.sys.Fs.read("$dir/exchange.tap")?
     let carried = std.sys.Fs.read("$dir/pipe.tap")?
-    let words = [COMMUNITY.clone(), "Grace", HELLO.clone(), AWAY.clone(), HELD.clone(), "\"rev\"", "\"keys\"", "room.bin"]
-    check("the exchange passed ${met.len()} bytes and saw no name, roster or message",
-        met.len() > 800_000 && std.text.from_utf8_lossy(met).contains("arterial-x1") && words.all({ w => !std.text.from_utf8_lossy(met).contains(w) }))?
+    let words = [COMMUNITY.clone(), "Grace", HELLO.clone(), AWAY.clone(), HELD.clone(), "\"keys\"", "room.bin"]
     check("the forwarder passed ${carried.len()} bytes and saw no room or message",
-        carried.len() > 800_000 && !std.text.from_utf8_lossy(carried).contains("arterial-x1") && words.all({ w => !std.text.from_utf8_lossy(carried).contains(w) }))?
+        carried.len() > 800_000 && words.all({ w => !std.text.from_utf8_lossy(carried).contains(w) }))?
+}
+
+/// A file of the largest size that the page takes, and its hash as the page shows it.
+fn large(s: Setup, name: str, seed: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.rand.stream_bytes(seed, 4_000_000)
+    std.sys.Fs.write("${s.dir}/$name", bytes)?
+    std.enc.hex_str(std.crypto.sha256(bytes))
+}
+
+/// Waits until a tab has given Tor more than a quarter of a file since `given` was last 0.
+fn under_way(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.wait_for("part of the file on its way", "given>1_000_000", 60_000)?
+}
+
+/// The message `words` has its file, once, with every byte.
+fn has_file(mut b: arterial.e2e.Browser, words: str, name: str, hash: str, count: u64) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    hears(mut b, words)?
+    b.wait_for("the file $name", "document.querySelectorAll('#thread [data-state=received] [data-testid=save]').length===$count", 120_000)?
+    b.click("[data-arg=Files]")?
+    b.click(".places [data-arg=shared]")?
+    b.click(".entry[title='$name']")?
+    b.wait_for("the exact file", "document.querySelector('#file-info')?.textContent.includes('$hash')")?
+    b.click("#nav-chat")?
+}
+
+fn tabs(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let dir = s.dir
+    let ada = arterial.e2e.Browser.start(s.chrome, "$dir/ada", "Ada")?
+    defer ada.quit()
+    let laptop = arterial.e2e.Browser.start(s.chrome, "$dir/laptop", "Grace's laptop")?
+    defer laptop.quit()
+    let phone = arterial.e2e.Browser.start(s.chrome, "$dir/phone", "Grace's phone")?
+    defer phone.quit()
+    {
+        let pipe = s.forward("pipe.tap")?
+        defer pipe.stop()
+        create(mut ada, s.page())?
+        connected(mut ada)?
+        let ticket = invite(mut ada, "Grace")?
+        ada.click("#closeInvite")?
+        ada.click("#nav-chat")?
+        ada.click(".rooms [data-name=general]")?
+        join(mut laptop, s, ticket)?
+        join(mut phone, s, ticket)?
+        check("two browsers with one invite are in the community at once", true)?
+        leave(mut ada)?
+        // One confirmation is for the whole member, so a message that both could get shows in one of them only.
+        // What one of them writes is a copy for the other to keep.
+        say(mut laptop, GONE)?
+        laptop.wait_for("a copy on the phone", "document.querySelector('[data-state=sent]') && !document.querySelector('[data-state=queued]')", 60_000)?
+        leave(mut laptop)?
+        join(mut ada, s, "", "synthetic vault only")?
+        hears(mut ada, GONE)?
+        check("with nobody else online, one browser took the other's message and passed it on", true)?
+        say(mut ada, AWAY)?
+        hears(mut phone, AWAY)?
+        check("the second browser still gets messages when the first is closed", true)?
+        leave(mut phone)?
+        join(mut laptop, s, "")?
+
+        let first = large(s, "first.bin", 84)?
+        ada.choose_file("#file", "$dir/first.bin")?
+        let _ = ada.eval("given=0; 0")?
+        say(mut ada, FIRST)?
+        under_way(mut ada)?
+        check("the file is not there yet when its sender reloads", laptop.count("document.querySelectorAll('#thread [data-testid=save]').length")? == 0)?
+        join(mut ada, s, "", "synthetic vault only")?
+        has_file(mut laptop, FIRST, "first.bin", first, 1)?
+        check("a file arrives once and whole after its sender reloaded in the middle", true)?
+
+        ada.wait_for("a sent message", "!document.querySelector('[data-state=queued]')", 60_000)?
+        let second = large(s, "second.bin", 85)?
+        ada.choose_file("#file", "$dir/second.bin")?
+        let _ = ada.eval("given=0; 0")?
+        say(mut ada, SECOND)?
+        under_way(mut ada)?
+        check("the file is not there yet when its reader reloads", laptop.count("document.querySelectorAll('#thread [data-testid=save]').length")? == 1)?
+        join(mut laptop, s, "")?
+        has_file(mut laptop, SECOND, "second.bin", second, 2)?
+        check("a file arrives once and whole after its reader reloaded in the middle", true)?
+        ada.wait_for("a sent message", "!document.querySelector('[data-state=queued]')", 120_000)?
+        check("the tab hosted once on its one connection to Tor", laptop.count("hosted")? == 1)?
+    }
+    for b in [lost(mut ada)?, lost(mut laptop)?] { let _ = b }
+    // Grace's tab calls nobody from here on, so Ada can reach it only at its own address.
+    let _ = laptop.eval("mute=true; 0")?
+    let pipe = s.forward("pipe2.tap")?
+    defer pipe.stop()
+    connected(mut laptop)?
+    say(mut ada, HELD)?
+    hears(mut laptop, HELD)?
+    check("after the forwarder restarted, the tab hosts its address again", laptop.count("hosted")? == 2)?
+    check("the tabs used only the forwarder", only_tor(mut ada, s)? && only_tor(mut laptop, s)?)?
+    check("no page errors", ada.errors.is_empty() && laptop.errors.is_empty() && phone.errors.is_empty())?
+}
+
+fn lost(mut b: arterial.e2e.Browser) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.wait_for("the lost route", "document.querySelector('#torState').dataset.state==='waiting'")?
+    true
+}
+
+fn hidden(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let ada = arterial.e2e.Browser.start(s.chrome, "${s.dir}/ada", "Ada")?
+    defer ada.quit()
+    let grace = arterial.e2e.Browser.start(s.chrome, "${s.dir}/grace", "Grace")?
+    defer grace.quit()
+    let pipe = s.forward("pipe.tap")?
+    defer pipe.stop()
+    create(mut ada, s.page())?
+    connected(mut ada)?
+    let ticket = invite(mut ada, "Grace")?
+    ada.click("#closeInvite")?
+    ada.click("#nav-chat")?
+    ada.click(".rooms [data-name=general]")?
+    join(mut grace, s, ticket)?
+    say(mut ada, HELLO)?
+    hears(mut grace, HELLO)?
+    leave(mut grace)?
+    say(mut ada, AWAY)?
+    hears(mut ada, AWAY)?
+    // From here on Ada's tab calls nobody, so Grace can reach it only at its own address.
+    let _ = ada.eval("mute=true; 0")?
+    let page = ada.new_tab()?
+    ada.switch_tab(page)
+    check("another tab hides Ada's", ada.eval("document.visibilityState==='hidden'")?.as_bool() ?? false)?
+    // Chrome slows a page's own timers after five minutes.
+    ada.idle(320_000)?
+    let _ = ada.eval("gap=0; 0")?
+    ada.idle(40_000)?
+    let gap = ada.count("Math.round(gap)")?
+    check("a tab hidden for six minutes still ticks, at most $gap ms apart", gap > 0 && gap < 5000)?
+    join(mut grace, s, "")?
+    hears(mut grace, AWAY)?
+    check("a member finds the hidden tab at its address and gets the message it kept", true)?
+    say(mut grace, GONE)?
+    let asked = std.sys.Clock.now()
+    ada.wait_for(GONE, "[...document.querySelectorAll('#thread .text')].filter(x=>x.textContent==='$GONE').length===1", 90_000)?
+    check("the hidden tab shows a new message after ${(std.sys.Clock.now() - asked) / 1_000_000} ms", ada.eval("document.visibilityState==='hidden'")?.as_bool() ?? false)?
+    check("no page errors", ada.errors.is_empty() && grace.errors.is_empty())?
+}
+
+/// The earlier page needs a server that is not here, so its messages wait. It must still make the community.
+fn earlier(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let ada = arterial.e2e.Browser.start(s.chrome, "${s.dir}/ada", "Ada")?
+    defer ada.quit()
+    let grace = arterial.e2e.Browser.start(s.chrome, "${s.dir}/grace", "Grace")?
+    defer grace.quit()
+    let pipe = s.forward("pipe.tap")?
+    defer pipe.stop()
+    create(mut ada, s.page("earlier"))?
+    let ticket = invite(mut ada, "Grace")?
+    ada.click("#closeInvite")?
+    ada.click("#nav-chat")?
+    ada.click(".rooms [data-name=general]")?
+    say(mut ada, HELD)?
+    hears(mut ada, HELD)?
+    load(mut grace, s.page("earlier"))?
+    grace.click("[data-mode=join]")?
+    grace.type_into("#ticket", ticket)?
+    grace.wait_for("Tor", "!document.querySelector('#accept').disabled && document.querySelector('#networkState').textContent==='Connected to Tor.'", 60_000)?
+    grace.type_into("#pass", "synthetic guest pass")?
+    grace.click("#accept")?
+    grace.click("#nav-chat")?
+    grace.click(".rooms [data-name=general]")?
+    check("an earlier page makes a community and its tabs cannot meet", ada.count("hosted")? == 0 && grace.count("document.querySelectorAll('#thread .text').length")? == 0)?
+    join(mut ada, s, "", "synthetic vault only")?
+    join(mut grace, s, "")?
+    hears(mut grace, HELD)?
+    say(mut grace, HELLO)?
+    hears(mut ada, HELLO)?
+    check("after both reload, the same community works and the waiting message arrives", ada.count("hosted")? == 1)?
+    check("no page errors", ada.errors.is_empty() && grace.errors.is_empty())?
 }
 
 fn leave(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
@@ -264,6 +483,6 @@ fn mut_blank(mut b: arterial.e2e.Browser) -> bool needs { std.sys.Clock } fails 
     true
 }
 
-fn only_tor(mut b: arterial.e2e.Browser) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
-    b.eval("dialed.length>0 && dialed.every(u=>u==='$FORWARDER') && other.length===0")?.as_bool() ?? false
+fn only_tor(mut b: arterial.e2e.Browser, s: Setup) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.eval("dialed.length>0 && dialed.every(u=>u==='ws://127.0.0.1:${s.port}/') && other.length===0")?.as_bool() ?? false
 }

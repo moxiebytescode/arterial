@@ -22,7 +22,7 @@ function connect(at) {
   const policy = () => ({id:roomPacket,reply:true,rev:revision(),bytes:auth.packet});
   function publishPolicy() {
     if (!auth.rooms || stopped) return;
-    link.send(0,EVERYONE,policy());
+    link.send(0,policy());
   }
   // `outcome` is what Blood answered to a change. It has already put a good one into the core, the mailbox
   // and the saved entries together.
@@ -32,6 +32,7 @@ function connect(at) {
     if (!outcome) throw refusal();
     auth = membership(at);
     const applied = auth;
+    link.admit();
     await durable;
     if (front === home) showRole(home);
     publishPolicy();
@@ -55,7 +56,7 @@ function connect(at) {
     }
     return false;
   }
-  // Another tab asked for something or answered.
+  // Another tab asked for something or answered. The link hears when the work on it is done.
   function receive(data, respond) {
     if (stopped || sync(data,respond)) return;
     if (data.reply) {
@@ -65,7 +66,7 @@ function connect(at) {
     }
     if (!call("app_serve",delivery,data.bytes)) return;
     const bytes = outputs[6];
-    durable.then(() => { if (!stopped) respond({id:data.id, reply:true, rev:revision(), bytes}); }, () => {});
+    return durable.then(() => { if (!stopped) respond({id:data.id, reply:true, rev:revision(), bytes}); }, () => {});
   }
   // The answer may leave this tab's mailbox only once its writes are saved.
   function pass(tag, answered) {
@@ -82,11 +83,18 @@ function connect(at) {
     asked.set(id,tag);
     pass(tag,call("app_ask",tab,delivery,tag,bytes));
     // The link may hold this. Whoever serves it compares the revision, so it is read when it leaves.
-    await link.send(bulk,HOSTS,{id,bytes,get rev() { return revision(); }});
+    await link.send(bulk,{id,bytes,get rev() { return revision(); }});
     asked.delete(id);
     pass(tag,call("app_end",tab,delivery,tag));
   }
-  const link = communityLink(auth.tor,{room:(auth.rooms ? "arterial-rooms-1/" : "arterial-pair-2/") + auth.workspace,workspace:auth.workspace},receive,state => {
+  // The first takes over the gate's Tor client.
+  const startTor = () => {
+    const line = gateTor ?? torStart();
+    gateTor = null;
+    return line;
+  };
+  const names = {room:(auth.rooms ? "arterial-rooms-1/" : "arterial-pair-2/") + auth.workspace,workspace:auth.workspace};
+  const link = communityLink({record:auth.tor,names,member:at,startTor},receive,state => {
     route = state;
     if (front === home) showRoute(state);
   });
@@ -354,7 +362,7 @@ function openProfile(ats) {
     chip.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#icon-tor-wait"/></svg>';
     $("status").after(chip);
     $("pair").remove();
-    $("deviceNote").textContent = "This invite works on other devices too. Open this same address there and choose Join.";
+    $("deviceNote").textContent = "This invite works on other devices too. Open this same address there and choose Join. At most two at the same time.";
   }
   document.addEventListener("pointerdown", event => {
     if (!event.target.closest("#links,#inviteSomeone,#guide")) $("links").open = false;
@@ -466,14 +474,20 @@ function chooseProfile(matches) {
 
 // Tor connects as soon as someone picks it or pastes a Tor invite, before any profile exists.
 let inviteTor = false;
+let gateTor = null;
 function networkStart() {
   if (!$("gate")) return 2;
   const creating = !$("new").hidden;
   const choice = creating ? ($("useTor").checked ? 2 : $("useStandard").checked ? 1 : 0) : !$("join").hidden && inviteTor ? 2 : 1;
   const tor = !!torNetwork && choice === 2;
-  if (tor) torOpen(networkStart);
-  else torEnd();
-  const answer = call("app_network",Number(!!torNetwork),choice,Number(!!torLine?.up));
+  if (tor) {
+    gateTor ??= torStart();
+    gateTor.changed = networkStart;
+  } else {
+    gateTor?.client.end();
+    gateTor = null;
+  }
+  const answer = call("app_network",Number(!!torNetwork),choice,Number(!!gateTor?.up));
   $("create").disabled = $("accept").disabled = answer === 1;
   const words = !tor ? "" : answer === 1
     ? "Connecting to Tor… You can " + (creating ? "create the community" : "join") + " once it’s connected."

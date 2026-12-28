@@ -494,7 +494,13 @@ function quantum(name, inputs, results = []) {
   } catch { return 0; }
 }
 
+// What web/peers.blood wants done, for web/static/peers.js.
+const peerOrders = [];
+
 const env = {
+  host_peer(kind, about, flag, rev, ticket, bytes, n, name, nn) {
+    peerOrders.push({kind,about,flag:!!flag,rev,ticket,bytes:view(bytes,n).slice(),name:view(name,nn).slice()});
+  },
   host_pq_public: (s, sn, k, kn) => quantum("pq_public",[[s,sn]],[[k,kn]]),
   host_pq_sign: (s, sn, m, mn, c, cn, o, on) => quantum("pq_sign",[[s,sn],[m,mn],[c,cn]],[[o,on]]),
   host_pq_verify: (k, kn, m, mn, s, sn) => quantum("pq_verify",[[k,kn],[m,mn],[s,sn]]),
