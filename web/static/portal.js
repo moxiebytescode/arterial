@@ -5,7 +5,7 @@ const decoded = i => text.decode(outputs[i]);
 // Blood writes a handle without a sign, and passes the same bits with one.
 const handle = words => BigInt.asIntN(64,BigInt(words));
 // Blood's list of the open communities.
-let desk;
+let switcher;
 
 // Opens community `at`: its membership, its mailbox and its link. All that belongs to it stays in here.
 function connect(at) {
@@ -130,6 +130,12 @@ function connect(at) {
   return home;
 }
 
+// Two communities may have one name. Then this has part of the key too.
+function titleOf(home) {
+  call("app_title",home.at,switcher);
+  return decoded(15);
+}
+
 function showRoute(state) {
   const chip = $("torState");
   chip.dataset.state = state;
@@ -140,18 +146,19 @@ function showRoute(state) {
 }
 
 // The Connections panel and the invitations, for the community in front.
-function showConnections({auth, member, tor}) {
+function showConnections(home) {
+  const {auth, member, tor} = home, title = titleOf(home);
   $("links").open = false;
   if (auth.owner) document.body.dataset.owner = "yes";
   else delete document.body.dataset.owner;
-  $("role").textContent = auth.community + (auth.owner ? " · Mailbox running in this tab" : member ? " · Member" : " · Volunteer");
+  $("role").textContent = title + (auth.owner ? " · Mailbox running in this tab" : member ? " · Member" : " · Volunteer");
   $("connectNote").textContent = tor
     ? "This community only uses the private Tor network. Members can join from any device that can open this page. Every open tab helps deliver. If nobody else is here, messages wait."
     : member && !auth.rooms ? "This is an earlier two-person community. Create a new community to use rooms."
     : "Tabs at the same address in one browser profile connect automatically. Every member’s open tab helps deliver messages.";
   $("inviteSelect").replaceChildren();
   $("guestKey").value = $("hostKey").value = $("copyState").textContent = "";
-  for (const label of $("invitations").querySelectorAll(".inviteCommunity")) label.textContent = auth.community;
+  for (const label of $("invitations").querySelectorAll(".inviteCommunity")) label.textContent = title;
   $("backup").hidden = true;
   if (auth.owner) {
     if (auth.names.length > 1) showInvite(auth.names.length);
@@ -227,9 +234,10 @@ function manageInvites() {
     $("inviteError").textContent = "";
     $("makeInvite").disabled = $("closeInvite").disabled = $("existingInvite").disabled = true;
     try {
-      // This dialog stays open and in front until the change is saved, so the community cannot change here.
-      await front.addMember(name);
-      if (stopped) return;
+      const home = front;
+      await home.addMember(name);
+      // The browser may let the person close this and open another community while it was saved.
+      if (stopped || home !== front) return;
       $("guest").value = "";
       showInvite(front.auth.names.length);
       updateInvites();
@@ -280,10 +288,6 @@ function manageCommunities() {
   async function add() {
     if (busy) return;
     const first = field(action === "create" ? "addTitle" : "addTicket"), name = field("addName");
-    if (!first || action === "create" && !name) {
-      wrong.textContent = action === "create" ? "Enter a community name and your display name." : "Paste an invite first.";
-      return;
-    }
     const at = call("app_add",utf8.encode(action),utf8.encode(first),utf8.encode(name),utf8.encode(torNetwork));
     if (stopped) return;
     if (!at) { wrong.textContent = decoded(31); return; }
@@ -319,11 +323,13 @@ function manageCommunities() {
   $("addSave").onclick = add;
   $("closeAdding").onclick = () => dialog.close();
   dialog.oncancel = event => { if (busy) event.preventDefault(); };
+  // A menu entry that opened this is hidden again, and cannot take the focus back.
+  dialog.onclose = () => { if (!$("communities").contains(document.activeElement)) $("me")?.querySelector("summary").focus(); };
 }
 
 // Opens every community of the profile. The first one is on screen.
 function openProfile(ats) {
-  desk = call("app_window");
+  switcher = call("app_switcher");
   const opened = ats.map(connect), [first] = opened;
   $("pass").value = "";
   $("gate").remove();

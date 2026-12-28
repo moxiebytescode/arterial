@@ -17,7 +17,7 @@ function manageRooms() {
     const {auth} = front;
     const editing = button.id === "roomAccess";
     dialog.dataset.room = button.dataset.room || "";
-    $("roomCommunity").textContent = auth.community;
+    $("roomCommunity").textContent = titleOf(front);
     $("roomEditorTitle").textContent = editing ? "Manage room members" : "Create room";
     $("roomTitle").value = "";
     $("roomTitleLabel").hidden = editing;
