@@ -64,7 +64,7 @@ For the standalone probe only, `tor/live DIR` runs the test network and its forw
 
 - The first relay is the configured entry. A path is entry, middle and target. A target that is also the entry gets a second middle.
 - A relay in the middle, an introduction point and a meeting point are drawn by bandwidth times the signed weight for the middle position. If one of the four weights is missing or wrong, bandwidth alone counts.
-- No two relays of a path are the same, in one family, or in the same /16 network. Family means that both list each other, or that they share a family id. The relay list can switch either rule off. Relays on `127.0.0.0/8` are exempt from the network rule, because a private network has only those.
+- No two relays of a path are the same, in one family, or in the same /16 network. Family means that both list each other, or that they share a family id. The relay list can switch off either way of naming a family. Relays on `127.0.0.0/8` are exempt from the network rule, because a private network has only those.
 - A chosen relay needs the Fast flag, and the Stable flag for introductions and meetings. If no such relay is left, one without the flags has to do. An introduction or meeting point is never a relay with the MiddleOnly flag.
 - If the rules leave no path to a relay that holds a descriptor, or to an introduction point, the client goes to the next one.
 
@@ -108,7 +108,7 @@ A relay keeps only the descriptor with the highest revision number. `tor/revisio
 
 - **It never goes down.** The page saves the time of the last upload in the browser's storage under a hashed name. A new client continues after it, even if the clock was set back. A saved time more than a day ahead is ignored as damaged.
 - **It hides the exact clock.** It does not hide the time altogether. A relay that knows how large the steps are on average can estimate the seconds since the period began, to about three minutes after one day. It already knows when the upload arrived, so it learns only whether the clock is wrong by much more than that.
-- **Two tabs with one address.** They do not share a saved time unless they share a browser. A tab whose clock is behind is refused until its clock passes the other's last upload.
+- **Two tabs with one address.** They do not share a saved time unless they share a browser. A tab whose clock is behind is refused until its clock passes the other's last upload. If the other tab is gone by then, nobody finds the address meanwhile. That can last as long as the clocks differ, at most about three hours, because no client works with a clock outside the life of the relay list.
 
 ## The full relay list
 
@@ -149,6 +149,7 @@ Behind the server is `tor/stand`, a stand-in for the bridge. It has the bridge's
 The Tor client's memory grows to 19 MB. The tab's process needs up to 60 MB more than before. The longest pause of the page is 0.14 s, or 0.9 s with the slower processor, while it checks the list. How fast real volunteers are is not known.
 
 - The client asks for compressed documents. It gives up after a minute in which no document grows, and after ten minutes in any case.
+- An open tab replaces its list once, at a random time as dir-spec says, but in the first half of the time standard Tor allows, because a volunteer can be slow or leave. For a list from 1:00 that is between 2:45 and 3:22. If the bridge has no newer one yet, the client asks again after one to three minutes, then after up to ten. `tor/refresh_tests.blood` checks this.
 - Every visit loads the whole list again. If the page saved it, about 0.9 MB would be left, because the signed list is new every hour and 300 to 650 relays change their details each day. That is not built.
 
 ## First test on the public network
@@ -206,7 +207,7 @@ web/check tor hidden
 The wire references are Snowflake [v2.15.5](https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/snowflake/-/tree/v2.15.5) (`common/messages/client.go`, `common/encapsulation`, `client/lib/snowflake.go`, `server/lib/http.go`, `server/lib/snowflake.go` and `proxy/lib/snowflake.go`), [kcp-go v5.6.72](https://github.com/xtaci/kcp-go/blob/v5.6.72/kcp.go) and [smux v1.5.57](https://github.com/xtaci/smux/tree/v1.5.57) (`frame.go`, `session.go`, `stream.go`).
 
 - `web/snow.blood` makes the version 1.0 poll, checks the nested answer, replaces a failed volunteer and ignores retired callbacks. JavaScript makes the browser's SDP, calls fetch and WebRTC, moves bytes and supplies time.
-- `tor/snowflake.blood` opens one smux v2 stream for the tab. It starts with 256 KiB of credit, reports consumption every 64 KiB and sends a keepalive every ten seconds. KCP uses a 128-packet window, selective and cumulative acknowledgments, a zero-window probe, and repeats data after a wait that follows the measured round trip as in RFC 6298 and doubles each time. The tab checks deadlines on I/O and on its one-second tick. It has no congestion control, like both reference peers: the data channel and the volunteer's link to the bridge lose nothing and pace the bytes themselves. It refuses more than 8 MiB of queued link data.
+- `tor/snowflake.blood` opens one smux v2 stream for the tab. It starts with 256 KiB of credit, reports consumption every 64 KiB and sends a keepalive every ten seconds. KCP uses a 128-packet window, selective and cumulative acknowledgments, a zero-window probe, and repeats data after a wait that follows the measured round trip as in RFC 6298 and doubles each time. The tab checks deadlines on I/O and on its one-second tick. The first wait of 3 s and the least of 500 ms are its own. It has no congestion control, like both reference peers: the data channel and the volunteer's link to the bridge pace the bytes themselves. Bytes get lost when the volunteer changes, and those are sent again at once. A crowded bridge drops packets, and an answer to a later one shows that. It refuses more than 8 MiB of queued link data.
 - A replacement starts with the same Turbo Tunnel token and client ID. It discards an incomplete outer chunk, keeps the KCP conversation and partial smux frames and repeats outstanding segments. It does not restart TLS or Tor. A prolonged outage can still end the session, for example when the signed relay list expires.
 - `tor/check-snow` tests the server directly over its WebSocket with losses, repeats and reordered outbound datagrams. It also tests a wrong bridge fingerprint and a Chrome fetch. The desktop uses the volunteer. Neither check contacts public infrastructure.
 
@@ -221,7 +222,7 @@ What a tab behind a home router needs, from the reference client, broker and pro
 | An address the volunteer can send to | Waits up to 5 s for STUN, then sends the offer with the public address | `web/check-offer` in Chrome and Firefox, `web/snow_tests.blood` |
 | A volunteer that suits the router | Claims an open router first. After a volunteer that could not be reached it says `unknown` and gets one that everybody can reach. If there is none, it takes any again. Only the last step differs from the reference | Both |
 | Time | 15 s for the broker, 10 s to connect, 10 s between the starts of two tries, 90 s for the first volunteer | `web/snow_tests.blood`, `web/reconnect_tests.blood` |
-| Slow lines | Repeats follow the round trip. On a simulated line of 100 kB/s and 300 ms each way, 600 kB took 6.5 s and 615 kB on the wire. With the earlier fixed 500 ms it took 51 s and 9.8 MB, and at 30 kB/s it did not finish in 200 s | `tor/patience_tests.blood` |
+| Slow lines | Repeats follow the round trip, which is measured afresh for each volunteer. While there is none, no relay is blamed for silence (`tor/refresh_tests.blood`). On a simulated line of 100 kB/s and 300 ms each way, 600 kB took 6.5 s and 615 kB on the wire. With the earlier fixed 500 ms it took 51 s and 9.8 MB, and at 30 kB/s it did not finish in 200 s | `tor/patience_tests.blood` |
 | More than one STUN server | Asks two for each try and others for the next | `web/network_tests.blood` |
 
 `web/check-offer` replaces the broker inside the page and answers STUN with a made-up public address, to which nothing is sent. It needs no Tor. `web/check tor` runs it first.
@@ -251,7 +252,7 @@ client refuses further I/O. Returning the clock to the old window cannot
 revive the link. The host must bootstrap a fresh client. A wrong system
 clock can therefore prevent a connection.
 
-The workspace onion bundle allows ten seconds for the first volunteer
+The workspace onion bundle allows 90 seconds for the first volunteer
 to open, then 605 seconds for Wasm initialization and directory readiness.
 The Tor client itself gives up sooner, after a minute without progress. On failure the
 browser retires that attempt once, detaches its handlers and reports every
