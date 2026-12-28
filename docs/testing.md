@@ -71,8 +71,8 @@ blood=.toolchain/blood-0.0.24/blood
 - **Tor connection attempts** in `web/reconnect_tests.blood`. Openings, failures and late reports
   from an earlier attempt, in half seconds. Broken cases: old reports count, a carrier is closed
   twice, nobody watches the clock, and every connection counts as a good one. The model covers the
-  decisions. That bytes arrive in order rests on the browser's WebSocket and Tor's own checks, and
-  `web/check tor` tries a stalled and a damaged connection.
+  decisions. That bytes arrive in order rests on the Snowflake and Tor's own checks.
+  `web/check tor` kills a volunteer during a transfer.
 - **Community updates** in `replay/membership_tests.blood`. One member joins at revision 2 and hears every later one, older
   ones, a forgery and another community's update in any order, closes and reopens, and can be cut off before saving. The
   model has 10 states and 80 steps, and says which members and rooms each revision shows. Broken cases: an unsigned update is
@@ -112,9 +112,9 @@ blood=.toolchain/blood-0.0.24/blood
   not check thread safety or every possible history. A store that forgets
   receipts must fail.
 - **Calls to a hosted address** in `tor/calls_tests.blood`. See [below](#hosting-an-onion-address).
-- **Snowflake** in `tor/transport_tests.blood`. All 32 transitions of a
+- **Snowflake** in `tor/transport_tests.blood`. All 64 transitions of a
   three-packet model run against the Blood decoder, including duplicates, gaps,
-  a foreign conversation and inputs after closure. The startup regression in
+  a foreign conversation and inputs after closure. A 4 MB replay loses and reorders batches. The volunteer model in `web/snow_tests.blood` catches stale data and direct fallback. The startup regression in
   `tor/client.blood` also checks that rolling the clock back after timeout
   cannot revive the link. These checks cover neither anonymity nor public Tor.
 
@@ -226,7 +226,7 @@ version of the page writes either.
 
 `./check` ends with `web/check peers`, which drives the desktop in separate Chrome profiles. `web/check firefox` runs the
 same checks in Firefox, apart from passkeys, because only Chrome can simulate a security key, and the 360-pixel page. `web/check tor` drives a Tor
-community in Chrome. [Verification](baseline.md#verification) lists what each one covers.
+community in Chrome and Firefox. [Verification](baseline.md#verification) lists what each one covers.
 
 The admins part of both runs checks appointments in Directory, an invite and a private room while the creator
 is away, the creator’s return, competing invites from two admins, an invite lost during a save and a change that missed removal. With
@@ -286,7 +286,7 @@ On GitHub two more things apply. A release uses neither and runs everything from
 - Delivery speed. The earlier measurements used the native node, which has been removed.
 - A browser with a visible window, and any browser other than Chrome and Firefox. Safari is one.
 - Simultaneous traffic in more than two Tor communities in one tab over a real network.
-- In Firefox: passkeys, Tor communities, the list of communities on a 360-pixel page, and the `interop` check.
+- In Firefox: passkeys, the list of communities on a 360-pixel page, and the `interop` check.
 - macOS and Linux arm64. The launcher pins their compilers, but nobody has run them.
 - A single 100 MB file, sustained load for hours, many members, and slow or lossy real networks.
 - A real hardware security key. All key checks use simulated ones.

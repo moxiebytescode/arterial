@@ -7,18 +7,23 @@
 ## How it connects
 
 ```
-tab: page + tor.wasm  --WebSocket-->  forwarder  --TCP-->  entry relay  -->  Tor  -->  onion service
+tab → WebRTC volunteer → Snowflake server → private Tor bridge → relays → member’s onion service
 ```
 
-A browser tab cannot open a raw TCP connection, so the tab needs a forwarder that copies bytes to one entry relay. The forwarder has no keys.
+The tab posts an offer to the configured broker and uses STUN to set up WebRTC. It opens one data channel to the assigned volunteer. Only the [private fixture](#private-snowflake) is supported. No public broker, STUN address or bridge is built in. A Tor profile has no direct member connections and no WebSocket fallback.
 
 | Party | What it can see |
 | --- | --- |
-| Forwarder | The visitor's IP address, the entry relay, and the size and timing of encrypted traffic |
-| Entry relay | The forwarder's address, and the size and timing of traffic |
-| Whoever serves the page | Everything, if it serves a changed page. See [Trust](#trust). |
+| Broker | The caller's address, when they ask, bridge fingerprint, WebRTC offer and answer, and which volunteer answers |
+| STUN server | The address and port asking for a binding and when |
+| Volunteer | The address that reaches it, the bridge server, the tunnel identifier, and sizes and times of encrypted traffic |
+| Snowflake server and bridge | The volunteer, traffic patterns, the same identifier across volunteer changes, and potentially the client address. The reference proxy can pass an address to the server in `client_ip` |
+| Other Tor relays | Their adjacent hops, sizes and times. The operator of this whole test network can link both ends |
+| Whoever serves the page | Everything, if it serves a changed page. See [Trust](#trust) |
 
-The client checks these things itself, so a forwarder that alters traffic only breaks the connection:
+The offer leaves out all browser candidates, including related addresses. The browser can start ICE checks against the volunteer's candidates. That does not hide its address from the volunteer. The local broker is trusted to name the volunteer. Local signaling uses plain HTTP. Nobody should rely on this setup for anonymity.
+
+The client checks the route itself.
 
 - The entry relay must hold the Ed25519 key in the client's configuration.
 - More than half of the configured directory authorities must have signed the relay list, and the list must be current.
@@ -39,9 +44,9 @@ CHROME=/path/to/chrome TOR=/path/to/tor TOR_GENCERT=/path/to/tor-gencert tor/che
 
 The network takes about a minute to agree on its first relay list. It uses ports 17001 to 17008, 17101 to 17103, 17800, and 17900 on `127.0.0.1`. `blood test tor` runs the unit tests without a network.
 
-## Keep a private network running
+## Keep a forwarder test running
 
-`tor/live DIR` runs the test network and its forwarder until you stop it. `tor/service install DIR` runs the same programs as a systemd service that starts with the computer and restarts after a failure. It needs `sudo`. `DIR` holds the network's keys and onion address, so keep it: communities cannot connect again without them. A resumed network starts from new relay lists. With the saved ones, an outage longer than eight minutes left the onion address unreachable for up to eight minutes more. `tor/check-resume` checks this against the standard Tor program. The service uses its own copy of the programs. Run `install` again after a rebuild. `tor/service remove` stops the service and leaves `DIR` alone.
+For the standalone probe only, `tor/live DIR` runs the test network and its forwarder until you stop it. `tor/service install DIR` runs the same programs as a systemd service that starts with the computer and restarts after a failure. It needs `sudo`. `DIR` holds the network's keys and onion address, so keep it: communities cannot connect again without them. A resumed network starts from new relay lists. With the saved ones, an outage longer than eight minutes left the onion address unreachable for up to eight minutes more. `tor/check-resume` checks this against the standard Tor program. The service uses its own copy of the programs. Run `install` again after a rebuild. `tor/service remove` stops the service and leaves `DIR` alone.
 
 ## What the test covers
 
@@ -122,46 +127,36 @@ Arterial seals messages and files with ML-KEM-768 and X25519 before Tor carries 
 - **Apps.** The desktop can create [Tor communities](baseline.md#tor-communities) on a private network.
 - **Hosting.** In a Tor community every open tab hosts [its member's onion address](tor-hosting.md). A descriptor's revision number shows the relays that store it this computer's clock. An introduction relay that stops answering without closing its circuit is not noticed until the point is replaced after 18 to 24 hours. The other two still take calls.
 
-## Private Snowflake interoperability experiment
+## Private Snowflake
 
-Run from the tor-client checkout with Blood 0.0.24 (`./setup` installs it), Tor and tor-gencert on PATH, and the upstream Snowflake **server** binary.
-The test used Tor 0.4.9.11 and Snowflake v2.15.5. To build that external test
-peer from its tagged source if needed, use a temporary directory outside the repo:
+Build all three reference peers outside the checkout with Go. Set `TOR`, `TOR_GENCERT`, `CHROME` and `FIREFOX` to the local programs. The checks use Python 3 for a loopback STUN binding responder and the same encrypted mount as the other browser checks.
 
 ```sh
-tools=$(mktemp -d)
-GOBIN="$tools" go install gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/snowflake/v2/server@v2.15.5
-SNOWFLAKE_SERVER="$tools/server" CHROME=/path/to/chrome tor/check-snow
+export SNOWFLAKE_TOOLS="$(mktemp -d)"
+for peer in broker proxy server; do
+  GOBIN="$SNOWFLAKE_TOOLS" go install "gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/snowflake/v2/$peer@v2.15.5"
+done
+SNOWFLAKE_SERVER="$SNOWFLAKE_TOOLS/server" tor/check-snow
+web/check tor
+web/check tor hidden
 ```
 
-Omit CHROME for the native test alone. The external reference server is a test
-dependency only. Arterial implements the protocol in Blood. The shell harness
-starts the same private network as tor/check plus a separate unpublished Tor
-bridge on 127.0.0.1:17009. The reference server accepts plain WebSockets only
-on 127.0.0.1:17801 and connects only to that bridge. Use synthetic data.
-The harness leaves the configuration, logs and optional HTML in its printed
-temporary directory, and stops the peers on exit. The file needs those live
-peers and their matching keys to work.
+`web/check tor` builds the page for a private network on the same computer. Each scenario has its own broker and volunteer. The broker has one bridge and a one-second proxy poll interval. The proxy's NAT probe goes to the local broker, where the missing probe service gives it unknown NAT. Both peers can initiate checks on this host. The client reports open NAT for this fixture. The proxy's non-TLS and local address options are for this test alone. The proxy connects to the reference server, which connects to the unpublished Tor bridge.
 
-The native probe and the Wasm page use the same client. A `bridge` line in
-the fixture opts into Snowflake framing and pins the bridge's RSA fingerprint
-in addition to the Ed25519 key on the `entry` line. The client requests the
-bridge's own descriptor over the authenticated link, checks both identity
-fields, and uses its ntor key for the first hop. This test relies on the
-pinned link and does not independently verify the descriptor signature.
-The bridge has zero selection weight and cannot serve as a directory for
-onion descriptors. The rest of the path still requires the signed consensus.
-The test also substitutes a wrong fingerprint and requires a specific refusal.
+`web/bundle CLIENT_CONF OUT.html` requires the test network's authorities, entry and onion lines plus `bridge` with the bridge's RSA fingerprint, `broker` and `stun`, each with a loopback IPv4 address and port. See `web/snow-net` and `tor/snow-server`. The page pins the file. The bridge's entry key must match the TLS link and its own descriptor must have both pinned identities. The descriptor signature is not checked separately. The bridge cannot hold onion descriptors. Other relays still need the signed directory.
 
-This exercises the WebSocket side of the Snowflake server directly. There is
-no broker, WebRTC volunteer, public bridge or public Tor traffic. The transport
-implements a bounded subset of Turbo Tunnel, KCP and smux v2 for a single short
-stream on a reliable ordered socket. It caps each direction at 128 KiB, accepts
-duplicate segments, stops on gaps, and does not implement retransmission,
-window negotiation, proxy replacement or sustained transfers. A public Tor
-directory would exceed this budget. This is an interoperability check, not
-evidence of anonymity, a server-free network, or permission to use shared
-infrastructure. The page is an onion fetch probe. Use `web/check tor` for Chat over Tor.
+The wire references are Snowflake [v2.15.5](https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/snowflake/-/tree/v2.15.5) (`common/messages/client.go`, `common/encapsulation`, `client/lib/snowflake.go`, `server/lib/http.go`, `server/lib/snowflake.go` and `proxy/lib/snowflake.go`), [kcp-go v5.6.72](https://github.com/xtaci/kcp-go/blob/v5.6.72/kcp.go) and [smux v1.5.57](https://github.com/xtaci/smux/tree/v1.5.57) (`frame.go`, `session.go`, `stream.go`).
+
+- `web/snow.blood` makes the version 1.0 poll, checks the nested answer, replaces a failed volunteer and ignores retired callbacks. JavaScript makes the browser's SDP, calls fetch and WebRTC, moves bytes and supplies time.
+- `tor/snowflake.blood` opens one smux v2 stream for the tab. It starts with 256 KiB of credit, reports consumption every 64 KiB and sends a keepalive every ten seconds. KCP uses a 128-packet window, selective and cumulative acknowledgments, a fixed 500 ms retry deadline and a zero-window probe. The tab checks deadlines on I/O and on its one-second tick. This is a private test implementation with no adaptive congestion controller. It refuses more than 8 MiB of queued link data.
+- A replacement starts with the same Turbo Tunnel token and client ID. It discards an incomplete outer chunk, keeps the KCP conversation and partial smux frames and repeats outstanding segments. It does not restart TLS or Tor. A prolonged outage can still end the session, for example when the signed relay list expires.
+- `tor/check-snow` tests the server directly over its WebSocket with losses, repeats and reordered outbound datagrams. It also tests a wrong bridge fingerprint and a Chrome fetch. The desktop uses the volunteer. Neither check contacts public infrastructure.
+
+### Local measurements
+
+Two Chrome profiles, a private network and synthetic data. One warm-up followed by five messages took a median 1,002 ms with Snowflake and 996 ms with the test forwarder. This measures typing through display, including mailbox polling. The two runs used the same browser driver, network and page with the carrier and network settings changed for the forwarder. Five samples cannot establish a speed difference.
+
+One Chrome run created a community and connected in 1.66 s. A 4 MB file including volunteer loss took 25.84 s (155 kB/s). Tor Wasm memory after delivery was 2,304 KiB. The tab exchanged 216,449 data-channel bytes during ten idle seconds. In Firefox those figures were 4.29 s, 17.84 s (224 kB/s), 2,688 KiB and 236,968 bytes. These are individual samples. Memory is allocated linear memory, not total browser usage. Idle traffic includes directory refresh and peer polling. The private network votes every 20 seconds.
 
 ## Connection lifetime and recovery
 
@@ -175,18 +170,18 @@ client refuses further I/O. Returning the clock to the old window cannot
 revive the link. The host must bootstrap a fresh client. A wrong system
 clock can therefore prevent a connection.
 
-The workspace onion bundle allows ten seconds for the loopback WebSocket
+The workspace onion bundle allows ten seconds for the first volunteer
 to open, then 65 seconds for Wasm initialization and directory readiness.
 The Tor client also has its own 60-second startup deadline. On failure the
 browser retires that attempt once, detaches its handlers and reports every
 pending job lost to the core. The existing sealed queue controls resends.
 A delayed close or error from a retired attempt cannot replace the new
-socket. Only the loopback endpoint is retried. Browser timer throttling
+socket. Only the configured broker is retried. Browser timer throttling
 can delay recovery in a suspended tab.
 
 [`web/reconnect.blood`](../web/reconnect.blood) decides this for the connection to Tor. The page's side is a carrier,
 `carrier({opened, bytes, lost}) -> {send, close}`: bytes arrive complete and in order, or it ends once.
-[`web/static/carrier.js`](../web/static/carrier.js) has the only one so far, a WebSocket to the forwarder.
+[`web/static/carrier.js`](../web/static/carrier.js) has the only one so far, a Snowflake volunteer.
 
 After consecutive failures Blood chooses a retry window of 1, 2, 4, 8, 16
 and then 30 seconds. Each delay is jittered between half and all of its
@@ -200,8 +195,7 @@ The connections to other members' tabs over a working Tor connection are separat
 
 Run `./check` for the directory boundary and retry models. Their negative
 controls ignore exact expiry and reset the delay on every failure.
-`./web/check tor` gives one profile a first socket that never opens and a second that sends damaged data,
-then stops and restarts the forwarder while a message is queued.
+`./web/check tor` stops and restarts volunteers during a file and while mail is queued.
 `./tor/check` exercises refresh under relay loss. `./tor/check-snow` uses the private reference bridge.
 Run these network suites one at a time. See the baseline guide for tools
 and environment variables. These tests do not establish anonymity,
@@ -218,7 +212,7 @@ original bundle. Older unpinned private test vaults need fresh disposable
 profiles and invites. There is no silent migration or guard replacement.
 The first bundle is still a trust decision. A malicious replacement can
 also replace the verifier. This fixture has one configured guard and one
-fixed loopback forwarder. It does not implement Tor's multi-guard
+pinned bridge. It does not implement Tor's multi-guard
 selection, guard rotation or a recovery procedure for a retired guard.
 
 The client verifies both per-introduction certificates against the
