@@ -150,7 +150,7 @@ blood=.toolchain/blood-0.0.24/blood
   `web/link_tests.blood` catches a switch to a direct route. The startup regression in
   `tor/client.blood` also checks that rolling the clock back after timeout
   cannot revive the link. These checks cover neither anonymity nor public Tor.
-- **The network of a build** in `web/network_tests.blood`. 2,048 network files and builds: an ordinary build takes
+- **The network of a build** in `web/network_tests.blood`. 2,560 combinations with one or two STUN servers. An ordinary build takes
   only a file on this computer, one with the word `public` only a public file, and a check, release or CI
   run never one. Broken cases: a build that needs no word, one that ignores who runs it, and one that
   looks only at the entry. `web/check-build` shows the same with the real `web/bundle`, and catches a copy
@@ -328,13 +328,64 @@ The last check in the table uses a stand-in for Tor and the other tabs' connecti
 
 ## How the checks stay fast
 
-`./check` and GitHub run the same commands.
+Run `./check` to exercise both local browsers when installed. Set
+`BLOOD_NO_VERDICT_CACHE=1 ./check` to force Blood to execute previously passing tests too.
+The local check builds one plain page, checks its policy and uses it in both browsers.
+Rejected networks stop before the Wasm builds. Standalone browser checks build their own page.
+
+For repeated local checks on Linux with Bash and GNU tools, use `./check --incremental`.
+The first invocation runs the suite. A matching pass prints a reuse notice and runs **zero tests**.
+This is useful after editing documentation. It cannot establish that a flaky test still passes.
+Plain `./check` invalidates the saved result. CI and releases always bypass this local shortcut.
+
+The key includes the checkout (including untracked files, except Markdown, Git metadata,
+build outputs, data and the toolchain directory), executable metadata for Blood, Clang,
+the Wasm linker, browsers and mount tools, PATH, LD_LIBRARY_PATH, the Blood timeout and
+any EARLIER page. Only a pass with matching inputs before and after the run is saved.
+Use the full command after changing the host, browser preferences, libraries, external
+symlink targets or programs behind wrappers. Run one check per checkout at a time.
+
+`e2e/recheck_tests.blood` explores 24 pairs of runs. A miniature checkout exercises
+the actual shell runner after success, failure and an edit during the run. A broken copy
+ignores changes and must disagree with the model. The model covers those pairs only.
+
+The community and onion address checks save snapshots by the entire action history
+within each test. Every new edge still runs against the implementation. The community
+test also compares branching histories after crashes with independent, uncached replays.
+The existing nine community mixups and three address faults still have to be caught.
 
 - **The Blood tests run optimized**, as the page itself is built. Overflow, bounds, contracts and assertions are checked
-  as before, and the slow models finish in under a second each. Only Blood's interpreter can hand a test a `std.Tape`,
+  as before. Only Blood's interpreter can hand a test a `std.Tape`,
   so such a test carries the tag `tape` and runs in a second pass. The optimized pass refuses an untagged one, which
   fails the run.
 - **`web/check peers` runs its parts at the same time.** Each part has its own directory and its own Chrome profiles.
+
+### Local measurements
+
+On this eight-core Linux machine, the following single runs compared `da6bcc4` with
+the updated checkout. Each had a pinned compiler and the two downloaded PQ archives.
+The first pair used separate new build directories. The second pair reused compiled
+artifacts. Both ran `BLOOD_NO_VERDICT_CACHE=1 .toolchain/blood-0.0.24/blood test --release --skip-tag tape --slowest 12`
+(use 14 for the second pair). Other checks ran on the same machine during parts of
+the measurements, so these times are approximate.
+
+| Work | Before | After |
+| --- | ---: | ---: |
+| Optimized tests, first build | 62.34 s | 53.30 s |
+| Optimized tests, repeat build, all verdicts recomputed | 51.16 s | 31.43 s |
+| Peak RSS reported by GNU time for the repeat | 1,148,960 KiB | 1,455,956 KiB |
+| `web/check-build` with compiled artifacts | 12.03 s | 2.37 s |
+
+The optimized pass grew from 372 to 374 tests. The tape test also passed separately
+with verdict reuse disabled. Keeping replay snapshots trades memory for time.
+The first `./check --incremental` took 264.84 s including the browsers and reused the
+tape verdict. An immediate repeat took 41 ms and executed no tests. This measures
+lookup cost only. The original full run timed out on Firefox direct links with
+default address masking. The passing run used disposable Firefox profiles with
+`media.peerconnection.ice.obfuscate_host_addresses` disabled. Those browser runs
+cannot establish an end-to-end speedup.
+
+### GitHub
 
 On GitHub two more things apply. A release uses neither and runs everything from scratch.
 

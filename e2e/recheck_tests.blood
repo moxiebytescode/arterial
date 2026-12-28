@@ -1,0 +1,66 @@
+/// Two invocations in an isolated checkout. Reuse is valid only after a
+/// stable pass, for the same workload, and outside CI.
+namespace arterial.e2e
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Outcome { Start, Reuse, Run }
+@derive(Copy, Eq, Hash, Show)
+priv enum Previous { Passed, Failed, Unstable }
+@derive(Copy, Eq, Hash, Show)
+priv enum Change { Same, Docs, Edit, Add, Delete, Mode, Browser, CI }
+@derive(Copy, Eq, Hash, Show)
+priv struct Attempt { previous: Previous, change: Change }
+@derive(Copy)
+priv struct Recheck {}
+
+impl verify.Named<Attempt> for Recheck { fn action_name(_m: Self, a: Attempt) -> str { "$a" } }
+impl verify.Model<Outcome, Attempt> for Recheck {
+    fn init(_m: Self, mut out: Vec<Outcome>) { out.push(.Start) }
+    fn actions(_m: Self, s: Outcome, mut out: Vec<Attempt>) {
+        if s != .Start { return }
+        for previous in [Previous.Passed, .Failed, .Unstable] {
+            for change in [Change.Same, .Docs, .Edit, .Add, .Delete, .Mode, .Browser, .CI] {
+                out.push(Attempt { previous, change })
+            }
+        }
+    }
+    fn step(_m: Self, s: Outcome, a: Attempt) -> Option<Outcome> {
+        if s != .Start { return .None }
+        .Some(if a.previous is .Passed && (a.change is .Same | .Docs) { .Reuse } else { .Run })
+    }
+}
+
+priv struct Runner { results: Map<Attempt, Outcome>, reused: Outcome }
+impl verify.Sut<Outcome, Attempt> for Runner {
+    fn reset(mut r: Self) { r.reused = .Start }
+    fn apply(mut r: Self, a: Attempt) fails { verify.Refused } {
+        r.reused = r.results.lookup(a) ?? fail verify.Refused {}
+    }
+    fn observe(r: Self) -> Outcome { r.reused }
+}
+
+test "only a stable local pass with unchanged inputs can be reused" {
+    let spec = verify.spec<Recheck, Outcome, Attempt>(Recheck {})
+    let space = spec.explore(.{ name: "recheck", deadlock: false })
+    assert space.generated_edges() == 24
+    let cases: Vec<Attempt> = []
+    Recheck {}.actions(.Start, mut cases)
+    for mode in ["normal", "broken"] {
+        let commands: Vec<Vec<str>> = []
+        for a in cases { commands.push(["/bin/bash", "e2e/recheck-fixture", "${a.previous}", "${a.change}", mode.clone()]) }
+        let rows = provide { std.sys.Host } { std.sys.run_argvs(commands, 4)? }
+        assert rows.len() == cases.len()
+        let r = Runner { results: Map.new(), reused: .Start }
+        for i in 0..cases.len() {
+            let result: Outcome = match rows[i].status {
+                .Code { code: 40 } => .Run
+                .Code { code: 41 } => .Reuse
+                _ => { std.test.fail_msg("fixture failed for ${cases[i]}: ${rows[i].stderr}"); return }
+            }
+            r.results.insert(cases[i], result)
+        }
+        let proof = spec.try_conform(space, mut r, .{ name: "recheck" })
+        if mode == "normal" { proof.assert_proved() }
+        else { verify.breaks("ignore changed source", proof, .{ kind: .Some(.ConformDrift) }).assert_caught() }
+    }
+}

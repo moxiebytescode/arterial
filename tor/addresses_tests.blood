@@ -79,19 +79,37 @@ fn RealHalls.act(mut p: RealHalls, act: HallAct) fails { Bad } {
     for a in 0..2u64 { p.seen.waiting[a] = p.t.ends[0].c.service[a].calls.len().to_u8() }
 }
 
-impl verify.Sut<Halls, HallAct> for RealHalls {
-    fn reset(mut p: Self) { p.t = p.start.clone(); p.seen = Halls { waiting: [0, 0], off: [false, false], told: 0 } }
-    fn apply(mut p: Self, act: HallAct) fails { verify.Refused } { if (try p.act(act)).is_err() { fail verify.Refused {} } }
-    fn observe(p: Self) -> Halls { p.seen }
+/// Keep the live circuits for each deterministic prefix, never just the model
+/// state. Different paths to the same observation may have different circuits.
+struct HallWalk { client: RealHalls, path: str, saved: Map<str, CallsTown>, seen: Map<str, Halls> }
+
+fn HallWalk.open(rule: HallRule) -> HallWalk fails { Bad } {
+    HallWalk { client: RealHalls.open(rule)?, path: "", saved: Map.new(), seen: Map.new() }
+}
+
+impl verify.Sut<Halls, HallAct> for HallWalk {
+    fn reset(mut p: Self) { p.path = ""; p.client.seen = Halls { waiting: [0, 0], off: [false, false], told: 0 } }
+    fn apply(mut p: Self, act: HallAct) fails { verify.Refused } {
+        let path = "${p.path} $act"
+        if p.seen.lookup(path) is .Some(x) { p.client.seen = x } else {
+            if p.path.is_empty() { p.client.t = p.client.start.clone() }
+            else { p.client.t = p.saved.lookup(p.path) ?? fail verify.Refused {} }
+            if (try p.client.act(act)).is_err() { fail verify.Refused {} }
+            p.saved.insert(path.clone(), p.client.t.clone())
+            p.seen.insert(path.clone(), p.client.seen)
+        }
+        p.path = path
+    }
+    fn observe(p: Self) -> Halls { p.client.seen }
 }
 
 test "two addresses of one client answer each for itself" {
     let spec = verify.spec<HallModel, Halls, HallAct>(HallModel {})
     let space = spec.explore(.{ name: "addresses", deadlock: true })
-    let p = RealHalls.open(.Arterial)?
+    let p = HallWalk.open(.Arterial)?
     spec.try_conform(space, mut p, .{ name: "addresses" }).assert_proved()
     for (what, rule) in [("a roster is given to both", HallRule.OneRoster), ("both share the places for calls", .OneRoom), ("the points of one are looked up at the other", .Swapped)] {
-        p = RealHalls.open(rule)?
+        p = HallWalk.open(rule)?
         verify.breaks(what, spec.try_conform(space, mut p, .{ name: "addresses" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
     }
 }
