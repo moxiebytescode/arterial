@@ -1,17 +1,27 @@
 # Members' tabs host the community
 
-In a Tor community every open tab has its own onion address. The tabs call each other there, and no server passes packets between them. If no other member is online, messages wait.
+In a Tor community every member has an onion address. The tabs call each other there, and no server passes packets between them. If no other member is online, messages wait.
 
-A shared address would need every member to hold its private key, and tabs would have to agree on which one answers as people come and go. With one address for each member, a tab that closes takes only its own address away.
+A shared address would need every member to hold its private key, and tabs would have to agree on which one answers as people come and go. Each member has a meeting address. Devices that share a member key also get temporary addresses so callers can reach each one directly.
 
 ## How it works
 
 1. **Address.** It comes from the member's signing key on the signed roster and from the community's secret. Every member can work out the others' addresses. Only the owner can host one.
 2. **Hosting.** An open tab picks introduction relays, publishes its signed descriptor and renews both. It does so again after every new connection to Tor.
 3. **Who gets in.** A caller proves its key while it calls. The tab takes calls from keys on its roster, and a few from other keys, because a newcomer may be on a roster this tab has not seen. Then both sides greet each other. The caller shows a card signed by the creator or already on the receiving tab’s signed board. Both prove their keys and the community’s secret. Until that is done the caller gets no answer, and the connection closes.
-4. **One connection for each pair.** Everyone calls everyone. If two tabs call each other, the connection dialed by the lower member id stays, and that side closes the other one. A tab that cannot reach somebody waits longer each time, from about 2 seconds to at most 120, separately for each member.
+4. **Calling.** A call to the meeting address reaches one device. If two devices call each other, the lower member id keeps the connection it dialed and closes the other. For the same member the lower random number wins. A caller waits longer after each failure, up to 120 seconds, separately for each address.
 5. **Sending.** Small packets go before pieces of files. About 256 KiB of file data is under way to all members together, and Tor leaves up to 24 KiB for each connection unreported. So a message does not wait behind a whole file. A file goes to one member after another, and does not wait for one who reads slower than 32 KB a second. A request whose connection ends goes out again on the next one, and the mailbox drops repeats.
 6. **Questions in turn.** An idle tab asks every second for missed mail and every five seconds for the directory. Someone who just came online is asked at once. After that it asks one tab at a time, in turn, and one more after each 3 seconds without an answer.
+
+## Finding the other devices
+
+Each device chooses a fresh 128-bit number when it connects to Tor and proves it in the greeting. Each calls its own meeting address too. Two devices can publish there at the same time. Only one descriptor may be visible, so a device can reach itself. It hangs up and tries again.
+
+When two devices of one member meet, each hosts one more address until it loses Tor. It derives the address factor with HMAC-SHA256 keyed by the meeting address factor over its own random number. It tells each connected peer the numbers of its own member’s other live devices in a sealed frame. It updates the list when one arrives or leaves. A peer calls each missing device directly and checks the number in the greeting. A hint alone gives nobody a place. Losing a line also removes its hints.
+
+With two devices connected, the one with the lower number keeps checking the meeting address for a third. This finds a late arrival even if it publishes last and can reach only itself there. With three connected, neither these checks nor calls to empty places are needed. A single device uses the same one address and retry schedule as before. No device has to move to another address to settle a clash.
+
+Someone with the community secret and roster can find the meeting address. A member who completes the greeting can now learn how many devices another member has connected and link their temporary addresses for that Tor session. Knowing just the secret and roster does not give the random numbers. Directory relays can see extra descriptors and when they appear. Temporary addresses can stay up after a sibling leaves, so counting descriptors alone does not give a current device count.
 
 ## Changes to the roster
 
@@ -25,7 +35,7 @@ If competing invites give a place to another guest, tabs that learn the change c
 
 A profile can add Tor communities until it has eight. An older profile that already has more keeps them all. All of them stay connected, on screen or not, through one Tor client.
 
-- **Apart.** Each has its own onion address, keys, roster, connections and random numbers. A call belongs to the community whose address it came in on. A member of one community who calls at another's address is a stranger there: they use up only the places for strangers and get no answer.
+- **Apart.** Each has its own onion addresses, keys, roster, connections and random numbers. A call belongs to the community whose address it came in on. A member of one community who calls at another's address is a stranger there: they use up only the places for strangers and get no answer.
 - **Shared.** The connection to Tor, its relay list, the clock, and the two limits for the whole tab below.
 - **Can be linked.** One tab brings all its addresses online and offline together. Someone who knows two of them can notice that.
 - **Locking** the profile ends all of them.
@@ -35,6 +45,7 @@ At eight or more, the page refuses another community and says to make a separate
 | Part | Decided in | Model and checks |
 | --- | --- | --- |
 | Address of a member | `core/policy.blood` | `core/policy_tests.blood` |
+| Finding each device | `web/places.blood` | `web/places_tests.blood` |
 | Whom to call, which connection stays, what goes first, limits | `web/peers.blood` | `web/peers_tests.blood`, `web/seats_tests.blood`, `web/cargo_tests.blood`, `web/storm_tests.blood` |
 | Greeting, and packets cut into frames | `web/greeting.blood`, `web/frames.blood` | `web/greeting_tests.blood`, `web/frames_tests.blood` |
 | Hosting in the Tor client | `tor/service.blood`, `tor/host.blood` | `tor/calls_tests.blood`, `tor/host_tests.blood`, `tor/admission_tests.blood` |
@@ -48,13 +59,13 @@ At eight or more, the page refuses another community and says to make a separate
 
 A member who sends faster than the tab can take, or keeps many connections open, cannot fill its memory.
 
-- Two browsers at the same time. A third waits until one of them has been silent for 30 seconds.
-- Two connections that are still greeting, for each key. Keys that are not on the roster share two together.
-- 64 waiting requests or 5 MiB for each browser. Four requests, one of them large, are worked on at once. Above that the tab stops reading from that connection, and Tor holds the sender back. A sender who ignores Tor's limit is cut off.
+- Three devices at the same time. A fourth waits until one of them has been silent for 30 seconds.
+- Three calls waiting to open in Tor and three connections still greeting for each listed key. Keys outside the roster share two at each stage. Both addresses count towards the same limits.
+- 64 waiting requests or 5 MiB for each device. Four requests, one of them large, are worked on at once. Above that the tab stops reading from that connection, and Tor holds the sender back. A sender who ignores Tor's limit is cut off.
 - 20 MiB of the tab's own files at once.
 - An answer that comes in pieces keeps its question waiting only while at least 16 KiB arrive in each wait.
 
-One confirmation counts for the whole member. If a member has two browsers open, a message can show in only one of them.
+Members and admins can [use three devices](decisions.md#several-devices) and catch up for a week. The creator uses one.
 
 ## Limits for the whole tab
 
@@ -62,28 +73,44 @@ One confirmation counts for the whole member. If a member has two browsers open,
 | --- | --- | --- | --- |
 | Received data that the page is not done with | 128 MiB | 128 MiB | 128 MiB |
 | File data on its way out | 256 KiB | 256 KiB | 256 KiB |
-| Browsers of others that can be connected | 15 | 30 | 120 |
+| Other devices that can be connected | 23 | 46 | 184 |
 | The tab's own files waiting to leave | 20 MiB | 40 MiB | 160 MiB |
 
-- Above 128 MiB the tab hangs up on the browser that has sent most of what waits, in whichever community. It calls again and sends the rest again. Nobody else is cut off.
+- Above 128 MiB the tab hangs up on the device that has sent most of what waits, in whichever community. It calls again and sends the rest again. Nobody else is cut off.
 - Communities that send files at the same time divide the 256 KiB evenly. The last piece can cross the limit by about 16 KiB. A new transfer counts data already handed to Tor in the other communities, including answers. One that sends alone has all of it.
-- The last two rows grow with each community, including any saved above eight. The 15 are seven other members with two browsers each, and this member's second browser. Two browsers of people who are not on the roster yet can come on top. Answers to the others also take memory. Up to four requests per member can be in progress, and each browser can have up to four large answers waiting to leave.
+- The last two rows grow with each community, including any saved above eight. The 23 are seven other members with three devices each, and this member’s two other devices. Two devices of people who are not on the roster yet can come on top. Answers to the others also take memory. Up to four requests per member can be in progress, and each device can have up to four large answers waiting to leave.
 
 ## Measured
 
-`tor/check-crowd` ran eight members with the real client in one program, on a private network on one computer, on 28 December 2026.
+`tor/check-crowd` ran eight members with the real Tor client in one program, on a private network on one computer on 28 December 2026.
+The 24-device run uses three devices for every key to measure the upper limit. A real creator still uses just one.
 
-| What | Result |
-| --- | --- |
-| Connections | 28, one for each pair, 2.9 s after opening. 19 s on a network that had just started |
-| Memory of the Tor client and the connections | About 1.0 MiB a tab, and 3.1 MiB after a file to everyone |
-| Idle traffic of one tab in an hour, both ways | 17 to 18 MB with no questions, 54 MB asking one tab in turn, 324 to 326 MB asking every tab |
-| A message to everyone, without a file | 48 ms in the middle, 93 ms at most |
-| The same during a 4 MiB file to everyone | 49 ms in the middle, 126 ms at most |
-| The same when the sender has 1 Mbit/s | 2.4 s in the middle, 3.2 s at most. The first copy of the file took 41 s |
-| A frozen tab | The others got the file in 12 s. They gave the frozen tab up after 61 s |
+| Eight members | One device each | Three devices each |
+| --- | --- | --- |
+| Direct connections | 28 of 28 after 23.4 s | 276 of 276 after 23.5 s |
+| Connections per device | 7 | 23 |
+| Memory per device before and after a file | 1,033 and 2,562 KiB | 1,920 and 2,746 KiB |
+| Idle MB per hour per device, no questions | 15 | 1 |
+| Asking one device in turn | 50 | 48 |
+| Asking every connected device | 331 | 1,049 |
+| Chat without a file, median and longest | 45 and 88 ms | 51 and 107 ms |
+| Chat during a 4 MiB file, median, 95th percentile and longest | 48, 89 and 98 ms | 53, 90 and 97 ms |
+| Direct chat deliveries during the file | 84 of 84 | 276 of 276 |
+| Direct file deliveries and time to last arrival | 7 of 7 in 3.7 s | 23 of 23 in 10.7 s |
+| Calls to temporary addresses while idle, whole room | 0 | 0 |
 
-These are estimates from 15 seconds per idle setting. The 17 MB without questions are mostly relay lists. The test network makes a new one every 20 seconds, and the public network every hour. The table is why an idle tab asks one other tab in turn.
+After one device left, its replacement and the other 23 had all 276 connections again in 1.51 s.
+These are single runs. With one device per member before this change, the same check took 25.7 s to connect,
+used 1,025 KiB per device before the file and moved 54 MB per hour asking one device in turn.
+No extra address or call is needed to look for an empty place. With two devices one keeps calling the meeting address
+at most once per 20 seconds once connected. The direct check has no mailbox to relay messages.
+
+A separate replay uses the real clients and mailboxes. Three groups of eight devices can reach only one common
+mailbox between groups. Each sends a post and sees all 24 exactly once. The last arrived on poll nine in this run.
+
+Idle traffic counts both ways over 15 seconds per setting. The test network makes a new relay list every 20 seconds,
+so short samples vary. The public network makes one every hour. Memory is the change in resident memory divided by the number of devices.
+At 1 Mbit/s with one device each, chat during a file took 2.4 s in the middle and 3.2 s at most. The first copy took 41 s.
 
 ## Not checked
 

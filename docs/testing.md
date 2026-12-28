@@ -59,6 +59,17 @@ blood=.toolchain/blood-0.0.24/blood
   creator holds mail, a tab hears its own echo, packets change on the way, helpers refuse
   everything, helpers lose the signed original, tabs keep the rooms they opened with, and the client
   misses any one kind of news.
+- **Three devices** in `replay/devices_tests.blood`. One model covers an incoming letter (61 states)
+  and a sent copy (37 states). The clients and one mailbox replay discovery, a third device joining before, during or after delivery, posting, any reader first,
+  restarts before reading, repeated replies, the last millisecond of a week and the warning on return.
+  Cleanup assumes another request reaches the mailbox. The broken copies skip discovery, omit a sent copy,
+  finish on the first receipt, forget a saved item, expire early, freeze the expiry clock, miss the warning,
+  admit a fourth device or keep a message queued while only its self-copy is waiting. The model retries that copy after reopening.
+  Examples also check file entries, polls, votes, a late receipt and a quiet device giving up its place. The `devices` part of the Standard
+  checks and the `tabs` part of the Tor check exercise writing from two devices, reading on three and reopening devices.
+- **A missing direct connection** in `replay/crowd_tests.blood`. Three groups of eight devices share one reachable mailbox.
+  Each client posts once. The real client and Delivery show all 24 posts exactly once on each device, including the
+  other devices’ own posts. The last arrived on the ninth poll in this rotation. This is one schedule, not a general bound.
 - **Directory choices** in the same file. One member chooses, closes the tab and returns, while another
   comes and goes. The broken case never passes a choice on.
 - **One request, one result** in the same file. One request gets junk, refusals, answers and the end of
@@ -192,17 +203,18 @@ in one program, with a stand-in for Tor that can lose, delay and close connectio
 | Test | What must hold | Broken cases |
 | --- | --- | --- |
 | `web/peers_tests.blood` | Two tabs that stay end up with one connection, whoever calls first, leaves or returns, and can use it | The second connection stays. Each side closes the other's. A dead connection goes unseen |
-| `web/seats_tests.blood` | Two browsers for each member, few callers that prove nothing, and hosting after every new connection to Tor | One browser. The newest pushes the others out. A silent one stays. Hosted only once |
+| `web/places_tests.blood` | All pairs connect after devices start together or separately, leave or lose Tor. Once calls succeed, six rounds suffice and addresses stop changing. Two plus two devices and three plus one | One shared address only. Stop after the first connection. Both devices or neither look for a third. A place stays occupied. A different device with the same key answers |
+| `web/seats_tests.blood` | Three devices for each member, three pending calls per member and two for strangers together, and hosting after every new connection to Tor | One device. Only two pending calls. The newest pushes the others out. A silent one stays. Hosted only once |
 | `web/cargo_tests.blood` | A request that lost its connection goes out again, or its end is told. Large data keeps to its budget. A member's pile stays bounded when a paused line is replaced. Questions in turn reach everyone, a rare one too | Not sent again. A loss untold. The first member takes the whole budget. A frozen one keeps it. No budget. A pause ignored. Always the same tab asked. One circle for all questions |
 | `web/greeting_tests.blood` | No answer before everything is proved | An answer before the check. Another member's card. A card or signature that nobody checks |
 | `web/frames_tests.blood` | Small packets pass large ones, and packets arrive whole | One queue. A dropped packet joined to the next. A repeated number. Damage unseen |
 | `web/unkind_tests.blood` | One member cannot make the others wait for long: an answer in crumbs, a slow reader, a question ignored, a call refused again and again. Only a right greeting gets an answer | Any piece counts as progress. The others wait for a slow reader. Only one tab is asked. Late reports taken for new ones. Rests that never grow, or start again after any connection |
 | `web/storm_tests.blood` | One connection for every two, and every request ends, after random events. 12 samples | The second connection stays |
 | `web/homes_tests.blood` | One tab in two communities: a caller gets into the one whose address they called, with its card only. The two share one budget for files and one limit for what they hold, and their greetings have nothing in common | One community's connections answer for the other. Every call goes to the first. A member of one is let into the other. No common limit. A whole budget for each. Losing Tor without telling each waiting community |
-| `tor/addresses_tests.blood` | Two addresses of one Tor client have their own rosters, places for calls and points. A ninth address is refused unless already saved | The wrong profile size. One roster for both. One set of places. The points of one looked up at the other |
+| `tor/addresses_tests.blood` | Two addresses of one Tor client have their own rosters, places for calls and points. A ninth address is refused unless already saved. The two addresses of a community share the same pending call limit. Five saved communities can host ten addresses | The wrong profile size. One roster for both. One set of places. The points of one looked up at the other. Separate limits for a single community. One address per saved community |
 | `tor/calls_tests.blood`, `tor/pause_tests.blood` | The host shows which member calls, and holds back a sender | A pause forgotten |
 
-Some mistakes are tried on the model only, because the real tab has no switch for them: one browser, the newest pushing others
+Some mistakes are tried on the model only, because the real tab has no switch for them: one device, the newest pushing others
 out, and the first member taking the whole budget. `web/check tor` and `tor/check-crowd` are not part of `./check`.
 
 `tor/check-crowd` puts the real Tor client and these connections on a private network, without a browser. It takes about two
@@ -210,11 +222,12 @@ minutes. `TOR` and `TOR_GENCERT` name the standard programs, and `TESTNET_BASE` 
 
 | Part | What must hold |
 | --- | --- |
-| `guests` | A newcomer who is not on the others' rosters yet connects with all. A stranger gets no byte. A member who calls without end does not keep another out. Two browsers of one member connect, and a third gets no place |
+| `guests` | A newcomer who is not on the others' rosters yet connects with all. A stranger gets no byte. A member who calls without end does not keep another out. Three devices of one member connect, and a fourth gets no place |
 | `load` | A tab that stops working holds a bounded pile from a member who keeps sending, and another member still gets through. Everything arrives later. A file reaches the others past a frozen tab |
+| `many` | All 276 connections, chat and a file to 23 devices, then all connections after replacing one device |
 | `eight`, `slow` | Eight members have 28 connections, and a message is not held up by a file, also when the sender has 1 Mbit/s. They print the [measured numbers](tor-hosting.md#measured) |
 
-`web/check tor` runs the page. Its `tabs` part mutes one tab, so that others can reach it only at the address it hosts. Its
+`web/check tor` runs the page. In `mesh`, two members each open two devices. With the creator away each sends a post and all four see each post once. Its
 `two` part has one member in two communities in one tab. A copy of the page that gives everything to the first community
 must deliver nothing in the second. In `admins`, the creator locks their tab and an admin invites a guest.
 After the admin locks their tab too, the guest and another member exchange messages. The guest model in
