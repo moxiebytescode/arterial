@@ -34,7 +34,7 @@ The network may lose or repeat any request. Each message still appears once:
 1. The sender's client encrypts the message once and saves the ciphertext before it sends. Every retry sends the same bytes.
 2. The node stores the item under its sender and id. A repeat of the same bytes succeeds and stores nothing new. Different bytes under a used id are refused.
 3. The recipient's client saves the item, then confirms it. It ignores an id that it already has.
-4. The node records the confirmation, then deletes the ciphertext. A late repeat meets that record and is not stored again.
+4. For [several devices](decisions.md#several-devices) the node waits for every known device to confirm or for a week after the first confirmation. It records completion, then deletes the ciphertext. A late repeat meets that record and is not stored again.
 
 ## Files
 
@@ -46,7 +46,7 @@ A part is 262,144 bytes except for a shorter last part. Its SHA-256 input is the
 
 A sealed room message starts with `ARTROOM1`. A poll or vote starts with `ARTROOM2` and holds the room, the membership version and one act. A poll carries an id, a question and its answers. A vote carries the poll's author and id, a choice and a turn number. The recipient applies the same membership checks to both kinds. It rejects a second poll under an id that the same author already used. The mailbox sees another sealed item and cannot tell a vote from a message, except by its size and timing.
 
-Each client counts the highest turn from each voter. Equal turns, which only a modified client sends, fall back to the higher choice so that every client that holds both votes agrees.
+Each client counts the highest turn from each voter. Equal turns, possible when two devices vote at once, fall back to the higher choice so that every client that holds both votes agrees.
 
 ## Payload compression
 

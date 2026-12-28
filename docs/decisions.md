@@ -5,10 +5,10 @@ Milestone 1 does not settle these. Each one needs an explicit design decision.
 | Decision | What it does today | What must be settled |
 | --- | --- | --- |
 | Production end-to-end protocol | `Sealer.Experimental`, behind the `port.Sealer` service | Adopt an established, reviewed protocol and implementation, such as MLS or the Signal protocol. Both keep state for each conversation, so expect `Sealer` to change shape. |
-| Identity and key recovery | One seed for each profile. Clearing the profile loses it. A profile that opens with a passkey or security key can have a backup key. | Device keys, several devices for one person, backup of the data, and recovery |
+| Identity and key recovery | One seed for each profile. Clearing the profile loses it. A profile that opens with a passkey or security key can have a backup key. | Device keys, backup of the data, and recovery |
 | Key discovery | The creator or an admin vouches for each card | How strangers verify each other's keys |
 | Gateway and mailbox migration | Every member’s tab, and optional volunteers | How a member moves without a new identity. The member id does not depend on the node, so it can stay. |
-| Mailbox quotas and expiry | 256 messages wait for each recipient. Nothing expires. | Expiry periods, limits for each sender, and how long to keep delivery records |
+| Mailbox quotas and expiry | 256 messages wait for each recipient. After one device confirms, the others have a week. | Expiry periods, limits for each sender, and how long to keep delivery records |
 | Mobile transports | None | Background delivery and Tor on phones |
 | Saved keys in a downloaded file | Passphrase-encrypted IndexedDB | Review rollback, backup, local file isolation and key derivation. See [tor.md](tor.md). |
 | Forwarding to Tor | A test forwarder with one fixed relay | Which relays a node may reach, limits for each member, and how to prevent abuse |
@@ -27,6 +27,30 @@ An invite fixes the policy to `Standard` or `TorOnly`. `Policy.route` gates mail
 ## Encryption policy
 
 Everything the desktop encrypts end to end uses post-quantum keys, with no classical mode. Tor is an outer layer and stays classical until Tor itself changes. The older native node demo and onion fixture had no post-quantum keys and were removed on 27 December 2026.
+
+## Several devices
+
+Members and admins can use the same invite on up to three devices at once. The creator uses one to avoid competing charters.
+Each device keeps a random number for this community and proves it with the invite seed. When devices check
+the same mailbox, it passes those proofs between them. No new member or public key appears. Helpers can
+count devices and link their visits, including which is active. Even with one device each check carries
+a 32-byte token and a list length, and each mailbox remembers the token. There is no extra request or seal.
+
+Once the devices learn of each other, each confirms for itself. A mailbox drops a letter when all known
+devices have saved it or on the first request a week after the first confirmation. Repeats do not buy
+another week. Waiting copies count against the same limits. With one device the first confirmation finishes delivery.
+A receipt repeats the original save time so a helper that learns of it later does not start a fresh week.
+An isolated helper cannot expire mail until it learns of a save. The warning uses the last successful check,
+rounded down by up to an hour.
+
+Each mailbox admits three devices per member. When full, it records activity at most once every ten
+seconds per device. A fourth can replace one whose last recorded check was forty seconds ago, so a
+device has at least thirty seconds to check again. Each helper knows only the devices it has heard of.
+
+A writer with several devices seals one extra entry to their own key, even in a full room (eight seals in all).
+The signed upload counts as the writer’s confirmation. The devices make the same ML-KEM secret from the
+private invite. Only the entry travels this way, without file data. The original recipients still get their
+own uploads. A new device can collect entries still waiting, but cannot retrieve earlier history.
 
 ## Admins
 

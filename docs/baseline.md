@@ -16,13 +16,21 @@ Run `./web/bundle` from the project root. Open `build/arterial.html` in recent d
 6. Open an app from the labeled dock. Hover or use keyboard focus to see its purpose. One window is visible at a time. Drag its title bar on desktop, maximize it, or use the monitor button in the dock to return home. Minimize keeps the current tool ready. Closing it clears the tool selection. Press the heartbeat in the system bar to open **Pulse** and again to put it away. It shows the connection and the sent, received and queued messages for the selected chat or all conversations. The heart responds to mailbox replies. **Pause** stops animation while counts continue. **Settings** controls the same preference. Pulse also respects reduced motion.
 7. Use **Connections → Community directories → Copy listing** to share a public community name and key. **Show listing** reveals the signed text without changing the import field. Anyone can assemble a plain text directory of these signed lines, including on a static site. Paste one line per entry and choose **Add listings**. Verified entries appear by name. Only rejected lines stay in the input. Use **Copy key** or **Show key** to compare a saved workspace key. If copying is blocked, the value opens selected for manual copying. **Forget** removes the listing from this profile. No memberships, private tickets or contact data are in this format. A listing does not grant access. Compare keys independently and request a private ticket. Automatic federation and recovery are open design questions.
 
+### Using several devices
+
+A member or admin can join with the same invite on up to three devices at once. The creator uses one.
+Connect each to the same community and wait for the notice on each. In Standard, pair each with
+the same helper. From then on they show new messages, including your own. Each keeps its earlier
+history, drafts and read marks to itself. Reconnect each within a week to catch up.
+[Helpers can tell which device is active.](decisions.md#several-devices)
+
 ### Every tab helps
 
 Every open, unlocked tab keeps a mailbox and serves the others. There is no setting. A member's screen reads only from its own mailbox, so that is the only one it believes.
 
 - **Sending.** An upload goes to everyone who is online. **Sent** means that another tab stored it. The creator's own mailbox is enough for the creator, who can be alone.
 - **Reading.** Each poll asks the other tabs for mail. They hand over each item as its sender signed it, with both signatures. A helper cannot change or invent one. A helper's refusal only means "try later".
-- **Limits.** A helper holds at most 512 messages for other people. The creator and volunteers hold what the mailbox allows. Nothing expires.
+- **Limits.** A helper holds at most 512 messages for other people. The creator and volunteers hold what the mailbox allows. After one device confirms, the others have a week.
 - **What helpers see.** Who sends to whom, when and how much, for every room and direct message, including private rooms they are not in.
 - **What it does not do.** Helpers do not copy mail to each other later. A message arrives when its reader is online with someone who was there when it was sent. A dishonest helper can say it stored a message and drop it. The sender's own copy still arrives when both are online. A member who missed someone's directory choice learns it when both are online, within a minute.
 - **Cost.** Every online member receives sealed messages, including file entries. Only the person who asks receives the file data.
@@ -307,7 +315,7 @@ Use the pinned Blood 0.0.24 compiler through the scripts. Set CHROME to a deskto
 | `./web/check passkeys` | Chrome virtual authenticator on localhost port 17912, missing PRF refusal, successful enrollment and decryption after lock, snapshot fields. A backup key: adding, unlocking with each, one lock for both, a used key, an old key and a full disk, removal, the removed key with its old wrap, exports from before each change. Also part of `./web/check` |
 | `./web/check firefox` | The checks of `./web/check` in Firefox, without passkeys and the 360-pixel page |
 | `./web/check interop` | Embedded provider compatibility with Chrome Web Crypto |
-| `./web/check tor` | Chrome and Firefox profiles on a private network through Snowflake. Rooms, a file, members and creator away, volunteer loss during a transfer, queued mail, network pins, two browsers for one member, reloads during a file, two communities in one tab and an admin invite |
+| `./web/check tor` | Chrome and Firefox profiles on a private network through Snowflake. Rooms, a file, members and creator away, volunteer loss during a transfer, queued mail, network pins, up to three devices for one member, files between them, reloads during a file, two communities in one tab and an admin invite |
 | `./web/check tor hidden` | A tab hidden for six minutes keeps its clock, is found at its address and gets messages. About eight minutes |
 | `./tor/check-crowd` | [Members' tabs](testing.md#members-tabs-over-tor) without a browser: a stranger, a newcomer, overload, a frozen tab and eight members |
 | `./tor/check` | Native and Wasm private Tor probes, relay loss, altered traffic and passphrase-protected restart |
