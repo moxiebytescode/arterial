@@ -10,6 +10,15 @@ if [ -z "${ARTERIAL_MOUNT:-}" ]; then
   exit 0
 fi
 dir=$ARTERIAL_MOUNT
+failed=
+finish_batch() {
+  for job in "$@"; do
+    name=${job#*:}
+    wait "${job%:*}" || failed="$failed $name"
+    echo "--- $name"
+    cat "$dir/$name.log"
+  done >&2
+}
 blood=.toolchain/blood-0.0.24/blood
 if [ "$mode" = firefox ]; then
   browser=${FIREFOX:-$(command -v firefox)}
@@ -28,13 +37,16 @@ if [ "$mode" = tor ]; then
     tor/testnet stop "$dir/net"
   }
   trap cleanup_snow EXIT
-  tor/testnet start "$dir/net" $((TESTNET_BASE + 910)) >/dev/null
+  # Allow time to replace a volunteer before a signed relay list expires.
+  VOTE=30 tor/testnet start "$dir/net" $((TESTNET_BASE + 910)) >/dev/null
   . web/snow-net
+  : "${base:?}" "${bridge:?}"
   "$blood" build arterial.e2e.firefox.main -o build/firefox-pipe
   "$blood" build arterial.e2e.community.main -o build/community
   port=$((TESTNET_BASE + 810))
-  jobs=
+  hidden=
   for part in $parts; do
+    jobs=
     for engine in chrome firefox; do
       program=$browser
       [ "$engine" = chrome ] || program=${FIREFOX:-$(command -v firefox)}
@@ -53,14 +65,10 @@ if [ "$mode" = tor ]; then
       jobs="$jobs $!:$name"
       port=$((port + 1))
     done
+    # Two browsers per scenario. Starting every profile together can exhaust memory.
+    if [ "$part" = hidden ]; then hidden=$jobs; else finish_batch $jobs; fi
   done
-  failed=
-  for job in $jobs; do
-    name=${job#*:}
-    wait "${job%:*}" || failed="$failed $name"
-    echo "--- $name"
-    cat "$dir/$name.log"
-  done >&2
+  finish_batch $hidden
   grep -q binding "$dir/stun.log"
   [ -z "$failed" ] || { echo "FAIL$failed" >&2; exit 1; }
   echo "PASS tor" >&2
@@ -94,16 +102,17 @@ else
   parts="keyless scripts rooms tabs direct rules communities admins"
   # Only Chrome can simulate a security key.
   [ "$mode" = firefox ] || parts="passkeys $parts"
+  batch=
   for part in $parts; do
     mkdir -p "$dir/$part"
     build/baseline "$browser" "$page" "$dir/$part" "$part" >"$dir/$part.log" 2>&1 &
-    eval "pid_$part=$!"
+    batch="$batch $!:$part"
+    # Keep at most two Firefox scenarios in memory.
+    if [ "$mode" = firefox ]; then
+      case $batch in *:*:*) finish_batch $batch; batch= ;; esac
+    fi
   done
-  failed=
-  for part in $parts; do
-    eval "wait \"\$pid_$part\"" || failed="$failed $part"
-    cat "$dir/$part.log" >&2
-  done
+  finish_batch $batch
   [ -z "$failed" ] || { echo "FAIL$failed" >&2; exit 1; }
   echo "PASS $mode" >&2
 fi
