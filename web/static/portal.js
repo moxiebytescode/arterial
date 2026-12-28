@@ -304,7 +304,7 @@ async function matchingProfiles(password) {
       const key = await storageKey(password,snapshot.salt);
       const entries = await readSnapshot(id,snapshot,key);
       const label = entries.find(([k]) => k === "profile-label");
-      if (label && call("app_access",0,1,1)) matches.push({id,name:text.decode(asBytes(label[1]))});
+      if (label && call("app_may_open",0,1,1,0)) matches.push({id,name:text.decode(asBytes(label[1]))});
     } catch (error) {
       if (error.name !== "OperationError" && error.name !== "DataError") throw error;
     }

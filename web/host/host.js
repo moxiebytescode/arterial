@@ -134,7 +134,6 @@ async function openStore(label, password, creating, profileId) {
   if (!crypto.subtle || !navigator.locks) throw Error("Use a local file, localhost or HTTPS.");
   const passkey = typeof password !== "string";
   if (passkey !== (profileId?.startsWith("peer-pk1/") ?? false)) throw Error("Choose the unlock method used to create this profile.");
-  if (!label || (!passkey && password.length < 12)) throw Error("Enter a password of at least 12 characters.");
   const id = profileId ?? new Uint8Array(await crypto.subtle.digest("SHA-256", utf8.encode("arterial-v2/" + label))).toHex();
   await openDatabase();
   const snapshot = await transaction(id);
