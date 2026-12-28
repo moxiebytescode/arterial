@@ -1,6 +1,6 @@
 # Tor in the tab
 
-`tor/` is a Tor client written in Blood. It compiles to Wasm and runs inside a browser tab, with no Tor program on the visitor's computer. The desktop uses it with a private Tor network only. The native build has also passed a first test on the public network.
+`tor/` is a Tor client written in Blood. It compiles to Wasm and runs inside a browser tab, with no Tor program on the visitor's computer. The desktop has used it with a private Tor network only. The native build has also passed a first test on the public network.
 
 > **Warning:** This client gives no anonymity assurance. Nobody has reviewed it, and it lacks protections that the standard Tor client has. Use it with test data only.
 
@@ -10,7 +10,7 @@
 tab → WebRTC volunteer → Snowflake server → private Tor bridge → relays → member’s onion service
 ```
 
-The tab posts an offer to the configured broker and uses STUN to set up WebRTC. It opens one data channel to the assigned volunteer. Only the [private fixture](#private-snowflake) is supported. No public broker, STUN address or bridge is built in. A Tor profile has no direct member connections and no WebSocket fallback.
+The tab posts an offer to the configured broker and uses STUN to set up WebRTC. It opens one data channel to the assigned volunteer. No public broker, STUN address or bridge is built in. Only a copy made with the word `public` can have one, and none has been used yet. See [Real volunteers](#real-volunteers). A Tor profile has no direct member connections and no WebSocket fallback.
 
 | Party | What it can see |
 | --- | --- |
@@ -21,7 +21,7 @@ The tab posts an offer to the configured broker and uses STUN to set up WebRTC. 
 | Other Tor relays | Their adjacent hops, sizes and times. The operator of this whole test network can link both ends |
 | Whoever serves the page | Everything, if it serves a changed page. See [Trust](#trust) |
 
-The offer leaves out all browser candidates, including related addresses. The browser can start ICE checks against the volunteer's candidates. That does not hide its address from the volunteer. The local broker is trusted to name the volunteer. Local signaling uses plain HTTP. Nobody should rely on this setup for anonymity.
+The offer names the browser's public address and nothing else. Most volunteers sit behind a home router and can send only to an address they were told, so without it an ordinary visitor would reach only the few that are open to everybody. The volunteer and the STUN server see that address in any case. New with it: the broker reads it even if a proxy carried the request to the broker, and the bridge learns it, because the volunteer passes it on. A VPN or proxy that does not carry WebRTC does not hide it. Addresses in the person's own network, `.local` names and the address behind the router stay out. A broker decides which volunteer a person gets, so it is trusted for that. A private one uses plain HTTP on this computer, a public one HTTPS. Nobody should rely on this setup for anonymity.
 
 The client checks the route itself.
 
@@ -178,7 +178,7 @@ Arterial seals messages and files with ML-KEM-768 and X25519 before Tor carries 
 
 ## Known limits
 
-- **Anonymity.** The client has one fixed entry, so no choice of guards, and no protection against guard discovery. Its TLS traffic does not look like that of the standard client.
+- **Anonymity.** No guards, no protection against guard discovery, fixed timeouts and no padding. [Which relays a path uses](#which-relays-a-path-uses) lists what differs from the specifications. The TLS and WebRTC traffic does not look like that of the standard client.
 - **Protocol.** It does not support IPv6, negotiated adaptive congestion control, the newest circuit handshake, or onion services that admit only known clients.
 - **Slow readers.** An app can pause a stream. Up to 500 cells already allowed by the receive window can still arrive.
 - **Forwarder.** `tor/pipe` serves up to 64 browsers and connects only to the one relay in its configuration. It has no limits per person.
@@ -199,18 +199,39 @@ web/check tor
 web/check tor hidden
 ```
 
-`web/check tor` builds the page for a private network on the same computer. The authorities vote every 30 seconds, so the signed relay list lasts 90 seconds. Each scenario has its own broker and volunteer. The broker has one bridge and a one-second proxy poll interval. The proxy's NAT probe goes to the local broker, where the missing probe service gives it unknown NAT. Both peers can initiate checks on this host. The client reports open NAT for this fixture. The proxy's non-TLS and local address options are for this test alone. The proxy connects to the reference server, which connects to the unpublished Tor bridge.
+`web/check tor` builds the page for a private network on the same computer. The authorities vote every 30 seconds, so the signed relay list lasts 90 seconds. Each scenario has its own broker and volunteer. The broker has one bridge and a one-second proxy poll interval. The proxy's NAT probe goes to the local broker, where the missing probe service gives it unknown NAT. Both peers can initiate checks on this host. The proxy's non-TLS and local address options are for this test alone. The proxy connects to the reference server, which connects to the unpublished Tor bridge.
 
 `web/bundle CLIENT_CONF OUT.html` needs the test network's `authority` and `entry` lines, `bridge` with the bridge's RSA fingerprint, and `broker` and `stun`, all on 127.0.0.1. `web/bundle public FILE OUT.html` makes a page for the public network: there `broker` is `https://HOST/`, every address is public, and there may be several `stun` lines. Without the word a public file is refused, and with it a build is refused when `CI`, `GITHUB_ACTIONS` or `ARTERIAL_MOUNT` is set. `web/network.blood` decides and `web/check-build` shows it. The repository has no public file. See `web/snow-net` and `tor/snow-server`. The page pins the file. The bridge's entry key must match the TLS link and its own descriptor must have both pinned identities. The descriptor signature is not checked separately. The bridge cannot hold onion descriptors. Other relays still need the signed directory.
 
 The wire references are Snowflake [v2.15.5](https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/snowflake/-/tree/v2.15.5) (`common/messages/client.go`, `common/encapsulation`, `client/lib/snowflake.go`, `server/lib/http.go`, `server/lib/snowflake.go` and `proxy/lib/snowflake.go`), [kcp-go v5.6.72](https://github.com/xtaci/kcp-go/blob/v5.6.72/kcp.go) and [smux v1.5.57](https://github.com/xtaci/smux/tree/v1.5.57) (`frame.go`, `session.go`, `stream.go`).
 
 - `web/snow.blood` makes the version 1.0 poll, checks the nested answer, replaces a failed volunteer and ignores retired callbacks. JavaScript makes the browser's SDP, calls fetch and WebRTC, moves bytes and supplies time.
-- `tor/snowflake.blood` opens one smux v2 stream for the tab. It starts with 256 KiB of credit, reports consumption every 64 KiB and sends a keepalive every ten seconds. KCP uses a 128-packet window, selective and cumulative acknowledgments, a fixed 500 ms retry deadline and a zero-window probe. The tab checks deadlines on I/O and on its one-second tick. This is a private test implementation with no adaptive congestion controller. It refuses more than 8 MiB of queued link data.
+- `tor/snowflake.blood` opens one smux v2 stream for the tab. It starts with 256 KiB of credit, reports consumption every 64 KiB and sends a keepalive every ten seconds. KCP uses a 128-packet window, selective and cumulative acknowledgments, a zero-window probe, and repeats data after a wait that follows the measured round trip as in RFC 6298 and doubles each time. The tab checks deadlines on I/O and on its one-second tick. It has no congestion control, like both reference peers: the data channel and the volunteer's link to the bridge lose nothing and pace the bytes themselves. It refuses more than 8 MiB of queued link data.
 - A replacement starts with the same Turbo Tunnel token and client ID. It discards an incomplete outer chunk, keeps the KCP conversation and partial smux frames and repeats outstanding segments. It does not restart TLS or Tor. A prolonged outage can still end the session, for example when the signed relay list expires.
 - `tor/check-snow` tests the server directly over its WebSocket with losses, repeats and reordered outbound datagrams. It also tests a wrong bridge fingerprint and a Chrome fetch. The desktop uses the volunteer. Neither check contacts public infrastructure.
 
-The browser check watches fetch destinations, STUN settings, data channels and remote descriptions. Each answer must come from the broker. It checks offers for candidates, records uses of other transports and checks page requests. It does not capture packets from the operating system or audit browser background services. The rooms check opens another community while offline. The handoff check kills a real volunteer and checks that both clients keep their Tor session. It also makes a data channel throw on a write before the browser reports closure.
+The browser check watches fetch destinations, STUN settings, data channels and remote descriptions. Each answer must come from the broker. It checks that offers name no address of this computer, records uses of other transports and checks page requests. It does not capture packets from the operating system or audit browser background services. The rooms check opens another community while offline. The handoff check kills a real volunteer and checks that both clients keep their Tor session. It also makes a data channel throw on a write before the browser reports closure.
+
+### Real volunteers
+
+What a tab behind a home router needs, from the reference client, broker and proxy v2.15.5:
+
+| Need | What the page does | Checked by |
+| --- | --- | --- |
+| An address the volunteer can send to | Waits up to 5 s for STUN, then sends the offer with the public address | `web/check-offer` in Chrome and Firefox, `web/snow_tests.blood` |
+| A volunteer that suits the router | Claims an open router first. After a volunteer that could not be reached it says `unknown` and gets one that everybody can reach. If there is none, it takes any again. Only the last step differs from the reference | Both |
+| Time | 15 s for the broker, 10 s to connect, 10 s between the starts of two tries, 90 s for the first volunteer | `web/snow_tests.blood`, `web/reconnect_tests.blood` |
+| Slow lines | Repeats follow the round trip. On a simulated line of 100 kB/s and 300 ms each way, 600 kB took 6.5 s and 615 kB on the wire. With the earlier fixed 500 ms it took 51 s and 9.8 MB, and at 30 kB/s it did not finish in 200 s | `tor/patience_tests.blood` |
+| More than one STUN server | Asks two for each try and others for the next | `web/network_tests.blood` |
+
+`web/check-offer` replaces the broker inside the page and answers STUN with a made-up public address, to which nothing is sent. It needs no Tor. `web/check tor` runs it first.
+
+Only a real connection can show:
+
+- whether the public broker accepts a page's requests, and how long volunteers take to find and to connect
+- whether a volunteer behind a router can reach a browser behind another one, and how often `unknown` is needed. The reference client also asks STUN servers what kind of router it is behind. A page cannot
+- how fast real volunteers are, how often they leave, and whether the bridge's speed is enough for the relay list
+- whether networks that block the broker's name can be crossed. The reference client hides it behind other names, which a page cannot
 
 ### Local measurements
 
