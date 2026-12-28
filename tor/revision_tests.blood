@@ -1,0 +1,124 @@
+/// What a relay sees of the time, and that it never refuses a descriptor as an old one. A real host publishes on
+/// the small network of tor/calls_tests.blood, whose relays keep the highest revision as real ones do.
+namespace tor
+
+/// AES-256-CTR and SHA3-256 of OpenSSL, summed by a separate program: seconds, a secret of zeros, one of sevens.
+const REVISION_SUMS: [(u64, u64, u64); 8] = [
+    (1, 60110, 1692), (2, 106764, 63886), (3, 141169, 75217), (128, 4166127, 4602284), (129, 4186321, 4606910),
+    (1000, 32795999, 33484145), (86400, 2827749474, 2837635803), (172801, 5657421588, 5675649923),
+]
+
+test "the number for each second is the one that the specification gives" {
+    for (seconds, zeros, sevens) in REVISION_SUMS {
+        assert encrypted_time([0; 32], seconds) == zeros && encrypted_time([7; 32], seconds) == sevens
+    }
+}
+
+/// `back`: the clock is an hour behind the start. `late`: the next period has begun.
+@derive(Copy, Eq, Hash, Show)
+struct RevisionDay { back: bool, late: bool, accepted: bool, hidden: bool }
+
+/// Every action ends with new descriptors. `Reload`: the tab closed and opened again. `Wrong`: the clock goes back
+/// at the same time. `Right`: it is set right again.
+@derive(Copy, Eq, Show)
+enum RevisionAct { Reload, Wrong, Right, Turn }
+
+@derive(Copy)
+struct RevisionDays {}
+
+impl verify.Named<RevisionAct> for RevisionDays { fn action_name(_m: Self, a: RevisionAct) -> str { "$a" } }
+impl verify.Model<RevisionDay, RevisionAct> for RevisionDays {
+    fn init(_m: Self, mut out: Vec<RevisionDay>) { out.push(RevisionDay { back: false, late: false, accepted: true, hidden: true }) }
+    fn actions(_m: Self, _s: RevisionDay, mut out: Vec<RevisionAct>) { for a in [RevisionAct.Reload, .Wrong, .Right, .Turn] { out.push(a) } }
+    fn step(_m: Self, s: RevisionDay, a: RevisionAct) -> Option<RevisionDay> {
+        let n = s
+        match a {
+            .Reload => {}
+            .Wrong => { if s.back { return .None }; n.back = true }
+            .Right => { if !s.back { return .None }; n.back = false }
+            .Turn => { if s.late || s.back { return .None }; n.late = true }
+        }
+        .Some(n)
+    }
+}
+
+/// `Forgets`: the tab saves no stamp. `Clock` and `Seconds`: the revision is the time, or the time in the period.
+@derive(Copy, Eq)
+enum RevisionSlip { Nothing, Forgets, Clock, Seconds }
+
+struct RevisionTown { t: CallsTown, stamp: u64, slip: RevisionSlip, seen: RevisionDay }
+
+fn RevisionTown.new(slip: RevisionSlip) -> RevisionTown fails { Bad } {
+    let r = RevisionTown { t: calls_town(8), stamp: 0, slip, seen: RevisionDay { back: false, late: false, accepted: true, hidden: true } }
+    r.publish()?
+    r
+}
+
+fn RevisionTown.list_time(r: RevisionTown) -> u64 {
+    CALLS_LIST + (if r.seen.late { CALLS_RUN } else { 0 }) - (if r.seen.back { 3600 } else { 0 })
+}
+
+/// A new client with the same address publishes. Then every relay that holds a descriptor must have taken a new one.
+fn RevisionTown.publish(mut r: RevisionTown) fails { Bad } {
+    let after = r.list_time()
+    r.t.now = std.num.max((after + 60) * 1000, if r.seen.back { 0 } else { r.t.now })
+    r.t.ends = []
+    r.t.circuits = []
+    r.t.wire = []
+    let e = r.t.enter()
+    let before = r.t.shelves()
+    assert r.t.ends[e].c.host(OnionKey.of_seed(calls_key("address", 0)), CALLS_PORT, .Anyone) == 1
+    if r.stamp > 0 && !(r.slip is .Forgets) { r.t.ends[e].c.continue_after(1, r.stamp) }
+    r.t.list(e, after, [])?
+    r.t.wait(1)?
+    for (_, stamp) in r.t.ends[e].c.stamps() { r.stamp = stamp }
+    r.seen.accepted = r.t.ends[e].heard.contains(.Found { address: 1, found: true })
+    let current: Vec<[u8; 32]> = []
+    for period in r.t.ends[e].c.service[0].periods { current.push(r.t.ends[e].c.service[0].key.at(period).blinded()) }
+    r.seen.hidden = true
+    for (n, blinded, revision) in r.t.shelves() {
+        if !current.contains(blinded) { continue }
+        let now = r.t.now / 1000
+        let start = now - now % CALLS_RUN
+        let shown = match r.slip { .Clock => now, .Seconds => now - start, _ => revision }
+        // Neither the time nor the time since a run began, within ten seconds.
+        for from in [0u64, start, start - CALLS_RUN] { if shown + 10 > now - from && shown < now - from + 10 { r.seen.hidden = false } }
+        if before.find({ b => b.0 == n && b.1 == blinded }) is .Some(old) && revision <= old.2 { r.seen.accepted = false }
+    }
+}
+
+/// The relay, the blinded key and the revision of every stored descriptor.
+fn CallsTown.shelves(t: CallsTown) -> Vec<(u64, [u8; 32], u64)> {
+    let out: Vec<(u64, [u8; 32], u64)> = []
+    for n in 0..t.relays.len() { for p in t.relays[n].pages { out.push((n, p.blinded, p.revision)) } }
+    out
+}
+
+impl verify.Sut<RevisionDay, RevisionAct> for RevisionTown {
+    fn reset(mut r: Self) { if (try RevisionTown.new(r.slip)) is .Ok(fresh) { r = fresh } }
+    fn apply(mut r: Self, a: RevisionAct) fails { verify.Refused } {
+        match a {
+            .Reload => {}
+            .Wrong => { if r.seen.back { fail verify.Refused {} }; r.seen.back = true }
+            .Right => { if !r.seen.back { fail verify.Refused {} }; r.seen.back = false }
+            .Turn => { if r.seen.late || r.seen.back { fail verify.Refused {} }; r.seen.late = true }
+        }
+        if (try r.publish()).is_err() { fail verify.Refused {} }
+    }
+    fn observe(r: Self) -> RevisionDay { r.seen }
+}
+
+test "relays take every new descriptor and cannot read the clock from its revision" {
+    let spec = verify.spec<RevisionDays, RevisionDay, RevisionAct>(RevisionDays {})
+    let space = spec.explore(.{ name: "revisions", deadlock: true })
+    assert space.states_len() == 4
+    let r = RevisionTown.new(.Nothing)?
+    spec.try_conform(space, mut r, .{ name: "revisions" }).assert_proved()
+    for (slip, why, kind) in [
+        (RevisionSlip.Forgets, "a revision goes down after a reload with the clock set back", verify.FailureKind.ConformDrift),
+        (.Clock, "the revision is the clock", .ConformReset), (.Seconds, "the revision is the time in the period", .ConformReset),
+    ] {
+        r.slip = slip
+        verify.breaks(why, spec.try_conform(space, mut r, .{ name: "revisions" }), .{ kind: .Some(kind.clone()) }).assert_caught()
+    }
+}

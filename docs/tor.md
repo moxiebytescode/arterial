@@ -63,7 +63,7 @@ For the standalone probe only, `tor/live DIR` runs the test network and its forw
 The same client can host several onion addresses on the circuits it already has. `Client.host` starts it, and the events `Incoming`, `Data` and `Closed` report its callers.
 
 - It keeps three introduction points, each at a different relay from its directory and never at its first relay. It replaces a point that is lost or worn out.
-- It publishes two signed descriptors, for the present time period and its neighbour, and publishes again when a point, the period or a responsible relay changes. The revision number is the time in seconds, so a tab that starts again replaces its old descriptor at once.
+- It publishes two signed descriptors, for the present time period and its neighbour, and publishes again when a point, the period or a responsible relay changes. The revision number rises with the time and [hides it](#the-revision-number), so a tab that starts again replaces its old descriptor at once.
 - It accepts one connection for each call, and only on its own port. Anything else ends the circuit.
 - A caller can prove a member key inside the sealed part of the introduction, where relays cannot see it. With a roster, a call without a proved key gets no answer. A key that is proved but not listed shares two places with all others like it, and the event names that key. The program must decide whether to talk to it. Each member has three places for unfinished calls, so nobody can fill another member's.
 - It meets callers only at relays from its own directory, and never at its own bridge.
@@ -81,6 +81,14 @@ TOR=/path/to/tor TOR_GENCERT=/path/to/tor-gencert tor/check-host long
 ```
 
 `network` checks the test networks without our client. `host` checks our host, and `long` watches it while the time period changes. [What each one covers](testing.md#hosting-an-onion-address) is in the testing guide.
+
+### The revision number
+
+A relay keeps only the descriptor with the highest revision number. `tor/revision.blood` makes the number as [rend-spec, Appendix F.2](https://spec.torproject.org/rend-spec/encrypted-time-in-period.html) describes: a key that only this address has turns each second of the period into a random step, and the number is the sum of the steps so far.
+
+- **It never goes down.** The page saves the time of the last upload in the browser's storage under a hashed name. A new client continues after it, even if the clock was set back. A saved time more than a day ahead is ignored as damaged.
+- **It hides the exact clock.** It does not hide the time altogether. A relay that knows how large the steps are on average can estimate the seconds since the period began, to about three minutes after one day. It already knows when the upload arrived, so it learns only whether the clock is wrong by much more than that.
+- **Two tabs with one address.** They do not share a saved time unless they share a browser. A tab whose clock is behind is refused until its clock passes the other's last upload.
 
 ## Check against the public directory
 
@@ -125,7 +133,7 @@ Arterial seals messages and files with ML-KEM-768 and X25519 before Tor carries 
 - **Slow readers.** An app can pause a stream. Up to 500 cells already allowed by the receive window can still arrive.
 - **Forwarder.** `tor/pipe` serves up to 64 browsers and connects only to the one relay in its configuration. It has no limits per person.
 - **Apps.** The desktop can create [Tor communities](baseline.md#tor-communities) on a private network.
-- **Hosting.** In a Tor community every open tab hosts [its member's onion address](tor-hosting.md). A descriptor's revision number shows the relays that store it this computer's clock. An introduction relay that stops answering without closing its circuit is not noticed until the point is replaced after 18 to 24 hours. The other two still take calls.
+- **Hosting.** In a Tor community every open tab hosts [its member's onion address](tor-hosting.md). An introduction relay that stops answering without closing its circuit is not noticed until the point is replaced after 18 to 24 hours. The other two still take calls.
 
 ## Private Snowflake
 

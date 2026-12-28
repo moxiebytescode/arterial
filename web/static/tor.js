@@ -84,7 +84,16 @@ function torClient(config, carrier, changed, heard, paused) {
       if (kind !== 6) heard(kind,id,data);
     }
     async function start() {
+      // Blood saves the stamp of a descriptor while it runs, so this needs a store that answers at once.
+      const stampKey = (p,size) => "arterial-stamp-" + bytes(p,size).toHex();
       const imports = {
+        host_stamp(p,size) {
+          try { return BigInt(localStorage.getItem(stampKey(p,size)) ?? 0); } catch { return 0n; }
+        },
+        host_save_stamp(p,size,stamp) {
+          // Without storage only a clock that went back can delay the next descriptor.
+          try { localStorage.setItem(stampKey(p,size),stamp); } catch { /* See above. */ }
+        },
         host_relay: (p,size) => { link.send(bytes(p,size).slice()); },
         host_event: (k,i,p,size) => {
           const data = bytes(p,size).slice();

@@ -186,6 +186,11 @@ refuse, fall silent or die. The first two parts below are exhaustive. The storie
   through. Two of eight relays die, one with an introduction point. Two of eight fall silent, while one introduction
   circuit stays whole. A relay leaves the list. The roster changes. The period changes. A missing descriptor makes the caller wait between attempts, checked just before and at the end of each retry window.
 
+`tor/revision_tests.blood` reloads that host, sets its clock back an hour and right again, and starts a new period: every order
+of these, 4 states. Relays must take each new descriptor, and its revision must not be the time or the time in the period. The
+numbers are compared with sums made by OpenSSL. Broken cases: no saved time, the clock as the revision, and the seconds
+of the period as the revision.
+
 The rules on their own are in `tor/host_tests.blood`. The periods, descriptors, keys and handshake have tests beside them.
 
 **Against the standard Tor program.** `tor/check-host` needs `TOR` and `TOR_GENCERT`. Run its modes one at a time.
