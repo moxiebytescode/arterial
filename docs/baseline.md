@@ -283,21 +283,15 @@ network and a community created before Tor connects.
 
 A desktop built with `web/bundle CLIENT_CONF` offers **Private Tor network** when creating a community. `CLIENT_CONF` comes from a private network on the same host. The build refuses any other. Without it, the page says Tor is not included, and refuses Tor invites.
 
-Every open tab has its own onion address, and the members' tabs call each other there. [Members' tabs host the community](tor-hosting.md) explains how. No server passes packets between them. Members need no pairing. [Every open tab](#every-tab-helps) can hold mail. The page must be able to reach the forwarder.
+Every open tab has its own onion address, and the members' tabs call each other there. [Members' tabs host the community](tor-hosting.md) explains how. No server passes packets between them. Members need no pairing. [Every open tab](#every-tab-helps) can hold mail. The page needs the [private Snowflake fixture](tor.md#private-snowflake).
 
 - **Fixed at creation.** The creator signs the transport into the community record. [`plan`](../core/policy.blood) refuses any later change, a damaged record, or a network this copy was not built with. Tor tokens start with `arterial-tor-1`, so copies that predate Tor refuse them.
-- **One route.** A Tor community opens no BroadcastChannel, HTTP request or WebRTC connection. [`web/link.blood`](../web/link.blood) picks the way once, from the signed record, when the community opens. [Its model](../web/link_tests.blood) catches a Tor community that opens another way. If Tor stops, the core keeps the work queued. The link holds a request only until the next report about the route, and for at most a minute.
-- **What others see.** The relays and the forwarder see sizes and times. Someone without the community's secret cannot work out a member's address. Whoever calls it without a member's key and the secret gets no answer. Members see which of the others are online. The mailbox rejects requests older than five minutes and ignores repeated items.
-- **What it does not give.** The relays and the forwarder run on one host under one operator, who can link members. The page itself loads over the tailnet, outside Tor. There is no anonymity.
+- **One route.** A Tor community uses HTTP for the broker and WebRTC for its volunteer only. It opens no BroadcastChannel. [`web/link.blood`](../web/link.blood) picks the way once, from the signed record, when the community opens. [Its model](../web/link_tests.blood) catches a Tor community that opens another way. If Tor stops, the core keeps the work queued. The link holds a request only until the next report about the route, and for at most a minute.
+- **What others see.** The relays and the volunteer see sizes and times. Someone without the community's secret cannot work out a member's address. Whoever calls it without a member's key and the secret gets no answer. Members see which of the others are online. The mailbox rejects requests older than five minutes and ignores repeated items.
+- **What it does not give.** The relays and the volunteer run on one host under one operator, who can link members. The page itself loads over the tailnet, outside Tor. There is no anonymity.
 - **Not supported.** Volunteer mailboxes. Members’ own tabs do that work.
 
-`tor/live DIR` runs the network and the forwarder on loopback ports 18001 to 18800 until stopped. `DIR/client.conf` is the file to build with. Keep `DIR`: its keys and address are pinned in every Tor community. On an HTTPS page the forwarder is `/tor` on the same host, for example:
-
-```sh
-tor/live "$HOME/.local/share/arterial-tor/net"
-web/bundle "$HOME/.local/share/arterial-tor/net/client.conf" OUT.html
-sudo tailscale serve --bg --https=8443 --set-path /tor http://127.0.0.1:18800
-```
+[Build the local broker, volunteer and server](tor.md#private-snowflake) before running the Tor checks.
 
 ## Verification
 
@@ -310,7 +304,7 @@ Use the pinned Blood 0.0.24 compiler through the scripts. Set CHROME to a deskto
 | `./web/check passkeys` | Chrome virtual authenticator on localhost port 17912, missing PRF refusal, successful enrollment and decryption after lock, snapshot fields. A backup key: adding, unlocking with each, one lock for both, a used key, an old key and a full disk, removal, the removed key with its old wrap, exports from before each change. Also part of `./web/check` |
 | `./web/check firefox` | The checks of `./web/check` in Firefox, without passkeys and the 360-pixel page |
 | `./web/check interop` | Embedded provider compatibility with Chrome Web Crypto |
-| `./web/check tor` | Tor community across three Chrome profiles, with nothing between them but the network and the forwarder: rooms, 400,000-byte file, a member away, the creator away and locked, a stalled and a damaged connection, forwarder loss and return, refusal by a copy without Tor or with a changed network, no other connection attempts, no plaintext at the forwarder. At the same time two browsers of one member, reloads of the sender and the reader during a 4,000,000-byte file, and a tab that hosts again after the forwarder restarted. In a third part one member is in two communities in one tab: both deliver while one is on screen, and a copy of the page that uses one community’s connections for the other is caught |
+| `./web/check tor` | Chrome and Firefox profiles on a private network through Snowflake. Rooms, a file, members and creator away, volunteer loss during a transfer, queued mail, network pins, two browsers for one member, reloads during a file, two communities in one tab and an admin invite |
 | `./web/check tor hidden` | A tab hidden for six minutes keeps its clock, is found at its address and gets messages. About eight minutes |
 | `EARLIER=DIR ./web/check tor` | Also a community made by the page that an earlier version in `DIR` builds |
 | `./tor/check-crowd` | [Members' tabs](testing.md#members-tabs-over-tor) without a browser: a stranger, a newcomer, overload, a frozen tab and eight members |
