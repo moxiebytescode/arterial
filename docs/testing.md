@@ -91,7 +91,8 @@ blood=.toolchain/blood-0.0.24/blood
   profile, and runs against the real rules for places, the core, the mailbox, the seal and the list. Broken cases: both
   use the same entries, one seals with the other's keys, one mailbox has the other's roster, a packet goes to the
   other, Tor and Standard share a window, one is added twice, messages count as read behind, a crash leaves half a community, and a reload
-  forgets the second. The joins between these parts in `web/wasm/exports.blood` and the page have no Blood test. The
+  forgets the second. A second, small model fills a profile: a ninth Tor community is refused, and Standard ones have no such
+  limit. Its broken case adds the ninth. The joins between these parts in `web/wasm/exports.blood` and the page have no Blood test. The
   browser checks run them.
 - **Hardware keys** in `web/keys_tests.blood`. Two tabs, two keys of one profile, a third key and one that belongs to
   another profile. Keys are added and removed, tabs unlock, write, export and import, a record is damaged, and a change
@@ -189,6 +190,8 @@ in one program, with a stand-in for Tor that can lose, delay and close connectio
 | `web/frames_tests.blood` | Small packets pass large ones, and packets arrive whole | One queue. A dropped packet joined to the next. A repeated number. Damage unseen |
 | `web/unkind_tests.blood` | One member cannot make the others wait for long: an answer in crumbs, a slow reader, a question ignored, a call refused again and again. Only a right greeting gets an answer | Any piece counts as progress. The others wait for a slow reader. Only one tab is asked. Late reports taken for new ones. Rests that never grow, or start again after any connection |
 | `web/storm_tests.blood` | One connection for every two, and every request ends, after random events. 12 samples | The second connection stays |
+| `web/homes_tests.blood` | One tab in two communities: a caller gets into the one whose address they called, with its card only. The two share one budget for files and one limit for what they hold, and their greetings have nothing in common | One community's connections answer for the other. Every call goes to the first. A member of one is let into the other. No common limit. A whole budget for each |
+| `tor/addresses_tests.blood` | Two addresses of one Tor client have their own rosters, places for calls and points. A ninth address is refused | One roster for both. One set of places. The points of one looked up at the other |
 | `tor/calls_tests.blood`, `tor/pause_tests.blood` | The host shows which member calls, and holds back a sender | A pause forgotten |
 
 Some mistakes are tried on the model only, because the real tab has no switch for them: one browser, the newest pushing others
@@ -203,7 +206,9 @@ minutes. `TOR` and `TOR_GENCERT` name the standard programs, and `TESTNET_BASE` 
 | `load` | A tab that stops working holds a bounded pile from a member who keeps sending, and another member still gets through. Everything arrives later. A file reaches the others past a frozen tab |
 | `eight`, `slow` | Eight members have 28 connections, and a message is not held up by a file, also when the sender has 1 Mbit/s. They print the [measured numbers](tor-hosting.md#measured) |
 
-`web/check tor` runs the page. Its second part mutes one tab, so that others can reach it only at the address it hosts.
+`web/check tor` runs the page. Its `tabs` part mutes one tab, so that others can reach it only at the address it hosts. Its
+`two` part has one member in two communities in one tab. A copy of the page that gives everything to the first community
+must deliver nothing in the second.
 
 ### Recorded behavior
 
@@ -278,7 +283,7 @@ On GitHub two more things apply. A release uses neither and runs everything from
 - Two physical computers in one community.
 - Delivery speed. The earlier measurements used the native node, which has been removed.
 - A browser with a visible window, and any browser other than Chrome and Firefox. Safari is one.
-- Two Tor communities in one tab over a real network, as a repeatable check. It was tried once by hand.
+- More than two Tor communities in one tab over a real network.
 - In Firefox: passkeys, Tor communities, the list of communities on a 360-pixel page, and the `interop` check.
 - macOS and Linux arm64. The launcher pins their compilers, but nobody has run them.
 - A single 100 MB file, sustained load for hours, many members, and slow or lossy real networks.

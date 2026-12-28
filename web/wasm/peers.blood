@@ -1,94 +1,116 @@
 /// The exports for web/static/peers.js, which connects this tab to the other members' tabs over Tor. It
-/// passes on what Tor reports and does what web/peers.blood orders. Tor is a third Wasm module.
+/// passes on what Tor reports and does what web/homes.blood orders. Tor is a third Wasm module.
 namespace arterial.wasm
 
 extern service Lines {
     /// One order for the page. It only puts it at the end of a list, and does it after the export returns.
-    /// `about` is a line, or the seat that a delivery came from. See `give` for the rest.
-    fn order(kind: u32, about: u64, flag: bool, rev: u64, ticket: u64, bytes: [u8], name: [u8]) = "host_peer";
+    /// `at` is the membership of the community. `about` is a line, the number of its own address, or the seat that a
+    /// delivery came from. See `give` for the rest.
+    fn order(kind: u32, at: u64, about: u64, flag: bool, rev: u64, ticket: u64, bytes: [u8], name: [u8]) = "host_peer";
 }
 
-/// Connects member `member` of a Tor community with the others. Returns a handle, or 0 if this is no such
-/// community or no member. `app_peers_close` gives it back.
+/// The connections of this tab, for all its Tor communities. `app_peers_close` gives the handle back.
 @export("app_peers_open")
-pub fn app_peers_open(member: u64) -> u64 {
-    let m = held(member)
-    let .Some(r) = m.rooms else { return 0 }
-    let .Some(ticket) = (try arterial.mailbox.Ticket.read(m.ticket)).ok() else { return 0 }
-    let .Some(invite) = ticket.invite(.TorOnly) else { return 0 }
-    let .Some(peers) = arterial.web.Peers.open(invite.seed, invite.workspace, r.tor, r.board.members) else { return 0 }
-    std.hot.box_new<arterial.web.Peers>(peers)
-}
+pub fn app_peers_open() -> u64 { std.hot.box_new<arterial.web.Homes>(arterial.web.Homes.new()) }
 
 @export("app_peers_close")
-pub fn app_peers_close(peers: u64) { let _ = std.hot.box_take<arterial.web.Peers>(peers) }
+pub fn app_peers_close(peers: u64) { let _ = std.hot.box_take<arterial.web.Homes>(peers) }
+
+/// Connects membership `member` with the others in its Tor community. False if this is no such community or no
+/// member.
+@export("app_peers_join")
+pub fn app_peers_join(peers: u64, member: u64, now: u64, random: [u8]) -> bool needs { Lines } {
+    let .Ok(fresh) = try arterial.unpack<arterial.Key>(random) else { return false }
+    let m = held(member)
+    let .Some(r) = m.rooms else { return false }
+    let .Some(ticket) = (try arterial.mailbox.Ticket.read(m.ticket)).ok() else { return false }
+    let .Some(invite) = ticket.invite(.TorOnly) else { return false }
+    let .Some(own) = arterial.web.Peers.open(invite.seed, invite.workspace, r.tor, r.board.members) else { return false }
+    let h = std.hot.box_take<arterial.web.Homes>(peers)
+    let orders = h.join(member, own, now, fresh.raw)
+    std.hot.box_put<arterial.web.Homes>(peers, move h)
+    give(orders)
+    true
+}
+
+/// The community closes.
+@export("app_peers_leave")
+pub fn app_peers_leave(peers: u64, member: u64) needs { Lines } {
+    let h = std.hot.box_take<arterial.web.Homes>(peers)
+    let orders = h.leave(member)
+    std.hot.box_put<arterial.web.Homes>(peers, move h)
+    give(orders)
+}
 
 /// The community changed.
 @export("app_peers_admit")
 pub fn app_peers_admit(peers: u64, member: u64) needs { Lines } {
     let m = held(member)
     let .Some(r) = m.rooms else { return }
-    let p = std.hot.box_take<arterial.web.Peers>(peers)
-    let orders = p.admit(r.board.members)
-    std.hot.box_put<arterial.web.Peers>(peers, move p)
+    let h = std.hot.box_take<arterial.web.Homes>(peers)
+    let orders = h.admit(member, r.board.members)
+    std.hot.box_put<arterial.web.Homes>(peers, move h)
     give(orders)
 }
 
-/// Sends a packet to every tab, or to one `seat` unless that is 0. `body` is a request that starts with its
+/// Sends a packet to every tab of community `member`, or to one `seat` unless that is 0. `body` is a request that starts with its
 /// signature, or an answer. A question that one tab can answer goes to one tab in turn. False if nobody can
 /// get it now. Otherwise order 8 or 10 follows for a request.
 @export("app_peers_send")
-pub fn app_peers_send(peers: u64, seat: u64, large: bool, reply: bool, id: [u8], rev: u64, body: [u8], now: u64) -> bool needs { Lines } {
+pub fn app_peers_send(peers: u64, member: u64, seat: u64, large: bool, reply: bool, id: [u8], rev: u64, body: [u8], now: u64) -> bool needs { Lines } {
     let topic: Option<u64> = if reply || body.len <= arterial.mailbox.HEAD { .None } else { arterial.mailbox.turn(body[arterial.mailbox.HEAD..]) }
     let to: arterial.web.To = if seat > 0 { .One(seat) } else if topic is .Some(t) { .Turn(t) } else { .Everyone }
     let packet = arterial.web.Packet { id: std.text.from_utf8_lossy(id), reply, rev, bytes: std.slice.to_vec(body) }
-    let p = std.hot.box_take<arterial.web.Peers>(peers)
-    let (taken, orders) = p.send(to, large, packet, now)
-    std.hot.box_put<arterial.web.Peers>(peers, move p)
+    let h = std.hot.box_take<arterial.web.Homes>(peers)
+    let (taken, orders) = h.send(member, to, large, packet, now)
+    std.hot.box_put<arterial.web.Homes>(peers, move h)
     give(orders)
     taken
 }
 
-/// Nobody waits for the answers to request `id` any more.
+/// Nobody in community `member` waits for the answers to request `id` any more.
 @export("app_peers_forget")
-pub fn app_peers_forget(peers: u64, id: [u8], now: u64) needs { Lines } {
-    let p = std.hot.box_take<arterial.web.Peers>(peers)
-    let orders = p.forget(std.text.from_utf8_lossy(id), now)
-    std.hot.box_put<arterial.web.Peers>(peers, move p)
+pub fn app_peers_forget(peers: u64, member: u64, id: [u8], now: u64) needs { Lines } {
+    let h = std.hot.box_take<arterial.web.Homes>(peers)
+    let orders = h.forget(member, std.text.from_utf8_lossy(id), now)
+    std.hot.box_put<arterial.web.Homes>(peers, move h)
     give(orders)
 }
 
 /// `what` is an event of the Tor client as in tor/wasm/exports.blood: 1 line `about` opened, 2 `bytes` came,
-/// 3 or 4 it closed, 5 the key `bytes` calls, or 7 for how much may not have arrived. Or it is 0 when time
-/// passed, 8 when Tor became ready (`about` is 1) or was lost, 9 when the call to member `bytes` has a line or
-/// was impossible, and 10 when delivery `about` is done with. `random` is 32 fresh bytes.
+/// 3 or 4 it closed, 5 somebody calls (`bytes` are the number of the address and their key), or 7 for how much may
+/// not have arrived. Or it is 0 when time passed, and 8 when Tor became ready (`about` is 1) or was lost. Of
+/// community `at` alone it is 9 when the call to member `bytes` has a line or was impossible, 10 when delivery
+/// `about` is done with, and 11 when its address has the number `about`. `random` is 32 fresh bytes.
 @export("app_peers")
-pub fn app_peers(peers: u64, what: u32, about: u64, bytes: [u8], now: u64, random: [u8]) needs { Lines } {
+pub fn app_peers(peers: u64, at: u64, what: u32, about: u64, bytes: [u8], now: u64, random: [u8]) needs { Lines } {
     let .Ok(fresh) = try arterial.unpack<arterial.Key>(random) else { return }
-    let input: arterial.web.PeerInput = match what {
+    let input: arterial.web.HomeInput = match what {
         0 => .Tick
-        1 => .Opened(about)
-        2 => .Bytes { line: about, bytes: std.slice.to_vec(bytes) }
-        3 | 4 => .Closed(about)
+        1 => .Line { line: about, input: .Opened(about) }
+        2 => .Line { line: about, input: .Bytes { line: about, bytes: std.slice.to_vec(bytes) } }
+        3 | 4 => .Line { line: about, input: .Closed(about) }
         5 => {
-            let .Ok(caller) = try arterial.unpack<arterial.Key>(bytes) else { return }
-            .Incoming { line: about, caller }
+            if bytes.len != 33 { return }
+            let .Ok(caller) = try arterial.unpack<arterial.Key>(bytes[1..]) else { return }
+            .Incoming { address: bytes[0].to_u64(), line: about, caller }
         }
         7 => {
             if bytes.len != 12 { return }
-            .Pending { line: about, bytes: number(bytes[..4]), given: number(bytes[4..]) }
+            .Line { line: about, input: .Pending { line: about, bytes: number(bytes[..4]), given: number(bytes[4..]) } }
         }
         8 => .Tor(about == 1)
         9 => {
             let .Ok(member) = try arterial.unpack<arterial.Id>(bytes) else { return }
-            .Dialed { member, line: about }
+            .To { at, input: .Dialed { member, line: about } }
         }
-        10 => .Served(about)
+        10 => .To { at, input: .Served(about) }
+        11 => .Hosted { at, address: about }
         _ => return
     }
-    let p = std.hot.box_take<arterial.web.Peers>(peers)
-    let orders = p.step(move input, now, fresh.raw)
-    std.hot.box_put<arterial.web.Peers>(peers, move p)
+    let h = std.hot.box_take<arterial.web.Homes>(peers)
+    let orders = h.step(move input, now, fresh.raw)
+    std.hot.box_put<arterial.web.Homes>(peers, move h)
     give(orders)
 }
 
@@ -98,34 +120,35 @@ priv fn number(bytes: [u8]) -> u64 {
     n
 }
 
-priv fn give(orders: Vec<arterial.web.PeerOrder>) needs { Lines } {
-    for order in orders {
-        match order {
+priv fn give(orders: Vec<arterial.web.HomeOrder>) needs { Lines } {
+    for o in orders {
+        let at = o.at
+        match o.order {
             // `name` is the seed, and `bytes` the address factor and then each caller's key.
             .Host { seed, factor, callers } => {
                 let bytes = std.slice.to_vec(factor.raw)
                 for key in callers { bytes.push_bytes(key.raw) }
-                Lines.order(1, 0, false, 0, 0, bytes, seed.raw)
+                Lines.order(1, at, 0, false, 0, 0, bytes, seed.raw)
             }
             .Callers(callers) => {
                 let bytes: Vec<u8> = []
                 for key in callers { bytes.push_bytes(key.raw) }
-                Lines.order(2, 0, false, 0, 0, bytes, "")
+                Lines.order(2, at, o.address, false, 0, 0, bytes, "")
             }
             // `name` is the member, and `bytes` their key and then their address factor.
             .Dial { member, key, factor } => {
                 let bytes = std.slice.to_vec(key.raw)
                 bytes.push_bytes(factor.raw)
-                Lines.order(3, 0, false, 0, 0, bytes, member.raw)
+                Lines.order(3, at, o.address, false, 0, 0, bytes, member.raw)
             }
-            .Write { line, bytes } => Lines.order(4, line, false, 0, 0, bytes, "")
-            .Hang { line, why } => Lines.order(5, line, false, 0, 0, "", why)
-            .Pause { line, on } => Lines.order(6, line, on, 0, 0, "", "")
+            .Write { line, bytes } => Lines.order(4, at, line, false, 0, 0, bytes, "")
+            .Hang { line, why } => Lines.order(5, at, line, false, 0, 0, "", why)
+            .Pause { line, on } => Lines.order(6, at, line, on, 0, 0, "", "")
             // `flag` says that it is an answer, and `name` is the packet's id.
-            .Deliver { seat, ticket, packet, .. } => Lines.order(7, seat, packet.reply, packet.rev, ticket, packet.bytes, packet.id)
-            .Left(id) => Lines.order(8, 0, false, 0, 0, "", id)
-            .Moving(id) => Lines.order(9, 0, false, 0, 0, "", id)
-            .Gone(id) => Lines.order(10, 0, false, 0, 0, "", id)
+            .Deliver { seat, ticket, packet, .. } => Lines.order(7, at, seat, packet.reply, packet.rev, ticket, packet.bytes, packet.id)
+            .Left(id) => Lines.order(8, at, 0, false, 0, 0, "", id)
+            .Moving(id) => Lines.order(9, at, 0, false, 0, 0, "", id)
+            .Gone(id) => Lines.order(10, at, 0, false, 0, 0, "", id)
         }
     }
 }

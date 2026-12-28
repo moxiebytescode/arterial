@@ -5,15 +5,25 @@ const torForwarder = torNetwork.match(/^forwarder (127\.0\.0\.1:\d+)$/m)?.[1] ??
 const torEndpoint = () => location.protocol === "https:" ? "wss://" + location.host + "/tor" : "ws://" + torForwarder + "/";
 const PORT = 80;
 
-// Starts one Tor client. Whoever has it sets `changed(up)` and `heard(what, line, bytes)`, which gets the
-// events 1 to 5 and 7 of tor/wasm/exports.blood, and 0 once a second.
-function torStart() {
-  const tor = {up:false,changed() {},heard() {}};
-  tor.client = torClient(torNetwork,forwarder(torEndpoint()),ready => {
-    tor.up = ready;
-    tor.changed(ready);
-  },(...event) => tor.heard(...event));
-  return tor;
+// The tab has one Tor client. The first page starts it before a profile exists, and every community of the profile
+// then uses it. `changed` runs whenever Tor becomes ready or is lost. web/static/peers.js sets `heard(what, line,
+// bytes)`, which gets the events 1 to 5 and 7 of tor/wasm/exports.blood, and 0 once a second.
+let torLine = null;
+function torOpen(changed) {
+  if (!torLine) {
+    const line = torLine = {up:false,changed:new Set(),heard() {}};
+    line.client = torClient(torNetwork,forwarder(torEndpoint()),ready => {
+      line.up = ready;
+      for (const hears of line.changed) hears(ready);
+    },(...event) => line.heard(...event));
+  }
+  torLine.changed.add(changed);
+  return torLine;
+}
+function torEnd() {
+  const line = torLine;
+  torLine = null;
+  line?.client.end();
 }
 
 // Runs the Blood Tor client in this tab over a carrier, and knows no other way out. web/reconnect.blood
@@ -113,10 +123,11 @@ function torClient(config, carrier, changed, heard) {
   });
   const ask = (...args) => current?.ask(...args) || 0;
   return {
-    host: (seed, factor, callers) => ask("tor_host",seed,factor,PORT,callers),
-    callers: keys => ask("tor_callers",keys),
+    // Returns the number of the hosted address. The other calls take it. 0n: it is not hosted.
+    host: (seed, factor, callers) => ask("tor_host",seed,factor,PORT,callers) || 0n,
+    callers: (address, keys) => ask("tor_callers",address,keys),
     // Returns the line, or 0n when nothing can be dialed now.
-    dial: (key, factor) => ask("tor_dial",key,factor,PORT,now()) || 0n,
+    dial: (address, key, factor) => ask("tor_dial",address,key,factor,PORT,now()) || 0n,
     send: (line, bytes) => !!ask("tor_send",line,bytes),
     pause: (line, on) => ask("tor_pause",line,on),
     close: line => ask("tor_close",line),

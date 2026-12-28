@@ -6,14 +6,15 @@ extern service Host {
     /// Bytes for the entry relay.
     fn relay(bytes: [u8]) = "host_relay";
     /// 0 ready, 1 connected, 2 data, 3 closed, 4 failed (bytes say why; connection 0 is the link), 5 a call to
-    /// the hosted address (bytes are the caller's key), 6 whether callers find that address (one byte),
-    /// 7 how much may not have arrived yet (u32 BE), and of how
+    /// a hosted address (one byte is its number, then the caller's key), 6 whether callers find that address (one
+    /// more byte), 7 how much may not have arrived yet (u32 BE), and of how
     /// many bytes given to it (u64 BE).
     fn event(kind: u32, conn: u64, bytes: [u8]) = "host_event";
 }
 
-/// `seed` is the key of the member whose address this client hosts. It also signs this member's own calls.
-struct Held { client: tor.Client, seed: [u8; 32] }
+/// `seeds` are the keys of the members whose addresses this client hosts, in the order of their numbers. Each also
+/// signs that member's own calls.
+struct Held { client: tor.Client, seeds: Vec<[u8; 32]> }
 
 fn key32(bytes: [u8]) -> [u8; 32] requires bytes.len == 32 {
     let out: [u8; 32] = [0; 32]
@@ -34,7 +35,7 @@ pub fn tor_start(config: [u8], seed: [u8], now_ms: u64) -> u64 needs { Host } {
     let client = tor.Client.start(read, key32(seed), now_ms)
     let .Ok(first) = try client.output() else { return 0 }
     Host.relay(first)
-    std.hot.box_new<Held>(Held { client, seed: [0; 32] })
+    std.hot.box_new<Held>(Held { client, seeds: [] })
 }
 
 /// Takes bytes from the entry relay. An empty call only passes the time: make one about once a second.
@@ -63,35 +64,36 @@ pub fn tor_connect(handle: u64, address: [u8], port: u32, now_ms: u64) -> u64 ne
     conn
 }
 
-/// Hosts the member's address on this client. Every new client needs this again. `callers` is one key after
-/// another. False if something has a wrong length or this client hosts already.
+/// Hosts a member's address on this client, and returns its number. Every new client needs this again. `callers` is
+/// one key after another. 0 if something has a wrong length, or the client has no room or hosts it already.
 @export("tor_host")
-pub fn tor_host(handle: u64, seed: [u8], factor: [u8], port: u32, callers: [u8]) -> bool needs { Host } {
+pub fn tor_host(handle: u64, seed: [u8], factor: [u8], port: u32, callers: [u8]) -> u64 needs { Host } {
     let held = std.hot.box_take<Held>(handle)
-    let fits = seed.len == 32 && factor.len == 32 && port > 0 && port < 65536 && !held.client.is_hosting()
-    if fits {
-        held.seed = key32(seed)
-        held.client.host(tor.OnionKey.member(held.seed, key32(factor)), port.to_u16(), .Listed(listed(callers)))
+    let address = 0u64
+    if seed.len == 32 && factor.len == 32 && port > 0 && port < 65536 {
+        address = held.client.host(tor.OnionKey.member(key32(seed), key32(factor)), port.to_u16(), .Listed(listed(callers)))
+        if address > 0 { held.seeds.push(key32(seed)) }
     }
     settle(handle, move held)
-    fits
+    address
 }
 
 @export("tor_callers")
-pub fn tor_callers(handle: u64, callers: [u8]) needs { Host } {
+pub fn tor_callers(handle: u64, address: u64, callers: [u8]) needs { Host } {
     let held = std.hot.box_take<Held>(handle)
-    held.client.callers(listed(callers))
+    held.client.callers(address, listed(callers))
     settle(handle, move held)
 }
 
-/// Calls the member with the signing key `key`, once, and shows them who is calling. 0 if that is not possible.
+/// Calls the member with the signing key `key`, once, as the member whose address has the number `address` here,
+/// and shows them who is calling. 0 if that is not possible.
 @export("tor_dial")
-pub fn tor_dial(handle: u64, key: [u8], factor: [u8], port: u32, now_ms: u64) -> u64 needs { Host } {
+pub fn tor_dial(handle: u64, address: u64, key: [u8], factor: [u8], port: u32, now_ms: u64) -> u64 needs { Host } {
     let held = std.hot.box_take<Held>(handle)
     let conn = 0u64
-    if held.client.is_ready() && key.len == 32 && factor.len == 32 && port > 0 && port < 65536 {
+    if held.client.is_ready() && address > 0 && address <= held.seeds.len() && key.len == 32 && factor.len == 32 && port > 0 && port < 65536 {
         if tor.Onion.member(key32(key), key32(factor)) is .Some(onion) {
-            conn = held.client.connect(onion, port.to_u16(), now_ms, 1, .Some(tor.Pass.of(held.seed, onion)))
+            conn = held.client.connect(onion, port.to_u16(), now_ms, 1, .Some(tor.Pass.of(held.seeds[address - 1], onion)))
         }
     }
     settle(handle, move held)
@@ -136,8 +138,12 @@ fn settle(handle: u64, move held: Held) needs { Host } {
             .Data { conn, bytes } => Host.event(2, conn, bytes)
             .Closed(conn) => Host.event(3, conn, "")
             .Failed { conn, why } => Host.event(4, conn, why)
-            .Incoming { conn, caller } => Host.event(5, conn, caller)
-            .Found(found) => Host.event(6, 0, [if found { 1 } else { 0 }])
+            .Incoming { address, conn, caller } => {
+                let out: Vec<u8> = [address.to_u8()]
+                out.push_bytes(caller)
+                Host.event(5, conn, out)
+            }
+            .Found { address, found } => Host.event(6, 0, [address.to_u8(), if found { 1 } else { 0 }])
             .Pending { conn, bytes, given } => {
                 let out = std.bytes.Bytes.with_capacity(12)
                 out.push_u32_be(bytes.to_u32())

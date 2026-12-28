@@ -87,14 +87,8 @@ function connect(at) {
     asked.delete(id);
     pass(tag,call("app_end",tab,delivery,tag));
   }
-  // The first takes over the gate's Tor client.
-  const startTor = () => {
-    const line = gateTor ?? torStart();
-    gateTor = null;
-    return line;
-  };
   const names = {room:(auth.rooms ? "arterial-rooms-1/" : "arterial-pair-2/") + auth.workspace,workspace:auth.workspace};
-  const link = communityLink({record:auth.tor,names,member:at,startTor},receive,state => {
+  const link = communityLink({record:auth.tor,names,at},receive,state => {
     route = state;
     if (front === home) showRoute(state);
   });
@@ -474,20 +468,14 @@ function chooseProfile(matches) {
 
 // Tor connects as soon as someone picks it or pastes a Tor invite, before any profile exists.
 let inviteTor = false;
-let gateTor = null;
 function networkStart() {
   if (!$("gate")) return 2;
   const creating = !$("new").hidden;
   const choice = creating ? ($("useTor").checked ? 2 : $("useStandard").checked ? 1 : 0) : !$("join").hidden && inviteTor ? 2 : 1;
   const tor = !!torNetwork && choice === 2;
-  if (tor) {
-    gateTor ??= torStart();
-    gateTor.changed = networkStart;
-  } else {
-    gateTor?.client.end();
-    gateTor = null;
-  }
-  const answer = call("app_network",Number(!!torNetwork),choice,Number(!!gateTor?.up));
+  if (tor) torOpen(networkStart);
+  else torEnd();
+  const answer = call("app_network",Number(!!torNetwork),choice,Number(!!torLine?.up));
   $("create").disabled = $("accept").disabled = answer === 1;
   const words = !tor ? "" : answer === 1
     ? "Connecting to Tor… You can " + (creating ? "create the community" : "join") + " once it’s connected."

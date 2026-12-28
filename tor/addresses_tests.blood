@@ -1,0 +1,111 @@
+/// One client that hosts two addresses, as a tab with two communities does. Each address answers for itself:
+/// its own points, its own roster and its own places for calls that have not joined yet.
+namespace tor
+
+/// `waiting`: calls of member 2 that never join. `off`: member 2 is not on that address's roster any more. `told`:
+/// where the last whole call was reported, counted from 1.
+@derive(Copy, Eq, Hash, Show)
+struct Halls { waiting: [u8; 2], off: [bool; 2], told: u8 }
+/// `Knock`: member 2 calls and never joins. `Visit`: member 1 calls, comes through and leaves. `Remove`: the roster
+/// of one address loses member 2.
+@derive(Copy, Eq, Show)
+enum HallAct { Knock(u64), Visit(u64), Remove(u64) }
+@derive(Copy, Eq)
+enum HallRule { Arterial, OneRoster, OneRoom, Swapped }
+@derive(Copy)
+struct HallModel {}
+impl verify.Named<HallAct> for HallModel { fn action_name(_m: Self, a: HallAct) -> str { "$a" } }
+impl verify.Model<Halls, HallAct> for HallModel {
+    fn init(_m: Self, mut out: Vec<Halls>) { out.push(Halls { waiting: [0, 0], off: [false, false], told: 0 }) }
+    fn actions(m: Self, x: Halls, mut out: Vec<HallAct>) {
+        for a in 0..2u64 { for act in [HallAct.Knock(a), .Visit(a), .Remove(a)] { if m.step(x, act).is_some() { out.push(act) } } }
+    }
+    fn step(_m: Self, x: Halls, act: HallAct) -> Option<Halls> {
+        let n = x
+        match act {
+            // Three places for a member of this address, and two for everybody who is none.
+            .Knock(a) => n.waiting[a] = std.num.min(x.waiting[a] + 1, if x.off[a] { 2 } else { 3 })
+            .Visit(a) => n.told = a.to_u8() + 1
+            .Remove(a) => { if x.off[a] || x.waiting[a] > 0 { return .None }; n.off[a] = true }
+        }
+        .Some(n)
+    }
+}
+
+fn hall_key(a: u64) -> OnionKey { OnionKey.of_seed(calls_key("address", a)) }
+fn hall_pass(member: u64, a: u64) -> Option<Pass> { .Some(Pass.of(calls_key("member", member), hall_key(a).onion())) }
+
+struct RealHalls { start: CallsTown, t: CallsTown, seen: Halls, rule: HallRule }
+
+/// Client 0 hosts both addresses, client 1 is member 1, and client 2 is member 2, who hears nothing.
+fn RealHalls.open(rule: HallRule) -> RealHalls fails { Bad } {
+    let t = calls_town(8)
+    let h = t.enter()
+    for a in 0..2u64 { assert t.ends[h].c.host(hall_key(a), CALLS_PORT, .Listed([calls_member(1), calls_member(2)])) == a + 1 }
+    t.list(h, CALLS_LIST, [])?
+    t.wait(1)?
+    for address in 1..3u64 { assert t.ends[h].heard.contains(.Found { address, found: true }) }
+    for e in 1..3u64 { let _ = t.enter(); t.list(e, CALLS_LIST, [])? }
+    t.ends[2].deaf = true
+    t.settle()?
+    RealHalls { start: t.clone(), t, seen: Halls { waiting: [0, 0], off: [false, false], told: 0 }, rule }
+}
+
+fn RealHalls.act(mut p: RealHalls, act: HallAct) fails { Bad } {
+    match act {
+        .Knock(a) => {
+            let _ = p.t.ends[2].c.connect(hall_key(a).onion(), CALLS_PORT, p.t.now, 1, hall_pass(2, a))
+            p.t.settle()?
+            // One list of calls for both.
+            if p.rule is .OneRoom { let other = 1 - a; while p.t.ends[0].c.service[a].calls.len() + p.t.ends[0].c.service[other].calls.len() > 3 { let conn = p.t.ends[0].c.service[other].calls[0].conn; p.t.ends[0].c.hang_up(conn) } }
+        }
+        .Visit(a) => {
+            p.t.ends[0].heard = []
+            // The points of one address are looked up at the other.
+            if p.rule is .Swapped { p.t.ends[0].c.service.swap(0, 1) }
+            let conn = p.t.ends[1].c.connect(hall_key(a).onion(), CALLS_PORT, p.t.now, 1, hall_pass(1, a))
+            p.t.settle()?
+            p.seen.told = 0
+            for event in p.t.ends[0].heard { if event is .Incoming { address, caller, .. } && caller == calls_member(1) { p.seen.told = address.to_u8() } }
+            p.t.ends[1].c.close(conn)
+            p.t.settle()?
+            if p.rule is .Swapped { p.t.ends[0].c.service.swap(0, 1) }
+        }
+        .Remove(a) => {
+            for at in 0..2u64 { if at == a || p.rule is .OneRoster { p.t.ends[0].c.callers(at + 1, [calls_member(1)]) } }
+            p.seen.off[a] = true
+        }
+    }
+    for a in 0..2u64 { p.seen.waiting[a] = p.t.ends[0].c.service[a].calls.len().to_u8() }
+}
+
+impl verify.Sut<Halls, HallAct> for RealHalls {
+    fn reset(mut p: Self) { p.t = p.start.clone(); p.seen = Halls { waiting: [0, 0], off: [false, false], told: 0 } }
+    fn apply(mut p: Self, act: HallAct) fails { verify.Refused } { if (try p.act(act)).is_err() { fail verify.Refused {} } }
+    fn observe(p: Self) -> Halls { p.seen }
+}
+
+test "two addresses of one client answer each for itself" {
+    let spec = verify.spec<HallModel, Halls, HallAct>(HallModel {})
+    let space = spec.explore(.{ name: "addresses", deadlock: true })
+    let p = RealHalls.open(.Arterial)?
+    spec.try_conform(space, mut p, .{ name: "addresses" }).assert_proved()
+    for (what, rule) in [("a roster is given to both", HallRule.OneRoster), ("both share the places for calls", .OneRoom), ("the points of one are looked up at the other", .Swapped)] {
+        p = RealHalls.open(rule)?
+        verify.breaks(what, spec.try_conform(space, mut p, .{ name: "addresses" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "a client hosts eight addresses, each once, and refuses more" {
+    let t = calls_town(8)
+    let h = t.enter()
+    for a in 0..ADDRESSES {
+        assert t.ends[h].c.host(hall_key(a), CALLS_PORT, .Listed([])) == a + 1
+        assert t.ends[h].c.host(hall_key(a), CALLS_PORT, .Listed([])) == 0
+    }
+    assert t.ends[h].c.host(hall_key(ADDRESSES), CALLS_PORT, .Listed([])) == 0
+    t.list(h, CALLS_LIST, [])?
+    // The first pages leave after all points are up, a few at a time.
+    t.wait(5)?
+    for address in 1..ADDRESSES + 1 { assert t.ends[h].heard.contains(.Found { address, found: true }) }
+}

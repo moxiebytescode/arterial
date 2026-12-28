@@ -57,6 +57,7 @@ pub enum PeerOrder {
     Gone(str)
 }
 
+const SILENT: str = "this tab has been silent"
 const GREETING_MS: u64 = 15_000
 const IDLE_MS: u64 = 20_000
 const SILENT_AFTER_MS: u64 = 30_000
@@ -79,7 +80,7 @@ const TURN_MS: u64 = 3_000
 /// Tor carries 498 bytes in a cell and reports each 50 cells. So this much may look unsent for good.
 const CELL: u64 = 498
 const RESIDUE: u64 = 49 * CELL
-/// Large data on its way to all members together.
+/// Large data on its way to all members together, in all communities of the tab.
 const BUDGET: u64 = 256 * 1024
 /// A line that owes more than this takes no new packet.
 const LINE_MOST: u64 = 1024 * 1024
@@ -112,6 +113,8 @@ pub struct Peers {
     turns: [u64; 2]
     /// When large data last moved.
     flowed_ms: u64
+    /// How many communities of this tab divide `BUDGET` now.
+    share: u64
     random: [u8; 32]
     drawn: u8
 }
@@ -163,7 +166,7 @@ struct PeerSeat {
 
 struct Work { large: bool, packet: Packet }
 @derive(Copy)
-struct Busy { ticket: u64, seat: u64, member: arterial.Id, large: bool }
+struct Busy { ticket: u64, seat: u64, member: arterial.Id, large: bool, bytes: u64 }
 
 /// A packet on its way out. It is held once, with a place in it for each reader.
 struct Cargo {
@@ -191,7 +194,7 @@ pub fn Peers.open(seed: arterial.Key, workspace: arterial.Key, record: [u8], mem
     if record.len != arterial.TOR_RECORD { return .None }
     let p = Peers {
         me, card: card.clone(), workspace, record: std.slice.to_vec(record), contacts: [], ready: false, run: arterial.Id { raw: [0; 16] },
-        lines: [], seats: [], cargo: [], busy: [], last: 0, turns: [0, 0], flowed_ms: 0, random: [0; 32], drawn: 0,
+        lines: [], seats: [], cargo: [], busy: [], last: 0, turns: [0, 0], flowed_ms: 0, share: 1, random: [0; 32], drawn: 0,
     }
     let _ = p.admit(members)
     .Some(p)
@@ -296,6 +299,17 @@ pub fn Peers.held(p: Peers) -> u64 {
     for s in p.seats { for w in s.queue { n += w.packet.bytes.len() } }
     n
 }
+
+/// The same for one seat.
+fn Peers.weight(p: Peers, seat: PeerSeat) -> u64 {
+    let n = 0u64
+    for l in p.lines { if l.seat == seat.id { n += l.opening.held() } }
+    for w in seat.queue { n += w.packet.bytes.len() }
+    n
+}
+
+/// Whether a large packet has not left whole.
+fn Peers.is_sending(p: Peers) -> bool { p.cargo.any({ c => c.large && c.copies.any({ x => !x.answered && x.at < c.whole.len() }) }) }
 
 /// One seat of `member`, or 0.
 pub fn Peers.seat_of(p: Peers, member: arterial.Id) -> u64 { if p.seats.find({ s => s.member == member }) is .Some(s) { s.id } else { 0 } }
@@ -431,7 +445,7 @@ fn Peers.up(mut p: Peers, i: u64, entry: arterial.Entry, run: arterial.Id, now: 
     let seat = place
     let same = p.seats.any({ s => s.id == place && s.run == run && s.member == entry.id })
     if !same {
-        if place > 0 { p.unseat(place, now, mut out) }
+        if place > 0 { p.unseat(place, SILENT, now, mut out) }
         p.last += 1
         seat = p.last
         p.seats.push(PeerSeat { id: seat, member: entry.id, run, listed: p.is_listed(entry.sign), until_ms: .None, had_turn: [false, false], queue: [] })
@@ -543,10 +557,10 @@ fn Peers.ask_next(mut p: Peers, c: u64, now: u64) {
 }
 
 /// Gives up a seat, with everything that waited for it.
-fn Peers.unseat(mut p: Peers, seat: u64, now: u64, mut out: Vec<PeerOrder>) {
+fn Peers.unseat(mut p: Peers, seat: u64, why: str, now: u64, mut out: Vec<PeerOrder>) {
     let ids: Vec<u64> = []
     for l in p.lines { if l.seat == seat { ids.push(l.id) } }
-    for id in ids { p.cut(id, "this tab has been silent", now, mut out) }
+    for id in ids { p.cut(id, why, now, mut out) }
     p.seats.retain({ s => s.id != seat })
     for c in mut p.cargo { c.copies.retain({ x => x.seat != seat || x.answered }) }
 }
@@ -571,7 +585,7 @@ fn Peers.tick(mut p: Peers, now: u64, mut out: Vec<PeerOrder>) {
     for (id, why) in ends { p.cut(id, why, now, mut out) }
     let empty: Vec<u64> = []
     for s in p.seats { if s.until_ms is .Some(at) && now >= at { empty.push(s.id) } }
-    for id in empty { p.unseat(id, now, mut out) }
+    for id in empty { p.unseat(id, SILENT, now, mut out) }
     for c in 0..p.cargo.len() { if now >= p.cargo[c].asked_ms + TURN_MS { p.ask_next(c, now) } }
 }
 
@@ -667,7 +681,7 @@ fn Peers.serve(mut p: Peers, s: u64, mut out: Vec<PeerOrder>) {
         let .Some(at) = p.seats[s].queue.find_index({ w => !w.large || !large }) else { return }
         let .Ok(work) = try p.seats[s].queue.remove(at) else { return }
         p.last += 1
-        p.busy.push(Busy { ticket: p.last, seat, member, large: work.large })
+        p.busy.push(Busy { ticket: p.last, seat, member, large: work.large, bytes: work.packet.bytes.len() })
         out.push(.Deliver { seat, ticket: p.last, large: work.large, packet: work.packet })
     }
 }
@@ -759,7 +773,8 @@ fn Peers.send_small(mut p: Peers, now: u64, mut out: Vec<PeerOrder>) {
 fn Peers.send_piece(mut p: Peers, now: u64, mut out: Vec<PeerOrder>) -> bool {
     let total = 0u64
     for l in p.lines { if !l.is_stalled(now) && !l.is_slow(now) { total += l.owed() } }
-    if total >= BUDGET { return false }
+    let budget = BUDGET / p.share
+    if total >= budget { return false }
     let best: Option<(u64, u64, u64)> = .None
     let best_key = (0u64, 0u64)
     let readers: Vec<u64> = []
@@ -779,7 +794,7 @@ fn Peers.send_piece(mut p: Peers, now: u64, mut out: Vec<PeerOrder>) -> bool {
                 if p.lines[i].is_slow(now) && p.lines[i].owed() >= PIECE { continue }
                 if !half { if !readers.contains(p.lines[i].id) { readers.push(p.lines[i].id) } }
                 // One slow reader may not use the whole budget while others want some.
-                if half && p.lines[i].owed() >= BUDGET / 2 { continue }
+                if half && p.lines[i].owed() >= budget / 2 { continue }
                 let key = (again, p.lines[i].owed())
                 if best is .None || key.0 < best_key.0 || (key.0 == best_key.0 && key.1 < best_key.1) {
                     best = .Some((c, x, i))

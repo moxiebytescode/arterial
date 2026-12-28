@@ -2,8 +2,8 @@
 // web/link.blood decides which way that is, when a packet may leave and when its wait is over.
 const MAX_PACKET = 5*1024*1024;
 
-// `record` is the community's signed transport record. `names` are its names on this computer, and `member`
-// the membership. `startTor` gives a Tor client of its own, and only a Tor community calls it.
+// `record` is the community's signed transport record. `names` are its names on this computer, and `at`
+// is the membership.
 // `receive(packet, respond)` gets what arrives, and `changed(state)` hears connecting, connected or waiting.
 //   tor                     Whether the one way is Tor.
 //   send(bulk, packet)      Resolves once nothing more will come for the packet. False: it never left.
@@ -11,7 +11,7 @@ const MAX_PACKET = 5*1024*1024;
 //   show(on)                Whether the panel for pairing devices is this community's now.
 //   admit()                 The members changed.
 //   close()
-function communityLink({record,names,member,startTor}, receive, changed) {
+function communityLink({record,names,at}, receive, changed) {
   const link = call("app_link_open",record,utf8.encode(torNetwork));
   if (!link) throw Error("This copy can’t use this community’s network. Nothing was sent.");
   const tor = decoded(30) === "tor";
@@ -47,7 +47,7 @@ function communityLink({record,names,member,startTor}, receive, changed) {
   };
   // Only this community's way exists.
   const told = (what, id) => { for (const [n,{packet}] of waits) if (packet.id === id && !packet.reply) step(what,n); };
-  const way = tor ? torPeers(startTor(),member,take,told,(chat,bulk) => step(3,0,chat,bulk)) : localBus(names,take);
+  const way = tor ? torPeers(at,take,told,(chat,bulk) => step(3,0,chat,bulk)) : localBus(names,take);
   return {
     tor,
     send: (bulk, packet) => new Promise(done => {

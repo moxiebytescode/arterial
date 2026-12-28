@@ -13,12 +13,26 @@ A shared address would need every member to hold its private key, and tabs would
 5. **Sending.** Small packets go before pieces of files. About 256 KiB of file data is under way to all members together, and Tor leaves up to 24 KiB for each connection unreported. So a message does not wait behind a whole file. A file goes to one member after another, and does not wait for one who reads slower than 32 KB a second. A request whose connection ends goes out again on the next one, and the mailbox drops repeats.
 6. **Questions in turn.** An idle tab asks every second for missed mail and every five seconds for the directory. Someone who just came online is asked at once. After that it asks one tab at a time, in turn, and one more after each 3 seconds without an answer.
 
+## Several communities in one tab
+
+A profile can hold up to eight Tor communities. All of them stay connected, on screen or not, through one Tor client.
+
+- **Apart.** Each has its own onion address, keys, roster, connections and random numbers. A call belongs to the community whose address it came in on. A member of one community who calls at another's address is a stranger there: they use up only the places for strangers and get no answer.
+- **Shared.** The connection to Tor, its relay list, the clock, and the two limits for the whole tab below.
+- **Can be linked.** One tab brings all its addresses online and offline together. Someone who knows two of them can notice that.
+- **Locking** the profile ends all of them.
+
+A ninth is refused when it is added, and the page says to make a separate profile. One tab cannot host more than eight addresses.
+
 | Part | Decided in | Model and checks |
 | --- | --- | --- |
 | Address of a member | `core/policy.blood` | `core/policy_tests.blood` |
 | Whom to call, which connection stays, what goes first, limits | `web/peers.blood` | `web/peers_tests.blood`, `web/seats_tests.blood`, `web/cargo_tests.blood`, `web/storm_tests.blood` |
 | Greeting, and packets cut into frames | `web/greeting.blood`, `web/frames.blood` | `web/greeting_tests.blood`, `web/frames_tests.blood` |
 | Hosting in the Tor client | `tor/service.blood`, `tor/host.blood` | `tor/calls_tests.blood`, `tor/host_tests.blood`, `tor/admission_tests.blood` |
+| Several addresses on one Tor client | `tor/service.blood` | `tor/addresses_tests.blood` |
+| Which community a call or line belongs to, limits of the whole tab | `web/homes.blood` | `web/homes_tests.blood` |
+| How many communities a profile takes | `mailbox/profile.blood` | `replay/communities_tests.blood` |
 | Which questions go in turn | `mailbox/delivery.blood` | `replay/helpers_tests.blood` |
 | The page | `web/static/peers.js`, `web/static/tor.js` | `web/check tor` |
 
@@ -33,6 +47,19 @@ A member who sends faster than the tab can take, or keeps many connections open,
 - An answer that comes in pieces keeps its question waiting only while at least 16 KiB arrive in each wait.
 
 One confirmation counts for the whole member. If a member has two browsers open, a message can show in only one of them.
+
+## Limits for the whole tab
+
+| | One community | Two | Eight |
+| --- | --- | --- | --- |
+| Received data that the page is not done with | 128 MiB | 128 MiB | 128 MiB |
+| File data on its way out | 256 KiB | 256 KiB | 256 KiB |
+| Browsers of others that can be connected | 15 | 30 | 120 |
+| The tab's own files waiting to leave | 20 MiB | 40 MiB | 160 MiB |
+
+- Above 128 MiB the tab hangs up on the browser that has sent most of what waits, in whichever community. It calls again and sends the rest again. Nobody else is cut off.
+- Communities that send files at the same time divide the 256 KiB evenly. Just after a second one starts, up to one and a half times as much can be on its way. One that sends alone has all of it.
+- The last two rows grow with each community, up to eight. The 15 are seven other members with two browsers each, and this member's second browser. Two browsers of people who are not on the roster yet can come on top. Answers to the others also take memory, at most one file for each member at a time.
 
 ## Measured
 
@@ -54,6 +81,7 @@ The 17 MB without questions are mostly relay lists. The test network makes a new
 
 - The public Tor network, real distances, phones and battery savers. Chrome's Energy Saver may freeze a hidden tab, which then stops hosting until it is opened.
 - Eight members in browsers. The numbers above come from native programs.
+- More than two Tor communities in one browser tab, and the traffic and memory of a second one. The limits above are checked in Blood tests.
 - Removing a member. A roster only grows, so nobody loses the right to call.
 - Reaching a member who just left can take a while, because their old descriptor remains for up to three hours. Nobody else waits for that.
 
