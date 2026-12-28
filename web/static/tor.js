@@ -1,6 +1,24 @@
+// The Tor network this copy of the page was built for, or nothing.
+const torNetwork = $("network") ? text.decode(asBytes($("network").textContent)) : "";
+// The one address a Tor community dials. A page on HTTPS reaches the forwarder through its own host.
+const torForwarder = torNetwork.match(/^forwarder (127\.0\.0\.1:\d+)$/m)?.[1] ?? "127.0.0.1:17800";
+const torEndpoint = () => location.protocol === "https:" ? "wss://" + location.host + "/tor" : "ws://" + torForwarder + "/";
+const PORT = 80;
+
+// Starts one Tor client. Whoever has it sets `changed(up)` and `heard(what, line, bytes)`, which gets the
+// events 1 to 5 and 7 of tor/wasm/exports.blood, and 0 once a second.
+function torStart() {
+  const tor = {up:false,changed() {},heard() {}};
+  tor.client = torClient(torNetwork,forwarder(torEndpoint()),ready => {
+    tor.up = ready;
+    tor.changed(ready);
+  },(...event) => tor.heard(...event));
+  return tor;
+}
+
 // Runs the Blood Tor client in this tab over a carrier, and knows no other way out. web/reconnect.blood
 // decides when to try again. A lost carrier ends every connection. The caller decides what to send again.
-function torClient(config, carrier, changed) {
+function torClient(config, carrier, changed, heard) {
   const now = () => BigInt(Date.now());
   const dialer = call("app_dialer_open");
   let current = null, live = null, timer, ended = false;
@@ -23,8 +41,7 @@ function torClient(config, carrier, changed) {
     }
   }
   function attempt(n) {
-    let tor, handle, ticker, gone = false;
-    const conns = new Map();
+    let tor, handle, gone = false;
     const lost = () => { if (!gone) step(3,n); };
     const usable = () => !gone && current === self;
     const bytes = (p,size) => new Uint8Array(tor.memory.buffer, p >>> 0, size);
@@ -42,17 +59,18 @@ function torClient(config, carrier, changed) {
         });
         return tor[name](...flat);
       } catch { lost(); }
-      finally { for (const pair of lent) tor.blood_free(...pair); }
+      finally {
+        for (const pair of lent) {
+          bytes(...pair).fill(0);
+          tor.blood_free(...pair);
+        }
+      }
     }
     function event(kind,id,data) {
       if (gone) return;
       if (kind === 0) return step(2,n);
       if (kind === 4 && !id) return lost();
-      const conn = conns.get(id);
-      if (!conn) return;
-      if (kind === 1) conn.open();
-      else if (kind === 2) conn.data(data);
-      else { conns.delete(id); conn.end(kind === 3); }
+      if (kind !== 6) heard(kind,id,data);
     }
     async function start() {
       const imports = {
@@ -67,10 +85,6 @@ function torClient(config, carrier, changed) {
       tor.__wasm_call_ctors?.();
       handle = invoke("tor_start",utf8.encode(config),random(32),now());
       if (!handle) return lost();
-      if (gone) return;
-      ticker = setInterval(() => {
-        if (stopped || !invoke("tor_receive",handle,new Uint8Array(),now())) lost();
-      },1000);
     }
     const link = carrier({
       opened: () => step(1,n),
@@ -80,35 +94,37 @@ function torClient(config, carrier, changed) {
     });
     const self = {
       start: () => { start().catch(lost); },
+      tick() { if (handle && !gone && !invoke("tor_receive",handle,empty,now())) lost(); },
       drop() {
         if (gone) return;
         gone = true;
         if (current === self) current = null;
-        clearInterval(ticker);
         link.close();
-        for (const conn of [...conns.values()]) conn.end(false);
-        conns.clear();
       },
-      // Returns null when nothing can be dialed now.
-      connect(address, port, handlers) {
-        const id = usable() && invoke("tor_connect",handle,utf8.encode(address),port,now());
-        if (!id) return null;
-        conns.set(id,handlers);
-        return {
-          send: data => usable() && conns.has(id) && !!invoke("tor_send",handle,id,data),
-          close: () => { if (conns.delete(id) && usable()) invoke("tor_close",handle,id); }
-        };
-      }
+      ask: (name, ...args) => usable() ? invoke(name,handle,...args) : 0
     };
     return self;
   }
   step(0);
+  const rest = everySecond(() => {
+    step(0);
+    live?.tick();
+    if (stopped) rest();
+    else heard(0);
+  });
+  const ask = (...args) => current?.ask(...args) || 0;
   return {
-    connect: (...args) => current ? current.connect(...args) : null,
+    host: (seed, factor, callers) => ask("tor_host",seed,factor,PORT,callers),
+    callers: keys => ask("tor_callers",keys),
+    // Returns the line, or 0n when nothing can be dialed now.
+    dial: (key, factor) => ask("tor_dial",key,factor,PORT,now()) || 0n,
+    send: (line, bytes) => !!ask("tor_send",line,bytes),
+    pause: (line, on) => ask("tor_pause",line,on),
+    close: line => ask("tor_close",line),
     end() {
       ended = true;
+      rest();
       step(4);
     }
   };
 }
-const onionOf = config => config.split("\n").find(x => x.startsWith("onion ")).slice(6).trim();
