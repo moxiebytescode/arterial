@@ -1,0 +1,63 @@
+namespace arterial.web
+
+test "the broker gets no browser addresses and the pinned bridge is named" {
+    let request = snow_offer("v=0\r\nc=IN IP4 private\r\na=candidate:1 1 UDP 1 private 1 typ host\r\na=ice-ufrag:session\r\n", "pin")
+    assert !request.contains("private") && request.contains("session") && request.contains("pin") && request.starts_with("1.0\n")
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Path { online: bool = false, passed: bool = false }
+
+@derive(Copy)
+priv struct Volunteers {}
+
+impl verify.Named<u8> for Volunteers {
+    fn action_name(_m: Self, a: u8) -> str { ["connect", "leave", "bytes", "late bytes"][a.to_u64()].clone() }
+}
+
+impl verify.Model<Path, u8> for Volunteers {
+    fn init(_m: Self, mut out: Vec<Path>) { out.push(Path {}) }
+    fn actions(_m: Self, _s: Path, mut out: Vec<u8>) { for i in 0..4u8 { out.push(i) } }
+    fn step(_m: Self, s: Path, a: u8) -> Option<Path> {
+        .Some(Path { online: a == 0 || (s.online && a != 1), passed: s.online && a == 2 })
+    }
+}
+
+priv struct Trial { snow: Snow, view: Path, fault: u8, now: u64, current: u32 }
+
+impl verify.Sut<Path, u8> for Trial {
+    fn reset(mut t: Self) {
+        t.snow = Snow {}
+        t.view = Path {}
+        t.now = 0
+        t.current = 0
+    }
+    fn apply(mut t: Self, a: u8) fails { verify.Refused } {
+        t.view.passed = false
+        if a == 0 && !t.view.online {
+            t.now += 2000
+            t.current += 1
+            let _ = t.snow.step(0, 0, t.now)
+            let _ = t.snow.step(1, t.current, t.now)
+            let _ = t.snow.step(2, t.current, t.now)
+            t.view.online = t.snow.step(3, t.current, t.now) .ends_with("open")
+        } else if a == 1 {
+            if t.snow.step(4, t.current, t.now) == "close" { t.view.online = false }
+        } else if a >= 2 {
+            let old = a == 3 && t.fault != 1
+            t.view.passed = t.snow.step(5, if old { 0 } else { t.current }, t.now) == "read" || (t.fault == 2 && !t.view.online)
+        }
+    }
+    fn observe(t: Self) -> Path { t.view }
+}
+
+test "only the current volunteer carries bytes" {
+    let spec = verify.spec<Volunteers, Path, u8>(Volunteers {})
+    let space = spec.explore(.{ name: "volunteers", deadlock: true })
+    let t = Trial { snow: Snow {}, view: Path {}, fault: 0, now: 0, current: 0 }
+    spec.conform(space, mut t, .{ name: "volunteers" })
+    for fault in 1..3u8 {
+        t.fault = fault
+        verify.breaks(if fault == 1 { "stale volunteer" } else { "direct fallback" }, spec.try_conform(space, mut t, .{ name: "volunteers" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

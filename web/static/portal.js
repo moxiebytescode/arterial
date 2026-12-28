@@ -476,6 +476,8 @@ function networkStart() {
   if (tor) torOpen(networkStart);
   else torEnd();
   const answer = call("app_network",Number(!!torNetwork),choice,Number(!!torLine?.up));
+  $("snowNote").hidden = !tor;
+  $("snowNote").textContent = decoded(15);
   $("create").disabled = $("accept").disabled = answer === 1;
   const words = !tor ? "" : answer === 1
     ? "Connecting to Tor… You can " + (creating ? "create the community" : "join") + " once it’s connected."
