@@ -1,0 +1,70 @@
+/// `arterial.e2e.offer BROWSER PAGE.html WORK_DIR`: what a real browser's offers to the broker say. The broker is
+/// replaced inside the page: it first gives a volunteer that cannot be reached, then has none. For web/check-offer.
+namespace arterial.e2e.offer
+
+/// The stand-in volunteer is a second connection in the page. It gets the offer without addresses, so nothing is ever
+/// sent to the made-up public address, and its answer names none, so the page cannot reach it.
+const WATCH: str = r#"
+{
+    const Peer=window.RTCPeerConnection, bare=sdp=>sdp.split('\r\n').filter(l=>!l.startsWith('a=candidate:')).join('\r\n');
+    window.asked=[]; window.dials=[]; window.stuns=[]; window.other=[];
+    window.RTCPeerConnection=class extends Peer {
+        constructor(config) { super(config); dials.push(performance.now()); stuns.push(config.iceServers.map(i=>i.urls).flat().length); }
+    };
+    window.fetch=async(url,init)=>{
+        if(init.credentials!=='omit' || init.redirect!=='error') other.push('request');
+        const [version,json]=init.body.split('\n'), body=JSON.parse(json), sdp=JSON.parse(body.offer).sdp;
+        asked.push({url,version,nat:body.nat,sdp,at:performance.now()});
+        if(asked.length!==1) return new Response('{"error":"no snowflake proxies currently available"}');
+        const volunteer=window.volunteer=new Peer();
+        await volunteer.setRemoteDescription({type:'offer',sdp:bare(sdp)});
+        await volunteer.setLocalDescription();
+        return new Response(JSON.stringify({answer:JSON.stringify({type:'answer',sdp:bare(volunteer.localDescription.sdp)})}));
+    };
+}
+0"#
+
+/// Every address in the candidates, once.
+const TOLD: str = r#"[...new Set(asked.flatMap(a=>a.sdp.split('\r\n').filter(l=>l.startsWith('a=candidate:')).flatMap(l=>{const w=l.split(' ');return w[8]==='raddr'?[w[4],w[9]]:[w[4]]})))].sort().join()"#
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let a = std.os.args()
+            if a.len() != 3 { fail arterial.e2e.Problem { what: "usage: arterial.e2e.offer BROWSER PAGE.html WORK_DIR" } }
+            std.sys.Fs.make_dir_all(a[2])?
+            offers(a[0], a[1], a[2])?
+            0
+        } catch {
+            arterial.e2e.Problem { what } => { std.sys.Stdio.eprintln("FAIL $what"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("FAIL $kind at $path"); 1 }
+        }
+    }
+}
+
+fn offers(program: str, page: str, dir: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let b = arterial.e2e.Browser.start(program, "$dir/profile", "offer")?
+    defer b.quit()
+    b.visit("file://$page")?
+    b.wait_for("desktop", "document.body?.dataset.ready==='yes'")?
+    let _ = b.eval(WATCH)?
+    b.click("#useTor")?
+    b.wait_for("three requests", "asked.length>=3", 60_000)?
+    let told = b.text(TOLD)?
+    if told != "0.0.0.0,198.51.100.7" {
+        // The text could name this computer's own network, so it is not printed.
+        fail arterial.e2e.Problem { what: if told.is_empty() { "the offers name no address" } else { "the offers name other addresses than the public one" } }
+    }
+    std.sys.Stdio.eprintln("ok   the offers name the public address and nothing behind the router")
+    let nat = b.text("asked.slice(0,3).map(a=>a.nat).join()")?
+    if nat != "unrestricted,unknown,unrestricted" { fail arterial.e2e.Problem { what: "the broker was told $nat" } }
+    std.sys.Stdio.eprintln("ok   after a volunteer that cannot be reached the page asks for one that everybody can reach, and then for any")
+    let _ = b.eval("window.waits=asked.map((a,i)=>Math.round(a.at-dials[i]))")?
+    if !(b.eval("waits.every(w=>w<6500) && dials.slice(1).every((d,i)=>d-dials[i]>9900) && stuns.every(n=>n===2) && !other.length && asked.every(a=>a.version==='1.0')")?.as_bool() ?? false) {
+        fail arterial.e2e.Problem { what: "wrong pace or request: ${b.text("JSON.stringify({waits,dials,stuns,other})")?}" }
+    }
+    std.sys.Stdio.eprintln("ok   an unanswered STUN server holds up an offer for ${b.text("String(Math.max(...waits))")?} ms at most, and tries begin ten seconds apart")
+    // Firefox itself notes the volunteer that cannot be reached.
+    if b.errors.any({ e => !e.contains("WebRTC: ICE failed") }) { fail arterial.e2e.Problem { what: "the page reported ${b.errors}" } }
+}
