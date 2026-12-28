@@ -1,0 +1,366 @@
+/// One tab in two Tor communities. Whoever calls gets into the community whose address they called, and only
+/// there, and what the whole tab may hold or have on its way does not grow with the communities.
+namespace arterial.web
+
+/// The two communities, by the first byte of their creators' seeds and by their secrets.
+const YARD: [u8; 2] = [90, 91]
+fn yard_key(c: u64) -> arterial.Key { arterial.Key { raw: [YARD[c]; 32] } }
+
+/// Somebody else's tab in one community. `address` is the one it calls, and `line` what both ends call the line.
+struct Visitor { p: Peers, line: u64, open: bool }
+
+/// The tab under test is member 1 in both. `sent` are its orders that a check may want.
+struct Yard { h: Homes, now: u64, last: u64, visitors: Vec<Visitor>, sent: Vec<(u64, PeerOrder)>, hosted: u64, flight: Vec<(u64, bool, Vec<u8>)>, full: bool }
+
+fn yard_peers(c: u64, who: u8, roster: Vec<u8>) -> Peers {
+    let cards: Vec<arterial.Entry> = []
+    for n in roster { cards.push(card_of(n, YARD[c])) }
+    match Peers.open(arterial.Key { raw: [who; 32] }, workspace_key(YARD[c]), arterial.tor_record(b"north", yard_key(c)), cards) {
+        .Some(p) => p
+        .None => { assert false; yard_peers(c, who, roster) }
+    }
+}
+
+/// `rosters` are the members of each community besides member 1. `full`: Tor gives the second no address.
+fn Yard.new(rosters: [Vec<u8>; 2], full: bool) -> Yard {
+    let w = Yard { h: Homes.new(), now: 1_000_000, last: 0, visitors: [], sent: [], hosted: 0, flight: [], full }
+    for c in 0..2u64 {
+        let all: Vec<u8> = [1]
+        for n in rosters[c] { all.push(n) }
+        let dice = w.dice()
+        w.carry(w.h.join(c + 1, yard_peers(c, 1, all), w.now, dice))
+        // The first is there before Tor is, and the second comes later.
+        if c == 0 { w.tell(.Tor(true)) }
+    }
+    w
+}
+fn Yard.dice(mut w: Yard) -> [u8; 32] { w.last += 1; std.crypto.sha256("yard ${w.last}") }
+fn Yard.tell(mut w: Yard, move input: HomeInput) { let dice = w.dice(); w.carry(w.h.step(move input, w.now, dice)) }
+
+fn Yard.carry(mut w: Yard, orders: Vec<HomeOrder>) {
+    for o in orders {
+        match o.order {
+            .Host { .. } => {
+                w.hosted += 1
+                let address = if w.full && w.hosted == 2 { 0u64 } else { w.hosted }
+                w.tell(.Hosted { at: o.at, address })
+            }
+            // Nobody in this yard can be called.
+            .Dial { member, .. } => w.tell(.To { at: o.at, input: .Dialed { member, line: 0 } })
+            .Write { line, bytes } => w.flight.push((line, false, bytes.clone()))
+            .Hang { line, .. } => { for v in mut w.visitors { if v.line == line { v.open = false } } }
+            _ => {}
+        }
+        w.sent.push((o.at, o.order.clone()))
+    }
+}
+
+/// What a visitor's own tab orders.
+fn Yard.follow(mut w: Yard, i: u64, orders: Vec<PeerOrder>) {
+    for o in orders {
+        match o {
+            .Write { line, bytes } => if line == w.visitors[i].line { w.flight.push((line, true, bytes.clone())) }
+            .Hang { line, .. } => if line == w.visitors[i].line { w.visitors[i].open = false }
+            _ => {}
+        }
+    }
+}
+
+/// Everything in flight arrives, and Tor says so to this tab.
+fn Yard.flow(mut w: Yard) {
+    while w.flight.try_remove(0) is .Some((line, here, bytes)) {
+        let i = w.visitors.find_index({ v => v.line == line }) ?? continue
+        if !w.visitors[i].open { continue }
+        if here { w.tell(.Line { line, input: .Bytes { line, bytes } }) }
+        else {
+            let dice = w.dice()
+            w.follow(i, w.visitors[i].p.step(.Bytes { line, bytes }, w.now, dice))
+        }
+    }
+}
+
+/// `who`, a member of community `c`, calls the address of community `address`.
+fn Yard.call(mut w: Yard, c: u64, who: u8, address: u64) -> u64 {
+    let p = yard_peers(c, who, [1, who])
+    let dice = w.dice()
+    let _ = p.step(.Tor(true), w.now, dice)
+    w.last += 1
+    let line = 1000 + w.last
+    let _ = p.step(.Dialed { member: person(1).id, line }, w.now, dice)
+    w.visitors.push(Visitor { p, line, open: true })
+    let i = w.visitors.len() - 1
+    w.tell(.Incoming { address: address + 1, line, caller: person(who).sign })
+    if w.visitors[i].open { w.follow(i, w.visitors[i].p.step(.Opened(line), w.now, dice)) }
+    w.flow()
+    i
+}
+
+/// Community `at` has this visitor's line, or 0.
+fn Yard.home_of(w: Yard, i: u64) -> u64 {
+    for p in w.h.parts { for l in p.peers.lines { if l.id == w.visitors[i].line && l.stage is .Up { return p.at } } }
+    0
+}
+
+// Which community a call reaches.
+
+/// `inside[c][n]`: caller `n` has a line in community `c`. Caller 0 is a member of the first, caller 1 of the
+/// second, and caller 2 of both, with one key. `heard`: the community in which the last request showed up.
+@derive(Copy, Eq, Hash, Show)
+struct Visits { inside: [[bool; 3]; 2], heard: u8 }
+@derive(Copy, Eq, Show)
+enum Visit { Call { who: u64, card: u64, address: u64 }, Go { who: u64, address: u64 }, Ask { who: u64, address: u64 } }
+@derive(Copy)
+struct Visiting { mixed: bool }
+
+fn is_member(who: u64, c: u64) -> bool { who == 2 || who == c }
+
+impl verify.Named<Visit> for Visiting { fn action_name(_m: Self, a: Visit) -> str { "$a" } }
+impl verify.Model<Visits, Visit> for Visiting {
+    fn init(_m: Self, mut out: Vec<Visits>) { out.push(Visits { inside: [[false, false, false], [false, false, false]], heard: 0 }) }
+    fn actions(m: Self, x: Visits, mut out: Vec<Visit>) {
+        for who in 0..3u64 { for address in 0..2u64 {
+            for card in 0..2u64 { if is_member(who, card) { out.push(.Call { who, card, address }) } }
+            for a in [Visit.Go { who, address }, .Ask { who, address }] { if m.step(x, a).is_some() { out.push(a) } }
+        } }
+    }
+    fn step(m: Self, x: Visits, a: Visit) -> Option<Visits> {
+        let n = x
+        match a {
+            .Call { who, card, address } => if card == address || m.mixed { n.inside[address][who] = true }
+            .Go { who, address } => { if !x.inside[address][who] { return .None }; n.inside[address][who] = false }
+            .Ask { who, address } => { if !x.inside[address][who] { return .None }; n.heard = address.to_u8() + 1 }
+        }
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq)
+enum YardRule { Arterial, OthersPeers, AnyAddress }
+struct RealVisits { w: Yard, lines: [[u64; 3]; 2], heard: u8, rule: YardRule }
+fn RealVisits.start(rule: YardRule) -> RealVisits {
+    let w = Yard.new([[2, 4], [3, 4]], false)
+    // One community's peers for the other's address.
+    if rule is .OthersPeers { w.h.parts[0].address = 2; w.h.parts[1].address = 1 }
+    RealVisits { w, lines: [[0, 0, 0], [0, 0, 0]], heard: 0, rule }
+}
+impl verify.Sut<Visits, Visit> for RealVisits {
+    fn reset(mut t: Self) { t = RealVisits.start(t.rule) }
+    fn apply(mut t: Self, a: Visit) fails { verify.Refused } {
+        let who_of: [u8; 3] = [2, 3, 4]
+        match a {
+            .Call { who, card, address } => {
+                // Every call goes to the first community.
+                let to = if t.rule is .AnyAddress { 0u64 } else { address }
+                let i = t.w.call(card, who_of[who], to)
+                // One who calls again has a new line, or their old one if this call was refused.
+                if t.w.home_of(i) > 0 { t.lines[address][who] = t.w.visitors[i].line }
+            }
+            .Go { who, address } => {
+                let line = t.lines[address][who]
+                if line == 0 { fail verify.Refused {} }
+                t.w.tell(.Line { line, input: .Closed(line) })
+                t.w.now += GRACE_MS
+                t.w.tell(.Tick)
+                t.w.flow()
+                t.lines[address][who] = 0
+            }
+            .Ask { who, address } => {
+                let i = t.w.visitors.find_index({ v => v.line == t.lines[address][who] }) ?? fail verify.Refused {}
+                t.w.sent = []
+                t.w.last += 1
+                let (_, orders) = t.w.visitors[i].p.send(.Everyone, false, note(t.w.last, false, 10), t.w.now)
+                t.w.follow(i, orders)
+                t.w.flow()
+                t.heard = 0
+                for (at, o) in t.w.sent.clone() { if o is .Deliver { ticket, .. } { t.heard = at.to_u8(); t.w.tell(.To { at, input: .Served(ticket) }) } }
+            }
+        }
+    }
+    fn observe(t: Self) -> Visits {
+        let x = Visits { inside: [[false, false, false], [false, false, false]], heard: t.heard }
+        for c in 0..2u64 { for l in t.w.h.parts[c].peers.lines { if l.stage is .Up { for n in 0..3u64 { if l.member == person([2u8, 3, 4][n]).id { x.inside[c][n] = true } } } } }
+        x
+    }
+}
+
+test "a caller gets into the community whose address they called, and only with its card" {
+    let spec = verify.spec<Visiting, Visits, Visit>(Visiting { mixed: false })
+    let space = spec.explore(.{ name: "visits", deadlock: true })
+    let t = RealVisits.start(.Arterial)
+    spec.try_conform(space, mut t, .{ name: "visits" }).assert_proved()
+    for (what, rule) in [("one community's peers answer for the other", YardRule.OthersPeers), ("every call goes to the first community", .AnyAddress)] {
+        t = RealVisits.start(rule)
+        verify.breaks(what, spec.try_conform(space, mut t, .{ name: "visits" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+    let mixed = verify.spec<Visiting, Visits, Visit>(Visiting { mixed: true })
+    t = RealVisits.start(.Arterial)
+    verify.breaks("a member of one is let into the other", mixed.try_conform(mixed.explore(.{ name: "visits", deadlock: true }), mut t, .{ name: "visits" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "a member of one community who calls at the other uses only the places of strangers there" {
+    let w = Yard.new([[2], [3]], false)
+    let inside = w.call(1, 3, 1)
+    assert w.home_of(inside) == 2
+    // Member 2 belongs to the first community, and never finishes a greeting at the second.
+    for n in 0..20u64 { w.tell(.Incoming { address: 2, line: 5000 + n, caller: person(2).sign }) }
+    assert w.h.parts[1].peers.lines.count({ l => l.key == person(2).sign }) == UNPROVED
+    assert w.home_of(inside) == 2 && w.h.parts[0].peers.lines.is_empty()
+    // The first community still has both places for them.
+    for n in 0..20u64 { w.tell(.Incoming { address: 1, line: 6000 + n, caller: person(2).sign }) }
+    assert w.h.parts[0].peers.lines.count({ l => l.key == person(2).sign }) == UNPROVED
+    assert w.home_of(w.call(0, 2, 0)) == 1
+}
+
+test "nobody can see from a greeting that one tab is in two communities" {
+    let w = Yard.new([[2], [3]], false)
+    assert w.h.parts[0].peers.run != w.h.parts[1].peers.run
+    // The same chance numbers for both would show it.
+    let (a, b) = (yard_peers(0, 1, [1]), yard_peers(1, 1, [1]))
+    let _ = a.step(.Tor(true), 1, [7; 32])
+    let _ = b.step(.Tor(true), 1, [7; 32])
+    assert a.run == b.run
+}
+
+test "nothing leaves before a community has its address, and one that gets none stays offline alone" {
+    let w = Yard.new([[2], [3]], true)
+    // Its member was to be called, and nobody was.
+    assert w.sent.any({ x => x.0 == 1 && x.1 is .Dial { .. } }) && !w.sent.any({ x => x.0 == 2 && x.1 is .Dial { .. } })
+    assert w.home_of(w.call(0, 2, 0)) == 1
+    let (taken, orders) = w.h.send(2, .Everyone, false, note(1, false, 10), w.now)
+    assert !taken && orders.is_empty()
+    // The next Tor client has room again.
+    w.full = false
+    w.hosted = 0
+    w.visitors = []
+    w.tell(.Tor(false))
+    w.tell(.Tor(true))
+    assert w.home_of(w.call(1, 3, 1)) == 2
+}
+
+test "a community that closes ends its own lines and no others, and its address answers nobody" {
+    let w = Yard.new([[2], [3]], false)
+    let (a, b) = (w.call(0, 2, 0), w.call(1, 3, 1))
+    w.carry(w.h.leave(1))
+    assert !w.visitors[a].open && w.visitors[b].open && w.home_of(b) == 2
+    let late = w.call(0, 2, 0)
+    assert !w.visitors[late].open && w.home_of(late) == 0
+    w.carry(w.h.leave(2))
+    assert !w.visitors[b].open && w.h.is_empty()
+}
+
+// Files that leave both communities at once.
+
+/// Bytes of files that Tor has not reported, in both communities.
+fn Yard.under_way(w: Yard) -> u64 {
+    let n = 0u64
+    for p in w.h.parts { for l in p.peers.lines { n += l.owed() } }
+    n
+}
+
+test "two communities that send files at once share one budget, and one alone has all of it" {
+    let w = Yard.new([[2], [3]], false)
+    let (a, b) = (w.call(0, 2, 0), w.call(1, 3, 1))
+    let lines = [w.visitors[a].line, w.visitors[b].line]
+    for c in 0..2u64 { let (taken, orders) = w.h.send(c + 1, .Everyone, true, note(c, false, 2 * 1024 * 1024), w.now); assert taken; w.carry(orders) }
+    // Tor reports what the first one sent, and both go on.
+    for _ in 0..4u64 {
+        for c in 0..2u64 { let given = w.h.parts[c].peers.lines[0].written; w.tell(.Line { line: lines[c], input: .Pending { line: lines[c], bytes: 0, given } }) }
+        assert w.h.parts.all({ p => p.peers.lines[0].owed() >= BUDGET / 4 })
+        assert w.under_way() <= BUDGET + 2 * PIECE
+    }
+    // Without the division each would have a whole one.
+    let broken = w.clone()
+    for c in 0..2u64 {
+        broken.h.parts[c].peers.share = 1
+        let given = broken.h.parts[c].peers.lines[0].written
+        let _ = broken.h.parts[c].peers.step(.Pending { line: lines[c], bytes: 0, given }, broken.now, [1; 32])
+    }
+    assert broken.under_way() > BUDGET * 3 / 2
+    // The first has sent everything, so the second may use what it left.
+    while w.h.parts[0].peers.is_sending() { let given = w.h.parts[0].peers.lines[0].written; w.tell(.Line { line: lines[0], input: .Pending { line: lines[0], bytes: 0, given } }) }
+    let given = w.h.parts[1].peers.lines[0].written
+    w.tell(.Line { line: lines[1], input: .Pending { line: lines[1], bytes: 0, given } })
+    assert w.h.parts[1].peers.lines[0].owed() > BUDGET * 3 / 4
+}
+
+// What the whole tab holds.
+
+/// Packets of 1 MiB from two members in each community, to a page that has stopped. `queued` waits in the tab,
+/// and `open` is the one that the page has from each. More than `most` is too much.
+@derive(Copy, Eq, Hash, Show)
+struct Loads { queued: [u8; 4], open: [bool; 4] }
+@derive(Copy)
+struct Loading { most: u8 }
+const LOADS_MOST: u8 = 6
+
+impl verify.Named<u64> for Loading { fn action_name(_m: Self, a: u64) -> str { "$a" } }
+impl verify.Model<Loads, u64> for Loading {
+    fn init(_m: Self, mut out: Vec<Loads>) { out.push(Loads { queued: [0, 0, 0, 0], open: [false, false, false, false] }) }
+    fn actions(_m: Self, x: Loads, mut out: Vec<u64>) { for i in 0..4u64 { if x.queued[i] < 5 { out.push(i) } } }
+    fn step(m: Self, x: Loads, i: u64) -> Option<Loads> {
+        if x.queued[i] >= 5 { return .None }
+        let n = x
+        if x.open[i] { n.queued[i] += 1 } else { n.open[i] = true }
+        let all: u8 = 0
+        for j in 0..4u64 { all += n.queued[j] + if n.open[j] { 1 } else { 0 } }
+        if all <= m.most { return .Some(n) }
+        // The limit is reached when half of the new packet is here.
+        let heaviest = 0u64
+        let halves: [u8; 4] = [0; 4]
+        for j in 0..4u64 { halves[j] = x.queued[j] * 2 + if j == i { 1 } else { 0 } }
+        for j in 1..4u64 { if halves[j] > halves[heaviest] { heaviest = j } }
+        n.queued[heaviest] = 0
+        .Some(n)
+    }
+}
+
+struct RealLoads { w: Yard, at: [u64; 4], limit: bool }
+fn RealLoads.start(limit: bool) -> RealLoads {
+    let w = Yard.new([[2, 3], [4, 5]], false)
+    // A little more than the packets, for what has begun to arrive.
+    w.h.most = if limit { LOADS_MOST.to_u64() * 1024 * 1024 + 512 * 1024 } else { HELD_MOST }
+    let t = RealLoads { w, at: [0, 0, 0, 0], limit }
+    for i in 0..4u64 { t.at[i] = t.w.call(i / 2, (2 + i).to_u8(), i / 2) }
+    t
+}
+fn RealLoads.bytes(t: RealLoads, i: u64) -> (u64, bool) {
+    let p = t.w.h.parts[i / 2].peers
+    let member = person((2 + i).to_u8()).id
+    let queued = 0u64
+    for s in p.seats { if s.member == member { queued += p.weight(s) } }
+    (queued, p.busy.any({ b => b.member == member }))
+}
+impl verify.Sut<Loads, u64> for RealLoads {
+    fn reset(mut t: Self) { t = RealLoads.start(t.limit) }
+    fn apply(mut t: Self, i: u64) fails { verify.Refused } {
+        if t.bytes(i).0 >= 5 * 1024 * 1024 { fail verify.Refused {} }
+        t.w.last += 1
+        let v = t.at[i]
+        let (taken, orders) = t.w.visitors[v].p.send(.Everyone, true, note(t.w.last, false, 1024 * 1024), t.w.now)
+        if !taken { fail verify.Refused {} }
+        t.w.follow(v, orders)
+        // Tor reports to the sender each time, until the whole packet is here or the tab hung up.
+        while t.w.visitors[v].open && (t.w.flight.len() > 0 || t.w.visitors[v].p.is_sending()) {
+            t.w.flow()
+            let (line, given) = (t.w.visitors[v].line, if t.w.visitors[v].p.lines.is_empty() { 0 } else { t.w.visitors[v].p.lines[0].written })
+            t.w.follow(v, t.w.visitors[v].p.step(.Pending { line, bytes: 0, given }, t.w.now, [3; 32]))
+        }
+        // Whoever was hung up on calls again.
+        for j in 0..4u64 { if !t.w.visitors[t.at[j]].open { t.at[j] = t.w.call(j / 2, (2 + j).to_u8(), j / 2) } }
+        assert !t.limit || t.w.h.held() <= t.w.h.most
+    }
+    fn observe(t: Self) -> Loads {
+        let x = Loads { queued: [0, 0, 0, 0], open: [false, false, false, false] }
+        for i in 0..4u64 { let (queued, open) = t.bytes(i); x.queued[i] = (queued / (1024 * 1024)).to_u8(); x.open[i] = open }
+        x
+    }
+}
+
+test "a tab that holds too much hangs up on whoever sent most, in whichever community" {
+    let spec = verify.spec<Loading, Loads, u64>(Loading { most: LOADS_MOST })
+    let space = spec.explore(.{ name: "loads", deadlock: false })
+    let t = RealLoads.start(true)
+    spec.try_conform(space, mut t, .{ name: "loads" }).assert_proved()
+    t = RealLoads.start(false)
+    verify.breaks("no limit for the whole tab", spec.try_conform(space, mut t, .{ name: "loads" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}

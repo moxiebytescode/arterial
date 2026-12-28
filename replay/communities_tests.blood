@@ -482,6 +482,62 @@ test "a window that mixes two Standard communities is caught" { caught(false)? }
 
 test "a window that mixes two Tor communities, or Tor and Standard, is caught" { caught(true)? }
 
+/// Profiles with one to nine communities. `added`: the last try put one in.
+@derive(Copy, Eq, Hash, Show)
+struct Shelf { count: u8, added: bool }
+@derive(Copy, Eq, Show)
+struct AddOne {}
+@derive(Copy)
+struct Shelves { tor: bool }
+impl verify.Named<AddOne> for Shelves { fn action_name(_m: Self, _a: AddOne) -> str { "add" } }
+impl verify.Model<Shelf, AddOne> for Shelves {
+    fn init(_m: Self, mut out: Vec<Shelf>) { out.push(Shelf { count: 1, added: true }) }
+    fn actions(_m: Self, x: Shelf, mut out: Vec<AddOne>) { if x.count < 9 && x.added { out.push(AddOne {}) } }
+    fn step(m: Self, x: Shelf, _a: AddOne) -> Option<Shelf> {
+        if x.count >= 9 || !x.added { return .None }
+        .Some(if m.tor && x.count == 8 { Shelf { count: 8, added: false } } else { Shelf { count: x.count + 1, added: true } })
+    }
+}
+/// `endless`: a copy that adds without the check, as `enter` does.
+struct RealShelf { start: Browser, b: Browser, tor: bool, endless: bool, added: bool, count: u64 }
+impl verify.Sut<Shelf, AddOne> for RealShelf {
+    fn reset(mut t: Self) { t.b = t.start.clone(); t.added = true; t.count = 1 }
+    fn apply(mut t: Self, _a: AddOne) fails { verify.Refused } {
+        let files = std.hot.box_new<Disk>(t.b.disk.clone())
+        let count = std.hot.box_new<u64>(1000 * t.count)
+        provide { Draws(count), Toy(true), DiskStore(files, .Nothing) } {
+            t.added = try {
+                if t.endless {
+                    let made = arterial.mailbox.enter(.Create { title: "Community ${t.count}", owner: "Ada", onion: t.tor }, NETWORK)?
+                    provide { arterial.port.Store.Part("community/${std.enc.hex_str(made.roster.workspace.raw)}/") } { arterial.mailbox.save_entries(made.entries)? }
+                } else { let _ = arterial.mailbox.add(.Create { title: "Community ${t.count}", owner: "Ada" }, NETWORK)? }
+                true
+            } catch {
+                arterial.mailbox.Unwelcome { why } => !(why is .TorFull)
+                arterial.port.Unavailable { .. } => true
+            }
+            t.count = (try arterial.mailbox.come_back(NETWORK)).ok().map({ move homes => homes.len() }) ?? 0
+        }
+        t.b.disk = std.hot.box_into_inner<Disk>(files)
+        let _ = std.hot.box_into_inner<u64>(count)
+    }
+    fn observe(t: Self) -> Shelf { Shelf { count: t.count.to_u8(), added: t.added } }
+}
+
+test "a profile takes eight Tor communities and refuses a ninth, and Standard ones have no such limit" {
+    for tor in [false, true] {
+        let b = Browser.new(outside(tor)?, tor, .Nothing)?
+        b.unlock()
+        let spec = verify.spec<Shelves, Shelf, AddOne>(Shelves { tor })
+        let space = spec.explore(.{ name: "shelf", deadlock: false })
+        let t = RealShelf { start: b.clone(), b, tor, endless: false, added: true, count: 1 }
+        spec.try_conform(space, mut t, .{ name: "shelf" }).assert_proved()
+        t.endless = true
+        let broken = spec.try_conform(space, mut t, .{ name: "shelf" })
+        if tor { verify.breaks("a ninth is added", broken, .{ kind: .Some(.ConformDrift) }).assert_caught() } else { broken.assert_proved() }
+    }
+}
+
 test "a new community connects the way the profile does, and a profile that holds both kinds stays closed" {
     for tor in [false, true] {
         let b = Browser.new(outside(tor)?, tor, .Nothing)?

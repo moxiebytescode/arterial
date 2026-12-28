@@ -1,5 +1,7 @@
 /// The client as an onion service: its introduction circuits, its descriptors, and the calls it answers.
 /// `Host` decides. This does what its orders say on the client's circuits, and reports what happened.
+/// One client can host several addresses. Each has its own `Service`, and shares nothing of it with another.
+/// `s` is always the place of one in the list, which only grows. Outside it is counted from 1.
 namespace tor
 
 /// An introduction point and the keys that only it has.
@@ -27,52 +29,55 @@ struct Service {
 const POSTING_MS: u64 = 15_000
 const CALL_MS: u64 = 30_000
 
-/// Hosts `key` for as long as this client lives. Callers reach it at `port`, and `Incoming` follows for each.
-/// Works before `Ready` too. A new client starts without a host, so call it again after every new link.
-pub fn Client.host(mut c: Client, move key: OnionKey, port: u16, move callers: Callers) requires c.service.is_empty() && port > 0 {
+/// The most addresses of one client. Each has points, pages and callers of its own, and this bounds them all.
+pub const ADDRESSES: u64 = 8
+
+/// Hosts `key` for as long as this client lives, and returns the address's number. Callers reach it at `port`,
+/// and `Incoming` follows for each. 0 if this client hosts it already or has no room. Works before `Ready` too.
+/// A new client starts without a host, so call it again after every new link.
+pub fn Client.host(mut c: Client, move key: OnionKey, port: u16, move callers: Callers) -> u64 requires port > 0 {
+    let onion = key.onion()
+    if c.service.len() >= ADDRESSES || c.service.any({ x => x.key.onion().key == onion.key }) { return 0 }
     let raw = c.random.next()
     let sip: [u8; 16] = [0; 16]
     for i in 0..16u64 { sip[i] = raw[i] }
     c.service.push(Service {
         key, port, host: Host.open(callers, std.crypto.SipKey.from_bytes(sip), c.now_ms), periods: [], subs: [], points: [], postings: [], next_posting: 1, calls: [],
     })
-    if c.is_ready() { c.place_host() }
+    if c.is_ready() { c.place_host(c.service.len() - 1) }
+    c.service.len()
 }
 
-pub fn Client.is_hosting(c: Client) -> bool { !c.service.is_empty() }
-
-/// The roster changed: only these keys, and strangers in their small share, may call from now on.
-pub fn Client.callers(mut c: Client, move keys: Vec<[u8; 32]>) {
-    if !c.service.is_empty() { c.service[0].host.callers(.Listed(keys)) }
+/// The roster changed: only these keys, and strangers in their small share, may call `address` from now on.
+pub fn Client.callers(mut c: Client, address: u64, move keys: Vec<[u8; 32]>) {
+    if address > 0 && address <= c.service.len() { c.service[address - 1].host.callers(.Listed(keys)) }
 }
 
 /// Tells the host what happened and does what it orders, until it orders nothing more.
-fn Client.hosted(mut c: Client, move first: HostInput) {
-    if c.service.is_empty() { return }
+fn Client.hosted(mut c: Client, s: u64, move first: HostInput) {
     let inputs: Vec<HostInput> = [first]
     while inputs.try_remove(0) is .Some(input) {
-        let orders = c.service[0].host.step(input, c.now_ms, be64(c.random.next(), 0))
+        let orders = c.service[s].host.step(input, c.now_ms, be64(c.random.next(), 0))
         for order in orders {
             match order {
-                .Ask(n) => if !c.open_point(n) { inputs.push(.Down(n)) }
-                .Drop(n) => c.drop_point(n)
+                .Ask(n) => if !c.open_point(s, n) { inputs.push(.Down(n)) }
+                .Drop(n) => c.drop_point(s, n)
                 .Upload { period, holder, revision, points } => {
-                    if !c.post_descriptor(period, holder, revision, points) { inputs.push(.Refused { period, holder, revision }) }
+                    if !c.post_descriptor(s, period, holder, revision, points) { inputs.push(.Refused { period, holder, revision }) }
                 }
-                .Found(found) => c.events.push(.Found(found))
+                .Found(found) => c.events.push(.Found { address: s + 1, found })
             }
         }
     }
 }
 
 /// A new relay list: who must hold the descriptors now, and which points are gone.
-fn Client.place_host(mut c: Client) {
-    if c.service.is_empty() { return }
+fn Client.place_host(mut c: Client, s: u64) {
     let pair: Option<[Period; 2]> = .None
     let spreads: Vec<Spread> = []
     let subs: Vec<[u8; 32]> = []
     if c.consensus is .Some(d) && Period.pair(d) is .Some(periods) {
-        let address = c.service[0].key.onion().key
+        let address = c.service[s].key.onion().key
         for period in periods {
             let .Ok(blinded) = try blind(address, period) else { return }
             let keys: Vec<[u8; 32]> = []
@@ -84,74 +89,74 @@ fn Client.place_host(mut c: Client) {
     }
     // If a period is not as long as a run of the shared random values, the right places are unknown, so nothing is published.
     let periods = pair ?? return
-    c.service[0].periods = [periods[0], periods[1]]
-    c.service[0].subs = subs
-    c.hosted(.Pages([spreads[0].clone(), spreads[1].clone()]))
+    c.service[s].periods = [periods[0], periods[1]]
+    c.service[s].subs = subs
+    c.hosted(s, .Pages([spreads[0].clone(), spreads[1].clone()]))
     let gone: Vec<u64> = []
-    for p in c.service[0].points { if !c.is_listed(p.relay) { gone.push(p.id) } }
-    for n in gone { c.drop_point(n); c.hosted(.Down(n)) }
+    for p in c.service[s].points { if !c.is_listed(p.relay) { gone.push(p.id) } }
+    for n in gone { c.drop_point(s, n); c.hosted(s, .Down(n)) }
 }
 
 /// False if no relay is left for it.
-fn Client.open_point(mut c: Client, n: u64) -> bool {
+fn Client.open_point(mut c: Client, s: u64, n: u64) -> bool {
     let used: Vec<[u8; 20]> = []
     for r in c.relays { if r.ed == c.config.entry { used.push(r.rsa) } }
-    for p in c.service[0].points { used.push(p.relay.rsa) }
+    for p in c.service[s].points { used.push(p.relay.rsa) }
     let relay = c.pick(used) ?? return false
     let path = c.route(relay) ?? return false
     let keys = PointKeys.new(c.random.next(), c.random.next())
-    c.service[0].points.push(HostedPoint { id: n, relay, keys })
-    c.open_circuit(.Point(n), path)
+    c.service[s].points.push(HostedPoint { id: n, relay, keys })
+    c.open_circuit(.Point(s, n), path)
     true
 }
 
-fn Client.drop_point(mut c: Client, n: u64) {
-    c.service[0].points.retain({ p => p.id != n })
-    c.destroy_all(.Point(n))
+fn Client.drop_point(mut c: Client, s: u64, n: u64) {
+    c.service[s].points.retain({ p => p.id != n })
+    c.destroy_all(.Point(s, n))
 }
 
-fn Client.post_descriptor(mut c: Client, period: u64, holder: [u8; 32], revision: u64, points: Vec<u64>) -> bool {
-    let at = c.service[0].periods.find_index({ p => p.number == period }) ?? return false
+fn Client.post_descriptor(mut c: Client, s: u64, period: u64, holder: [u8; 32], revision: u64, points: Vec<u64>) -> bool {
+    let at = c.service[s].periods.find_index({ p => p.number == period }) ?? return false
     let relay = c.relays.find({ r => r.ed == holder }) ?? return false
     let intros: Vec<Intro> = []
-    for p in c.service[0].points { if points.contains(p.id) { intros.push(Intro { relay: p.relay, auth: p.keys.auth, enc: p.keys.enc }) } }
+    for p in c.service[s].points { if points.contains(p.id) { intros.push(Intro { relay: p.relay, auth: p.keys.auth, enc: p.keys.enc }) } }
     let seed = c.random.next()
-    let .Ok(document) = try write_descriptor(c.service[0].key, c.service[0].periods[at], intros, revision, c.now_ms / 1000, seed) else { return false }
+    let .Ok(document) = try write_descriptor(c.service[s].key, c.service[s].periods[at], intros, revision, c.now_ms / 1000, seed) else { return false }
     let path = c.route(relay) ?? return false
-    let id = c.service[0].next_posting
-    c.service[0].next_posting += 1
-    c.service[0].postings.push(Posting { id, period, holder, revision, document, until_ms: c.now_ms + POSTING_MS })
-    c.open_circuit(.Upload(id), path)
+    let id = c.service[s].next_posting
+    c.service[s].next_posting += 1
+    c.service[s].postings.push(Posting { id, period, holder, revision, document, until_ms: c.now_ms + POSTING_MS })
+    c.open_circuit(.Upload(s, id), path)
     true
 }
 
 /// The holder's answer, or none.
-fn Client.posted(mut c: Client, id: u64, kept: bool) {
-    c.destroy_all(.Upload(id))
-    let at = c.service[0].postings.find_index({ p => p.id == id }) ?? return
-    let p = c.service[0].postings.try_remove(at) ?? return
-    if kept { c.hosted(.Kept { period: p.period, holder: p.holder, revision: p.revision }) }
-    else { c.hosted(.Refused { period: p.period, holder: p.holder, revision: p.revision }) }
+fn Client.posted(mut c: Client, s: u64, id: u64, kept: bool) {
+    c.destroy_all(.Upload(s, id))
+    let at = c.service[s].postings.find_index({ p => p.id == id }) ?? return
+    let p = c.service[s].postings.try_remove(at) ?? return
+    if kept { c.hosted(s, .Kept { period: p.period, holder: p.holder, revision: p.revision }) }
+    else { c.hosted(s, .Refused { period: p.period, holder: p.holder, revision: p.revision }) }
 }
 
 /// The next step on a finished circuit of the host.
 fn Client.host_built(mut c: Client, i: u64) fails { Bad } {
     match c.circuits[i].goal {
-        .Point(n) => {
-            let at = c.service[0].points.find_index({ p => p.id == n }) ?? return
-            let _ = c.relay_send(i, 32, 0, establish(c.service[0].points[at].keys, c.circuits[i].hops))
+        .Point(s, n) => {
+            let at = c.service[s].points.find_index({ p => p.id == n }) ?? return
+            let _ = c.relay_send(i, 32, 0, establish(c.service[s].points[at].keys, c.circuits[i].hops))
         }
-        .Upload(id) => {
-            let at = c.service[0].postings.find_index({ p => p.id == id }) ?? return
-            let document = std.mem.take(mut c.service[0].postings[at].document)
+        .Upload(s, id) => {
+            let at = c.service[s].postings.find_index({ p => p.id == id }) ?? return
+            let document = std.mem.take(mut c.service[s].postings[at].document)
             let post = std.bytes.of_str("POST /tor/hs/3/publish HTTP/1.0\r\nContent-Length: ${document.len()}\r\n\r\n")
             post.push_bytes(document)
-            c.begin(i, .Upload(id), 13, "", post)
+            c.begin(i, .Upload(s, id), 13, "", post)
         }
         .Answer(conn) => {
-            let at = c.service[0].calls.find_index({ x => x.conn == conn }) ?? return
+            let (s, at) = c.call_at(conn) ?? return
             let noise = c.random.next()
-            let (message, layer) = reply(c.service[0].calls[at].keys, c.service[0].calls[at].told, c.service[0].calls[at].secret, noise)?
+            let (message, layer) = reply(c.service[s].calls[at].keys, c.service[s].calls[at].told, c.service[s].calls[at].secret, noise)?
             let _ = c.relay_send(i, 36, 0, message)
             // From here on only the caller can speak on this circuit.
             c.circuits[i].hops.push(layer)
@@ -160,22 +165,28 @@ fn Client.host_built(mut c: Client, i: u64) fails { Bad } {
     }
 }
 
-/// Somebody introduced themselves at point `n`. A call that is refused gets no answer and changes nothing.
-fn Client.called(mut c: Client, n: u64, message: [u8]) {
-    let at = c.service[0].points.find_index({ p => p.id == n }) ?? return
-    let keys = c.service[0].points[at].keys
-    let told = (try read_call(keys, c.service[0].subs, c.service[0].key.onion(), c.relays, message)).ok() ?? return
+/// Where call `conn` is: the address it came to, and its place there.
+fn Client.call_at(c: Client, conn: u64) -> Option<(u64, u64)> {
+    for s in 0..c.service.len() { if c.service[s].calls.find_index({ x => x.conn == conn }) is .Some(at) { return .Some((s, at)) } }
+    .None
+}
+
+/// Somebody introduced themselves at point `n` of address `s`. A call that is refused gets no answer and changes nothing.
+fn Client.called(mut c: Client, s: u64, n: u64, message: [u8]) {
+    let at = c.service[s].points.find_index({ p => p.id == n }) ?? return
+    let keys = c.service[s].points[at].keys
+    let told = (try read_call(keys, c.service[s].subs, c.service[s].key.onion(), c.relays, message)).ok() ?? return
     // `c.relays` also has our own bridge. A caller who guessed it must not learn that from an answer.
     if !c.is_listed(told.meeting) { return }
-    match c.service[0].host.admits(n, told.seal, told.cookie, told.caller, c.now_ms) {
+    match c.service[s].host.admits(n, told.seal, told.cookie, told.caller, c.now_ms) {
         .No => return
         .Yes => {}
-        .Instead(older) => if c.service[0].calls.find({ x => x.told.cookie == older && !x.is_open }) is .Some(x) { c.hang_up(x.conn) }
+        .Instead(older) => if c.service[s].calls.find({ x => x.told.cookie == older && !x.is_open }) is .Some(x) { c.hang_up(x.conn) }
     }
     let conn = c.next_conn
     c.next_conn += 1
     let meeting = told.meeting
-    c.service[0].calls.push(Call { conn, told, keys, secret: c.random.next(), is_open: false, until_ms: c.now_ms + CALL_MS })
+    c.service[s].calls.push(Call { conn, told, keys, secret: c.random.next(), is_open: false, until_ms: c.now_ms + CALL_MS })
     match c.route(meeting) {
         .Some(path) => c.open_circuit(.Answer(conn), path)
         .None => c.hang_up(conn)
@@ -185,14 +196,14 @@ fn Client.called(mut c: Client, n: u64, message: [u8]) {
 /// BEGIN from the caller: our layer went on together with the circuit's last relay, and nobody else may speak on it.
 /// One connection for each circuit, and only to our port.
 fn Client.opened(mut c: Client, i: u64, conn: u64, cell: RelayCell) fails { Bad } {
-    let at = c.service[0].calls.find_index({ x => x.conn == conn }) ?? fail Bad { why: "nobody called" }
-    if cell.stream == 0 || c.service[0].calls[at].is_open || !asks_for(cell.data, c.service[0].port) { fail Bad { why: "the caller asked for something else" } }
+    let (s, at) = c.call_at(conn) ?? fail Bad { why: "nobody called" }
+    if cell.stream == 0 || c.service[s].calls[at].is_open || !asks_for(cell.data, c.service[s].port) { fail Bad { why: "the caller asked for something else" } }
     c.circuits[i].streams.push(Stream { id: cell.stream, job: .Connection(conn), is_open: true, body: [], outbox: [], sent: 0, credit: WINDOW, given: 0, room: WINDOW, paused: false })
     let _ = c.relay_send(i, 4, cell.stream, "")
-    c.service[0].calls[at].is_open = true
-    let (cookie, caller) = (c.service[0].calls[at].told.cookie, c.service[0].calls[at].told.caller)
-    c.service[0].host.settled(cookie)
-    c.events.push(.Incoming { conn, caller: caller ?? [0; 32] })
+    c.service[s].calls[at].is_open = true
+    let (cookie, caller) = (c.service[s].calls[at].told.cookie, c.service[s].calls[at].told.caller)
+    c.service[s].host.settled(cookie)
+    c.events.push(.Incoming { address: s + 1, conn, caller: caller ?? [0; 32] })
 }
 
 /// `HOST:PORT` and a zero byte. Callers may put anything in HOST. Flags may follow.
@@ -208,27 +219,25 @@ fn asks_for(data: [u8], port: u16) -> bool {
 
 /// The call is over. Only a caller who came through was announced, so only that one is reported.
 fn Client.hang_up(mut c: Client, conn: u64) {
-    let at = c.service[0].calls.find_index({ x => x.conn == conn }) ?? return
-    let was_open = c.service[0].calls[at].is_open
+    let (s, at) = c.call_at(conn) ?? return
+    let was_open = c.service[s].calls[at].is_open
     c.close(conn)
     if was_open { c.events.push(.Closed(conn)) }
 }
 
 /// Forgets a call that `close` ends.
 fn Client.forget_call(mut c: Client, conn: u64) {
-    if c.service.is_empty() { return }
-    let at = c.service[0].calls.find_index({ x => x.conn == conn }) ?? return
-    let x = c.service[0].calls.try_remove(at) ?? return
-    c.service[0].host.settled(x.told.cookie)
+    let (s, at) = c.call_at(conn) ?? return
+    let x = c.service[s].calls.try_remove(at) ?? return
+    c.service[s].host.settled(x.told.cookie)
 }
 
-fn Client.host_tick(mut c: Client) {
-    if c.service.is_empty() { return }
+fn Client.host_tick(mut c: Client, s: u64) {
     let late: Vec<u64> = []
-    for p in c.service[0].postings { if c.now_ms >= p.until_ms { late.push(p.id) } }
-    for id in late { c.posted(id, false) }
+    for p in c.service[s].postings { if c.now_ms >= p.until_ms { late.push(p.id) } }
+    for id in late { c.posted(s, id, false) }
     let unanswered: Vec<u64> = []
-    for x in c.service[0].calls { if !x.is_open && c.now_ms >= x.until_ms { unanswered.push(x.conn) } }
+    for x in c.service[s].calls { if !x.is_open && c.now_ms >= x.until_ms { unanswered.push(x.conn) } }
     for conn in unanswered { c.hang_up(conn) }
-    c.hosted(.Tick)
+    c.hosted(s, .Tick)
 }

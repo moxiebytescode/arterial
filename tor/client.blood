@@ -12,14 +12,14 @@ pub enum Event {
     /// The far side closed the connection.
     Closed(u64)
     Failed { conn: u64, why: str }
-    /// A caller opened a connection to the address this client hosts. It works like one from `connect`.
+    /// A caller opened a connection to the hosted address with this number. It works like one from `connect`.
     /// `caller` is the member key the caller proved to have, or zero.
-    Incoming { conn: u64, caller: [u8; 32] }
+    Incoming { address: u64, conn: u64, caller: [u8; 32] }
     /// The far side took more of what this side sent. `bytes` may still be on their way, up to 24,402 of them
     /// for good, because Tor reports only every 50 cells.
     Pending { conn: u64, bytes: u64, given: u64 }
-    /// Whether callers can find the hosted address: both descriptors are stored and name a working point.
-    Found(bool)
+    /// Whether callers can find this hosted address: both descriptors are stored and name a working point.
+    Found { address: u64, found: bool }
 }
 
 /// The most attempts for one connection, and how long after its start another one may begin. An attempt that
@@ -57,10 +57,11 @@ fn Random.next(mut r: Random) -> [u8; 32] {
 enum LinkStage { Tls, Versions, Certificates, Open }
 
 @derive(Copy, Eq)
-enum Goal { Directory, Descriptor(u64), Meeting(u64), Introduction(u64), Point(u64), Upload(u64), Answer(u64) }
+/// `Point` and `Upload` name the hosted address first.
+enum Goal { Directory, Descriptor(u64), Meeting(u64), Introduction(u64), Point(u64, u64), Upload(u64, u64), Answer(u64) }
 
 @derive(Copy, Eq)
-enum Job { Bridge, Authorities, Consensus, Relays, Descriptor(u64), Connection(u64), Upload(u64) }
+enum Job { Bridge, Authorities, Consensus, Relays, Descriptor(u64), Connection(u64), Upload(u64, u64) }
 
 struct Stream {
     id: u64
@@ -159,7 +160,7 @@ pub struct Client {
     /// Relays that left a request to join a circuit unanswered, and until when to avoid them.
     priv silent: Vec<([u8; 20], u64)>
     priv tunnel: Option<Tunnel>
-    /// What this client hosts: nothing, or one address. A list, because its parts are changed in place.
+    /// The addresses that this client hosts.
     priv service: Vec<Service>
 }
 
@@ -276,7 +277,7 @@ pub fn Client.tick(mut c: Client, now_ms: u64) fails { Bad } {
     }
     for id in late { c.retry(id, "the onion service did not answer in time") }
     for id in rested { c.attempt(id) }
-    c.host_tick()
+    for s in 0..c.service.len() { c.host_tick(s) }
     c.circuits.retain({ x => !x.dead })
 }
 
@@ -476,8 +477,8 @@ fn Client.relay_cell(mut c: Client, i: u64, cell: RelayCell) fails { Bad } {
             c.circuits[i].hops.push(hop)
             c.extend(i)?
         }
-        35 => if goal is .Point(n) { c.called(n, cell.data) }
-        38 => if goal is .Point(n) { c.hosted(.Up(n)) }
+        35 => if goal is .Point(s, n) { c.called(s, n, cell.data) }
+        38 => if goal is .Point(s, n) { c.hosted(s, .Up(n)) }
         39 => if goal is .Meeting(conn) {
             let Some(x) = c.conns.find_index({ x => x.id == conn }) else { return }
             if c.conns[x].meeting_ready { return }
@@ -556,7 +557,7 @@ fn Client.built(mut c: Client, i: u64) fails { Bad } {
             let body = introduce(intro, c.conns[x].secret, c.conns[x].sub, c.conns[x].cookie, meeting, c.conns[x].pass)?
             let _ = c.relay_send(i, 34, 0, body)
         }
-        .Point(_) | .Upload(_) | .Answer(_) => c.host_built(i)?
+        .Point(_, _) | .Upload(_, _) | .Answer(_) => c.host_built(i)?
     }
 }
 
@@ -583,7 +584,7 @@ fn Client.lost(mut c: Client, i: u64, why: str) fails { Bad } {
     c.destroy(i)
     // Any relay on an unfinished path may be the broken one, so take another path to the same step.
     // The host asks for an introduction point at another relay instead.
-    if unbuilt && !(goal is .Point(_)) && again < MAX_REBUILDS && c.rebuild(goal, path[path.len() - 1]) {
+    if unbuilt && !(goal is .Point(_, _)) && again < MAX_REBUILDS && c.rebuild(goal, path[path.len() - 1]) {
         let last = c.circuits.len() - 1
         c.circuits[last].again = again + 1
         return
@@ -599,8 +600,8 @@ fn Client.lost(mut c: Client, i: u64, why: str) fails { Bad } {
             if c.conns.any({ x => x.id == conn && x.is_open }) { c.close(conn); c.events.push(.Closed(conn)) }
             else { c.retry(conn, why) }
         }
-        .Point(n) => { c.drop_point(n); c.hosted(.Down(n)) }
-        .Upload(id) => c.posted(id, false)
+        .Point(s, n) => { c.drop_point(s, n); c.hosted(s, .Down(n)) }
+        .Upload(s, id) => c.posted(s, id, false)
         .Answer(conn) => c.hang_up(conn)
     }
 }
@@ -803,7 +804,7 @@ fn Client.document(mut c: Client, i: u64, job: Job, body: [u8]) fails { Bad } {
                 .Err(e) => c.find_descriptor(conn, e.why)
             }
         }
-        .Upload(id) => c.posted(id, true)
+        .Upload(s, id) => c.posted(s, id, true)
         .Connection(_) => {}
     }
     if c.circuits[i].goal is .Directory && c.loading.is_some() && c.circuits[i].streams.is_empty() { c.use_directory(i)? }
@@ -845,7 +846,7 @@ fn Client.use_directory(mut c: Client, i: u64) fails { Bad } {
     c.consensus = .Some(d)
     c.destroy(i)
     if first { c.events.push(.Ready) }
-    c.place_host()
+    for s in 0..c.service.len() { c.place_host(s) }
 }
 
 /// Whether the relay list has exactly this relay, at this address. The bridge is not one of them.

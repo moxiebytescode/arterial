@@ -3,10 +3,12 @@
 /// which this program starts and records. `PAGES` has the pages from web/check.
 ///   rooms    three members: rooms, files, a member away, the creator away, and the forwarder gone and back
 ///   tabs     two browsers of one member, reloads during a file, and a tab that must host again
+///   two      one member in two communities in one tab
 ///   hidden   a tab hidden for six minutes
 ///   earlier  a community made with an earlier page
 namespace arterial.e2e.community
 
+const UNREAD: str = arterial.e2e.communities.UNREAD
 const COMMUNITY: str = "Quartz Harbour"
 const HELLO: str = "Synthetic greeting for the room"
 const AWAY: str = "Written while Dee was away"
@@ -29,12 +31,13 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         try {
             let a = std.os.args()
-            if a.len() != 6 { fail arterial.e2e.Problem { what: "usage: arterial.e2e.community rooms | tabs | hidden | earlier CHROME PAGES CLIENT_CONF PORT WORK_DIR" } }
+            if a.len() != 6 { fail arterial.e2e.Problem { what: "usage: arterial.e2e.community rooms | tabs | two | hidden | earlier CHROME PAGES CLIENT_CONF PORT WORK_DIR" } }
             std.sys.Fs.make_dir_all(a[5])?
             let s = Setup { chrome: a[1].clone(), pages: a[2].clone(), config: a[3].clone(), port: a[4].clone(), dir: a[5].clone() }
             match a[0] {
                 "rooms" => rooms(s)?
                 "tabs" => tabs(s)?
+                "two" => two(s)?
                 "hidden" => hidden(s)?
                 "earlier" => earlier(s)?
                 part => fail arterial.e2e.Problem { what: "no part $part" }
@@ -79,7 +82,7 @@ window.hosted=0; window.mute=false; window.gap=0; window.given=0;
         const made=await real.apply(WebAssembly,args), tor=made.exports;
         if (!tor?.tor_host) return made;
         return {exports:{...tor,
-            tor_host:(...a) => { const ok=tor.tor_host(...a); hosted+=ok; return ok; },
+            tor_host:(...a) => { const address=tor.tor_host(...a); if (address) hosted++; return address; },
             tor_dial:(...a) => mute ? 0n : tor.tor_dial(...a),
             tor_send:(...a) => { given+=a[3]; return tor.tor_send(...a); },
             tor_receive:(...a) => {
@@ -141,10 +144,10 @@ fn hears(mut b: arterial.e2e.Browser, words: str) needs { std.sys.Clock } fails 
 }
 
 /// Creates the community in Ada's browser. Her tab is alone in it.
-fn create(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+fn create(mut b: arterial.e2e.Browser, url: str, title: str = COMMUNITY, me: str = "Ada") needs { std.sys.Clock } fails { arterial.e2e.Problem } {
     load(mut b, url)?
-    b.type_into("#community", COMMUNITY)?
-    b.type_into("#myname", "Ada")?
+    b.type_into("#community", title)?
+    b.type_into("#myname", me)?
     b.type_into("#pass", "synthetic vault only")?
     b.click("#useTor")?
     b.wait_for("Tor", "document.querySelector('#networkState').textContent==='Connected to Tor.'", 60_000)?
@@ -393,6 +396,99 @@ fn tabs(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys
     check("after the forwarder restarted, the tab hosts its address again", laptop.count("hosted")? == 2)?
     check("the tabs used only the forwarder", only_tor(mut ada, s)? && only_tor(mut laptop, s)?)?
     check("no page errors", ada.errors.is_empty() && laptop.errors.is_empty() && phone.errors.is_empty())?
+}
+
+/// Opens #general of the community on screen.
+fn general(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.click("#nav-chat")?
+    b.click(".rooms [data-name=general]")?
+}
+
+/// Ada is in Lab with Grace and in Club with Dee. Her one tab hosts an address in each.
+fn two(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let dir = s.dir
+    let ada = arterial.e2e.Browser.start(s.chrome, "$dir/ada", "Ada")?
+    defer ada.quit()
+    let grace = arterial.e2e.Browser.start(s.chrome, "$dir/grace", "Grace")?
+    defer grace.quit()
+    let dee = arterial.e2e.Browser.start(s.chrome, "$dir/dee", "Dee")?
+    defer dee.quit()
+    let pipe = s.forward("pipe.tap")?
+    defer pipe.stop()
+    create(mut ada, s.page(), "Lab")?
+    connected(mut ada)?
+    let lab = invite(mut ada, "Grace")?
+    ada.click("#closeInvite")?
+    create(mut dee, s.page(), "Club", "Dee")?
+    connected(mut dee)?
+    dee.click("#inviteSomeone")?
+    dee.type_into("#guest", "Ada")?
+    dee.click("#makeInvite")?
+    dee.wait_for("an invite", "document.querySelector('#inviteName').textContent==='Invite Ada'")?
+    let club = dee.text("document.querySelector('#guestKey').value")?
+    dee.click("#closeInvite")?
+    general(mut dee)?
+    join(mut grace, s, lab)?
+    ada.click("#me-add")?
+    ada.type_into("#addTicket", club)?
+    ada.wait_for("what the invite says", "document.querySelector('#addSeen').textContent==='Club. You join as Ada.'")?
+    ada.click("#addSave")?
+    ada.wait_for("Club on screen", "document.querySelector('[data-testid=join-status]').textContent==='Club'")?
+    connected(mut ada)?
+    general(mut ada)?
+
+    // Club is on her screen all the time.
+    say(mut dee, HELLO)?
+    hears(mut ada, HELLO)?
+    say(mut grace, AWAY)?
+    ada.wait_for("a message in Lab", "$UNREAD('Lab')===1", 60_000)?
+    check("with Club on screen, both communities deliver", ada.eval("$UNREAD('Club')===0 && !document.body.innerText.includes('$AWAY')")?.as_bool() ?? false)?
+    check("one connection to Tor hosts an address for each", ada.count("hosted")? == 2 && ada.count("dialed.length")? == 1)?
+    // Now Ada's tab calls nobody, so Grace can reach it only at its own address for Lab.
+    let _ = ada.eval("mute=true; 0")?
+    join(mut grace, s, "")?
+    std.sys.Fs.write("$dir/lab.bin", std.rand.stream_bytes(86, 400_000))?
+    grace.choose_file("#file", "$dir/lab.bin")?
+    say(mut grace, GONE)?
+    grace.wait_for("a sent file", "document.querySelectorAll('#thread .mine').length===2 && !document.querySelector('[data-state=queued]')", 60_000)?
+    ada.wait_for("two in Lab", "$UNREAD('Lab')===2", 60_000)?
+    check("a member who returned finds the community behind at its own address", true)?
+    arterial.e2e.communities.show(mut ada, "Lab")?
+    general(mut ada)?
+    hears(mut ada, GONE)?
+    ada.wait_for("the file in Lab", "document.querySelectorAll('#thread [data-state=received] [data-testid=save]').length===1", 60_000)?
+    say(mut ada, HELD)?
+    hears(mut grace, HELD)?
+    say(mut dee, FIRST)?
+    ada.wait_for("one in Club", "$UNREAD('Club')===1", 60_000)?
+    check("and the other way round, while nothing of one shows in the other", ada.eval("!document.body.innerText.includes('$HELLO')")?.as_bool() ?? false)?
+    check("Dee and Grace see only their own community", dee.eval("!document.body.innerText.includes('$HELD') && !document.body.innerText.includes('Grace')")?.as_bool() ?? false)?
+
+    ada.click("#lock")?
+    ada.wait_for("the locked page", "document.body?.dataset.ready==='yes' && document.querySelector('#gate')")?
+    // A page that gives everything to the first community. It opens the same profile.
+    let source = arterial.e2e.rules.any_script(std.text.from_utf8_lossy(std.sys.Fs.read("${s.pages}/tor.html")?))?
+    std.sys.Fs.write("${s.pages}/mixed.html", std.bytes.of_str(arterial.e2e.rules.swap(source, "home = joined.get(at);", "home = joined.values().next().value;")?))?
+    say(mut dee, SECOND)?
+    reopen(mut ada, s.page("mixed"))?
+    ada.wait_for("both communities", "document.querySelectorAll('#communities [data-community]').length===2")?
+    ada.idle(15_000)?
+    check("a page that uses the first community's connections for the other delivers nothing there", ada.eval("$UNREAD('Club')===0")?.as_bool() ?? false)?
+    reopen(mut ada, s.page())?
+    ada.wait_for("the message in Club", "$UNREAD('Club')===1 && $UNREAD('Lab')===0", 60_000)?
+    check("after the right page opened again, both are back and the message arrives", ada.count("hosted")? == 2 && ada.count("dialed.length")? == 1)?
+    check("the tabs used only the forwarder", only_tor(mut ada, s)? && only_tor(mut grace, s)? && only_tor(mut dee, s)?)?
+    check("no page errors", ada.errors.is_empty() && grace.errors.is_empty() && dee.errors.is_empty())?
+}
+
+/// Unlocks Ada's profile in the page at `url`.
+fn reopen(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.visit("about:blank")?
+    load(mut b, url)?
+    b.click("[data-mode=resume]")?
+    b.type_into("#pass", "synthetic vault only")?
+    b.click("#resume")?
+    b.wait_for("Tor", "document.querySelector('#torState[data-state=connected]')", 60_000)?
 }
 
 fn lost(mut b: arterial.e2e.Browser) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
