@@ -60,6 +60,8 @@ At eight or more, the page refuses another community and says to make a separate
 A member who sends faster than the tab can take, or keeps many connections open, cannot fill its memory.
 
 - Three devices at the same time. A fourth waits until one of them has been silent for 30 seconds.
+- A page that closes cannot say so. Others keep its connection until a minute of silence. If somebody returns sooner
+  and the only device online still holds their old connection, their messages can take about that minute.
 - Three calls waiting to open in Tor and three connections still greeting for each listed key. Keys outside the roster share two at each stage. Both addresses count towards the same limits.
 - 64 waiting requests or 5 MiB for each device. Four requests, one of them large, are worked on at once. Above that the tab stops reading from that connection, and Tor holds the sender back. A sender who ignores Tor's limit is cut off.
 - 20 MiB of the tab's own files at once.
