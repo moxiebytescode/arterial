@@ -1,0 +1,241 @@
+/// A profile with two hardware keys, in real Chrome. Two virtual authenticators stand in for them, and only
+/// the one that is `touched` answers.
+namespace arterial.e2e.keys
+
+const URL: str = "http://localhost:17912/"
+const ONLINE: str = "document.querySelector('[data-link=online]') && document.querySelector('#account').textContent.includes('Key holder')"
+const LOCKED: str = "document.body?.dataset.ready==='yes' && document.querySelector('#resume')?.checkVisibility() && document.querySelector('#keyInfo').checkVisibility()"
+/// Reads and changes the saved records directly. `later` holds copies that a person who took a key might have kept.
+const SHELF: str = r#"(() => {
+    const opened = new Promise(done => { const r = indexedDB.open('arterial-v2'); r.onsuccess = () => done(r.result); });
+    const ask = async work => { const db = await opened, tx = db.transaction('vaults','readwrite'), r = work(tx.objectStore('vaults'));
+        return new Promise((done,no) => { tx.oncomplete = () => done(r.result); tx.onabort = () => no(tx.error); }); };
+    globalThis.shelf = {
+        names: () => ask(s => s.getAllKeys()),
+        only: async () => { const [name] = await shelf.names(); return ask(s => s.get(name)); },
+        put: async record => { const [name] = await shelf.names(); await ask(s => s.put(record,name)); return true; }
+    };
+    return true;
+})()"#
+
+/// Another authenticator, as Chrome names it. `modern` ones can encrypt a profile.
+fn authenticator(mut b: arterial.e2e.Browser, transport: str, modern: bool) -> str
+    needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let prf = if modern { ",\"ctap2Version\":\"ctap2_1\",\"hasPrf\":true,\"hasHmacSecret\":true" } else { "" }
+    let made = b.call("WebAuthn.addVirtualAuthenticator", "{\"options\":{\"protocol\":\"ctap2\",\"transport\":\"$transport\",\"hasResidentKey\":true,\"hasUserVerification\":true,\"isUserVerified\":true,\"automaticPresenceSimulation\":false$prf}}")?
+    let .Some(id) = made.get_view("authenticatorId") else { fail arterial.e2e.Problem { what: "no authenticator" } }
+    id.as_str() ?? fail arterial.e2e.Problem { what: "no authenticator ID" }
+}
+
+fn touch(mut b: arterial.e2e.Browser, all: [str], key: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    for id in all {
+        let _ = b.call("WebAuthn.setAutomaticPresenceSimulation", "{\"authenticatorId\":${arterial.e2e.quote(id)},\"enabled\":${id == key}}")?
+    }
+}
+
+/// Empties a virtual authenticator.
+fn forget(mut b: arterial.e2e.Browser, key: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.call("WebAuthn.clearCredentials", "{\"authenticatorId\":${arterial.e2e.quote(key)}}")?
+}
+
+fn load(mut b: arterial.e2e.Browser, path: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.visit("$URL$path")?
+    b.wait_for("the page", "document.body?.dataset.ready==='yes' && document.querySelector('#switchMethod').checkVisibility()")?
+    let _ = b.eval(SHELF)?
+}
+
+fn lock(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.click("#lock")?
+    b.wait_for("the locked page", LOCKED)?
+    let _ = b.eval(SHELF)?
+}
+
+fn opens(mut b: arterial.e2e.Browser, what: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.click("#resume")?
+    b.wait_for(what, ONLINE)?
+}
+
+fn refuses(mut b: arterial.e2e.Browser, what: str, words: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.click("#resume")?
+    b.wait_for(what, "document.querySelector('#problem')?.textContent.includes(${arterial.e2e.quote(words)}) && !document.querySelector('#gate').inert")?
+}
+
+fn dialog(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.click("#me summary")?
+    b.click("#me-keys")?
+    b.wait_for("the dialog", "document.querySelector('#keys').open && document.querySelector('#keysBody').contains(document.activeElement)")?
+}
+
+fn says(mut b: arterial.e2e.Browser, css: str, words: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.wait_for("“$words”", "document.querySelector('$css').textContent.includes(${arterial.e2e.quote(words)}) && !document.querySelector('#closeKeys').disabled")?
+}
+
+fn close(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.click("#closeKeys")?
+    b.wait_for("focus back on the account button", "document.activeElement===document.querySelector('#me summary')")?
+}
+
+fn truth(mut b: arterial.e2e.Browser, what: str, js: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    if !(b.eval(js)?.as_bool() ?? false) { fail arterial.e2e.Problem { what: what.clone() } }
+}
+
+fn remove(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    dialog(mut b)?
+    b.click("#removeKey")?
+    b.wait_for("the question", "document.activeElement.id==='keepKey'")?
+    b.click("#confirmRemove")?
+    says(mut b, "#keysState", "Key removed")?
+}
+
+fn copy(mut b: arterial.e2e.Browser) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.text("shelf.only().then(r => JSON.stringify(r.keys.map(k => Object.fromEntries(Object.entries(k).map(([n,v]) => [n,new Uint8Array(v).toBase64()])))))")?
+}
+
+/// Puts the removed key's old wrap back into the record.
+fn splice(mut b: arterial.e2e.Browser, taken: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    truth(mut b, "the old wrap goes back", "shelf.only().then(async r => { const old = $taken.map(k => Object.fromEntries(Object.entries(k).map(([n,v]) => [n,Uint8Array.fromBase64(v)]))); const now = r.keys[0].id.toBase64(); return shelf.put({...r,keys:[r.keys[0],old.find(k => k.id.toBase64()!==now)]}); })")?
+}
+
+/// Saves the file shown in Files as an encrypted one and returns its path.
+fn export(mut b: arterial.e2e.Browser, dir: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    b.download_to(dir)?
+    b.click("[data-act=files-export]")?
+    let path = "$dir/attachment.arterial"
+    for _ in 0..100 { if std.sys.Fs.exists(path)? { return path }; b.idle(100)? }
+    fail arterial.e2e.Problem { what: "nothing was exported to $dir" }
+}
+
+fn imports(mut b: arterial.e2e.Browser, what: str, path: str, digest: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.click("#nav-Files")?
+    let shown = "(document.querySelector('#file-preview')?.dataset.key ?? '')"
+    let before = b.text(shown)?
+    b.choose_file("#open-export", path)?
+    b.wait_for(what, "$shown!==${arterial.e2e.quote(before)} && document.querySelector('#file-info')?.textContent.includes('$digest')")?
+}
+
+pub fn run(chrome: str, page: str, dir: str) needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    let b = arterial.e2e.Browser.start(chrome, "$dir/keys", "Keys")?
+    defer b.quit()
+    let earlier = std.sys.Fs.exists("$dir/earlier.html")?
+    load(mut b, if earlier { "earlier" } else { "" })?
+    let _ = b.call("WebAuthn.enable", "{}")?
+    let first = authenticator(mut b, "internal", true)?
+    let second = authenticator(mut b, "usb", true)?
+    let old = authenticator(mut b, "usb", false)?
+    let all = [first.clone(), second.clone(), old.clone()]
+    touch(mut b, all, first)?
+    b.type_into("#community","Key lab")?
+    b.type_into("#myname","Key holder")?
+    b.click("#switchMethod")?
+    b.click("#create")?
+    b.wait_for("a profile with one key", ONLINE)?
+    b.click("#nav-Files")?
+    let bytes = std.rand.stream_bytes(78, 4096)
+    let digest = std.enc.hex_str(std.crypto.sha256(bytes))
+    std.sys.Fs.write("$dir/sample.bin", bytes)?
+    b.choose_file("#local-file", "$dir/sample.bin")?
+    b.wait_for("the file", "document.querySelector('#file-info')?.textContent.includes('$digest')")?
+    let with_one = export(mut b, "$dir/one")?
+    lock(mut b)?
+    if earlier {
+        load(mut b, "")?
+        std.sys.Stdio.eprintln("ok   the next step opens a profile made by the earlier page")
+    }
+    opens(mut b, "the profile with one key")?
+    truth(mut b, "one key changes nothing in the record", "shelf.only().then(r => Object.keys(r).sort().join()==='data,iv,salt')")?
+
+    let _ = b.call("Emulation.setDeviceMetricsOverride", "{\"width\":360,\"height\":640,\"deviceScaleFactor\":1,\"mobile\":true}")?
+    dialog(mut b)?
+    truth(mut b, "the dialog fits a 360 pixel wide page", "(() => { const d = document.querySelector('#keys'), at = e => document.querySelector(e).getBoundingClientRect(); return d.scrollWidth<=d.clientWidth && document.documentElement.scrollWidth<=360 && at('#closeKeys').left>=at('#keysTitle').right && at('#closeKeys').top<at('#keysTitle').bottom; })()")?
+    close(mut b)?
+    let _ = b.call("Emulation.clearDeviceMetricsOverride", "{}")?
+
+    // Refused keys, and a disk that fills up, leave everything as it was.
+    dialog(mut b)?
+    b.click("#addKey")?
+    says(mut b, "#keysProblem", "already opens a profile")?
+    touch(mut b, all, old)?
+    b.click("#addKey")?
+    says(mut b, "#keysProblem", "hmac-secret")?
+    touch(mut b, all, second)?
+    let _ = b.eval(r#"(() => { const put = IDBObjectStore.prototype.put;
+        IDBObjectStore.prototype.put = function(value,...rest) {
+            if (!value.keys) return put.call(this,value,...rest);
+            IDBObjectStore.prototype.put = put;
+            throw new DOMException('full','QuotaExceededError');
+        }; return true; })()"#)?
+    b.click("#addKey")?
+    says(mut b, "#keysProblem", "nothing changed")?
+    // A key keeps the entry of an attempt that failed later, and Chrome would choose that one.
+    forget(mut b, second)?
+    truth(mut b, "a failed change left the record alone", "shelf.only().then(r => Object.keys(r).sort().join()==='data,iv,salt')")?
+    close(mut b)?
+    lock(mut b)?
+    touch(mut b, all, first)?
+    opens(mut b, "the profile after a failed change")?
+    dialog(mut b)?
+    touch(mut b, all, second)?
+    b.click("#addKey")?
+    says(mut b, "#keysState", "Backup key added")?
+    truth(mut b, "two wraps in one record", "shelf.only().then(r => Object.keys(r).sort().join()==='data,iv,keys' && r.keys.length===2 && r.keys.every(k => Object.keys(k).sort().join()==='data,id,iv,salt' && k.data.byteLength===48))")?
+    close(mut b)?
+    std.sys.Stdio.eprintln("ok   a second key is added, and a used key, an old key and a full disk change nothing")
+
+    // Both keys lead to one profile, and so to one lock.
+    imports(mut b, "an export from before the second key", with_one, digest)?
+    let with_two = export(mut b, "$dir/two")?
+    lock(mut b)?
+    opens(mut b, "the second key")?
+    // A second page of this browser, inside the first so that both see the same virtual authenticators.
+    let _ = b.eval("(() => { const f = document.createElement('iframe'); f.id='twin'; f.src='/'; f.style='position:fixed;inset:0;width:600px;height:600px;z-index:9'; document.body.append(f); return true; })()")?
+    b.wait_for("the second page", "document.querySelector('#twin').contentDocument.body?.dataset.ready==='yes'")?
+    touch(mut b, all, first)?
+    let _ = b.eval("(() => { const w = document.querySelector('#twin').contentWindow; w.focus(); w.document.querySelector('#resume').click(); return true; })()")?
+    b.wait_for("one lock for both keys", "document.querySelector('#twin').contentDocument.querySelector('#problem').textContent.includes('already open in another tab')")?
+    let _ = b.eval("document.querySelector('#twin').remove()")?
+    touch(mut b, all, second)?
+    b.click("#nav-Files")?
+    b.wait_for("the same files", "document.querySelector('.file-items')?.innerText.includes('sample.bin')")?
+
+    // What someone with the first key could have copied before it is removed.
+    let taken = copy(mut b)?
+    remove(mut b)?
+    truth(mut b, "one wrap is left", "shelf.only().then(r => r.keys.length===1)")?
+    close(mut b)?
+    imports(mut b, "an export from before both changes", with_one, digest)?
+    imports(mut b, "an export from between the changes", with_two, digest)?
+    lock(mut b)?
+    touch(mut b, all, first)?
+    refuses(mut b, "the removed key", "doesn’t open a profile here")?
+    splice(mut b, taken)?
+    refuses(mut b, "the removed key with its old wrap", "could not decrypt")?
+    touch(mut b, all, second)?
+    opens(mut b, "the key that stayed")?
+    std.sys.Stdio.eprintln("ok   either key opens the profile, and a removed one opens nothing, even with its old wrap")
+    if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "key console error: ${b.errors[0]}" } }
+
+    // The same steps in a page that keeps the profile key when a key goes. There the removed key still opens
+    // the profile, so the refusal above comes from the new profile key.
+    std.sys.Fs.write("$dir/broken.html", std.bytes.of_str(arterial.e2e.rules.any_script(arterial.e2e.rules.swap(
+        std.text.from_utf8_lossy(std.sys.Fs.read(page)?), "const raw = random(32);", "const raw = await profileKey(open);")?)?))?
+    lock(mut b)?
+    load(mut b, "broken")?
+    opens(mut b, "the profile in the broken page")?
+    // Takes the wrap from above out again.
+    remove(mut b)?
+    // It still holds the entry that was removed, and Chrome would choose that one.
+    forget(mut b, first)?
+    touch(mut b, all, first)?
+    b.click("#addKey")?
+    says(mut b, "#keysState", "Backup key added")?
+    let taken = copy(mut b)?
+    close(mut b)?
+    remove(mut b)?
+    close(mut b)?
+    lock(mut b)?
+    splice(mut b, taken)?
+    opens(mut b, "the broken page lets the removed key in")?
+    std.sys.Stdio.eprintln("ok   only the new profile key keeps a removed key out")
+}
