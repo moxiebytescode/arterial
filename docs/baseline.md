@@ -6,10 +6,10 @@ Use synthetic data only. There is one browser build. It can include the [private
 
 Run `./web/bundle` from the project root. Open `build/arterial.html` in recent desktop Chrome or Firefox. The printed SHA-256 describes that file. Verify it through a separately trusted channel before sharing. A new disposable signing key makes each build different. The embedded verifier cannot protect against a replaced HTML file.
 
-1. Select **Create**. Enter a community name such as The Lab and your display name, for example Ada. Choose a password of at least 12 characters or select **Generate password**. Save the generated value before continuing. Each click uses 32 fresh random bytes. The clipboard may retain copied text. On a compatible HTTPS hostname or localhost you can also choose **Use a passkey instead**. See [local storage](#local-storage) for requirements.
+1. Select **Create**. Enter a community name such as The Lab and your display name, for example Ada. Choose a password of at least 12 characters or select **Generate password**. Save the generated value before continuing. Each click uses 32 fresh random bytes. The clipboard may retain copied text. On a compatible HTTPS hostname or localhost you can also choose **Use a passkey or security key**. See [local storage](#local-storage) for requirements.
 2. Select **Create community**. You can start alone. Every member’s tab keeps a [mailbox](#every-tab-helps) in its encrypted profile. Locking or closing the tab stops it from helping. The question mark in the system bar opens the desktop guide. Each app’s question mark opens its own guide. Close Help with Escape.
 3. Choose **+ Invite** in Chat or Directory, enter a guest display name such as Grace and select **Create private invite**. This immediately adds a permanent membership. Arterial does no name lookup and sends no notification. Select **Copy invite** and share the entire text privately. Anyone with it can join as Grace. The creator provisions each identity and knows each guest’s keys.
-   - To try both sides locally, keep the creator tab unlocked and choose **Open guest tab** after copying. Paste the invite, check the community and name, and choose a separate password or passkey. Select **Join community**. On later visits use **Unlock** at the same address in the same browser profile.
+   - To try both sides locally, keep the creator tab unlocked and choose **Open guest tab** after copying. Paste the invite, check the community and name, and choose a separate password or key. Select **Join community**. On later visits use **Unlock** at the same address in the same browser profile.
    - For a different guest use **Invite someone else**. For the same guest use **Invite → View existing invites**. At capacity **Invites** opens the saved invites directly. Each of the seven guests has a separate invite.
 4. From the desktop, open **Chat** and choose **#general**. Send a room message or choose a person under **Direct messages**. Directory listings are optional. Try closing Grace’s tab and sending a small attachment from Ada. Keep Ada open. In a new tab choose **Unlock** and enter Grace’s password. If several profiles match, choose by display name and community. Open the room, save the encrypted attachment and compare its digest via **Files → Open encrypted → File details**. Tabs in one browser profile at the same origin use BroadcastChannel. Sharing a static HTML address by itself gives another device no connection to the mailbox.
 5. To connect another device in a Standard community, both members open **Pair trusted devices**. Both accept IP exposure. Exchange the offer and answer privately, and repeat after reload. Direct links use WebRTC without public ICE servers. A volunteer from outside the community can also hold mail: give them the roster ticket from **Connections → Add a backup mailbox**. They paste it in **Join** and choose **Host mailbox**.
@@ -235,13 +235,27 @@ Encrypted downloads use a fresh IV, separate authenticated context and a generic
 
 Automated tests keep their profiles in temporary encrypted mounts and discard the mount keys. The test scripts require FUSE 3, gocryptfs and a working user mount. The desktop does not. None of this encrypts earlier profiles, terminal scrollback, browser history, clipboard, swap, crash reports, OS caches or files selected from disk. Invites carry private seeds.
 
-### Optional passkeys for local encryption
+### Passkeys and hardware security keys
 
-Use a private HTTPS hostname or localhost. The standalone peer build offers **Use a passkey instead** when the browser can request WebAuthn. The provider must support discoverable passkeys, user verification and the [WebAuthn PRF extension](https://www.w3.org/TR/webauthn-3/#prf-extension). The app requests a random, anonymous Arterial label, so the provider does not need the community or display name. A provider may sync credentials or keep a credential even when setup fails. Use a disposable test provider.
+Use a private HTTPS hostname or localhost. The page offers **Use a passkey or security key** when the browser can request WebAuthn. A hardware security key works as well as a passkey. Either must support discoverable credentials, user verification and the [WebAuthn PRF extension](https://www.w3.org/TR/webauthn-3/#prf-extension), which security keys call `hmac-secret`. A key without it is refused, and the page says that it may be too old and to try a newer one. The app requests a random, anonymous Arterial label, so the provider does not need the community or display name.
 
-The browser returns the PRF output during creation or a second verification. The Blood admission rule requires user presence, verification, an ID of 1–1023 bytes and a 32-byte result. WebCrypto derives the snapshot key with HKDF-SHA-256, the record salt and a profile-specific context. The PRF input includes the exact origin. Only the credential ID hash locates a snapshot under `peer-pk1/`. Decryption authenticates the data before loading. The app neither saves the PRF output nor sends it to the mailbox. This local unlock flow makes no server authentication or post-quantum passkey claim.
+The browser returns the PRF output during creation or a second verification. The Blood admission rule requires user presence, verification, an ID of 1–1023 bytes and a 32-byte result. The PRF input includes the exact origin. The app neither saves the PRF output nor sends it to the mailbox. This makes no server authentication or post-quantum claim for the key.
 
-Return to the same browser profile, address and port. Use **Unlock with passkey**. If password profiles also exist, choose **Use a passkey instead** first. Losing the credential or the local data loses access. A synced credential alone cannot restore messages. There is no password fallback on passkey profiles, conversion of existing profiles or password recovery.
+**One key.** The record is `peer-pk1/<SHA-256 of the credential ID>` with `salt`, `iv` and `data`. WebCrypto derives the profile key from the PRF output with HKDF-SHA-256, the salt and a context that names the record. This format has not changed, so earlier profiles open as they are.
+
+**A backup key.** Open the person icon and choose **Unlock keys → Add backup key**. A profile has at most two keys, and either opens it. The record keeps its name, so both keys take the same Web Lock. It now holds `keys`, `iv` and `data`. `keys` has the credential ID, `salt`, `iv` and `data` of each key, where `data` is the profile key encrypted for that hardware key. The profile key is random.
+
+**Every change of keys draws a new profile key** and replaces the whole record in one IndexedDB write. Before that write commits the old record opens, and afterwards the new one does. If the write fails, the page says that nothing changed.
+
+**Removing a key.** Only the key that is not in use can be removed, so the last key stays, and the one that stays has just been shown to work. The removed key opens nothing that is stored afterwards. **A copy of the browser data made before the removal still opens with the removed key.** Nothing can prevent this. The browser may also keep old blocks on the disk for a while.
+
+**Encrypted exports** use the profile key. Earlier profile keys are kept inside the encrypted profile, so an export made before a key was added or removed still opens there. Someone with a removed key and an old copy of the record can also open exports that were made before the removal.
+
+**A key that already opens a profile in this browser is refused.** The browser asks the authenticator, and [`add_key`](../web/vault.blood) checks the saved records. A record with one key holds only a hash of its credential ID. So `localStorage` lists the IDs that the page has seen under `arterial-keys`. They are public. Without that list, or for an earlier profile not opened since, the page cannot tell that a new credential is on the same hardware key.
+
+The page cannot delete the entry on a hardware key. After a failed attempt or a removal the key may offer more than one Arterial entry, and only one opens the profile.
+
+Return to the same browser profile, address and port, and use **Unlock with your key**. Losing every key or the local data loses access. A synced credential alone cannot restore messages. Password profiles stay as they are. A profile cannot mix a password and keys, or change from one to the other.
 
 ## Tor communities
 
@@ -277,7 +291,7 @@ Use the pinned Blood 0.0.24 compiler through the scripts. Set CHROME to a deskto
 | --- | --- |
 | `./check` | Type check, lint, Blood tests, the encrypted test mount and `./web/check` |
 | `./web/check` | Three-member rooms, membership changes, room file digest, guest DMs, four profiles, manual direct channels, listing verification, a room poll with changed and offline votes, offline recovery after loss of first replica, two members paired without a volunteer, saved layout, wrong password, a damaged profile, a page that lost its post-quantum key, answers that wait for the save, a changed post-quantum signature, the revision on a held file |
-| `./web/check passkeys` | Chrome virtual authenticator on localhost port 17912, missing PRF refusal, successful enrollment and decryption after lock, snapshot fields. Also part of `./web/check` |
+| `./web/check passkeys` | Chrome virtual authenticator on localhost port 17912, missing PRF refusal, successful enrollment and decryption after lock, snapshot fields. A backup key: adding, unlocking with each, one lock for both, a used key, an old key and a full disk, removal, the removed key with its old wrap, exports from before each change. Also part of `./web/check` |
 | `./web/check firefox` | The checks of `./web/check` in Firefox, without passkeys |
 | `./web/check interop` | Embedded provider compatibility with Chrome Web Crypto |
 | `./web/check tor` | Tor community across three Chrome profiles: rooms, 400,000-byte file, a member away, the creator away and locked, a stalled and a damaged connection, forwarder loss and return, refusal by a copy without Tor or with a changed network, no other connection attempts, no plaintext at the exchange or forwarder |
@@ -289,6 +303,13 @@ Use the pinned Blood 0.0.24 compiler through the scripts. Set CHROME to a deskto
 The finite models in `web/web_tests.blood`, `web/vault_tests.blood`, `replay/community_tests.blood`, `replay/apps_tests.blood` and `replay/replicas_tests.blood` explore layout, vault admission, ticket roles, authority and two connected or disconnected stores. Each compares implementation transitions and requires a deliberately broken implementation to produce conformance drift. The replica model assumes delivery to each available store. Real transport is exercised separately. See [testing](testing.md) for delivery liveness, fairness, retry and revocation checks. These models do not verify cryptographic strength, browser internals, physical disk erasure or anonymity. Chrome checks are sampled flows on one Linux machine. No packet-level system egress audit, second physical device or production load test has run.
 
 ### Local verification record
+
+On 28 December 2026 the page's rules for invites, records, room updates, profiles and the gate moved from JavaScript to
+Blood, and profiles got a backup key. [`membership_tests.blood`](../replay/membership_tests.blood) holds 43 values that
+the previous JavaScript made and 88 that it accepted or refused, recorded before the move. All Blood tests passed, and so did
+`web/check` in its `peers`, `firefox`, `interop` and `tor` forms. A profile made by the previous page with a simulated key
+opened in this one, got a second key and lost the first. To repeat that, set `EARLIER` to a page built from an earlier
+version and run `web/check passkeys`. No real security key was tried.
 
 Some entries below describe the native node and the onion fixture. Both were removed on 27 December 2026, and their commands no longer exist.
 

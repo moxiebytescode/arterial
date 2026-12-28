@@ -186,7 +186,7 @@ Corners are square everywhere. Draw icons for Arterial in its 64-unit SVG view b
 
 **Buttons and fields.** A stamp brightens on hover. A secondary action has a 1px border and fills with a warm gray on hover. Keyboard focus uses a 2px accent outline offset by 2px, flush against textareas. Profile access sets Create, Join and Unlock as tabs and underlines the pressed choice in red. Put labels above fields and errors beside the affected task.
 
-**Community access.** A fresh browser starts on Create. Saved profiles start on Unlock, and a guest tab opens Join once. Show the community and member name after a valid paste. Keep the password and passkey choices beside the same field label. Invite opens a separate dialog so the private invite stays apart from volunteer tickets.
+**Community access.** A fresh browser starts on Create. Saved profiles start on Unlock, and a guest tab opens Join once. Show the community and member name after a valid paste. Keep the password and key choices beside the same field label. Invite opens a separate dialog so the private invite stays apart from volunteer tickets.
 
 **Help.** Keep Help available in the system bar before and after unlock. Each app has a question mark in its title bar that opens the relevant topic without changing the app. Pair the topic list with a scrollable article. On narrow screens, use a native topic selector above the article.
 

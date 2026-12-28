@@ -5,7 +5,7 @@ Milestone 1 does not settle these. Each one needs an explicit design decision.
 | Decision | What it does today | What must be settled |
 | --- | --- | --- |
 | Production end-to-end protocol | `Sealer.Experimental`, behind the `port.Sealer` service | Adopt an established, reviewed protocol and implementation, such as MLS or the Signal protocol. Both keep state for each conversation, so expect `Sealer` to change shape. |
-| Identity and key recovery | One seed for each profile. Clearing the profile loses it. | Device keys, several devices for one person, backup, and recovery |
+| Identity and key recovery | One seed for each profile. Clearing the profile loses it. A profile that opens with a passkey or security key can have a backup key. | Device keys, several devices for one person, backup of the data, and recovery |
 | Key discovery | The community’s creator signs every card | How strangers verify each other's keys |
 | Gateway and mailbox migration | Every member’s tab, and optional volunteers | How a member moves without a new identity. The member id does not depend on the node, so it can stay. |
 | Mailbox quotas and expiry | 256 messages and 16 attachments wait for each recipient. Nothing expires. | Expiry periods, limits for each sender, and how long to keep delivery records |
