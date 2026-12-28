@@ -41,7 +41,8 @@ the charter. Keep the longer chain if one extends the other. At a fork keep the 
 Apply changes after those the author saw, breaking ties by the admin’s place in the member list. An invite needs
 the same member list, and a private room edit needs the same room history and people. So two simultaneous invites
 can claim one place, but only one counts. The other author sees a saved notice to invite again. A guest who already
-used that invite sees a warning when their place is gone.
+used that invite sees a warning if they receive the signed change. On Tor, tabs that have already
+learned it close that guest’s connections, so the guest may never receive the change.
 
 When a role ends, only changes already in the creator’s charter stay. The author hears about any others on
 reconnecting. A new appointment starts a fresh chain at a random value. No date or counter can revive an old change.

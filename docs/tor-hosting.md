@@ -8,10 +8,18 @@ A shared address would need every member to hold its private key, and tabs would
 
 1. **Address.** It comes from the member's signing key on the signed roster and from the community's secret. Every member can work out the others' addresses. Only the owner can host one.
 2. **Hosting.** An open tab picks introduction relays, publishes its signed descriptor and renews both. It does so again after every new connection to Tor.
-3. **Who gets in.** A caller proves its key while it calls. The tab takes calls from keys on its roster, and a few from other keys, because a newcomer may be on a roster this tab has not seen. Then both sides greet each other. The caller shows its card, signed by the creator, and both prove their keys and the community's secret. Until that is done the caller gets no answer, and the connection closes.
+3. **Who gets in.** A caller proves its key while it calls. The tab takes calls from keys on its roster, and a few from other keys, because a newcomer may be on a roster this tab has not seen. Then both sides greet each other. The caller shows a card signed by the creator or already on the receiving tab’s signed board. Both prove their keys and the community’s secret. Until that is done the caller gets no answer, and the connection closes.
 4. **One connection for each pair.** Everyone calls everyone. If two tabs call each other, the connection dialed by the lower member id stays, and that side closes the other one. A tab that cannot reach somebody waits longer each time, from about 2 seconds to at most 120, separately for each member.
 5. **Sending.** Small packets go before pieces of files. About 256 KiB of file data is under way to all members together, and Tor leaves up to 24 KiB for each connection unreported. So a message does not wait behind a whole file. A file goes to one member after another, and does not wait for one who reads slower than 32 KB a second. A request whose connection ends goes out again on the next one, and the mailbox drops repeats.
 6. **Questions in turn.** An idle tab asks every second for missed mail and every five seconds for the directory. Someone who just came online is asked at once. After that it asks one tab at a time, in turn, and one more after each 3 seconds without an answer.
+
+## Changes to the roster
+
+A guest invited by an admin has no individual certificate. A member who knows the change, such as the admin, has to pass the signed board on before a tab accepts that guest’s call. Once two members know each other they can talk with both the creator and the admin away. A tab that knows neither the change nor anyone online who can tell it must wait.
+
+The roster mark names a state. It has no ordering. When marks differ, Blood checks the signed updates and can ask the tab with more information to send its own. A board packet of up to 1,200,000 bytes travels in the file lane, so chat can pass it.
+
+If competing invites give a place to another guest, tabs that learn the change cut the previous guest’s connections, drop their queue and call the new key. A cut-off guest may never see the change or its warning. The tab gives no roster or explanation to a key it no longer recognizes.
 
 ## Several communities in one tab
 
@@ -82,7 +90,7 @@ These are estimates from 15 seconds per idle setting. The 17 MB without question
 - The public Tor network, real distances, phones and battery savers. Chrome's Energy Saver may freeze a hidden tab, which then stops hosting until it is opened.
 - Eight members in browsers. The numbers above come from native programs.
 - Traffic and memory with several Tor communities, and simultaneous delivery in more than two. The limits above are checked in Blood tests.
-- Removing a member. A roster only grows, so nobody loses the right to call.
+- General member removal. Competing guest invites can change who holds a place.
 - Reaching a member who just left can take a while, because their old descriptor remains for up to three hours. Nobody else waits for that.
 
 ## Moving over

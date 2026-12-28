@@ -18,7 +18,7 @@ function connect(at) {
   const signed = (...packet) => isSigned(auth,...packet);
   // Which request of this tab an answer belongs to.
   const asked = new Map();
-  const revision = () => auth.rev;
+  const revision = () => link.tor ? String(auth.rev) : auth.rev;
   const policy = () => ({id:roomPacket,reply:true,rev:revision(),bytes:auth.packet});
   function publishPolicy() {
     if (!auth.rooms || stopped) return;
