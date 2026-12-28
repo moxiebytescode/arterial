@@ -7,7 +7,6 @@ namespace arterial.mailbox
 pub struct Roster { pub workspace: arterial.Key, pub name: str, pub members: Vec<arterial.Entry> }
 
 pub const MAX_WAITING_MESSAGES: u64 = 256
-pub const MAX_WAITING_BLOBS: u64 = 16
 /// The most letters in one `List` answer.
 priv const PAGE: u64 = 32
 
@@ -50,19 +49,11 @@ priv fn decide(roster: Roster, frame: [u8], board: Option<arterial.Board>, me: O
         .RoomPut { room, epoch, build, to, id, kind, sealed } => {
             let .Some(b) = board else { return .Refused(.Conflict) }
             if !b.admits(room, epoch, caller.id, to, true) { return .Refused(.Conflict) }
-            if build is .Some(key) && (kind != .Message || !may_post(caller.id, key, room)?) { return .Refused(.Conflict) }
+            if build is .Some(key) && (!may_post(caller.id, key, room)?) { return .Refused(.Conflict) }
             put(roster, caller.id, to, id, kind, sealed, now, me)?
         }
         .List => list(roster, caller.id)?
-        .Fetch { from_id, id } => {
-            match arterial.port.Store.get(slot(.Blob, caller.id, from_id, id))? {
-                .Some(held) => .Blob(arterial.unpack<Held>(held)?.sealed)
-                .None => .Refused(.Missing)
-            }
-        }
         .Ack(receipt) => {
-            // The message goes last: until it does, `list` repeats it and the client confirms again.
-            if receipt.blob is .Some(blob) { finish(.Blob, caller.id, receipt.from_id, blob)? }
             finish(.Message, caller.id, receipt.from_id, receipt.id)?
             .Done
         }
@@ -96,10 +87,9 @@ priv fn is_marked(what: str, id: arterial.Id) -> bool
     arterial.port.Store.get(mark(what, id))?.is_some()
 }
 
-priv fn box_name(kind: arterial.Kind) -> str { if kind is .Blob { "blob" } else { "mail" } }
 
-priv fn slot(kind: arterial.Kind, to: arterial.Id, from: arterial.Id, id: arterial.Id) -> str {
-    "${box_name(kind)}/${to.hex()}/${from.hex()}-${id.hex()}"
+priv fn slot(_kind: arterial.Kind, to: arterial.Id, from: arterial.Id, id: arterial.Id) -> str {
+    "mail/${to.hex()}/${from.hex()}-${id.hex()}"
 }
 
 /// Remembers that `to` already has this item, so a late repeat is not stored again.
@@ -120,9 +110,7 @@ priv fn put(
     roster: Roster, from: arterial.Id, to: arterial.Id, id: arterial.Id, kind: arterial.Kind, sealed: Vec<u8>, now_ms: u64,
     me: Option<arterial.Id>,
 ) -> arterial.Answer needs { arterial.port.Store } fails { std.Malformed, arterial.port.Unavailable } {
-    let (max_bytes, max_waiting) = if kind is .Blob { (arterial.MAX_BLOB, MAX_WAITING_BLOBS) }
-        else { (arterial.MAX_MESSAGE, MAX_WAITING_MESSAGES) }
-    if sealed.len() > max_bytes { return .Refused(.TooLarge) }
+    if sealed.len() > arterial.MAX_MESSAGE { return .Refused(.TooLarge) }
     if arterial.port.Store.get(tombstone(kind, to, from, id))?.is_some() { return .Done }
     let key = slot(kind, to, from, id)
     if arterial.port.Store.get(key)? is .Some(held) {
@@ -130,11 +118,10 @@ priv fn put(
     }
     // Only after the repeats above: an item this node already took stays taken.
     if !roster.members.any({ m => m.id == to }) || is_marked("revoked", to)? { return .Refused(.NoRecipient) }
-    if arterial.port.Store.keys("${box_name(kind)}/${to.hex()}/")?.len() >= max_waiting { return .Refused(.Full) }
+    if arterial.port.Store.keys("mail/${to.hex()}/")?.len() >= MAX_WAITING_MESSAGES { return .Refused(.Full) }
     if me is .Some(id) && to != id {
-        let mine = "${box_name(kind)}/${id.hex()}/"
-        let most = if kind is .Blob { MAX_HELD_BLOBS } else { MAX_HELD_MESSAGES }
-        if arterial.port.Store.keys("${box_name(kind)}/")?.count({ k => !k.starts_with(mine) }) >= most { return .Refused(.Full) }
+        let mine = "mail/${id.hex()}/"
+        if arterial.port.Store.keys("mail/")?.count({ k => !k.starts_with(mine) }) >= MAX_HELD_MESSAGES { return .Refused(.Full) }
     }
     arterial.port.Store.put(key, arterial.pack(Held { arrived_ms: now_ms, sealed: sealed.clone() }))?
     .Done

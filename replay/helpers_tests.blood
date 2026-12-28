@@ -44,7 +44,7 @@ impl verify.Model<Spread, Visit> for Helping {
                 if !s.up[1] || s.sent { return .None }
                 n.sent = s.up[0] || s.up[2]
                 // With nobody here she does not get past the first of several uploads.
-                if n.sent || !(m.room || m.file) {
+                if n.sent || !m.room {
                     for i in 0..3u64 { if s.up[i] && !s.done[i] { n.holds[i] = true } }
                 }
             }
@@ -140,8 +140,8 @@ impl verify.Sut<Spread, Visit> for Post {
         let dee = p.t.w.people[2].me.id.hex()
         for i in 0..3u64 {
             let d = p.t.disks[i]
-            s.holds[i] = d.count("mail/$dee/") == 1 && (!p.what.file || d.count("blob/$dee/") == 1)
-            s.done[i] = d.count("done/mail/$dee/") == 1 && (!p.what.file || d.count("done/blob/$dee/") == 1)
+            s.holds[i] = d.count("mail/$dee/") == 1
+            s.done[i] = d.count("done/mail/$dee/") == 1
         }
         s
     }
@@ -175,7 +175,7 @@ test "a room's message arrives the same way, also after its reader left the room
     ])
 }
 
-test "a room's attachment arrives with its message" {
+test "a room's file entry arrives with its message" {
     holds_for(Helping { room: true, file: true, old: false }, [
         ("helpers lose the signed original", .NoOriginal), ("tabs keep the rooms they opened with", .OldRooms)
     ])
@@ -183,7 +183,7 @@ test "a room's attachment arrives with its message" {
 
 test "mail kept by builds before the signatures still arrives" {
     holds_for(Helping { room: false, file: true, old: true }, [
-        ("unsigned mail is ignored", .NoLetters), ("unsigned files are ignored", .NoFile)
+        ("unsigned mail is ignored", .NoLetters)
     ])
 }
 
@@ -282,7 +282,7 @@ enum Result { None, Yes, Later, Lost }
 enum Event { Ask, Junk, Refused, Done, End }
 
 @derive(Copy, Eq, Show)
-enum Want { Upload, Tell, Mail, File }
+enum Want { Upload, Tell, Mail }
 
 @derive(Copy)
 struct Waiting { want: Want, creator: bool }
@@ -302,7 +302,7 @@ impl verify.Model<Waited, Event> for Waiting {
             // Asking again with the same tag changes nothing.
             .Ask => {
                 n.asked = true
-                if m.creator && m.want != .File { result = .Yes }
+                if m.creator { result = .Yes }
             }
             .Junk => n.junk = true
             .Refused | .Done => {
@@ -363,7 +363,6 @@ impl verify.Sut<Waited, Event> for OneRequest {
                     .Upload => .Put { to: who(o.t.w, 2).id, id: arterial.Id { raw: [9; 16] }, kind: .Message, sealed: [1] }
                     .Tell => .Publish(true)
                     .Mail => .List
-                    .File => .Fetch { from_id: grace, id: arterial.Id { raw: [8; 16] } }
                 }
                 let packet = o.t.packet(o.by, op)
                 o.t.next_tag = 1
@@ -398,7 +397,7 @@ impl verify.Sut<Waited, Event> for OneRequest {
 }
 
 test "every request gets one result whatever comes back" {
-    for want in [Want.Upload, .Tell, .Mail, .File] {
+    for want in [Want.Upload, .Tell, .Mail ] {
         for creator in [false, true] {
             let spec = verify.spec<Waiting, Waited, Event>(Waiting { want, creator })
             let space = spec.explore(.{ name: "one request", deadlock: true })
@@ -490,25 +489,6 @@ test "a packet for a room is kept only from someone who was in the room with its
     assert plain.given(1, plain.packet(0, op)) == 0
 }
 
-test "a helper hands over an attachment as its sender signed it" {
-    for epochs in [Vec<u32>.new(), [7]] {
-        let t = Tabs.open(epochs)
-        let (from_id, to, id) = (t.w.people[1].me.id, t.w.people[2].me.id, arterial.Id { raw: [8; 16] })
-        let sealed: Vec<u8> = [4, 5, 6]
-        let op: arterial.Op = if t.w.board is .Some(b) {
-            .RoomPut { room: b.rooms[0].id, epoch: 1, build: .None, to, id, kind: .Blob, sealed: sealed.clone() }
-        } else { .Put { to, id, kind: .Blob, sealed: sealed.clone() } }
-        let sent = t.packet(1, op)
-        assert t.serve(0, sent) == .Some(arterial.pack(arterial.Answer.Done))
-        let ask = t.packet(2, .Fetch { from_id, id })
-        let .Some(said) = t.serve(0, ask) else { assert false; return }
-        assert said == arterial.pack(arterial.Answer.Packets([sent]))
-        let (tag, _) = t.start(2, ask)
-        let news = t.hear(2, tag, said)
-        assert news.len() == 1 && news[0] is .Answer { answer: .Blob(bytes), .. } && bytes == sealed
-    }
-}
-
 /// A disk that can be read and takes nothing new.
 layer FullDisk(files: Disk): arterial.port.Store {
     fn get(key: str) -> Option<Vec<u8>> { files.files.lookup(key) }
@@ -519,29 +499,25 @@ layer FullDisk(files: Disk): arterial.port.Store {
 
 test "a helper that cannot save a packet does not say it has it" {
     let t = Tabs.open([])
-    let packet = t.packet(0, blob(t, 1, 1))
+    let packet = t.packet(0, message_packet(t, 1, 1))
     let said = provide { FullDisk(Disk.empty()), SetClock(t.w.node_now_ms), Marks } { t.tabs[2].serve(packet) }
     assert said == .Some(arterial.pack(arterial.Answer.Refused(.Unavailable)))
     assert t.serve(2, packet) == .Some(arterial.pack(arterial.Answer.Done))
 }
 
-fn blob(t: Tabs, n: u8, to: u64) -> arterial.Op {
-    arterial.Op.Put { to: who(t.w, to).id, id: arterial.Id { raw: [n; 16] }, kind: .Blob, sealed: [n] }
+fn message_packet(t: Tabs, n: u8, to: u64) -> arterial.Op {
+    arterial.Op.Put { to: who(t.w, to).id, id: arterial.Id { raw: [n; 16] }, kind: .Message, sealed: [n] }
 }
 
 test "a helper holds a bounded amount for others and always takes its own" {
     let t = Tabs.open([])
-    let packets = [t.packet(0, blob(t, n.to_u8(), 1)) for n in 1..arterial.mailbox.MAX_HELD_BLOBS + 2]
-    let own = t.packet(0, blob(t, 100, 2))
-    let done: Option<Vec<u8>> = .Some(arterial.pack(arterial.Answer.Done))
-    for i in 0..arterial.mailbox.MAX_HELD_BLOBS { assert t.serve(2, packets[i]) == done }
-    assert t.serve(2, packets[arterial.mailbox.MAX_HELD_BLOBS]) == .Some(arterial.pack(arterial.Answer.Refused(.Full)))
-    // A repeat is still confirmed, Dee's own mail still fits, and the creator holds more.
-    assert t.serve(2, packets[0]) == done
-    assert t.serve(2, own) == done
-    for p in packets { assert t.serve(0, p) == done }
+    let packet = t.packet(0, message_packet(t, 1, 1))
+    for n in 0..arterial.mailbox.MAX_HELD_MESSAGES { t.disks[2].files.insert("mail/other/$n", [1]) }
+    assert t.serve(2, packet) == .Some(arterial.pack(arterial.Answer.Refused(.Full)))
+    assert t.serve(2, t.packet(0, message_packet(t, 2, 2))) == .Some(arterial.pack(arterial.Answer.Done))
+    assert t.serve(0, packet) == .Some(arterial.pack(arterial.Answer.Done))
     // Nobody answers a packet that no member signed.
-    let unsigned = packets[0].clone()
+    let unsigned = packet
     unsigned[5] = unsigned[5] ^ 1
     assert t.serve(0, unsigned) is .None
 }
@@ -569,17 +545,10 @@ test "unsigned mail from another tab is taken only if it opens" {
     assert w.items(1)[0].text == "kept from before"
 }
 
-test "what cannot be checked is passed on as unsigned, and a file only to who asked for it" {
+test "what cannot be checked is passed on as unsigned" {
     let t = Tabs.open([])
-    let grace = who(t.w, 1)
     let id = arterial.Id { raw: [6; 16] }
-    let (tag, _) = t.start(2, t.packet(2, .Fetch { from_id: grace.id, id }))
-    let news = t.hear(2, tag, arterial.pack(arterial.Answer.Blob([1, 2])))
-    assert news.any({ n => n is .File { from_id, id: which, sealed } && from_id == grace.id && which == id && sealed == [1, 2] })
-    // It is not in her mailbox, so it is not an answer.
-    assert !news.any({ n => n is .Answer { .. } }) && t.disks[2].files.len() == 0
     let (next, _) = t.start(2, t.packet(2, .List))
-    assert !t.hear(2, next, arterial.pack(arterial.Answer.Blob([1, 2]))).any({ n => n is .File { .. } })
     let letter = arterial.Letter { sender: t.w.roster.members[1].clone(), id, sealed: [1, 2] }
     assert t.hear(2, next, arterial.pack(arterial.Answer.Mail([letter]))).any({ n => n is .Letters(all) && all.len() == 1 })
     assert t.disks[2].count("mail/") == 0
@@ -617,8 +586,8 @@ test "only questions that every tab can answer are asked of one tab at a time" {
     let who = arterial.Identity.from_seed(none)
     let ops: Vec<(arterial.Op, Option<u64>)> = [
         (.List, .Some(0)), (.Directory, .Some(1))
-        (.Join, .None), (.Publish(true), .None), (.Fetch { from_id: id, id }, .None)
-        (.Ack(arterial.Receipt { from_id: id, id, blob: .None }), .None), (.Permission { build: none, room: .None }, .None)
+        (.Join, .None), (.Publish(true), .None), 
+        (.Ack(arterial.Receipt { from_id: id, id }), .None), (.Permission { build: none, room: .None }, .None)
         (.Put { to: id, id, kind: .Message, sealed: [1] }, .None)
         (.RoomPut { room: id, epoch: 1, build: .None, to: id, id, kind: .Message, sealed: [1] }, .None)
     ]
