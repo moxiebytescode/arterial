@@ -5,7 +5,8 @@ namespace arterial.web
 struct Tab { p: Peers, who: u8, orders: Vec<PeerOrder>, hosted: u64 }
 /// `ends` are the two tabs, the dialer first. `line` is what each calls this wire.
 struct Wire { ends: [u64; 2], line: [u64; 2], to: arterial.Id, open: [bool; 2], flight: [Vec<u8>; 2] }
-struct Town { tabs: Vec<Tab>, wires: Vec<Wire>, now: u64, last: u64 }
+/// `deaf`: a tab that wants to close the second of two lines does not.
+struct Town { tabs: Vec<Tab>, wires: Vec<Wire>, now: u64, last: u64, deaf: bool }
 
 const NORTH_SECRET: arterial.Key = arterial.Key { raw: [5; 32] }
 fn town_card(n: u8) -> arterial.Entry { card_of(n, 90) }
@@ -22,7 +23,7 @@ fn Town.new(who: Vec<u8>, roster: Vec<u8>) -> Town {
             tabs.push(Tab { p, who: n, orders: [], hosted: 0 })
         }
     }
-    let w = Town { tabs, wires: [], now: 1_000_000, last: 0 }
+    let w = Town { tabs, wires: [], now: 1_000_000, last: 0, deaf: false }
     for t in 0..w.tabs.len() { w.tell(t, .Tor(true)) }
     w
 }
@@ -48,7 +49,7 @@ fn Town.carry(mut w: Town, t: u64, orders: Vec<PeerOrder>) {
             .Write { line, bytes } => if w.end_of(t, line) is .Some((i, e)) {
                 if w.wires[i].open[1 - e] { w.wires[i].flight[1 - e].push_bytes(bytes) }
             }
-            .Hang { line, .. } => if w.end_of(t, line) is .Some((i, e)) { w.wires[i].open[e] = false }
+            .Hang { line, why } => if !(w.deaf && why == "a second line to the same tab") && w.end_of(t, line) is .Some((i, e)) { w.wires[i].open[e] = false }
             .Host { .. } => w.tabs[t].hosted += 1
             _ => w.tabs[t].orders.push(o.clone())
         }
@@ -92,6 +93,11 @@ fn Town.close(mut w: Town, i: u64, e: u64) {
     w.tell(w.wires[i].ends[e], .Closed(w.wires[i].line[e]))
 }
 
+/// Tor tells tab `t` how much of what it wrote to a line until now has not arrived.
+fn Town.report(mut w: Town, t: u64, line: u64, bytes: u64) {
+    if w.tabs[t].p.lines.find({ l => l.id == line }) is .Some(l) { w.tell(t, .Pending { line, bytes, given: l.written }) }
+}
+
 /// Moves everything until nothing is on its way.
 fn Town.flow(mut w: Town) {
     for _ in 0..10_000u64 {
@@ -100,7 +106,7 @@ fn Town.flow(mut w: Town) {
             for e in 0..2u64 {
                 if w.wires[i].flight[e].len() > 0 { moved = true; w.arrive(i, e) }
                 // All of it arrived there.
-                if moved && w.wires[i].whole() { w.tell(w.wires[i].ends[1 - e], .Pending { line: w.wires[i].line[1 - e], bytes: 0 }) }
+                if moved && w.wires[i].whole() { w.report(w.wires[i].ends[1 - e], w.wires[i].line[1 - e], 0) }
             }
         }
         if !moved { return }

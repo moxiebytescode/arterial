@@ -9,9 +9,9 @@ A shared address would need every member to hold its private key, and tabs would
 1. **Address.** It comes from the member's signing key on the signed roster and from the community's secret. Every member can work out the others' addresses. Only the owner can host one.
 2. **Hosting.** An open tab picks introduction relays, publishes its signed descriptor and renews both. It does so again after every new connection to Tor.
 3. **Who gets in.** A caller proves its key while it calls. The tab takes calls from keys on its roster, and a few from other keys, because a newcomer may be on a roster this tab has not seen. Then both sides greet each other. The caller shows its card, signed by the creator, and both prove their keys and the community's secret. Until that is done the caller gets no answer, and the connection closes.
-4. **One connection for each pair.** Everyone calls everyone. If two tabs call each other, the connection dialed by the lower member id stays, and that side closes the other one. A tab that cannot reach somebody waits 2, 4, 8 and up to 120 seconds, separately for each member.
-5. **Sending.** Small packets go before pieces of files. At most 256 KiB of file data is under way to all members together, so a message does not wait behind a whole file. A request whose connection ends goes out again on the next one, and the mailbox drops repeats.
-6. **Questions in turn.** An idle tab asks every second for missed mail and every five seconds for the directory. Someone who just came online is asked at once. After that it asks one tab at a time, in turn.
+4. **One connection for each pair.** Everyone calls everyone. If two tabs call each other, the connection dialed by the lower member id stays, and that side closes the other one. A tab that cannot reach somebody waits longer each time, from about 2 seconds to at most 120, separately for each member.
+5. **Sending.** Small packets go before pieces of files. About 256 KiB of file data is under way to all members together, and Tor leaves up to 24 KiB for each connection unreported. So a message does not wait behind a whole file. A file goes to one member after another, and does not wait for one who reads slower than 32 KB a second. A request whose connection ends goes out again on the next one, and the mailbox drops repeats.
+6. **Questions in turn.** An idle tab asks every second for missed mail and every five seconds for the directory. Someone who just came online is asked at once. After that it asks one tab at a time, in turn, and one more after each 3 seconds without an answer.
 
 | Part | Decided in | Model and checks |
 | --- | --- | --- |
@@ -30,6 +30,7 @@ A member who sends faster than the tab can take, or keeps many connections open,
 - Two connections that are still greeting, for each key. Keys that are not on the roster share two together.
 - 64 waiting requests or 5 MiB for each browser. Four requests, one of them large, are worked on at once. Above that the tab stops reading from that connection, and Tor holds the sender back. A sender who ignores Tor's limit is cut off.
 - 20 MiB of the tab's own files at once.
+- An answer that comes in pieces keeps its question waiting only while at least 16 KiB arrive in each wait.
 
 One confirmation counts for the whole member. If a member has two browsers open, a message can show in only one of them.
 
