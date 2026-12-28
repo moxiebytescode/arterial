@@ -184,12 +184,17 @@ refuse, fall silent or die. The first two parts below are exhaustive. The storie
   port opens, and a silent point is waited for.
 - **Stories.** Both sides send more than their windows hold. One member calls without end while another gets
   through. Two of eight relays die, one with an introduction point. Two of eight fall silent, while one introduction
-  circuit stays whole. A relay leaves the list. The roster changes. The period changes. A missing descriptor makes the caller wait between attempts, checked just before and at the end of each retry window.
+  circuit stays whole, and the caller gets through at the second call at the latest. A relay leaves the list. The roster changes. The period changes. A missing descriptor makes the caller wait between attempts, checked just before and at the end of each retry window.
 
 `tor/revision_tests.blood` reloads that host, sets its clock back an hour and right again, and starts a new period: every order
 of these, 4 states. Relays must take each new descriptor, and its revision must not be the time or the time in the period. The
 numbers are compared with sums made by OpenSSL. Broken cases: no saved time, the clock as the revision, and the seconds
 of the period as the revision.
+
+`tor/path_tests.blood` writes relay lists in which one relay, or two, differ in one thing: network, family lists, family ids,
+a flag. For each of six uses the model names every pair of middle and end that may occur, and the client must draw exactly
+those: 348 cases. Broken cases: families, networks, the MiddleOnly flag, the other flags or the weights are ignored. A second
+test compares 20,000 draws with exact shares from a separate program.
 
 The rules on their own are in `tor/host_tests.blood`. The periods, descriptors, keys and handshake have tests beside them.
 

@@ -1,0 +1,96 @@
+/// Which relays a circuit goes through (path-spec). The first is always the configured entry, so every relay
+/// chosen here is in the middle or at the end of a path that never leaves the Tor network.
+namespace tor
+
+/// What each relay's family entries say. Two relays are of one family if both list each other, or share an id.
+struct Family { listed: Vec<[u8; 20]> = [], ids: Vec<str> = [] }
+
+/// Where a relay stands that this client chooses. `Long` is a middle of a circuit that has to last. An `End` is
+/// an introduction or meeting point.
+@derive(Copy, Eq)
+enum Spot { Middle, Long, End }
+
+/// How much the bandwidth of a relay counts here: without the Guard and Exit flags, with Guard, with Exit and with
+/// both. The authorities sign these so that guards and exits keep room for what only they can do. `scale` is the
+/// number that means all of it. If any of the four is missing or wrong, bandwidth counts in full.
+fn middle_weights(line: str, scale: u64) -> [u64; 4] requires scale > 0 {
+    let full: [u64; 4] = [10_000; 4]
+    let out: [Option<u64>; 4] = [.None; 4]
+    let names = ["Wmm", "Wmg", "Wme", "Wmd"]
+    for word in line.split(" ") {
+        let pair = word.split("=")
+        let .Some(i) = names.find_index({ name => name == pair[0] }) else { continue }
+        if pair.len() != 2 || out[i].is_some() { return full }
+        let n = parsed(pair[1]) ?? return full
+        if n > scale { return full }
+        out[i] = .Some(n)
+    }
+    let weights = full
+    // A scale fits 31 bits, so this cannot overflow.
+    for i in 0..4u64 { weights[i] = (out[i] ?? return full) * 10_000 / scale }
+    weights
+}
+
+/// False if one owner may run both: the same relay, a neighbour in the network, or the same family.
+fn Client.apart(c: Client, a: Relay, b: Relay) -> bool {
+    if a.rsa == b.rsa { return false }
+    // Private test networks have every relay on this computer. No public list has such an address.
+    if a.addr[0..2] == b.addr[0..2] && a.addr[0] != 127 { return false }
+    if a.family == 0 || b.family == 0 { return true }
+    let (one, two) = (c.families[a.family - 1].clone(), c.families[b.family - 1].clone())
+    !(one.listed.contains(b.rsa) && two.listed.contains(a.rsa)) && !one.ids.any({ id => two.ids.contains(id) })
+}
+
+/// A relay chosen by signed weight, apart from all in `path`. If none has the wanted flags, one without them has to
+/// do, as in standard Tor. A silent relay comes last.
+fn Client.pick(mut c: Client, path: Vec<Relay>, spot: Spot, not: Vec<[u8; 20]> = []) -> Option<Relay> {
+    let open: Vec<Relay> = []
+    for r in c.relays {
+        // Relays without a weight hold descriptors, but no path uses them.
+        if r.weight == 0 || spot is .End && r.middle_only || not.contains(r.rsa) { continue }
+        if path.all({ p => c.apart(p, r) }) { open.push(r) }
+    }
+    let heard = open.filter({ r => !c.silent.any({ x => x.0 == r.rsa }) })
+    for some in [heard, open] {
+        let fit = some.filter({ r => r.fast && (r.stable || spot is .Middle) })
+        if !fit.is_empty() { return .Some(c.draw(fit)) }
+        if !some.is_empty() { return .Some(c.draw(some)) }
+    }
+    .None
+}
+
+fn Client.draw(mut c: Client, open: Vec<Relay>) -> Relay requires !open.is_empty() {
+    let weights: [u64; 4] = [10_000; 4]
+    if c.consensus is .Some(d) { weights = d.weights }
+    let total = 0u64
+    for r in open { total += r.weight * weights[r.position] }
+    let at = be64(c.random.next(), 0)
+    // If only relays are left that should not stand here at all, each is as good as another.
+    if total == 0 { return open[at % open.len()] }
+    at = at % total
+    for r in open {
+        let share = r.weight * weights[r.position]
+        if at < share { return r }
+        at -= share
+    }
+    open[open.len() - 1]
+}
+
+/// Entry, middle, target. A relay will not extend back to where the circuit came from, so a target that is also
+/// the entry gets a second middle. None if the target may not follow this entry or serve this goal.
+fn Client.route(mut c: Client, target: Relay, goal: Goal) -> Option<Vec<Relay>> {
+    let entry = c.relays.find({ r => r.ed == c.config.entry })?
+    // Whoever named the target gave its address and keys. Its flags and family are in our own list.
+    let listed = c.relays.find({ r => r.rsa == target.rsa })?
+    let to_point = goal is .Introduction(_) | .Point(_, _) | .Meeting(_) | .Answer(_)
+    if to_point && listed.middle_only { return .None }
+    let spot = if to_point { Spot.Long } else { Spot.Middle }
+    if target.rsa == entry.rsa {
+        let first = c.pick([entry], spot)?
+        let second = c.pick([entry, first], spot)?
+        return .Some([entry, first, second, target])
+    }
+    if !c.apart(entry, listed) { return .None }
+    let middle = c.pick([entry, listed], spot)?
+    .Some([entry, middle, target])
+}
