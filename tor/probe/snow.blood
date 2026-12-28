@@ -25,15 +25,16 @@ fn send_frame(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net, std.sys.Random } 
     std.sys.Net.send(fd, http.ws_encode_frame(true, http.WS_OPCODE_BINARY, bytes, .Some([m[0], m[1], m[2], m[3]])))?
 }
 
-fn decode(mut frames: Vec<u8>, bytes: [u8]) -> Vec<u8> fails { Problem } {
+/// Each frame stays its own message, as in a browser: one read can hold a whole burst.
+fn decode(mut frames: Vec<u8>, bytes: [u8]) -> Vec<Vec<u8>> fails { Problem } {
     frames.push_bytes(bytes)
-    let out: Vec<u8> = []
+    let out: Vec<Vec<u8>> = []
     loop {
         match http.ws_decode_frame(frames, 65536) {
             .Incomplete => break
             .Frame { frame, consumed } => {
                 if frame.opcode != http.WS_OPCODE_BINARY && frame.opcode != 0 { fail Problem { what: "Snowflake socket closed or unexpected frame" } }
-                out.push_bytes(frame.payload)
+                out.push(std.slice.to_vec(frame.payload))
                 frames = std.slice.to_vec(frames[consumed..])
             }
             _ => fail Problem { what: "bad WebSocket frame" }
@@ -70,4 +71,17 @@ fn Lossy.send(mut l: Lossy, fd: std.os.Fd, wire: [u8]) needs { std.sys.Net, std.
         l.held.clear()
     }
     send_frame(fd, out)?
+}
+
+test "a burst of WebSocket frames reaches the client one message at a time" {
+    let payload = std.slice.to_vec([7u8; 40000])
+    let wire: Vec<u8> = []
+    for _ in 0..3 { wire.push_bytes(http.ws_encode_frame(true, http.WS_OPCODE_BINARY, payload, .None)) }
+    let frames: Vec<u8> = []
+    // The read ends inside the third frame, whose start waits for the rest.
+    let first = decode(mut frames, wire[..wire.len() - 1])?
+    assert first.len() == 2
+    for message in first { assert message == payload }
+    assert decode(mut frames, wire[wire.len() - 1..])? == [payload]
+    assert frames.is_empty()
 }
