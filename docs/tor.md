@@ -1,6 +1,6 @@
 # Tor in the tab
 
-`tor/` is a Tor client written in Blood. It compiles to Wasm and runs inside a browser tab, with no Tor program on the visitor's computer. The desktop has used it with a private Tor network only. The native build has also passed a first test on the public network.
+`tor/` is a Tor client written in Blood. It compiles to Wasm and runs inside a browser tab, with no Tor program on the visitor's computer. The desktop normally uses it with a private Tor network. The desktop and the native build have each passed a first test on the public network.
 
 > **Warning:** This client gives no anonymity assurance. Nobody has reviewed it, and it lacks protections that the standard Tor client has. Use it with test data only.
 
@@ -10,7 +10,7 @@
 tab → WebRTC volunteer → Snowflake server → private Tor bridge → relays → member’s onion service
 ```
 
-The tab posts an offer to the configured broker and uses STUN to set up WebRTC. It opens one data channel to the assigned volunteer. No public broker, STUN address or bridge is built in. Only a copy made with the word `public` can have one, and none has been used yet. See [Real volunteers](#real-volunteers). A Tor profile has no direct member connections and no WebSocket fallback.
+The tab posts an offer to the configured broker and uses STUN to set up WebRTC. It opens one data channel to the assigned volunteer. No public broker, STUN address or bridge is built in. Only a copy made with the word `public` can have one. One such copy has been [tested](#first-tests-on-the-public-network). See [Real volunteers](#real-volunteers). A Tor profile has no direct member connections and no WebSocket fallback.
 
 | Party | What it can see |
 | --- | --- |
@@ -152,11 +152,23 @@ The Tor client's memory grows to 19 MB. The tab's process needs up to 60 MB more
 - An open tab replaces its list once, at a random time as dir-spec says, but in the first half of the time standard Tor allows, because a volunteer can be slow or leave. For a list from 1:00 that is between 2:45 and 3:22. If the bridge has no newer one yet, the client asks again after one to three minutes, then after up to ten. `tor/refresh_tests.blood` checks this.
 - Every visit loads the whole list again. If the page saved it, about 0.9 MB would be left, because the signed list is new every hour and 300 to 650 relays change their details each day. That is not built.
 
-## First test on the public network
+## First tests on the public network
 
-On 27 December 2026 the native client passed `tor/probe` twice over the public Tor network, each time through a different entry relay. Standard Tor hosted a temporary onion service with generated data. The client loaded the directory in about 8 seconds, moved 3 MB down and 1.5 MB up without damage, and refused an entry relay with the wrong key and a directory that too few authorities signed. The page has not used the public network.
-
+On 27 December 2026 the native client passed `tor/probe` twice over the public Tor network, each time through a different entry relay. Standard Tor hosted a temporary onion service with generated data. The client loaded the directory in about 8 seconds, moved 3 MB down and 1.5 MB up without damage, and refused an entry relay with the wrong key and a directory that too few authorities signed.
 The first attempt failed. Public relays close a circuit that sends more than 60 directory requests at once, and the client sent 113. It now asks for 500 relays in each request. `tor/directory_limit_tests.blood` checks that limit against a model.
+
+On 28 December 2026 the page did the same through public Snowflake volunteers, with two made-up members on one computer behind a home router. Ada used Chrome and Grace used Firefox, and nothing but Tor connected them. One run:
+
+| What | Result |
+| --- | --- |
+| Ada opens the page, connects and creates a community | 27 s. The first volunteer failed and the second worked |
+| Grace opens the page, joins and reaches Ada | 60 s. Also the second volunteer |
+| Chat, six messages | 0.9 to 1.7 s, 1.1 s in the middle |
+| Chat during the file | 1.1 s |
+| A 4 MB file | 52 s, about 77 kB/s, whole |
+| Ada reloads, unlocks and is back | 25 s. She had Grace's next message 12 s later |
+
+The public broker accepted requests from a page opened as a local file. The bridge's Ed25519 key came from its own descriptor, which standard Tor fetched through Snowflake. The page contacted the broker directly, not hidden behind another name. One run shows that it can work. It does not show how often it does, how it behaves over hours, or whether two people behind different routers fare the same.
 
 ## What a local file can do in Chrome
 
