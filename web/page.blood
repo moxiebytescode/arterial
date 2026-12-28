@@ -3,21 +3,22 @@ namespace arterial.web
 /// Everything the page can tell the workspace.
 pub enum Event {
     Tick
-    Import { parent: str, name: str, bytes: Vec<u8> }
+    Import { parent: str, copy: CopyFile }
     Act { name: str, arg: str }
-    Compose { text: str, file: Option<(str, Vec<u8>)> }
+    Compose { text: str, file: Option<CopyFile> }
     Reply { tag: u64, bytes: Vec<u8> }
     Lost(u64)
 }
 
 /// What the page must do beyond repainting.
+pub enum UseFile { Preview, Stage(arterial.Id), Plain, Encrypted, Publish }
+
 pub enum Outcome {
     Nothing
-    Preview { bytes: Vec<u8> }
-    Attach { peer: arterial.Id, name: str, bytes: Vec<u8> }
+    Erase(arterial.Id)
+    Read { name: str, copy: CopyFile, use_as: UseFile }
     /// The message was saved, so the composer can be cleared.
     Composed
-    Download { name: str, bytes: Vec<u8> }
 }
 
 /// `client` and `s` are separate so an event can change both. `s.client` is empty meanwhile.
@@ -28,14 +29,23 @@ pub fn Shell.handle(mut s: Shell, event: Event) -> Outcome
     let taken = std.mem.replace(mut s.client, .None)
     let .Some(c) = taken else { return .Nothing }
     let outcome: Outcome = match event {
-        .Import { parent, name, bytes } => {
-            if s.front is .Utility(.Files) && parent == s.explorer.dir {
+        .Import { parent, copy } => {
+            if !copy.file.shared {
+                if !(s.front is .Utility(.Files)) || parent != s.explorer.dir { s.client = .Some(c); return .Nothing }
                 let dest = if s.explorer.local(parent) { parent.clone() } else { "my" }
-                s.explorer.add(dest, name, bytes, false)?
+                s.explorer.add(dest, copy.file.name, .Some(copy.clone()))?
+                if !s.explorer.error.is_empty() { s.client = .Some(c); return .Nothing }
             }
-            .Nothing
+            if copy.file.shared {
+                s.explorer.visit("by-${c.me.id.hex()}")
+                s.explorer.selected = "own-${copy.place.hex()}"
+            }
+            s.explorer.copies.push(copy.clone())
+            s.explorer.save_copies()?
+            s.publish_files(mut c)
+            .Composed
         }
-        .Tick => { s.replies.advance(arterial.port.Clock.now_ms(), false); c.tick(); .Nothing }
+        .Tick => { s.replies.advance(arterial.port.Clock.now_ms(), false); c.tick(); s.publish_files(mut c); .Nothing }
         .Lost(tag) => { c.lost(tag); .Nothing }
         .Reply { tag, bytes } => { s.replies.advance(arterial.port.Clock.now_ms(), true); c.reply(tag, bytes)?; .Nothing }
         .Compose { text, file } => s.compose(mut c, text, file)
@@ -46,11 +56,16 @@ pub fn Shell.handle(mut s: Shell, event: Event) -> Outcome
     outcome
 }
 
-priv fn Shell.compose(mut s: Shell, mut c: arterial.Client, text: str, file: Option<(str, Vec<u8>)>) -> Outcome
+priv fn Shell.compose(mut s: Shell, mut c: arterial.Client, text: str, file: Option<CopyFile>) -> Outcome
     needs { arterial.port.Store, arterial.port.Clock, arterial.port.Entropy, arterial.port.Sealer, arterial.port.Transport } {
     let .Some(peer) = s.peer else { return .Nothing }
     try {
-        c.compose(peer, text, file)?
+        let entry: Option<arterial.File> = if file is .Some(f) { .Some(f.file.clone()) } else { .None }
+        c.compose(peer, text, entry)?
+        if file is .Some(f) {
+            s.explorer.copies.push(f.clone())
+            if (try s.explorer.save_copies()).is_err() { return .Nothing }
+        }
         s.notice = ""
         .Composed
     } catch { why => {
@@ -116,10 +131,11 @@ priv fn Shell.act(mut s: Shell, mut c: arterial.Client, name: str, arg: str) -> 
         "publish" => c.publish(arg == "true")
         "invalid-export" => s.notice = "Cannot open this encrypted file. Use the profile that saved it."
         "too-large" => s.notice = explain(.FileTooLarge)
-        "unreadable-file" => s.notice = "Chrome could not read that file. Choose it again."
+        "unreadable-file" => s.notice = "Could not read that file. Choose it again."
+        "file-space" => s.notice = "Could not save this file. Free some browser storage and try again."
         "dismiss" => s.notice = ""
         "save" => if c.items.find({ i => i.key.path() == arg }) is .Some(item) && item.file is .Some(f) {
-            if c.file_bytes(f.id)? is .Some(bytes) { return .Download { name: f.name.clone(), bytes } }
+            if s.explorer.copy_for(item) is .Some(copy) && copy.whole() { return .Read { name: f.name.clone(), copy, use_as: .Encrypted } }
             s.notice = "That file is not on this device."
         }
         _ => {}
@@ -127,4 +143,20 @@ priv fn Shell.act(mut s: Shell, mut c: arterial.Client, name: str, arg: str) -> 
     if !(s.front is .Utility(.Files)) { s.explorer.picking = .None }
     if before != s.desk { arterial.port.Store.put("desk", arterial.pack(s.desk))? }
     .Nothing
+}
+
+/// Shared folders include people who joined after publication. A queued entry
+/// is already durable and needs no second notice on the next tick.
+fn Shell.publish_files(s: Shell, mut c: arterial.Client)
+    needs { arterial.port.Store, arterial.port.Clock, arterial.port.Transport, arterial.port.Entropy, arterial.port.Sealer } {
+    let .Some(board) = c.board else { return }
+    let members = [p.id for p in board.members if p.id != c.me.id]
+    for f in s.explorer.copies {
+        if f.owner != c.me.id || !f.file.shared { continue }
+        for peer in members {
+            if !c.items.any({ i => i.key.from_id == c.me.id && i.peer == peer && i.file is .Some(entry) && entry.id == f.file.id }) {
+                let _ = try c.compose(peer, "", .Some(f.file.clone()))
+            }
+        }
+    }
 }

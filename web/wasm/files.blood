@@ -1,0 +1,162 @@
+namespace arterial.wasm
+
+/// A file being imported is invisible until the last part is durable.
+priv struct Writing { tab: u64, copy: arterial.web.CopyFile }
+
+@export("app_begin_file")
+pub fn app_begin_file(tab: u64, name: [u8], size: u64, ask: bool, shared: bool) -> u64 needs { Host, Portal } {
+    let title = std.text.from_utf8_lossy(name)
+    if size > arterial.MAX_FILE || !arterial.valid_filename(title) { return 0 }
+    let owner = std.hot.with_box<Tab, Option<arterial.Id>>(tab, { t => .Some(t.shell.client?.me.id) })
+    let .Some(id) = owner else { return 0 }
+    provide { arterial.port.Entropy.Browser } {
+        let file = arterial.File { name: title, id: arterial.port.Entropy.key().to_id(), size, root: arterial.Key { raw: [0; 32] }, ask, shared }
+        let copy = arterial.web.CopyFile.new(id, file)
+        Portal.emit(32, copy.place.hex())
+        Portal.emit(33, "${arterial.web.PART}")
+        std.hot.box_new<Writing>(Writing { tab, copy })
+    }
+}
+
+@export("app_slice")
+pub fn app_slice(handle: u64, bytes: [u8]) -> bool needs { Portal } {
+    let w = std.hot.box_take<Writing>(handle)
+    let sealed = w.copy.append(bytes)
+    std.hot.box_put<Writing>(handle, move w)
+    let .Some(data) = sealed else { return false }
+    Portal.emit(34, data)
+    true
+}
+
+@export("app_finish_file")
+pub fn app_finish_file(handle: u64, keep: bool, chat: bool, value: [u8]) -> bool needs { Host } {
+    let w = std.hot.box_into_inner<Writing>(handle)
+    if !keep || !w.copy.finish() { return false }
+    let words = std.text.from_utf8_lossy(value)
+    if chat { run(w.tab, .Compose { text: words, file: .Some(w.copy) }) }
+    else { run(w.tab, .Import { parent: words, copy: w.copy }) }
+}
+
+@export("app_read_file")
+pub fn app_read_file(tab: u64, place: [u8], index: u64, bytes: [u8]) -> bool needs { Portal } {
+    let key = std.text.from_utf8_lossy(place)
+    let data = std.hot.with_box<Tab, Option<Vec<u8>>>(tab, { t =>
+        t.shell.explorer.copies.find({ f => f.place.hex() == key && f.whole() })?.read(index, bytes)
+    })
+    let .Some(plain) = data else { return false }
+    Portal.emit(34, plain)
+    true
+}
+
+/// Ask for one part at a time per community. Round robin gives another file
+/// a turn even when an owner is away.
+@export("app_file_next")
+pub fn app_file_next(tab: u64) -> bool needs { Host, Portal } {
+    let t = std.hot.box_take<Tab>(tab)
+    let found = provide { arterial.port.Clock.Browser, arterial.port.Entropy.Browser, arterial.port.Sealer.Workspace(t.kem, t.pairs) } {
+        next_file(mut t)
+    }
+    std.hot.box_put<Tab>(tab, move t)
+    found
+}
+
+fn next_file(mut t: Tab) -> bool needs { Portal, arterial.port.Clock, arterial.port.Sealer } {
+    let .Some(c) = t.shell.client else { return false }
+    if !c.joined || c.link is .Removed { return false }
+    let copies = t.shell.explorer.copies
+    for _ in 0..copies.len() {
+        let i = t.cursor % copies.len()
+        t.cursor = i + 1
+        let f = copies[i]
+        if f.owner == c.me.id || f.next().is_none() { continue }
+        let .Some(call) = f.ask(c) else { continue }
+        Portal.emit(32, f.place.hex())
+        Portal.emit(33, "$i")
+        Portal.emit(34, call.sign(c.me))
+        return true
+    }
+    false
+}
+
+/// A signed request gets no answer, an answer now (1), or a disk read (2).
+/// Check the same request again after that read, in case membership changed.
+@export("app_give_file")
+pub fn app_give_file(tab: u64, post: u64, packet: [u8], disk: [u8]) -> u32 needs { Host, Signed, Portal } {
+    if tab == 0 || !together(tab, post) { return 0 }
+    let p = std.hot.box_take<Post>(post)
+    let verified = provide { arterial.mailbox.Signatures.Browser(p.at) } { p.delivery.file_call(packet, Host.now()) }
+    std.hot.box_put<Post>(post, move p)
+    let .Some(call) = verified else { return 0 }
+    let t = std.hot.box_take<Tab>(tab)
+    let result = provide { arterial.port.Entropy.Browser, arterial.port.Sealer.Workspace(t.kem, t.pairs) } {
+        give_file(t, call, disk)
+    }
+    std.hot.box_put<Tab>(tab, move t)
+    result
+}
+
+fn give_file(t: Tab, call: arterial.Call, disk: [u8]) -> u32 needs { Portal, arterial.port.Sealer } {
+    let .Some(c) = t.shell.client else { return 0 }
+    let .Some((f, request)) = t.shell.explorer.requested(c, call) else { return 0 }
+    let plain = if request.index is .Some(i) {
+        if disk.len == 0 {
+            Portal.emit(32, f.place.hex())
+            Portal.emit(33, "$i")
+            return 2
+        }
+        let .Some(data) = f.read(i, disk) else { return 0 }
+        data
+    } else { f.hashes.clone() }
+    let .Some(sealed) = arterial.web.reply_part(c, call, plain) else { return 0 }
+    Portal.emit(34, sealed)
+    1
+}
+
+/// Returns 1 for a checked list or 2 for a part the browser must store first.
+@export("app_file_answer")
+pub fn app_file_answer(tab: u64, i: u64, frame: [u8], bytes: [u8]) -> u32 needs { Host, Portal } {
+    let .Ok(call) = try arterial.Call.read_unverified(frame) else { return 0 }
+    let t = std.hot.box_take<Tab>(tab)
+    let result = provide { arterial.port.Entropy.Browser, arterial.port.Sealer.Workspace(t.kem, t.pairs) } {
+        take_file(mut t, i, call, bytes)
+    }
+    if result == 1 { progress(mut t) }
+    std.hot.box_put<Tab>(tab, move t)
+    result
+}
+
+fn take_file(mut t: Tab, i: u64, call: arterial.Call, bytes: [u8]) -> u32 needs { Portal, arterial.port.Sealer } {
+    let .Some(c) = t.shell.client else { return 0 }
+    if i >= t.shell.explorer.copies.len() { return 0 }
+    let f = t.shell.explorer.copies[i]
+    let .Some(request) = f.next() else { return 0 }
+    let .Some(data) = f.open_answer(c, call, bytes) else { return 0 }
+    if request.index is .Some(index) {
+        let .Some(sealed) = f.store(index, data) else { return 0 }
+        Portal.emit(32, f.place.hex())
+        Portal.emit(33, "$index")
+        Portal.emit(34, sealed)
+        return 2
+    }
+    if t.shell.explorer.copies[i].accept_hashes(data) { 1 } else { 0 }
+}
+
+@export("app_file_written")
+pub fn app_file_written(tab: u64, place: [u8], index: u64, ok: bool) needs { Host } {
+    let key = std.text.from_utf8_lossy(place)
+    let t = std.hot.box_take<Tab>(tab)
+    if t.shell.explorer.copies.find_index({ f => f.place.hex() == key && f.done == index }) is .Some(i) {
+        if ok { t.shell.explorer.copies[i].done += 1 }
+        else {
+            t.shell.explorer.copies[i].paused = true
+            t.shell.notice = "Could not save this file. Free some browser storage and try again."
+        }
+        progress(mut t)
+    }
+    std.hot.box_put<Tab>(tab, move t)
+}
+
+fn progress(mut t: Tab) needs { Host } {
+    provide { arterial.port.Store.Browser(t.space) } { let _ = try t.shell.explorer.save_copies() }
+    redraw(mut t)
+}

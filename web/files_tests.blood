@@ -1,0 +1,114 @@
+namespace arterial.web
+
+test "a part belongs to its owner, share, size and position" {
+    let owner = arterial.Id { raw: [1; 16] }
+    let share = arterial.Id { raw: [2; 16] }
+    let list = fingerprint("arterial file part v1", owner, share, 0, b"abc")
+    let file = arterial.File { id: share, name: "sample", size: 3, root: fingerprint("arterial file v1", owner, share, 3, list.raw) }
+    assert fits(owner, file, list.raw, 0, b"abc")
+    assert !fits(owner, file, list.raw, 1, b"abc")
+    assert !fits(share, file, list.raw, 0, b"abc")
+    assert !fits(owner, file, list.raw, 0, b"ab")
+    assert !fits(owner, file, list.raw, 0, b"abd")
+    assert !fits(owner, file, list.raw, 0, b"abcd")
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct ResultFile { accepted: bool, kept: bool, recipient: u8 }
+@derive(Copy, Eq, Show)
+priv enum Choice { Accept, Decline, Request, Damage, Deliver, Reload }
+@derive(Copy)
+priv struct Consent {}
+
+impl verify.Named<Choice> for Consent { fn action_name(_m: Self, a: Choice) -> str { "$a" } }
+impl verify.Model<ResultFile, Choice> for Consent {
+    fn init(_m: Self, mut out: Vec<ResultFile>) { out.push(ResultFile { accepted: false, kept: false, recipient: 0 }) }
+    fn actions(_m: Self, _s: ResultFile, mut out: Vec<Choice>) {
+        for a in [Choice.Accept, .Decline, .Request, .Damage, .Deliver, .Reload] { out.push(a) }
+    }
+    fn step(_m: Self, s: ResultFile, a: Choice) -> Option<ResultFile> {
+        let n = s
+        n.recipient = 0
+        match a {
+            .Accept => n.accepted = true
+            .Request => if s.accepted && !s.kept { n.recipient = 1 }
+            .Deliver => if s.recipient == 1 { n.kept = true }
+            _ => {}
+        }
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Leak { None, Push, Broadcast, Corrupt }
+
+priv struct Transfer {
+    sender: arterial.Client, reader: arterial.Client, library: Explorer
+    copy: CopyFile, recipient: u8, slip: Leak
+}
+
+fn Transfer.new(slip: Leak) -> Option<Transfer> {
+    let sender = file_client("Ada")?
+    let reader = file_client("Grace")?
+    let original = sample_copy("sample", b"abc")
+    let copy = original.clone()
+    copy.done = 0
+    copy.declined = true
+    sender.items.push(arterial.Item { key: arterial.ItemKey { from_id: sender.me.id, id: original.place }, peer: reader.me.id,
+        order: 1, at_ms: 1, text: "", file: .Some(original.file.clone()), state: .Sent })
+    .Some(Transfer { sender, reader, library: Explorer { copies: [original] }, copy, recipient: 0, slip })
+}
+
+impl verify.Sut<ResultFile, Choice> for Transfer {
+    fn reset(mut t: Self) {
+        let .Some(next) = Transfer.new(t.slip) else { assert false; return }
+        t = next
+    }
+    fn apply(mut t: Self, a: Choice) fails { verify.Refused } {
+        let sent = t.recipient == 1
+        t.recipient = 0
+        match a {
+            .Accept => t.copy.declined = false
+            .Decline => {}
+            .Request => {
+                let handle = std.hot.box_new<u64>(0)
+                provide { arterial.port.Clock.At(1), arterial.port.Entropy.Counting(handle), arterial.port.Sealer.Experimental(secret("kem")) } {
+                    let source = t.copy.clone()
+                    if t.slip is .Push { source.declined = false }
+                    if source.ask(t.reader) is .Some(call) && t.library.requested(t.sender, call) is .Some((f, request)) && request.index == .Some(0) {
+                        let .Some(body) = reply_part(t.sender, call, b"abc") else { assert false; return }
+                        assert f.owner == t.sender.me.id && source.open_answer(t.reader, call, body) == .Some(b"abc")
+                        let .Some(helper) = file_client("Dee") else { assert false; return }
+                        let other = call.clone()
+                        other.from_id = helper.me.id
+                        assert t.library.requested(t.sender, other).is_none()
+                        let seen: Option<Vec<u8>> = if t.slip is .Broadcast { reply_part(t.sender, other, b"abc") } else { .Some(body) }
+                        let .Some(frame) = seen else { assert false; return }
+                        t.recipient = if source.open_answer(helper, other, frame).is_some() { 2 } else { 1 }
+                    }
+                }
+                let _ = std.hot.box_into_inner<u64>(handle)
+            }
+            .Damage | .Deliver => if sent {
+                let bytes = if a is .Damage { b"abd" } else { b"abc" }
+                if t.copy.store(0, bytes).is_some() || t.slip is .Corrupt { t.copy.done = 1 }
+            }
+            .Reload => {
+                let .Ok(copy) = try arterial.unpack<CopyFile>(arterial.pack(t.copy)) else { assert false; return }
+                t.copy = copy
+            }
+        }
+    }
+    fn observe(t: Self) -> ResultFile { ResultFile { accepted: !t.copy.declined, kept: t.copy.whole(), recipient: t.recipient } }
+}
+
+test "only a reader who asks gets a part, and only an intact part counts" {
+    let spec = verify.spec<Consent, ResultFile, Choice>(Consent {})
+    let space = spec.explore(.{ name: "files", deadlock: false })
+    let .Some(t) = Transfer.new(.None) else { assert false; return }
+    spec.try_conform(space, mut t, .{ name: "files" }).assert_proved()
+    for (name, slip) in [("without a request", Leak.Push), ("also sent to helpers", .Broadcast), ("damaged part accepted", .Corrupt)] {
+        t.slip = slip
+        verify.breaks(name, spec.try_conform(space, mut t, .{ name: "files" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
