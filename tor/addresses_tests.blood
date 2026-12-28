@@ -99,13 +99,59 @@ test "two addresses of one client answer each for itself" {
 test "a client hosts eight addresses, each once, and refuses more" {
     let t = calls_town(8)
     let h = t.enter()
-    for a in 0..ADDRESSES {
+    for a in 0..8u64 {
         assert t.ends[h].c.host(hall_key(a), CALLS_PORT, .Listed([])) == a + 1
         assert t.ends[h].c.host(hall_key(a), CALLS_PORT, .Listed([])) == 0
     }
-    assert t.ends[h].c.host(hall_key(ADDRESSES), CALLS_PORT, .Listed([])) == 0
+    assert t.ends[h].c.host(hall_key(8), CALLS_PORT, .Listed([])) == 0
     t.list(h, CALLS_LIST, [])?
     // The first pages leave after all points are up, a few at a time.
     t.wait(5)?
-    for address in 1..ADDRESSES + 1 { assert t.ends[h].heard.contains(.Found { address, found: true }) }
+    for address in 1..9u64 { assert t.ends[h].heard.contains(.Found { address, found: true }) }
+}
+
+/// A client normally takes eight addresses. A profile saved before that limit may already have more.
+@derive(Copy, Eq, Hash, Show)
+struct Slots { attempts: u64, hosted: u64 }
+@derive(Copy)
+struct SlotModel { saved: u64 }
+impl verify.Named<bool> for SlotModel { fn action_name(_m: Self, again: bool) -> str { if again { "same" } else { "new" } } }
+impl verify.Model<Slots, bool> for SlotModel {
+    fn init(_m: Self, mut out: Vec<Slots>) { out.push(Slots { attempts: 0, hosted: 0 }) }
+    fn actions(_m: Self, x: Slots, mut out: Vec<bool>) {
+        if x.attempts < 10 { out.push(false) }
+        if x.hosted > 0 { out.push(true) }
+    }
+    fn step(m: Self, x: Slots, again: bool) -> Option<Slots> {
+        if again { return if x.hosted > 0 { .Some(x) } else { .None } }
+        if x.attempts >= 10 { return .None }
+        let attempts = x.attempts + 1
+        .Some(Slots { attempts, hosted: std.num.min(attempts, std.num.max(m.saved, 8)) })
+    }
+}
+struct SlotClient { t: CallsTown, saved: u64, seen: Slots }
+fn SlotClient.start(saved: u64) -> SlotClient {
+    let t = calls_town(8)
+    let _ = t.enter()
+    SlotClient { t, saved, seen: Slots { attempts: 0, hosted: 0 } }
+}
+impl verify.Sut<Slots, bool> for SlotClient {
+    fn reset(mut t: Self) { t = SlotClient.start(t.saved) }
+    fn apply(mut t: Self, again: bool) fails { verify.Refused } {
+        let key = hall_key(if again { 0 } else { t.seen.attempts })
+        if !again { t.seen.attempts += 1 }
+        if t.t.ends[0].c.host(key, CALLS_PORT, .Listed([]), t.saved) > 0 { t.seen.hosted += 1 }
+    }
+    fn observe(t: Self) -> Slots { t.seen }
+}
+
+test "a profile that already has nine communities hosts them all" {
+    for saved in [9u64, 0] {
+        let spec = verify.spec<SlotModel, Slots, bool>(SlotModel { saved })
+        let space = spec.explore(.{ name: "addresses", deadlock: false })
+        let t = SlotClient.start(saved)
+        spec.try_conform(space, mut t, .{ name: "addresses" }).assert_proved()
+        t = SlotClient.start(if saved == 9 { 0 } else { 9 })
+        verify.breaks("the client uses the wrong profile size", spec.try_conform(space, mut t, .{ name: "addresses" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
 }
