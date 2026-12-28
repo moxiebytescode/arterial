@@ -1,0 +1,82 @@
+/// Where the keyboard is after each step. The page paints controls away while they have the focus, and a browser
+/// then starts again at the top of the page. Copies without the page's own rules must be caught.
+namespace arterial.e2e.focus
+
+struct Step { what: str, press: str, words: str = "", then: str }
+
+const LAUNCHER: str = "#nav-chat, #connection"
+const MENU: str = "#me > summary"
+
+pub fn run(chrome: str, page: str, dir: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let source = arterial.e2e.rules.any_script(std.text.from_utf8_lossy(std.sys.Fs.read(page)?))?
+    let b = arterial.e2e.Browser.start(chrome, "$dir/profile", "Focus")?
+    defer b.quit()
+    let lost = walk(mut b, source, dir, "kept")?
+    if lost != "" { fail arterial.e2e.Problem { what: "the keyboard lost its place after $lost" } }
+    if !newest(mut b)? { fail arterial.e2e.Problem { what: "the newest message left the view" } }
+    let painted = walk(mut b, arterial.e2e.rules.swap(source, "if (active) land(active,focused,", "if (active) land(active,focused); if (false) land(")?, dir, "painted")?
+    if painted != "make the folder" { fail arterial.e2e.Problem { what: "a page that forgets the focus when it paints: $painted" } }
+    let closed = walk(mut b, arterial.e2e.rules.swap(source, "if (now === document.body || !now.checkVisibility()) land(", "if (false) land(")?, dir, "closed")?
+    if closed != "close the invite" { fail arterial.e2e.Problem { what: "a page that forgets who opened a dialog: $closed" } }
+    let short = walk(mut b, arterial.e2e.rules.swap(source, "if (atNewest) el.scrollTop", "if (false) el.scrollTop")?, dir, "short")?
+    if short != "" { fail arterial.e2e.Problem { what: "the keyboard lost its place after $short" } }
+    if newest(mut b)? { fail arterial.e2e.Problem { what: "the check missed a page that hides the newest message" } }
+    if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "a page reported an error: ${b.errors[0]}" } }
+    std.sys.Stdio.eprintln("ok   the keyboard keeps its place, and the newest message stays in view")
+}
+
+/// The first step that left the focus elsewhere than `then`, or nothing.
+fn walk(mut b: arterial.e2e.Browser, source: str, dir: str, name: str) -> str
+    needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    std.sys.Fs.write("$dir/$name.html", std.bytes.of_str(source))?
+    b.visit("file://$dir/$name.html")?
+    b.wait_for("the page", "document.body?.dataset.ready==='yes'")?
+    b.click("[data-mode=new]")?
+    let at = ""
+    for s in [
+        Step { what: "start with nothing filled in", press: "#create", then: "#community" }
+        Step { what: "name the community", press: "#create", words: "Lab", then: "#myname" }
+        Step { what: "name yourself", press: "#create", words: "Ada", then: "#pass" }
+        Step { what: "create", press: "#create", words: "synthetic vault only", then: LAUNCHER }
+        Step { what: "open Chat", press: "#nav-chat", then: "#titlebar" }
+        Step { what: "invite", press: "#inviteSomeone", then: "#guest" }
+        Step { what: "make the invite", press: "#makeInvite", words: "Grace", then: "#copyGuest" }
+        Step { what: "close the invite", press: "#closeInvite", then: "#inviteSomeone" }
+        Step { what: "open Files", press: "#nav-Files", then: "#titlebar" }
+        Step { what: "name a folder", press: "[data-act=files-edit][data-arg=new]", then: "#file-value" }
+        Step { what: "make the folder", press: "#file-confirm", words: "Trips", then: ".explorer button" }
+        Step { what: "close the folder", press: ".close-file", then: ".entry[title=Trips]" }
+        Step { what: "show a list", press: "[data-act=files-view][data-arg=list]", then: "[data-act=files-view][data-arg=list]" }
+        Step { what: "open Directory", press: "#nav-directory", then: "#titlebar" }
+        Step { what: "ask about an admin", press: "[data-appoint]", then: "#adminCancel" }
+        Step { what: "make an admin", press: "#adminSave", then: "[data-appoint][data-on=false]" }
+        Step { what: "open profile help", press: "#me-help", then: "#guide article" }
+        Step { what: "close profile help", press: "#closeHelp", then: MENU }
+        Step { what: "show me in Directory", press: "#me-listing", then: MENU }
+    ] {
+        if s.words != "" { b.type_into(at, s.words)? }
+        b.wait_for(s.press, "document.querySelector(${arterial.e2e.quote(s.press)})?.disabled===false")?
+        // A key press reaches a control that has the focus. One in the closed menu needs the menu open.
+        let _ = b.eval("(() => { const el=document.querySelector(${arterial.e2e.quote(s.press)}); if (el.closest('#me')) document.querySelector('#me').open=true; el.focus(); el.click(); })()")?
+        try { b.wait_for(s.what, "document.activeElement.matches(${arterial.e2e.quote(s.then)})", 5_000)? }
+        catch { arterial.e2e.Problem { .. } => return s.what.clone() }
+        at = s.then.clone()
+    }
+    ""
+}
+
+/// A phone's keyboard shortens the conversation.
+fn newest(mut b: arterial.e2e.Browser) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.click("#nav-chat")?
+    b.click(".rooms [data-name=general]")?
+    for n in 0..12 { b.type_into("#text", "line $n")?; b.click("#send")? }
+    let end = "(el => el.scrollHeight - el.clientHeight - el.scrollTop < 2 && el.scrollTop > 0)(document.querySelector('#thread'))"
+    let _ = b.eval("document.querySelector('#desktop').style='max-height:none;height:700px'")?
+    b.wait_for("the newest message", end)?
+    // The browser settles the scroll position when it draws.
+    let _ = b.eval("new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(1))))")?
+    let _ = b.eval("document.querySelector('#desktop').style.height='500px'")?
+    try { b.wait_for("the newest message in less space", end, 2_000)?; true } catch { arterial.e2e.Problem { .. } => false }
+}

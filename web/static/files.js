@@ -33,6 +33,8 @@ async function eraseParts(place) {
 
 const preparing = new Map();
 function progress(place,label) {
+  // A screen reader hears which file it is once. The percentage is for the eye.
+  if (!stopped && label && !preparing.has(place)) $("prepared").textContent = label.replace(/ · \d+%$/,"");
   if (label) preparing.set(place,label);
   else preparing.delete(place);
   if (!stopped) $("preparing").textContent = Array.from(preparing.values()).at(-1) ?? "";

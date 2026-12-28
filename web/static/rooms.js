@@ -61,7 +61,10 @@ function manageRooms() {
       if (home !== front) return;
       dialog.close();
     } catch (error) { $("roomError").textContent = error.message; }
-    finally { $("roomSave").disabled = false; }
+    finally {
+      $("roomSave").disabled = false;
+      if (dialog.open) land("#roomSave");
+    }
   };
 }
 
@@ -89,6 +92,9 @@ function manageAdmins() {
       await home.appoint(who,on);
       dialog.close();
     } catch (error) { $("adminError").textContent = error.message; }
-    finally { $("adminSave").disabled = false; }
+    finally {
+      $("adminSave").disabled = false;
+      if (dialog.open) land("#adminSave");
+    }
   };
 }

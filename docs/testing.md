@@ -305,6 +305,12 @@ every copy is caught.
 | A request needs its post-quantum signature | A real request is sent again with one bit of the ML-DSA signature changed, at the start, middle and end. Only the unchanged one may get an answer | One accepts every signature |
 | A held packet carries the community's revision from when it leaves | The check puts a file entry on the held lane while the creator adds a room. It must leave with the new revision and arrive | One reads the revision when the file is queued |
 
+`e2e/focus.blood`, also part of `web/check peers`, walks the page by the control that has the focus. After each step the focus
+must be on a named control: the one that replaced it, the one that opened a dialog, or the first field still empty. One copy
+forgets the focus when it paints and one when a dialog closes. Each must fail at its own step.
+The same run shortens the conversation, as a phone’s keyboard does. The newest message must stay in view, and in a third
+copy it must not.
+
 `web/check peers` also plants an inline script and an `onerror` handler in the finished page. Neither may run, because the
 page's policy names one script by its hash. In a copy without that rule both run, so the rule is what stops them. The edited
 copies above drop the rule too, since a changed script no longer matches the hash.
