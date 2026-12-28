@@ -62,7 +62,7 @@ function openPeers() {
     else if (!home) return;
     else if (kind === 7) {
       const packet = {id:text.decode(name),reply:flag,rev:text.decode(rev),bytes};
-      const work = home.receive(packet,answer => pass(at,about,false,answer));
+      const work = home.receive(packet,answer => pass(at,about,!!answer.file,answer));
       if (ticket) Promise.resolve(work).then(() => step(10,ticket,empty,at));
     } else if (kind === 8) left(home,text.decode(name),true);
     else home.told(kind === 9 ? 4 : 5,text.decode(name));

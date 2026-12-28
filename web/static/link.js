@@ -54,6 +54,7 @@ function communityLink({record,names,at}, receive, changed) {
       waits.set(++last,{bulk,packet,done});
       step(1,last,bulk,!packet.reply);
     }),
+    finished: id => told(5,id),
     show: on => way.show?.(on),
     admit: () => way.admit(),
     close() {
@@ -67,19 +68,31 @@ function communityLink({record,names,at}, receive, changed) {
 // Tabs of this browser, and devices the person paired by hand.
 function localBus({room,workspace}, receive) {
   const channel = new BroadcastChannel(room);
-  channel.onmessage = ({data}) => receive(data,reply => channel.postMessage(reply));
+  const waiting = new Map();
+  const inbox = id => new BroadcastChannel(room + "/reply/" + id);
+  channel.onmessage = ({data}) => receive(data,reply => {
+    if (!reply.file) return channel.postMessage(reply);
+    const to = inbox(reply.id);
+    to.postMessage(reply);
+    to.close();
+  });
   const direct = devices(workspace,receive);
   return {
     send(bulk, packet) {
+      if (packet.file) {
+        const replies = inbox(packet.id);
+        waiting.set(packet.id,replies);
+        replies.onmessage = ({data}) => receive(data,() => {});
+      }
       channel.postMessage(packet);
       direct.send(packet);
       return true;
     },
     show: direct.show,
-    // Everybody here gets every packet at once.
-    forget() {},
+    forget(id) { waiting.get(id)?.close(); waiting.delete(id); },
     admit() {},
     close() {
+      for (const replies of waiting.values()) replies.close();
       channel.close();
       direct.end();
     }

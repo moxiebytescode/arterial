@@ -1,0 +1,145 @@
+namespace arterial.web
+
+pub const PART: u64 = 262144
+
+/// A private copy, named independently of the entry on the wire. Only the encrypted
+/// profile knows which IndexedDB records belong to it and how to open them.
+@derive(Eq, bind.Pack)
+pub struct CopyFile {
+    pub owner: arterial.Id, pub file: arterial.File, pub place: arterial.Id, key: arterial.Key
+    pub hashes: Vec<u8> = [], pub done: u64 = 0, pub declined: bool = false, pub paused: bool = false
+}
+
+pub fn CopyFile.new(owner: arterial.Id, file: arterial.File) -> CopyFile needs { arterial.port.Entropy } {
+    CopyFile { owner, file: file.clone(), place: arterial.port.Entropy.key().to_id(), key: arterial.port.Entropy.key() }
+}
+
+pub fn CopyFile.count(f: CopyFile) -> u64 { (f.file.size + PART - 1) / PART }
+
+pub fn CopyFile.whole(f: CopyFile) -> bool {
+    !f.declined && f.done == f.count() && (f.done > 0 || f.file.root == f.root())
+}
+
+fn fingerprint(label: str, owner: arterial.Id, share: arterial.Id, n: u64, bytes: [u8]) -> arterial.Key {
+    let data = std.bytes.Bytes.with_capacity(64 + bytes.len)
+    data.push_str(label)
+    data.push_bytes(owner.raw)
+    data.push_bytes(share.raw)
+    data.push_u64_le(n)
+    data.push_bytes(bytes)
+    arterial.Key { raw: std.crypto.sha256(data) }
+}
+
+fn CopyFile.root(f: CopyFile) -> arterial.Key {
+    fingerprint("arterial file v1", f.owner, f.file.id, f.file.size, f.hashes)
+}
+
+fn fits(owner: arterial.Id, file: arterial.File, hashes: [u8], index: u64, bytes: [u8]) -> bool {
+    if file.size > max_file() || index >= (file.size + PART - 1) / PART || bytes.len != std.num.min(PART, file.size - index * PART) { return false }
+    let start = index * 32
+    hashes.len >= start + 32 && hashes[start..start + 32] == fingerprint("arterial file part v1", owner, file.id, index, bytes).raw
+}
+
+/// A fresh key per copy. A given index always holds the same authenticated bytes.
+fn nonce(index: u64) -> [u8; 12] {
+    let n: [u8; 12] = [0; 12]
+    n[4] = (index & 255).to_u8()
+    n[5] = (index >> 8).to_u8()
+    n
+}
+
+pub fn CopyFile.store(f: CopyFile, index: u64, bytes: [u8]) -> Option<Vec<u8>> {
+    if !fits(f.owner, f.file, f.hashes, index, bytes) { return .None }
+    let out = std.bytes.Bytes.with_capacity(bytes.len + 16)
+    let _ = (try std.crypto.chacha20_poly1305_seal(f.key.raw, nonce(index), f.place.raw, bytes, mut out)).ok()?
+    .Some(out.into_vec())
+}
+
+pub fn CopyFile.read(f: CopyFile, index: u64, bytes: [u8]) -> Option<Vec<u8>> {
+    if index >= f.done || bytes.len > PART + 16 { return .None }
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    let _ = (try std.crypto.chacha20_poly1305_open(f.key.raw, nonce(index), f.place.raw, bytes, mut out)).ok()?
+    if !fits(f.owner, f.file, f.hashes, index, out) { return .None }
+    .Some(out.into_vec())
+}
+
+pub fn CopyFile.append(mut f: CopyFile, bytes: [u8]) -> Option<Vec<u8>> {
+    if f.done >= f.count() { return .None }
+    let hash = fingerprint("arterial file part v1", f.owner, f.file.id, f.done, bytes)
+    f.hashes.push_bytes(hash.raw)
+    let sealed = f.store(f.done, bytes)?
+    f.done += 1
+    .Some(sealed)
+}
+
+pub fn CopyFile.finish(mut f: CopyFile) -> bool {
+    if f.done != f.count() { return false }
+    f.file.root = f.root()
+    true
+}
+
+/// The first request is for the list of digests. A part is checked before
+/// the page can write it, and counted only once that write has committed.
+@derive(Copy, Eq, bind.Pack)
+pub struct PartRequest { pub share: arterial.Id, pub index: Option<u64> }
+
+pub fn CopyFile.next(f: CopyFile) -> Option<PartRequest> {
+    if f.declined || f.paused || f.whole() { return .None }
+    .Some(PartRequest { share: f.file.id, index: if f.hashes.is_empty() { .None } else { .Some(f.done) } })
+}
+
+pub fn CopyFile.accept_hashes(mut f: CopyFile, hashes: [u8]) -> bool {
+    if hashes.len != f.count() * 32 || fingerprint("arterial file v1", f.owner, f.file.id, f.file.size, hashes) != f.file.root { return false }
+    f.hashes = std.slice.to_vec(hashes)
+    true
+}
+
+fn context(label: str, workspace: arterial.Key, from: arterial.Id, to: arterial.Id) -> Vec<u8> {
+    let data = std.bytes.of_str(label)
+    data.push_bytes(workspace.raw)
+    data.push_bytes(from.raw)
+    data.push_bytes(to.raw)
+    data
+}
+
+pub fn CopyFile.ask(f: CopyFile, c: arterial.Client) -> Option<arterial.Call> needs { arterial.port.Sealer, arterial.port.Clock } {
+    let request = f.next()?
+    let peer = c.person(f.owner)?
+    let workspace = c.invite.workspace
+    let sealed = arterial.port.Sealer.seal(c.me, peer.box, context("arterial file ask v1", workspace, c.me.id, peer.id), arterial.pack(request))?
+    .Some(arterial.Call { workspace, from_id: c.me.id, at_ms: arterial.port.Clock.now_ms(), op: .File { owner: peer.id, sealed } })
+}
+
+fn answer_context(call: arterial.Call) -> Vec<u8> {
+    let data = std.bytes.of_str("arterial file answer v1")
+    data.push_bytes(std.crypto.sha256(arterial.pack(call)))
+    data
+}
+
+/// The browser gets a disk address only after the request opens and the
+/// owner's own message names this reader or their room at both epochs.
+pub fn Explorer.requested(x: Explorer, c: arterial.Client, call: arterial.Call) -> Option<(CopyFile, PartRequest)> needs { arterial.port.Sealer } {
+    let .File { owner, sealed } = call.op else { return .None }
+    if owner != c.me.id || c.invite.workspace != call.workspace || c.link is .Removed { return .None }
+    let peer = c.person(call.from_id)?
+    let plain = arterial.port.Sealer.open(c.me, peer.box, context("arterial file ask v1", call.workspace, peer.id, owner), sealed)?
+    let request = (try arterial.unpack<PartRequest>(plain)).ok()?
+    let item = c.items.find({ i => i.key.from_id == owner && i.file is .Some(f) && f.id == request.share && (i.peer == peer.id || f.epoch != 0) })?
+    let file = item.file?
+    if file.epoch != 0 {
+        let board = c.board?
+        if !board.admits(item.peer, file.epoch, owner, peer.id, false) || board.visible(item.peer, peer.id).is_none() || c.room(item.peer).is_none() { return .None }
+    }
+    let copy = x.copy_for(item)?
+    if !copy.whole() || (request.index is .Some(i) && i >= copy.count()) { return .None }
+    .Some((copy, request))
+}
+
+pub fn reply_part(c: arterial.Client, call: arterial.Call, plain: [u8]) -> Option<Vec<u8>> needs { arterial.port.Sealer } {
+    arterial.port.Sealer.seal(c.me, c.person(call.from_id)?.box, answer_context(call), plain)
+}
+
+pub fn CopyFile.open_answer(f: CopyFile, c: arterial.Client, call: arterial.Call, sealed: [u8]) -> Option<Vec<u8>> needs { arterial.port.Sealer } {
+    if sealed.len > PART + arterial.port.SEAL_OVERHEAD || call.from_id != c.me.id || call.workspace != c.invite.workspace { return .None }
+    arterial.port.Sealer.open(c.me, c.person(f.owner)?.box, answer_context(call), sealed)
+}

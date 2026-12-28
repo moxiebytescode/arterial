@@ -61,9 +61,15 @@ function connect(at) {
     if (stopped || sync(data,respond)) return;
     if (data.reply) {
       const tag = asked.get(data.id);
+      if (tag === undefined && tab) return files.answer(data).catch(crash);
       if (tag !== undefined) pass(tag,call("app_hear",tab,delivery,tag,data.bytes));
       return;
     }
+    if (tab) {
+      const result = call("app_give_file",tab,delivery,data.bytes,empty);
+      if (result) return files.serve(data,respond,result).catch(crash);
+    }
+    if (data.file) return;
     if (!call("app_serve",delivery,data.bytes)) return;
     const bytes = outputs[6];
     return durable.then(() => { if (!stopped) respond({id:data.id, reply:true, rev:revision(), bytes}); }, () => {});
@@ -92,6 +98,7 @@ function connect(at) {
     route = state;
     if (front === home) showRoute(state);
   });
+  const files = fileLink(link,() => auth,() => tab,delivery,revision);
   const lost = tag => call("app_lost",tab,tag);
   const home = {
     at, member, tor:link.tor, signed,
@@ -112,7 +119,7 @@ function connect(at) {
       tab = launch(at,link.tor && saved.has(place + "onion-network") ? "" : auth.invite,link.tor,link.tor ? torNetwork : "",auth.pair);
       if (!tab) return;
       call("app_tick",tab);
-      setInterval(() => call("app_tick",tab),TICK_MS);
+      setInterval(() => { call("app_tick",tab); files.next().catch(crash); },TICK_MS);
       if (auth.rooms && !call("app_install_rooms",at,tab)) throw Error("Could not install this room roster.");
       // A tab that was away learns the directory choices of whoever is here.
       setInterval(() => { if (!stopped) call("app_announce",tab,delivery); },60000);

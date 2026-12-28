@@ -369,9 +369,7 @@ async function download(name, bytes) {
   const iv = random(12);
   const body = utf8.encode(JSON.stringify([name,bytes.toBase64()]));
   const data = await crypto.subtle.encrypt({name:"AES-GCM",iv,additionalData:exportContext},vault.key,body);
-  const url = URL.createObjectURL(new Blob([iv,data], { type:"application/octet-stream" }));
-  Object.assign(document.createElement("a"), { href:url,download:"attachment.arterial" }).click();
-  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  saveBlob(new Blob([iv,data], {type:"application/octet-stream"}),"attachment.arterial");
 }
 
 async function openExport(open, bytes) {
@@ -390,16 +388,13 @@ async function importFile(input, file) {
   const encrypted = input.id === "open-export";
   const limit = Number($("local-file").dataset.max);
   input.value = "";
-  if (file.size > (encrypted ? 6*1024*1024 : limit)) return act("too-large", "");
+  if (file.size > (encrypted ? 2*limit : limit)) return act("too-large", "");
   try {
-    let name = file.name;
-    let bytes = new Uint8Array(await file.arrayBuffer());
     if (encrypted) {
-      const restored = JSON.parse(text.decode(await openExport(vault,bytes)));
-      name = restored[0];
-      bytes = Uint8Array.fromBase64(restored[1]);
+      const restored = JSON.parse(text.decode(await openExport(vault,new Uint8Array(await file.arrayBuffer()))));
+      file = new File([Uint8Array.fromBase64(restored[1])],restored[0]);
     }
-    if (input.isConnected) call("app_import", tab, utf8.encode(dir), utf8.encode(name), bytes);
+    if (input.isConnected) await writeFile(tab,file,input,dir,false);
   } catch {
     if (input.isConnected) act(encrypted ? "invalid-export" : "unreadable-file", "");
   }
@@ -539,9 +534,10 @@ const env = {
     sends.push(() => homes.get(at).transport(tag, bulk, bytes));
   },
   host_paint: (pane, html, n) => paint(pane, string(html, n)),
-  host_preview: (ptr, n) => previewFile(view(ptr, n)),
-  host_stage: (peer, pn, name, nn, ptr, n) => stageFile(string(peer, pn), string(name, nn), view(ptr, n)),
-  host_save: (name, nn, bytes, n) => download(string(name, nn), view(bytes, n).slice()).catch(crash),
+  host_file(at,kind,name,n,place,p,count,peer,k) {
+    const args = [at,kind,string(name,n),string(place,p),Number(count),string(peer,k)];
+    queueMicrotask(() => readFile(...args).catch(() => fileProblem(at,"unreadable-file")));
+  },
 };
 
 // Input.
@@ -617,6 +613,7 @@ document.addEventListener("change", (event) => {
     event.target.value = "";
     act("too-large", "");
   }
+  if ($("ask-all")) $("ask-all").hidden = !event.target.files.length;
   $("picked").textContent = event.target.files[0]?.name ?? "";
   $("remove-file").hidden = !event.target.files.length;
 });
@@ -662,11 +659,11 @@ document.addEventListener("submit", async (event) => {
   composing = true;
   const form = event.target;
   const file = $("file").files[0];
-  let bytes = new Uint8Array();
+  const words = $("text").value;
   try {
-    if (file) bytes = new Uint8Array(await file.arrayBuffer());
-    // The person may have opened another conversation while the file was read.
-    if (form.isConnected && call("app_compose", tab, utf8.encode($("text").value), file ? 1 : 0, utf8.encode(file?.name ?? ""), bytes)) {
+    const sent = file ? await writeFile(tab,file,form,words,true) : call("app_compose",tab,utf8.encode(words));
+    if (sent && form.isConnected) {
+      if ($("ask-all")) $("ask-all").hidden = true;
       form.reset();
       $("picked").textContent = "";
       $("remove-file").hidden = true;

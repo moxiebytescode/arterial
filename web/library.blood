@@ -1,14 +1,17 @@
 namespace arterial.web
 
+const PREVIEW_LIMIT: u64 = 4194304
+
 /// Only entries under My Files own content. Conversation views are derived from
 /// the current client and never write to its item, file or upload keys.
 @derive(Eq, bind.Pack)
 pub struct Document {
     pub key: str, pub parent: str, pub name: str, pub folder: bool,
-    pub size: u64, pub at: u64
+    pub size: u64, pub at: u64, pub place: Option<arterial.Id> = .None
 }
 
 pub struct Explorer {
+    pub copies: Vec<CopyFile> = []
     pub entries: Vec<Document> = []
     pub dir: str = "my"
     pub selected: str = ""
@@ -23,7 +26,14 @@ pub fn Explorer.load() -> Explorer needs { arterial.port.Store } fails { arteria
     let entries: Vec<Document> = if arterial.port.Store.get("library/index")? is .Some(bytes) {
         arterial.unpack<Vec<Document>>(bytes)?
     } else { [] }
-    Explorer { entries }
+    let copies: Vec<CopyFile> = if arterial.port.Store.get("files/index")? is .Some(bytes) {
+        arterial.unpack<Vec<CopyFile>>(bytes)?
+    } else { [] }
+    Explorer { entries, copies }
+}
+
+pub fn Explorer.save_copies(x: Explorer) needs { arterial.port.Store } fails { arterial.port.Unavailable } {
+    arterial.port.Store.put("files/index", arterial.pack(x.copies))?
 }
 
 fn Explorer.save(x: Explorer) needs { arterial.port.Store } fails { arterial.port.Unavailable } {
@@ -54,22 +64,18 @@ pub fn Explorer.visit(mut x: Explorer, dir: str) {
     x.error = ""
 }
 
-fn valid_name(name: str) -> bool {
-    if name.is_empty() || name.len() > 255 || name == "." || name == ".." || name.contains("/") || name.contains("\\") { return false }
-    for i in 0..name.len() { if name.byte(i) < 32 { return false } }
-    true
-}
-
 fn Explorer.duplicate(x: Explorer, parent: str, name: str, except: str) -> bool {
     x.entries.any({ f => f.key != except && f.parent == parent && f.name == name })
 }
 
-pub fn Explorer.add(mut x: Explorer, parent: str, name: str, content: [u8], folder: bool)
+pub fn Explorer.add(mut x: Explorer, parent: str, name: str, content: Option<CopyFile>)
     needs { arterial.port.Store, arterial.port.Clock, arterial.port.Entropy } fails { arterial.port.Unavailable } {
     if !x.local(parent) { x.error = "Choose a folder in My Files."; return }
     let title = name.trim().clone()
-    if !valid_name(title) { x.error = "Use a name up to 255 bytes without slashes or control characters."; return }
-    let size = content.len
+    if !arterial.valid_filename(title) { x.error = "Use a name up to 255 bytes without slashes or control characters."; return }
+    let folder = content.is_none()
+    let size = if content is .Some(f) { f.file.size } else { 0 }
+    let place: Option<arterial.Id> = if content is .Some(f) { .Some(f.place) } else { .None }
     if size > max_file() { x.error = explain(.FileTooLarge); return }
     let n: u64 = 1
     while x.duplicate(parent, title, "") {
@@ -80,8 +86,7 @@ pub fn Explorer.add(mut x: Explorer, parent: str, name: str, content: [u8], fold
     }
     let key = "m${arterial.port.Entropy.key().to_id().hex()}"
     if x.entries.any({ f => f.key == key }) { x.error = "Couldn’t assign a file ID. Try again."; return }
-    if !folder { arterial.port.Store.put("library/data/$key", content)? }
-    x.entries.push(Document { key: key.clone(), parent: parent.clone(), name: title, size, at: arterial.port.Clock.now_ms(), folder })
+    x.entries.push(Document { key: key.clone(), parent: parent.clone(), name: title, size, place, at: arterial.port.Clock.now_ms(), folder })
     x.save()?
     x.visit(parent)
     x.selected = key
@@ -94,7 +99,7 @@ pub fn Explorer.change(mut x: Explorer, verb: str, value: str)
     match verb {
         "rename" => {
             let name = value.trim()
-            if !valid_name(name) { x.error = "Use a name up to 255 bytes without slashes or control characters."; return }
+            if !arterial.valid_filename(name) { x.error = "Use a name up to 255 bytes without slashes or control characters."; return }
             if x.duplicate(row.parent, name, row.key) { x.error = "That name is already in use here."; return }
             x.entries[i].name = name.clone()
         }
@@ -106,7 +111,6 @@ pub fn Explorer.change(mut x: Explorer, verb: str, value: str)
         }
         "delete" => {
             if x.entries.any({ f => f.parent == row.key }) { x.error = "Move or delete this folder’s contents first."; return }
-            if !row.folder { arterial.port.Store.remove("library/data/${row.key}")? }
             let _ = (try x.entries.swap_remove(i)).ok()
             x.selected = ""
         }
@@ -120,18 +124,22 @@ pub fn Explorer.change(mut x: Explorer, verb: str, value: str)
 
 pub fn file_key(item: arterial.Item) -> str { "c${item.key.path()}" }
 
-fn selected_file(x: Explorer, c: arterial.Client) -> Option<(str, Vec<u8>)>
-    needs { arterial.port.Store } fails { arterial.port.Unavailable } {
-    if x.entries.find({ f => !f.folder && f.key == x.selected }) is .Some(row) &&
-        arterial.port.Store.get("library/data/${row.key}")? is .Some(bytes) {
-        return .Some((row.name.clone(), bytes))
+pub fn Explorer.copy_for(x: Explorer, item: arterial.Item) -> Option<CopyFile> {
+    let file = item.file?
+    x.copies.find({ f => f.owner == item.key.from_id && f.file.id == file.id && f.file.root == file.root && f.file.size == file.size })
+}
+
+fn selected_file(x: Explorer, c: arterial.Client) -> Option<(str, CopyFile)> {
+    if x.entries.find({ f => !f.folder && f.key == x.selected }) is .Some(row) {
+        return .Some((row.name.clone(), x.copies.find({ f => row.place == .Some(f.place) })?))
     }
-    if c.items.find({ i => file_key(i) == x.selected }) is .Some(item) && item.file is .Some(f) &&
-        !(item.state is .Fetching | .Broken) && c.destination(item.peer).is_some() &&
-        c.file_bytes(f.id)? is .Some(bytes) {
-        return .Some((f.name.clone(), bytes))
+    if x.copies.find({ f => "own-${f.place.hex()}" == x.selected && f.file.shared && f.owner == c.me.id }) is .Some(copy) {
+        return .Some((copy.file.name.clone(), copy))
     }
-    .None
+    let item = c.items.find({ i => file_key(i) == x.selected && c.destination(i.peer).is_some() })?
+    let copy = x.copy_for(item)?
+    if !copy.whole() { return .None }
+    .Some((item.file?.name.clone(), copy))
 }
 
 /// The picker captures the conversation on entry. Returning to the composer
@@ -150,6 +158,23 @@ pub fn Shell.file_action(mut s: Shell, c: arterial.Client, action: str, arg: str
         }
         return .Nothing
     }
+    if action == "files-take" || action == "files-decline" {
+        let .Some(item) = c.items.find({ i => file_key(i) == arg && i.key.from_id != c.me.id && c.destination(i.peer).is_some() }) else { return .Nothing }
+        let .Some(file) = item.file else { return .Nothing }
+        if s.explorer.copy_for(item) is .Some(old) {
+            if action != "files-take" || !(old.declined || old.paused) { return .Nothing }
+            let .Some(i) = s.explorer.copies.find_index({ f => f.place == old.place }) else { return .Nothing }
+            s.explorer.copies[i].declined = false
+            s.explorer.copies[i].paused = false
+            s.notice = ""
+        } else {
+            let copy = CopyFile.new(item.key.from_id, file)
+            copy.declined = action == "files-decline"
+            s.explorer.copies.push(copy)
+        }
+        s.explorer.save_copies()?
+        return .Nothing
+    }
     if !(s.front is .Utility(.Files)) { return .Nothing }
     s.explorer.error = ""
     match action {
@@ -158,7 +183,7 @@ pub fn Shell.file_action(mut s: Shell, c: arterial.Client, action: str, arg: str
             s.show(.Chat)
         }
         "files-dir" => {
-            if s.explorer.local(arg) || arg == "recent" || arg == "shared" || arg == "rooms" ||
+            if s.explorer.local(arg) || arg == "folders" || arg.starts_with("by-") && (try arterial.Id.from_hex(arg[3..])).is_ok() || arg == "recent" || arg == "shared" || arg == "rooms" ||
                 (arg.starts_with("r") && (try arterial.Id.from_hex(arg[1..arg.len()])).ok() is .Some(peer) && c.room(peer).is_some()) {
                 s.explorer.visit(arg)
             }
@@ -181,19 +206,33 @@ pub fn Shell.file_action(mut s: Shell, c: arterial.Client, action: str, arg: str
             let verb = s.explorer.edit.clone()
             if verb == "new" {
                 let parent = s.explorer.dir.clone()
-                s.explorer.add(parent, arg, b"", true)?
-            } else { s.explorer.change(verb, arg)? }
+                s.explorer.add(parent, arg, .None)?
+            } else {
+                let old = s.explorer.entries.find({ f => f.key == s.explorer.selected })
+                s.explorer.change(verb, arg)?
+                if verb == "delete" && old is .Some(row) && row.place is .Some(place) &&
+                    !s.explorer.entries.any({ f => f.place == row.place }) &&
+                    s.explorer.copies.find({ f => f.place == place }) is .Some(copy) &&
+                    !copy.file.shared && !c.items.any({ i => i.file is .Some(f) && f.id == copy.file.id }) {
+                    s.explorer.copies.retain({ f => f.place != place })
+                    s.explorer.save_copies()?
+                    return .Erase(place)
+                }
+            }
         }
-        "files-read" | "files-export" | "files-copy" | "files-attach" | "files-share" => {
+        "files-read" | "files-export" | "files-plain" | "files-publish" | "files-copy" | "files-attach" | "files-share" => {
             if action == "files-read" && arg != s.explorer.selected { return .Nothing }
-            let .Some((name, bytes)) = selected_file(s.explorer, c)? else {
+            let .Some((name, copy)) = selected_file(s.explorer, c) else {
                 s.explorer.error = "This file isn’t available on this device."
                 return .Nothing
             }
-            if action == "files-read" { return .Preview { bytes } }
-            if action == "files-export" { return .Download { name, bytes } }
+            if action == "files-read" && copy.file.size > PREVIEW_LIMIT { return .Nothing }
+            if action == "files-read" { return .Read { name, copy, use_as: .Preview } }
+            if action == "files-export" { return .Read { name, copy, use_as: .Encrypted } }
+            if action == "files-plain" { return .Read { name, copy, use_as: .Plain } }
+            if action == "files-publish" { return .Read { name, copy, use_as: .Publish } }
             if action == "files-copy" {
-                s.explorer.add("my", name, bytes, false)?
+                s.explorer.add("my", name, .Some(copy))?
                 return .Nothing
             }
             let dest = if action == "files-attach" { s.explorer.picking } else { (try arterial.Id.from_hex(arg)).ok() }
@@ -201,7 +240,7 @@ pub fn Shell.file_action(mut s: Shell, c: arterial.Client, action: str, arg: str
                 s.explorer.picking = .None
                 s.explorer.edit = ""
                 s.talk_to(.Some(peer))
-                return .Attach { peer, name, bytes }
+                return .Read { name, copy, use_as: .Stage(peer) }
             }
             s.explorer.error = "Choose a conversation with another member."
         }

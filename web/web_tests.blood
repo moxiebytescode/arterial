@@ -103,13 +103,21 @@ test "joining turns into the directory once the node agrees" {
     assert !page.contains("data-name='Ada'")
 }
 
+fn sample_copy(name: str, bytes: [u8]) -> CopyFile {
+    let id = arterial.Id { raw: [3; 16] }
+    let copy = CopyFile { owner: card("Ada").id, place: id, key: secret("disk"), file: arterial.File { id, name: name.clone(), root: secret("root"), size: bytes.len } }
+    if bytes.len > 0 { let _ = copy.append(bytes) }
+    let _ = copy.finish()
+    copy
+}
+
 test "a hostile name and message are shown as text everywhere" {
     let b = Bench.new()
     let s = b.joined(HOSTILE)?
     let peer = card(HOSTILE).id
     assert s.render(.People).contains("data-name='$ESCAPED'")
     let _ = b.send(mut s, act("talk", peer.hex()))?
-    let file: Option<(str, Vec<u8>)> = .Some((HOSTILE, b"hello"))
+    let file: Option<CopyFile> = .Some(sample_copy(HOSTILE, b"hello"))
     assert b.send(mut s, .Compose { text: HOSTILE, file })? is .Composed
     for pane in PANES { assert !s.render(pane).contains("<img") }
     let shown = s.render(.Thread)
@@ -139,11 +147,11 @@ test "an attachment can be saved with its bytes" {
     let b = Bench.new()
     let s = b.joined("Grace")?
     let _ = b.send(mut s, act("talk", card("Grace").id.hex()))?
-    let _ = b.send(mut s, .Compose { text: "", file: .Some(("a.txt", b"hello")) })?
+    let _ = b.send(mut s, .Compose { text: "", file: .Some(sample_copy("a.txt", b"hello")) })?
     let .Some(c) = s.client else { return }
     let path = c.items[0].key.path()
     let got = b.send(mut s, act("save", path))?
-    assert got is .Download { name: "a.txt", bytes: b } && b.len() == 5
+    assert got is .Read { name: "a.txt", copy, use_as: .Encrypted } && copy.file.size == 5
 }
 
 test "an empty message is refused with a reason" {
@@ -157,7 +165,7 @@ test "an empty message is refused with a reason" {
 test "file sizes read naturally" {
     assert size_text(12) == "12 B"
     assert size_text(2048) == "2 KB"
-    assert size_text(max_file()) == "4.0 MB"
+    assert size_text(max_file()) == "256.0 MB"
 }
 
 @derive(Copy)
@@ -580,7 +588,7 @@ impl verify.Sut<LibraryState, str> for LibraryCheck {
                 t.event(act("files-edit","new"))
                 t.event(act("files-confirm","Work"))
             }
-            "import" => t.event(.Import { parent: "my", name: "draft.txt", bytes: b"example" })
+            "import" => t.event(.Import { parent: "my", copy: sample_copy("draft.txt", b"example") })
             "delete folder" | "cycle" => {
                 t.event(act("files-select",parent))
                 t.event(act("files-edit",if a == "cycle" { "move" } else { "delete" }))
@@ -591,7 +599,7 @@ impl verify.Sut<LibraryState, str> for LibraryCheck {
                 t.event(act("files-select",f.key))
                 if a == "preview" {
                     let result = try t.b.send(mut t.s, act("files-read",f.key))
-                    assert result is .Ok(.Preview { bytes }) && bytes == b"example"
+                    assert result is .Ok(.Read { copy, use_as: .Preview, .. }) && copy.file == sample_copy("draft.txt", b"example").file
                 } else {
                     t.event(act("files-edit",if a.starts_with("move") { "move" } else { a.clone() }))
                     t.event(act("files-confirm",if a == "move in" { parent.clone() } else if a == "move out" { "my" } else { "final.txt" }))
@@ -606,7 +614,7 @@ impl verify.Sut<LibraryState, str> for LibraryCheck {
         assert folders <= 1 && files <= 1
         assert rows.all({ f => !f.folder || (f.parent == "my" && f.name == "Work") })
         provide { arterial.port.Store.InMemory(t.b.store) } {
-            assert ((try arterial.port.Store.keys("library/data/")).ok() ?? []).len() == files
+            assert ((try arterial.port.Store.keys("library/data/")).ok() ?? []).len() == 0
         }
         let .Some(f) = rows.find({ row => !row.folder }) else {
             return LibraryState { folder: folders == 1, file: .Absent, renamed: false }
@@ -632,15 +640,15 @@ test "imports require a live session, validate the active folder and keep hostil
     let s = b.joined("Grace")?
     let _ = b.send(mut s, act("dock","Files"))?
     for name in ["", "..", "one/two", " x\ny "] {
-        let _ = b.send(mut s, .Import { parent: "my", name: name.clone(), bytes: b"1" })?
+        let _ = b.send(mut s, .Import { parent: "my", copy: sample_copy(name.clone(), b"1") })?
     }
-    let _ = b.send(mut s, .Import { parent: "missing", name: "stale", bytes: b"1" })?
+    let _ = b.send(mut s, .Import { parent: "missing", copy: sample_copy("stale", b"1") })?
     assert s.explorer.entries.is_empty()
-    for _ in 0..2 { let _ = b.send(mut s, .Import { parent: "my", name: HOSTILE, bytes: b"" })? }
+    for _ in 0..2 { let _ = b.send(mut s, .Import { parent: "my", copy: sample_copy(HOSTILE, b"") })? }
     assert s.explorer.entries.len() == 2 && s.explorer.entries[0].name != s.explorer.entries[1].name
     assert s.render(.Dock).contains(ESCAPED) && !s.render(.Dock).contains("<img")
     s.await_connection()
-    let _ = b.send(mut s, .Import { parent: "my", name: "blocked", bytes: b"1" })?
+    let _ = b.send(mut s, .Import { parent: "my", copy: sample_copy("blocked", b"1") })?
     assert s.explorer.entries.len() == 2
     assert Bench.new().joined("Grace")?.explorer.entries.is_empty()
 }
@@ -681,7 +689,7 @@ impl verify.Sut<PickerState,str> for PickerCheck {
         let .Some(s) = (try t.b.joined("Grace")).ok() else { assert false; return }
         t.s = s
         t.staged = false
-        for e in [act("dock","Files"), Event.Import { parent: "my", name: "item", bytes: b"draft" }, act("talk",card("Grace").id.hex())] {
+        for e in [act("dock","Files"), Event.Import { parent: "my", copy: sample_copy("item", b"draft") }, act("talk",card("Grace").id.hex())] {
             assert (try t.b.send(mut t.s, e)).is_ok()
         }
     }
@@ -695,9 +703,9 @@ impl verify.Sut<PickerState,str> for PickerCheck {
             _ => act("home","")
         }
         let .Ok(result) = try t.b.send(mut t.s, event) else { assert false; return }
-        t.staged = result is .Attach { .. }
-        if result is .Attach { peer, name, bytes } {
-            assert peer == card("Grace").id && name == "item" && bytes == b"draft"
+        t.staged = result is .Read { use_as: .Stage(_), .. }
+        if result is .Read { use_as: .Stage(peer), name, copy } {
+            assert peer == card("Grace").id && name == "item" && copy.file.size == 5
         }
         if t.broken && a == "select" && t.s.explorer.picking.is_some() { t.staged = true }
         assert t.s.client is .Some(c) && c.items.is_empty()
@@ -1006,4 +1014,12 @@ test "the creator reads what an admin can do, and once that earlier copies stop"
     assert first.lines[first.lines.len()-1].contains("Older copies")
     assert first.lines[first.lines.len()-1].contains("everyone to reload")
     assert appoint_words("Grace", false, false).button == "Remove admin"
+}
+
+fn file_client(name: str) -> Option<arterial.Client> {
+    let b = Bench.new()
+    let s = (try b.start(invite(name).to_text())).ok()?
+    let c = s.client?
+    c.board = .Some(arterial.Board { members: [card("Ada"), card("Grace"), card("Dee")], rooms: [] })
+    .Some(c)
 }
