@@ -165,7 +165,8 @@ test "an empty message is refused with a reason" {
 test "file sizes read naturally" {
     assert size_text(12) == "12 B"
     assert size_text(2048) == "2 KB"
-    assert size_text(max_file()) == "256.0 MB"
+    assert size_text(max_file()) == "256 MB"
+    assert size_text(1610613) == "1.5 MB"
 }
 
 @derive(Copy)
@@ -731,6 +732,93 @@ test "picking previews and stages a file without sending" {
     verify.breaks("selecting stages without confirmation", spec.try_conform(space, mut t, .{ name: "file picker" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
 }
 
+/// Open beside a downloaded attachment leads to that file in Files. It never attaches it to a message.
+@derive(Copy, Eq, Show, Hash)
+enum OpenState { Talking, Picking, Opened }
+@derive(Copy)
+struct OpenRule {}
+
+impl verify.Named<str> for OpenRule {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+impl verify.Model<OpenState, str> for OpenRule {
+    fn init(_m: Self, mut out: Vec<OpenState>) { out.push(.Talking) }
+    fn actions(_m: Self, _s: OpenState, mut out: Vec<str>) {
+        for a in ["open","unknown","pick","chat"] { out.push(a.clone()) }
+    }
+    fn step(_m: Self, s: OpenState, a: str) -> Option<OpenState> {
+        .Some(match (s, a) {
+            (_, "open") => .Opened
+            (_, "chat") => .Talking
+            (.Talking, "pick") => .Picking
+            _ => s
+        })
+    }
+}
+
+struct OpenCheck { b: Bench, s: Shell, key: str, broken: bool }
+impl verify.Sut<OpenState,str> for OpenCheck {
+    fn reset(mut t: Self) {
+        t.b = Bench.new()
+        let .Some(s) = (try t.b.joined("Grace")).ok() else { assert false; return }
+        t.s = s
+        let peer = card("Grace").id
+        for e in [act("talk",peer.hex()), Event.Prepared { target: .Chat { peer, words: "" }, copy: sample_copy("a.txt", b"hello"), reveal: false }] {
+            assert (try t.b.send(mut t.s, e)).is_ok()
+        }
+        let .Some(c) = t.s.client else { assert false; return }
+        t.key = file_key(c.items[0])
+    }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        let event = match a {
+            "open" => act("files-open",t.key)
+            "unknown" => act("files-open","${t.key}0")
+            "pick" => act("files-pick","")
+            _ => act("show","chat")
+        }
+        assert (try t.b.send(mut t.s, event)).ok() is .Some(.Nothing)
+        if t.broken && a == "open" { t.s.explorer.picking = t.s.peer }
+        assert t.s.client is .Some(c) && c.items.len() == 1
+    }
+    fn observe(t: Self) -> OpenState {
+        if t.s.front is .Chat { return .Talking }
+        if t.s.explorer.picking.is_some() { return .Picking }
+        let page = t.s.render(.Dock)
+        assert t.s.explorer.selected == t.key && page.contains("id='file-preview'") && page.contains(">Save encrypted<")
+        .Opened
+    }
+}
+
+test "a downloaded attachment opens in Files from its message" {
+    let spec = verify.spec<OpenRule, OpenState, str>(OpenRule {})
+    let space = spec.explore(.{ name: "open attachment", deadlock: true })
+    assert space.states_len() == 3 && space.generated_edges() == 12
+    let b = Bench.new()
+    let t = OpenCheck { b, s: b.joined("Grace")?, key: "", broken: false }
+    spec.try_conform(space, mut t, .{ name: "open attachment" }).assert_proved()
+    assert t.s.render(.Thread).contains("data-act='files-open' data-arg='${t.key}'>Open<span")
+    t.broken = true
+    verify.breaks("opening keeps the picker for a message", spec.try_conform(space, mut t, .{ name: "open attachment" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "a code stands beside a name only when two people share it" {
+    let b = Bench.new()
+    let s = b.joined("Grace")?
+    let _ = b.send(mut s, act("show", "directory"))?
+    assert !s.render(.People).contains("<code>")
+    let _ = b.send(mut s, act("talk", card("Grace").id.hex()))?
+    assert !s.render(.Thread).contains("<code>")
+    if std.mem.replace(mut s.client, .None) is .Some(c) {
+        let twin = card("Dee")
+        twin.name = "grace "
+        c.people = [card("Grace"), twin]
+        s.client = .Some(c)
+    }
+    assert s.render(.Thread).contains("<code>")
+    let _ = b.send(mut s, act("show", "directory"))?
+    assert s.render(.People).split("<code>").len() == 3
+}
+
 /// Each action opens a fresh page or dialog. The oracle fixes the expected
 /// screen independently of both the DOM and the runtime's routing functions.
 @derive(Copy)
@@ -1022,13 +1110,11 @@ test "an admin gets the creator's buttons for rooms, and reads what did not coun
     assert s.render(.Notice).contains("You are out.") && !s.render(.Notice).contains("readLost")
 }
 
-test "the creator reads what an admin can do, and once that earlier copies stop" {
-    let first = appoint_words("Grace", true, true)
-    let later = appoint_words("Grace", true, false)
-    assert first.lines.any({ l => l.contains("keys") }) && first.lines.len() == later.lines.len() + 1
-    assert first.lines[first.lines.len()-1].contains("Older copies")
-    assert first.lines[first.lines.len()-1].contains("everyone to reload")
-    assert appoint_words("Grace", false, false).button == "Remove admin"
+test "the creator reads what an admin can do, by name" {
+    let words = appoint_words("Grace", true)
+    assert words.title == "Make Grace an admin" && words.button == "Make admin"
+    assert words.lines.any({ l => l.contains("keys") })
+    assert appoint_words("Grace", false).title == "Remove Grace as an admin"
 }
 
 fn client_of(name: str, seed: arterial.Key, move members: Vec<arterial.Entry>) -> Option<arterial.Client> {
