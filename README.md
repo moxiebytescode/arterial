@@ -15,7 +15,7 @@ Run `./web/bundle`, then open `build/arterial.html` in desktop Chrome. This buil
 
 On a private HTTPS hostname or localhost, compatible browsers offer **Use a passkey or security key** when creating or joining. The browser and provider must support WebAuthn PRF. Hardware security keys work as well as passkeys, and a profile can have a backup key. Keep your local profile data and your keys. Direct HTML files use passwords. Existing profiles keep their original unlock method.
 
-Start alone, then invite up to seven guests. The name labels a new member. Copy the private invite and send it to that person yourself. Chat opens in **#general**. Use **+ New** for community or private rooms, or select a name for a direct message. Earlier two-person communities keep their existing messages. Create a new community to try rooms. Every open tab helps deliver messages. The [baseline guide](docs/baseline.md) covers the exact steps, trust boundaries, private onion build and model checks.
+Start alone, then invite up to seven guests. The name labels a new member. Copy the private invite and send it to that person yourself. Chat opens in **#general**. Use **+ New** for community or private rooms, or select a name for a direct message. Earlier two-person communities keep their existing messages. Create a new community to try rooms. Every open tab helps deliver messages. **Add a community** in the member menu puts several in one profile. The [baseline guide](docs/baseline.md) covers the exact steps, trust boundaries, private onion build and model checks.
 
 ## What you need to build it
 

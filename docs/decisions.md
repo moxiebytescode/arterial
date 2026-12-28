@@ -18,6 +18,12 @@ Milestone 1 does not settle these. Each one needs an explicit design decision.
 
 An invite fixes the policy to `Standard` or `TorOnly`. `Policy.route` is the only code that chooses a route, and `Client.send` is the only code that uses it. A page advertises the Tor route only for a community whose signed record names the network the page was built with. A build without a network has no Tor route and cannot send a TorOnly frame directly.
 
+## Several communities in one profile
+
+- **Tor and Standard never share a profile.** All communities of a profile are connected at once in one window. An open direct connection would show the network address of someone who uses Tor beside it. So a profile takes only communities of the kind it started with. [`profile.blood`](../mailbox/profile.blood) refuses the other kind and says to make a separate profile in a new tab.
+- **A community is named by its key.** A profile takes each one once. A volunteer’s profile holds one mailbox and takes no community.
+- **Not decided:** leaving a community, their order, muting, search across them, and notifications.
+
 ## Encryption policy
 
 Everything the desktop encrypts end to end uses post-quantum keys, with no classical mode. Tor is an outer layer and stays classical until Tor itself changes. The older native node demo and onion fixture had no post-quantum keys and were removed on 27 December 2026.
