@@ -294,7 +294,7 @@ someone chooses it or pastes a Tor invite. **Create** and **Join** wait until it
 is connected. `web/web_tests.blood` models this and catches a preselected
 network and a community created before Tor connects.
 
-A desktop built with `web/bundle CLIENT_CONF` offers **Private Tor network** when creating a community. `CLIENT_CONF` comes from a private network on the same host. The build refuses any other. Without it, the page says Tor is not included, and refuses Tor invites.
+A desktop built with `web/bundle CLIENT_CONF` offers **Private Tor network** when creating a community. `CLIENT_CONF` comes from a private network on the same host. Any other needs the word `public` first, which checks, releases and CI refuse. Without it, the page says Tor is not included, and refuses Tor invites.
 
 Every open tab has its own onion address, and the members' tabs call each other there. [Members' tabs host the community](tor-hosting.md) explains how. No server passes packets between them. Members need no pairing. [Every open tab](#every-tab-helps) can hold mail. The page needs the [private Snowflake fixture](tor.md#private-snowflake).
 

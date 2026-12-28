@@ -1,0 +1,127 @@
+/// The Tor network that one copy of the page is built for, and which builds may have which network.
+namespace arterial.web
+
+/// Addresses on this computer make a private test network. Everything else is the public one.
+@derive(Copy, Eq, Hash, Show)
+pub enum Reach { Private, Public }
+
+@derive(Eq, Show)
+pub struct TorNetwork {
+    pub reach: Reach
+    /// Where the page asks for a volunteer.
+    pub broker: str
+    /// `stun:HOST:PORT`, for finding out this browser's own address.
+    pub stun: Vec<str>
+    /// The bridge's RSA fingerprint.
+    pub bridge: str
+}
+
+pub struct NoNetwork { pub why: str }
+
+/// Whether `text` has only characters from `known`.
+priv fn only(text: str, known: str) -> bool {
+    let allowed = std.bytes.of_str(known)
+    for b in std.bytes.of_str(text) { if !allowed.contains(b) { return false } }
+    true
+}
+
+/// The first two numbers of an address in the usual form.
+priv fn ipv4_start(host: str) -> Option<(u64, u64)> {
+    let parts = host.split(".")
+    if parts.len() != 4 { return .None }
+    let out: Vec<u64> = []
+    for part in parts {
+        let n: Option<u64> = try std.num.parse_u64(part)
+        // A browser reads 0177 as 127.
+        if (n ?? 256) > 255 || part.len() > 1 && part.starts_with("0") { return .None }
+        out.push(n ?? 0)
+    }
+    .Some((out[0], out[1]))
+}
+
+/// An IPv4 address that means nothing outside this computer or its own network.
+pub fn is_local(host: str) -> bool {
+    let .Some((a, b)) = ipv4_start(host) else { return false }
+    a == 0 || a == 10 || a == 127 || a == 172 && b >= 16 && b < 32 || a == 192 && b == 168 || a == 169 && b == 254 || a == 100 && b >= 64 && b < 128
+}
+
+/// `HOST:PORT` on this computer or in public. A name must have a dot, so `localhost` is neither.
+priv fn reach_of(address: str) -> Option<Reach> {
+    let parts = address.split(":")
+    if parts.len() != 2 { return .None }
+    let port: Option<u64> = try std.num.parse_u64(parts[1])
+    if (port ?? 0) == 0 || (port ?? 0) > 65535 { return .None }
+    let host = parts[0]
+    if host == "127.0.0.1" { return .Some(.Private) }
+    if is_local(host) || !host.contains(".") || host.ends_with(".localhost") { return .None }
+    // Nothing else may get into the page's security policy.
+    if !only(host, "abcdefghijklmnopqrstuvwxyz0123456789.-") { return .None }
+    // A browser reads 127.1 or 0x7f.1 as an address too.
+    let names = host.split(".")
+    let last = names[names.len() - 1].clone()
+    if (last.is_empty() || only(last[0..1].clone(), "0123456789")) && ipv4_start(host).is_none() { return .None }
+    .Some(.Public)
+}
+
+/// Reads the lines `authority ID`, `entry IP:PORT KEY`, `bridge FINGERPRINT`, `broker ADDRESS` and `stun HOST:PORT`.
+/// A private broker is an address on this computer. A public one is `https://HOST/`. All must be of one kind.
+pub fn TorNetwork.read(text: str) -> TorNetwork fails { NoNetwork } {
+    let (entries, brokers, bridges, authorities) = (0u64, 0u64, 0u64, 0u64)
+    let n = TorNetwork { reach: .Private, broker: "", stun: [], bridge: "" }
+    let reaches: Vec<Reach> = []
+    for line in text.lines() {
+        let words = line.split(" ")
+        let named = words.len() > 1
+        match words[0] {
+            "authority" if named => authorities += 1
+            "entry" if words.len() == 3 => {
+                entries += 1
+                reaches.push(reach_of(words[1]) ?? fail NoNetwork { why: "the entry address is neither on this computer nor public" })
+            }
+            "bridge" if named => {
+                bridges += 1
+                n.bridge = words[1].clone()
+                if n.bridge.len() != 40 || !only(n.bridge, "0123456789abcdefABCDEF") {
+                    fail NoNetwork { why: "bad bridge fingerprint" }
+                }
+            }
+            "broker" if named => {
+                brokers += 1
+                let secure = words[1].starts_with("https://") && words[1].ends_with("/")
+                let host = if secure { words[1]["https://".len()..words[1].len() - 1].clone() } else { words[1].clone() }
+                let reach = reach_of(if secure { "$host:443" } else { host }) ?? fail NoNetwork { why: "bad broker address" }
+                // A volunteer's address and this browser's own must not cross the internet in the open.
+                if (reach is .Public) != secure { fail NoNetwork { why: "a public broker needs https, and one on this computer has none" } }
+                reaches.push(reach)
+                n.broker = if secure { "https://$host/client" } else { "http://$host/client" }
+            }
+            "stun" if named => {
+                reaches.push(reach_of(words[1]) ?? fail NoNetwork { why: "bad STUN address" })
+                n.stun.push("stun:${words[1]}")
+            }
+            _ => {}
+        }
+    }
+    if entries != 1 || brokers != 1 || bridges != 1 || authorities == 0 || n.stun.is_empty() {
+        fail NoNetwork { why: "a network file needs its authorities, one entry, one bridge, one broker and a STUN server" }
+    }
+    n.reach = reaches[0]
+    if reaches.any({ r => r != n.reach }) { fail NoNetwork { why: "the file mixes public addresses with ones on this computer" } }
+    n
+}
+
+/// The network for a build. `word` is `public` or empty. `supervised` is true in checks, releases and CI, which must
+/// never touch the public network.
+pub fn TorNetwork.for_build(text: str, word: str, supervised: bool) -> TorNetwork fails { NoNetwork } {
+    let n = TorNetwork.read(text)?
+    match (n.reach, word) {
+        (.Private, "") => n
+        (.Private, "public") => fail NoNetwork { why: "this is not a public network" }
+        (.Public, "public") => {
+            if supervised { fail NoNetwork { why: "checks, releases and CI never build for the public network" } }
+            n
+        }
+        (.Public, "") => fail NoNetwork { why: "this is a public network. Only a build with the word public may have it" }
+        _ => fail NoNetwork { why: "unknown word $word" }
+    }
+}

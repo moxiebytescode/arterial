@@ -1,0 +1,52 @@
+#!/bin/sh
+# Shows which builds may have a public Tor network. It builds one page, without a network, and contacts nothing.
+# The addresses are the ones reserved for documents.
+set -eu
+cd "$(dirname "$0")/.."
+dir=$(mktemp -d)
+trap 'rm -rf "$dir" build/bundle-broken' EXIT
+id=0123456789abcdef0123456789abcdef01234567
+cat >"$dir/private" <<END
+authority $id
+entry 127.0.0.1:9001 key
+bridge $id
+broker 127.0.0.1:9002
+stun 127.0.0.1:9003
+END
+sed 's/127\.0\.0\.1:9001/198.51.100.7:443/; s/^broker .*/broker https:\/\/broker.example.org\//; s/127\.0\.0\.1:9003/stun.example.org:3478/' \
+  "$dir/private" >"$dir/public"
+
+fail() { echo "check-build: $1" >&2; exit 1; }
+# refused WHY COMMAND...: the command must fail, say why and write no page.
+refused() {
+  why=$1; shift
+  rm -f "$dir/out.html"
+  if "$@" >"$dir/log" 2>&1; then return 1; fi
+  [ ! -e "$dir/out.html" ] && grep -q "$why" "$dir/log"
+}
+
+web/bundle "" "$dir/plain.html"
+grep -q "connect-src 'none'" "$dir/plain.html" || fail "a page without a network may connect somewhere"
+if grep -q "id=\"network\"" "$dir/plain.html"; then fail "a page without a network has one built in"; fi
+
+[ "$(build/embed network "$dir/private")" = "http://127.0.0.1:9002/client" ] || fail "a private network was refused"
+ordinary="Only a build with the word public"
+refused "$ordinary" web/bundle "$dir/public" "$dir/out.html" || fail "an ordinary build took a public network"
+refused "not a public network" web/bundle public "$dir/private" "$dir/out.html" || fail "a public build took a private network"
+for name in CI GITHUB_ACTIONS ARTERIAL_MOUNT; do
+  refused "never build for the public network" env -u CI -u GITHUB_ACTIONS -u ARTERIAL_MOUNT "$name=1" web/bundle public "$dir/public" "$dir/out.html" ||
+    fail "a public build ran with $name set"
+done
+# The one way it is allowed. Only the decision: no page for the public network is made here.
+[ "$(env -u CI -u GITHUB_ACTIONS -u ARTERIAL_MOUNT build/embed network "$dir/public" public)" = "https://broker.example.org/client" ] ||
+  fail "the word public does not allow a public network"
+
+# A broken copy that always says the word must be caught.
+sed 's/ \$word)$/ public)/' web/bundle >build/bundle-broken
+cmp -s web/bundle build/bundle-broken && fail "the broken copy is not broken"
+chmod +x build/bundle-broken
+if refused "$ordinary" env -u CI -u GITHUB_ACTIONS -u ARTERIAL_MOUNT build/bundle-broken "$dir/public" "$dir/out.html"; then
+  fail "the broken copy was not caught"
+fi
+[ -e "$dir/out.html" ] || fail "the broken copy failed for another reason"
+echo "check-build: PASS. Only the word public takes a public network, and never in checks, releases or CI."
