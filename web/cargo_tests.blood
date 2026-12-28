@@ -1,0 +1,566 @@
+/// What lines carry: requests until they are answered or given up, large packets inside one budget, and no more
+/// from one member than this tab can hold.
+namespace arterial.web
+
+/// A line from tab `a` to tab `b`, with the greeting done.
+fn Town.join(mut w: Town, a: u64, b: u64) {
+    w.pass(1)
+    w.nudge()
+    if w.dialed(a, w.tabs[b].who) is .Some(i) {
+        w.connect(i, b)
+        w.flow()
+    }
+}
+fn Town.wire(w: Town, a: u64, b: u64) -> Option<u64> { w.wires.find_index({ x => x.ends[0] == a && x.ends[1] == b && x.whole() }) }
+fn Town.post(mut w: Town, t: u64, move to: To, large: bool, packet: Packet) -> bool {
+    let (taken, orders) = w.tabs[t].p.send(to, large, packet, w.now)
+    w.carry(t, orders)
+    taken
+}
+/// The deliveries that tab `t` got and nobody looked at.
+fn Town.mail(mut w: Town, t: u64) -> Vec<(u64, u64, Packet)> {
+    let out: Vec<(u64, u64, Packet)> = []
+    for o in w.tabs[t].orders { if o is .Deliver { seat, ticket, packet, .. } { out.push((seat, ticket, packet.clone())) } }
+    w.tabs[t].orders.retain({ o => !(o is .Deliver { .. }) })
+    out
+}
+fn note(n: u64, reply: bool, bytes: u64) -> Packet {
+    Packet { id: "0b5c6d8e-0000-4000-8000-000${100_000_000 + n}", reply, rev: n, bytes: many(1, bytes) }
+}
+
+// Requests.
+
+/// One request to two readers, from the asker's side. `Waiting`: the line is gone, and the reader has a few
+/// seconds to come back. `Lost` never happens unless a rule is broken.
+@derive(Copy, Eq, Hash, Show)
+enum Errand { Unasked, Sent, Waiting, Answered, Dropped, Lost }
+@derive(Copy, Eq, Hash, Show)
+struct Errands { line: [bool; 2], to: [Errand; 2], asked: bool, over: bool }
+@derive(Copy, Eq, Show)
+enum Step { Ask, Answer(u64), Repeat(u64), Break(u64), Back(u64), Give, Rest }
+@derive(Copy, Eq)
+enum ErrandRule { Arterial, NotSentAgain, LossUntold }
+@derive(Copy)
+struct Asking { rule: ErrandRule }
+
+impl verify.Named<Step> for Asking { fn action_name(_m: Self, a: Step) -> str { "$a" } }
+impl verify.Model<Errands, Step> for Asking {
+    fn init(_m: Self, mut out: Vec<Errands>) { out.push(Errands { line: [true, true], to: [.Unasked, .Unasked], asked: false, over: false }) }
+    fn actions(m: Self, x: Errands, mut out: Vec<Step>) {
+        let all: Vec<Step> = [.Ask, .Give, .Rest]
+        for i in 0..2u64 { all.push(.Answer(i)); all.push(.Repeat(i)); all.push(.Break(i)); all.push(.Back(i)) }
+        for a in all { if m.step(x, a).is_some() { out.push(a) } }
+    }
+    fn step(m: Self, x: Errands, a: Step) -> Option<Errands> {
+        let n = x
+        match a {
+            .Ask => {
+                if x.asked || !(x.line[0] || x.line[1]) { return .None }
+                n.asked = true
+                for i in 0..2u64 { if x.line[i] { n.to[i] = .Sent } }
+            }
+            .Answer(i) => { if !x.line[i] || !(x.to[i] is .Sent) { return .None }; n.to[i] = .Answered }
+            // A second answer of the same reader changes nothing.
+            .Repeat(i) => if !x.line[i] || !(x.to[i] is .Answered) || x.over { return .None }
+            .Break(i) => { if !x.line[i] { return .None }; n.line[i] = false; if x.to[i] is .Sent { n.to[i] = .Waiting } }
+            .Back(i) => { if x.line[i] { return .None }; n.line[i] = true; if x.to[i] is .Waiting { n.to[i] = if m.rule is .NotSentAgain { .Lost } else { .Sent } } }
+            .Give => {
+                if m.rule is .LossUntold { return .None }
+                for i in 0..2u64 { if x.to[i] is .Waiting { n.to[i] = .Dropped } }
+                if n == x { return .None }
+            }
+            .Rest => {}
+        }
+        if n.asked && !(n.to[0] is .Sent | .Waiting | .Lost) && !(n.to[1] is .Sent | .Waiting | .Lost) { n.over = true }
+        .Some(n)
+    }
+}
+
+@derive(Copy)
+enum ErrandGoal { Asked, Over }
+impl verify.Temporal<Errands, Step, ErrandGoal, u8> for Asking {
+    fn law(_m: Self, a: Step) -> Option<u8> { match a { .Answer(i) => .Some(i.to_u8()), .Give => .Some(2), _ => .None } }
+    fn law_bit(_m: Self, law: u8) -> u8 { law }
+    fn properties(_m: Self, mut props: Vec<verify.Property<ErrandGoal>>, mut fair: Vec<verify.Fairness<u8>>) {
+        props.push(.LeadsTo { trigger: .Asked, response: .Over })
+        // Lines may break again and again, so an answer that is possible often enough must come.
+        for law in 0..3u8 { fair.push(.Strong { law }) }
+    }
+    fn holds(_m: Self, p: ErrandGoal, x: Errands) -> bool { match p { .Asked => x.asked, .Over => x.over } }
+}
+
+struct RealErrand { w: Town, asked: bool, over: bool, answers: [u64; 2], got: [bool; 2], meant: [bool; 2], seat: [u64; 2], rule: ErrandRule }
+fn RealErrand.start(rule: ErrandRule) -> RealErrand {
+    let w = Town.new([1, 2, 3], [1, 2, 3])
+    w.join(0, 1)
+    w.join(0, 2)
+    let t = RealErrand { w, asked: false, over: false, answers: [0, 0], got: [false, false], meant: [false, false], seat: [0, 0], rule }
+    t.look()
+    t
+}
+fn RealErrand.look(mut t: RealErrand) {
+    for i in 0..2u64 {
+        if t.w.tabs[0].p.seats.find({ s => s.member == person((i + 2).to_u8()).id }) is .Some(s) { t.seat[i] = s.id }
+        for (_, ticket, packet) in t.w.mail(i + 1) { if ticket > 0 && !packet.reply { t.got[i] = true; t.w.tell(i + 1, .Served(ticket)) } }
+    }
+    for (seat, ticket, _) in t.w.mail(0) { if ticket == 0 { t.answers[if seat == t.seat[0] { 0u64 } else { 1 }] += 1 } }
+    for o in t.w.tabs[0].orders { if o is .Gone(_) { assert !t.over; t.over = true } }
+    t.w.tabs[0].orders = []
+}
+
+impl verify.Sut<Errands, Step> for RealErrand {
+    fn reset(mut t: Self) { t = RealErrand.start(t.rule) }
+    fn apply(mut t: Self, a: Step) fails { verify.Refused } {
+        t.w.pass(1)
+        match a {
+            .Ask => {
+                if t.asked { fail verify.Refused {} }
+                for i in 0..2u64 { t.meant[i] = t.w.wire(0, i + 1) is .Some(_) }
+                t.asked = t.w.post(0, .Everyone, false, note(1, false, 100))
+            }
+            .Answer(i) | .Repeat(i) => {
+                let .Some(s) = t.w.tabs[i + 1].p.seats.find({ s => s.member == person(1).id }) else { fail verify.Refused {} }
+                if !t.w.post(i + 1, .One(s.id), false, note(1, true, 50)) { fail verify.Refused {} }
+            }
+            .Break(i) => {
+                let .Some(d) = t.w.wire(0, i + 1) else { fail verify.Refused {} }
+                t.w.close(d, 0)
+                t.w.close(d, 1)
+                t.got[i] = false
+                if t.rule is .NotSentAgain { for c in mut t.w.tabs[0].p.cargo { for x in mut c.copies { if x.line == 0 { x.line = 99_999 } } } }
+            }
+            .Back(i) => t.w.join(0, i + 1)
+            .Give => if !(t.rule is .LossUntold) { t.w.pass(GRACE_MS); t.w.tell(0, .Tick) }
+            .Rest => {}
+        }
+        t.w.flow()
+        t.look()
+        for i in 0..2u64 { if a == .Repeat(i) { t.answers[i] = 1 } }
+    }
+    fn observe(t: Self) -> Errands {
+        let x = Errands { line: [false, false], to: [.Unasked, .Unasked], asked: t.asked, over: t.over }
+        for i in 0..2u64 {
+            x.line[i] = t.w.wire(0, i + 1) is .Some(_)
+            let waits = t.w.tabs[0].p.cargo.any({ c => c.copies.any({ y => y.seat == t.seat[i] && y.line == 0 && !y.answered }) })
+            x.to[i] = if t.answers[i] == 1 { .Answered } else if waits { .Waiting } else if t.got[i] && x.line[i] { .Sent } else if t.meant[i] { .Dropped } else { .Unasked }
+        }
+        x
+    }
+}
+
+test "a request is answered, sent again after a loss, or given up, and its wait always ends" {
+    for (what, rule) in [("", ErrandRule.Arterial), ("a lost request is not sent again", .NotSentAgain), ("nobody says that a reader is gone", .LossUntold)] {
+        let spec = verify.spec<Asking, Errands, Step>(Asking { rule })
+        let proof = spec.try_liveness(spec.explore(.{ name: "requests", deadlock: true }), .{ name: "requests" })
+        if rule is .Arterial { proof.assert_proved() } else { verify.breaks(what, proof, .{ kind: .Some(.Liveness) }).assert_caught() }
+    }
+}
+
+test "the real tab sends, repeats and gives up requests as the model says" {
+    let spec = verify.spec<Asking, Errands, Step>(Asking { rule: .Arterial })
+    let space = spec.explore(.{ name: "requests", deadlock: true })
+    let t = RealErrand.start(.Arterial)
+    spec.try_conform(space, mut t, .{ name: "requests" }).assert_proved()
+    for (what, rule) in [("a lost request is not sent again", ErrandRule.NotSentAgain), ("nobody says that a reader is gone", .LossUntold)] {
+        t = RealErrand.start(rule)
+        verify.breaks(what, spec.try_conform(space, mut t, .{ name: "requests" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+// Large packets.
+
+/// Two readers who may each want endless large packets. `sent` counts the pieces that have not arrived there.
+/// `frozen`: nothing moved for ten seconds.
+@derive(Copy, Eq, Hash, Show)
+struct Shares { wants: [bool; 2], sent: [u64; 2], frozen: [bool; 2] }
+/// `Half` and `All` of what is on its way arrive.
+@derive(Copy, Eq, Show)
+enum Flow { Want(u64), Half(u64), All(u64), TenSeconds }
+@derive(Copy, Eq)
+enum ShareRule { Arterial, FirstTakesAll, FrozenKeeps, NoBudget }
+/// `clock`: time passes for certain. Otherwise what is sent arrives for certain.
+@derive(Copy)
+struct Sharing { rule: ShareRule, clock: bool }
+
+/// Worked out by hand: a piece of 16 KiB takes 33 cells of 498 bytes, and Tor does not report the last 49 cells.
+fn owes(pieces: u64) -> u64 { if pieces * 33 > 49 { (pieces * 33 - 49) * 498 } else { 0 } }
+
+fn Sharing.fill(m: Sharing, mut n: Shares) {
+    loop {
+        let total = 0u64
+        for i in 0..2u64 { if !n.frozen[i] || m.rule is .FrozenKeeps { total += owes(n.sent[i]) } }
+        if total >= 262_144 && !(m.rule is .NoBudget && n.sent[0] + n.sent[1] < 80) { return }
+        let ready: Vec<u64> = []
+        for i in 0..2u64 { if n.wants[i] && !n.frozen[i] { ready.push(i) } }
+        if ready.len() == 2 && !(m.rule is .FirstTakesAll) { ready.retain({ i => owes(n.sent[i]) < 131_072 }) }
+        if ready.is_empty() { return }
+        let next = ready[0]
+        if ready.len() == 2 && owes(n.sent[1]) < owes(n.sent[0]) && !(m.rule is .FirstTakesAll) { next = 1 }
+        n.sent[next] += 1
+    }
+}
+
+impl verify.Named<Flow> for Sharing { fn action_name(_m: Self, a: Flow) -> str { "$a" } }
+impl verify.Model<Shares, Flow> for Sharing {
+    fn init(_m: Self, mut out: Vec<Shares>) { out.push(Shares { wants: [false, false], sent: [0, 0], frozen: [false, false] }) }
+    fn actions(m: Self, x: Shares, mut out: Vec<Flow>) {
+        for a in [Flow.Want(0), .Want(1), .Half(0), .Half(1), .All(0), .All(1), .TenSeconds] { if m.step(x, a).is_some() { out.push(a) } }
+    }
+    fn step(m: Self, x: Shares, a: Flow) -> Option<Shares> {
+        let n = x
+        match a {
+            .Want(i) => { if x.wants[i] { return .None }; n.wants[i] = true }
+            .Half(i) | .All(i) => {
+                if x.sent[i] == 0 { return .None }
+                n.sent[i] = if a is .Half(_) { x.sent[i] / 2 } else { 0 }
+                n.frozen[i] = false
+            }
+            .TenSeconds => for i in 0..2u64 { if owes(x.sent[i]) > 0 { n.frozen[i] = true } }
+        }
+        m.fill(mut n)
+        .Some(n)
+    }
+    fn check(_m: Self, x: Shares, mut broken: Vec<verify.FailureId>) {
+        let total = 0u64
+        for i in 0..2u64 { if !x.frozen[i] { total += owes(x.sent[i]) } }
+        // One that was frozen and moves again adds what was on its way, and then nothing new leaves for a while.
+        if total >= 2 * (262_144 + 33 * 498) { broken.push(verify.FailureId.invariant("the budget is spent", .Custom("budget"))) }
+    }
+}
+@derive(Copy)
+enum ShareGoal { Wants, Gets }
+impl verify.Temporal<Shares, Flow, ShareGoal, u8> for Sharing {
+    fn law(m: Self, a: Flow) -> Option<u8> {
+        match a { .TenSeconds => if m.clock { .Some(0) } else { .None }, .All(i) => if m.clock { .None } else { .Some(i.to_u8()) }, _ => .None }
+    }
+    fn law_bit(_m: Self, law: u8) -> u8 { law }
+    fn properties(m: Self, mut props: Vec<verify.Property<ShareGoal>>, mut fair: Vec<verify.Fairness<u8>>) {
+        props.push(.LeadsTo { trigger: .Wants, response: .Gets })
+        fair.push(.Weak { law: 0 })
+        if !m.clock { fair.push(.Weak { law: 1 }) }
+    }
+    fn holds(_m: Self, p: ShareGoal, x: Shares) -> bool { match p { .Wants => x.wants[1], .Gets => x.sent[1] > 0 } }
+}
+
+/// The real tab 0 with a line to each reader. What it writes is counted and never moved.
+struct RealShares { w: Town, wants: [bool; 2], rule: ShareRule }
+fn RealShares.start(rule: ShareRule) -> RealShares {
+    let w = Town.new([1, 2, 3], [1, 2, 3])
+    w.join(0, 1)
+    w.join(0, 2)
+    RealShares { w, wants: [false, false], rule }
+}
+fn RealShares.seat(t: RealShares, i: u64) -> u64 { if t.w.tabs[0].p.seats.find({ s => s.member == person((i + 2).to_u8()).id }) is .Some(s) { s.id } else { 0 } }
+/// The pieces on the way to reader `i`, by the size of what was written there.
+fn RealShares.sent(t: RealShares, i: u64) -> u64 {
+    if t.w.wire(0, i + 1) is .Some(d) { let n = t.w.wires[d].flight[1].len() / 16_403; n } else { 99 }
+}
+/// Another packet for a reader whose last one is nearly out.
+fn RealShares.stock(mut t: RealShares, i: u64) {
+    let seat = t.seat(i)
+    let left = 0u64
+    for c in t.w.tabs[0].p.cargo { for x in c.copies { if x.seat == seat { left += c.whole.len() - x.at } } }
+    if left < 40 * PIECE { let _ = t.w.post(0, .One(seat), true, note(i, true, 64 * PIECE - PACKET_HEAD)) }
+}
+
+impl verify.Sut<Shares, Flow> for RealShares {
+    fn reset(mut t: Self) { t = RealShares.start(t.rule) }
+    fn apply(mut t: Self, a: Flow) fails { verify.Refused } {
+        match a {
+            .Want(i) => { if t.wants[i] { fail verify.Refused {} }; t.wants[i] = true }
+            .Half(i) | .All(i) => {
+                let n = t.sent(i)
+                let .Some(d) = t.w.wire(0, i + 1) else { fail verify.Refused {} }
+                if n == 0 { fail verify.Refused {} }
+                let rest = if a is .Half(_) { n / 2 } else { 0 }
+                t.w.wires[d].flight[1] = many(0, rest * 16_403)
+                t.w.tell(0, .Pending { line: t.w.wires[d].line[0], bytes: rest * 33 * 498 })
+            }
+            .TenSeconds => {
+                t.w.now += 10_000
+                if t.rule is .FrozenKeeps { for l in mut t.w.tabs[0].p.lines { l.moved_ms = t.w.now } }
+                t.w.tell(0, .Served(0))
+            }
+        }
+        for i in 0..2u64 { if t.wants[i] { t.stock(i) } }
+        // Between two readers who owe the same, the older packet goes first. The model takes reader 0 then.
+        t.w.tabs[0].p.cargo.sort_by_key({ c => c.copies[0].seat })
+        if t.rule is .NoBudget {
+            // Tor's report that nothing is on its way, though everything still is.
+            for i in 0..2u64 { if t.w.wire(0, i + 1) is .Some(d) { t.w.tell(0, .Pending { line: t.w.wires[d].line[0], bytes: 0 }) } }
+        }
+    }
+    fn observe(t: Self) -> Shares {
+        let x = Shares { wants: t.wants, sent: [t.sent(0), t.sent(1)], frozen: [false, false] }
+        for i in 0..2u64 { for l in t.w.tabs[0].p.lines { if l.stage is .Up && l.seat == t.seat(i) { x.frozen[i] = l.is_stalled(t.w.now) } } }
+        x
+    }
+}
+
+test "large packets share one budget, and neither a busy reader nor a frozen one keeps it from another" {
+    for clock in [false, true] {
+        for (what, rule, with_clock) in [("", ShareRule.Arterial, clock), ("the first reader takes the whole budget", .FirstTakesAll, false), ("a frozen reader keeps its part", .FrozenKeeps, true)] {
+            if with_clock != clock { continue }
+            let spec = verify.spec<Sharing, Shares, Flow>(Sharing { rule, clock })
+            let proof = spec.try_liveness(spec.explore(.{ name: "budget", deadlock: true }), .{ name: "budget" })
+            if rule is .Arterial { proof.assert_proved() } else { verify.breaks(what, proof, .{ kind: .Some(.Liveness) }).assert_caught() }
+        }
+    }
+    let proof = verify.spec<Sharing, Shares, Flow>(Sharing { rule: .NoBudget, clock: true }).try_explore(.{ name: "budget" }).verdict
+    verify.breaks("no budget", proof, .{ kind: .Some(.Custom("budget")) }).assert_caught()
+}
+
+test "the real tab shares its budget as the model says" {
+    let spec = verify.spec<Sharing, Shares, Flow>(Sharing { rule: .Arterial, clock: true })
+    let space = spec.explore(.{ name: "budget", deadlock: true })
+    let t = RealShares.start(.Arterial)
+    spec.try_conform(space, mut t, .{ name: "budget" }).assert_proved()
+    for (what, rule) in [("a frozen reader keeps its part", ShareRule.FrozenKeeps), ("no budget", .NoBudget)] {
+        t = RealShares.start(rule)
+        verify.breaks(what, spec.try_conform(space, mut t, .{ name: "budget" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+// What arrives faster than the page can work.
+
+/// Requests of one member that the page has not finished: up to 4 are open, up to 64 wait, and the rest stays
+/// in the paused line. A tab that ignores its own pause would hold any number.
+@derive(Copy, Eq, Hash, Show)
+struct Pile { open: u64, waiting: u64, paused: bool }
+@derive(Copy, Eq, Show)
+enum Load { One, Ten, Done }
+@derive(Copy)
+struct Piles {}
+priv fn pile(all: u64) -> Pile {
+    let open = std.num.min(all, 4)
+    let waiting = std.num.min(all - open, 64)
+    Pile { open, waiting, paused: waiting == 64 }
+}
+impl verify.Named<Load> for Piles { fn action_name(_m: Self, a: Load) -> str { "$a" } }
+/// The state is how many requests are not finished.
+impl verify.Model<(u64, Pile), Load> for Piles {
+    fn init(_m: Self, mut out: Vec<(u64, Pile)>) { out.push((0, pile(0))) }
+    fn actions(m: Self, x: (u64, Pile), mut out: Vec<Load>) { for a in [Load.One, .Ten, .Done] { if m.step(x, a).is_some() { out.push(a) } } }
+    fn step(_m: Self, x: (u64, Pile), a: Load) -> Option<(u64, Pile)> {
+        let n = match a { .One => x.0 + 1, .Ten => x.0 + 10, .Done => { if x.0 == 0 { return .None }; x.0 - 1 } }
+        // The network keeps the rest away once the line is paused.
+        if n > 90 { return .None }
+        .Some((n, pile(n)))
+    }
+}
+struct RealPile { w: Town, all: u64, sent: u64, open: Vec<u64>, deaf: bool }
+fn RealPile.start(deaf: bool) -> RealPile {
+    let w = Town.new([1, 2], [1, 2])
+    w.join(0, 1)
+    RealPile { w, all: 0, sent: 0, open: [], deaf }
+}
+impl verify.Sut<(u64, Pile), Load> for RealPile {
+    fn reset(mut t: Self) { t = RealPile.start(t.deaf) }
+    fn apply(mut t: Self, a: Load) fails { verify.Refused } {
+        match a {
+            .Done => {
+                let .Ok(ticket) = try t.open.remove(0) else { fail verify.Refused {} }
+                t.w.tell(1, .Served(ticket))
+                t.all -= 1
+            }
+            _ => for _ in 0..if a is .Ten { 10u64 } else { 1 } {
+                t.sent += 1
+                t.all += 1
+                assert t.w.post(0, .Everyone, false, note(t.sent, false, 10))
+                if t.w.wire(0, 1) is .Some(d) { t.w.arrive(d, 1) }
+                if t.deaf {
+                    for l in mut t.w.tabs[1].p.lines { l.paused = false }
+                    let orders: Vec<PeerOrder> = []
+                    if t.w.tabs[1].p.lines.find({ l => l.stage is .Up }) is .Some(l) { t.w.tabs[1].p.read(l.id, t.w.now, mut orders) }
+                    t.w.carry(1, orders)
+                }
+            }
+        }
+        for (_, ticket, _) in t.w.mail(1) { t.open.push(ticket) }
+    }
+    fn observe(t: Self) -> (u64, Pile) {
+        let p = t.w.tabs[1].p
+        let paused = false
+        for l in p.lines { if l.paused { paused = true } }
+        (t.all, Pile { open: t.open.len(), waiting: p.seats[0].queue.len(), paused })
+    }
+}
+
+test "a member who asks faster than the page works is paused, and what waits is bounded" {
+    let spec = verify.spec<Piles, (u64, Pile), Load>(Piles {})
+    let space = spec.explore(.{ name: "pile", deadlock: true })
+    let t = RealPile.start(false)
+    spec.try_conform(space, mut t, .{ name: "pile" }).assert_proved()
+    t = RealPile.start(true)
+    verify.breaks("the pause is ignored", spec.try_conform(space, mut t, .{ name: "pile" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "large requests are worked on one at a time, and few of them are held" {
+    let w = Town.new([1, 2], [1, 2])
+    w.join(0, 1)
+    for n in 1..5u64 { assert w.post(0, .Everyone, true, note(n, false, 4 * 1024 * 1024)) }
+    // The fifth would be more than this tab holds for others.
+    assert !w.post(0, .Everyone, true, note(5, false, 4 * 1024 * 1024))
+    for _ in 0..200u64 {
+        // The Tor client brings nothing more from a paused line.
+        if w.tabs[1].p.lines.any({ l => l.paused }) { break }
+        if w.wire(0, 1) is .Some(d) { w.arrive(d, 1); w.tell(0, .Pending { line: w.wires[d].line[0], bytes: 0 }) }
+    }
+    assert w.mail(1).len() == 1
+    let p = w.tabs[1].p
+    let held = 0u64
+    for l in p.lines { held += l.opening.held() }
+    for x in p.seats[0].queue { held += x.packet.bytes.len() }
+    assert held > 4 * 1024 * 1024 && held < 9 * 1024 * 1024
+    assert p.lines.any({ l => l.paused })
+}
+
+// One in turn.
+
+/// Three readers who came one after the other. `fresh` ones had no turn yet.
+@derive(Copy, Eq, Hash, Show)
+struct Circle { here: u8, fresh: [bool; 3], last: u8, asked: [bool; 3] }
+@derive(Copy, Eq, Show)
+enum Round { Come, Ask }
+@derive(Copy)
+struct Circles { stuck: bool }
+impl verify.Named<Round> for Circles { fn action_name(_m: Self, a: Round) -> str { "$a" } }
+impl verify.Model<Circle, Round> for Circles {
+    fn init(_m: Self, mut out: Vec<Circle>) { out.push(Circle { here: 0, fresh: [false, false, false], last: 3, asked: [false, false, false] }) }
+    fn actions(m: Self, x: Circle, mut out: Vec<Round>) { for a in [Round.Come, .Ask] { if m.step(x, a).is_some() { out.push(a) } } }
+    fn step(m: Self, x: Circle, a: Round) -> Option<Circle> {
+        let n = x
+        n.asked = [false, false, false]
+        match a {
+            .Come => { if x.here == 3 { return .None }; n.fresh[x.here.to_u64()] = true; n.here += 1 }
+            .Ask => {
+                if x.here == 0 { return .None }
+                if x.fresh != [false, false, false] { n.asked = x.fresh; n.fresh = [false, false, false]; return .Some(n) }
+                if !m.stuck || x.last == 3 { n.last = if x.last == 3 || x.last + 1 >= x.here { 0 } else { x.last + 1 } }
+                n.asked[n.last.to_u64()] = true
+            }
+        }
+        .Some(n)
+    }
+}
+@derive(Copy)
+enum TurnGoal { Full, Third }
+impl verify.Temporal<Circle, Round, TurnGoal, u8> for Circles {
+    fn law(_m: Self, a: Round) -> Option<u8> { if a is .Ask { .Some(0) } else { .None } }
+    fn law_bit(_m: Self, law: u8) -> u8 { law }
+    fn properties(_m: Self, mut props: Vec<verify.Property<TurnGoal>>, mut fair: Vec<verify.Fairness<u8>>) {
+        props.push(.LeadsTo { trigger: .Full, response: .Third })
+        fair.push(.Weak { law: 0 })
+    }
+    fn holds(_m: Self, p: TurnGoal, x: Circle) -> bool { match p { .Full => x.here == 3 && x.fresh == [false, false, false] && !x.asked[2], .Third => x.asked[2] } }
+}
+struct RealCircle { w: Town, here: u8, asked: [bool; 3], sent: u64, stuck: bool }
+fn RealCircle.start(stuck: bool) -> RealCircle { RealCircle { w: Town.new([1, 2, 3, 4], [1, 2, 3, 4]), here: 0, asked: [false, false, false], sent: 0, stuck } }
+impl verify.Sut<Circle, Round> for RealCircle {
+    fn reset(mut t: Self) { t = RealCircle.start(t.stuck) }
+    fn apply(mut t: Self, a: Round) fails { verify.Refused } {
+        t.asked = [false, false, false]
+        match a {
+            .Come => { t.here += 1; t.w.join(0, t.here.to_u64()) }
+            .Ask => {
+                t.sent += 1
+                if t.stuck { t.w.tabs[0].p.turn = 0 }
+                assert t.w.post(0, .Turn, false, note(t.sent, false, 10))
+                t.w.flow()
+                for i in 0..3u64 { for (_, ticket, _) in t.w.mail(i + 1) { t.asked[i] = true; t.w.tell(i + 1, .Served(ticket)) } }
+            }
+        }
+    }
+    fn observe(t: Self) -> Circle {
+        let x = Circle { here: t.here, fresh: [false, false, false], last: 3, asked: t.asked }
+        let p = t.w.tabs[0].p
+        for i in 0..p.seats.len() { x.fresh[i] = !p.seats[i].had_turn; if p.seats[i].id == p.turn { x.last = i.to_u8() } }
+        x
+    }
+}
+
+test "a request in turn reaches every reader within one round" {
+    for stuck in [false, true] {
+        let spec = verify.spec<Circles, Circle, Round>(Circles { stuck })
+        let proof = spec.try_liveness(spec.explore(.{ name: "turns", deadlock: true }), .{ name: "turns" })
+        if !stuck { proof.assert_proved() } else { verify.breaks("the same reader is always asked", proof, .{ kind: .Some(.Liveness) }).assert_caught() }
+    }
+    let spec = verify.spec<Circles, Circle, Round>(Circles { stuck: false })
+    let space = spec.explore(.{ name: "turns", deadlock: true })
+    let t = RealCircle.start(false)
+    spec.try_conform(space, mut t, .{ name: "turns" }).assert_proved()
+    t = RealCircle.start(true)
+    verify.breaks("the same reader is always asked", spec.try_conform(space, mut t, .{ name: "turns" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "a request in turn moves to another reader when its own goes away" {
+    let w = Town.new([1, 2, 3], [1, 2, 3])
+    w.join(0, 1)
+    w.join(0, 2)
+    for n in 1..3u64 { assert w.post(0, .Turn, false, note(n, false, 10)) }
+    // The first went to both. The second is on its way to the first reader, who leaves.
+    assert w.tabs[0].p.turn == w.tabs[0].p.seats[0].id
+    if w.wire(0, 1) is .Some(d) { w.close(d, 0) }
+    w.flow()
+    let got: Vec<u64> = []
+    for (_, _, packet) in w.mail(2) { got.push(packet.rev) }
+    assert got == [1, 2]
+}
+
+// Large requests over time.
+
+fn Town.said(mut w: Town, t: u64) -> Vec<PeerOrder> {
+    let out: Vec<PeerOrder> = []
+    for o in w.tabs[t].orders { if o is .Left(_) | .Moving(_) | .Gone(_) { out.push(o.clone()) } }
+    w.tabs[t].orders = []
+    out
+}
+
+test "a large request counts as sent when one reader has it, moves while it moves, and its copies go one after another" {
+    let w = Town.new([1, 2, 3], [1, 2, 3])
+    w.join(0, 1)
+    w.join(0, 2)
+    let _ = w.said(0)
+    let big = note(1, false, 1024 * 1024)
+    assert w.post(0, .Everyone, true, big.clone())
+    let said: Vec<PeerOrder> = []
+    let both = false
+    for _ in 0..40u64 {
+        w.now += 1_000
+        for r in 1..3u64 { if w.wire(0, r) is .Some(d) && w.wires[d].flight[1].len() > 0 { w.arrive(d, 1); w.tell(0, .Pending { line: w.wires[d].line[0], bytes: 0 }) } }
+        for o in w.said(0) { said.push(o.clone()) }
+        let lanes = 0u64
+        for l in w.tabs[0].p.lines { if l.lane > 0 { lanes += 1 } }
+        if lanes > 1 { both = true }
+        if said.contains(.Left(big.id.clone())) { break }
+    }
+    assert !both && said == [.Left(big.id.clone())]
+    assert w.mail(1).len() + w.mail(2).len() == 1
+    w.flow()
+    assert w.mail(1).len() + w.mail(2).len() == 1
+}
+
+test "a packet that is given up before anybody has it stops, and the next one arrives whole" {
+    let w = Town.new([1, 2], [1, 2])
+    w.join(0, 1)
+    let (first, next) = (note(1, false, 2 * 1024 * 1024), note(2, false, 1024 * 1024))
+    assert w.post(0, .Everyone, true, first)
+    if w.wire(0, 1) is .Some(d) { w.arrive(d, 1) }
+    let orders = w.tabs[0].p.forget(first.id, w.now)
+    w.carry(0, orders)
+    assert w.tabs[0].p.cargo.is_empty()
+    assert w.post(0, .Everyone, true, next)
+    w.flow()
+    let got = w.mail(1)
+    assert got.len() == 1 && got[0].2 == next
+}
+
+test "small packets overtake a large one" {
+    let w = Town.new([1, 2], [1, 2])
+    w.join(0, 1)
+    assert w.post(0, .Everyone, true, note(1, false, 4 * 1024 * 1024))
+    assert w.post(0, .Everyone, false, note(2, false, 100))
+    if w.wire(0, 1) is .Some(d) { w.arrive(d, 1) }
+    let got = w.mail(1)
+    assert got.len() == 1 && got[0].2.rev == 2
+}

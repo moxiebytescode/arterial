@@ -1,0 +1,145 @@
+/// What travels between two tabs once they know each other: sealed frames, numbered from zero in each
+/// direction. A packet is cut into pieces of at most 16 KiB. Small packets and large ones are put together
+/// apart from each other, so a small one can overtake a large one between two pieces.
+///
+///     frame  = size u16 BE | seal(key, count, aad = the size, kind u8 | payload)
+///     packet = id (36 ASCII) | reply u8 | rev u64 BE | body
+namespace arterial.web
+
+/// One request, answer or announcement. An answer has the id of its request.
+@derive(Eq)
+pub struct Packet { pub id: str, pub reply: bool, pub rev: u64, pub bytes: Vec<u8> }
+
+pub const MAX_PACKET: u64 = 5 * 1024 * 1024
+/// A packet above this travels as a large one, whatever it holds, so that chat never waits behind it.
+const SMALL_MOST: u64 = 128 * 1024
+const PIECE: u64 = 16_384
+const ID_SIZE: u64 = 36
+const PACKET_HEAD: u64 = 45
+/// The size, the seal's tag and the kind.
+const FRAME_EXTRA: u64 = 19
+
+@derive(Copy, Eq, Show)
+enum FrameKind { Idle, Small, SmallEnd, Large, LargeEnd, DropLarge }
+const FRAME_KINDS: [FrameKind; 6] = [.Idle, .Small, .SmallEnd, .Large, .LargeEnd, .DropLarge]
+
+fn Packet.whole(p: Packet) -> Vec<u8> requires p.id.len() == ID_SIZE {
+    let out = std.bytes.Bytes.with_capacity(PACKET_HEAD + p.bytes.len())
+    out.push_str(p.id)
+    out.push_byte(if p.reply { 1 } else { 0 })
+    out.push_u64_be(p.rev)
+    out.push_bytes(p.bytes)
+    out.into_vec()
+}
+
+fn Packet.read(whole: [u8]) -> Option<Packet> {
+    if whole.len < PACKET_HEAD || whole[ID_SIZE] > 1 { return .None }
+    let rev = 0u64
+    for b in whole[ID_SIZE + 1..PACKET_HEAD] { rev = rev << 8 | b.to_u64() }
+    .Some(Packet { id: named(whole)?, reply: whole[ID_SIZE] == 1, rev, bytes: std.slice.to_vec(whole[PACKET_HEAD..]) })
+}
+
+/// The id at the start of a packet, once that much of it is there.
+priv fn named(part: [u8]) -> Option<str> {
+    if part.len < ID_SIZE { return .None }
+    for b in part[..ID_SIZE] { if b < 33 || b > 126 { return .None } }
+    .Some(std.text.from_utf8_lossy(part[..ID_SIZE]))
+}
+
+priv fn counted(count: u64) -> [u8; 12] {
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0..8u64 { nonce[4 + i] = (count >> (8 * i) & 255).to_u8() }
+    nonce
+}
+
+/// One direction, at its sender.
+struct Sealing { key: [u8; 32], count: u64 }
+
+fn Sealing.frame(mut s: Sealing, kind: FrameKind, payload: [u8]) -> Vec<u8> requires payload.len <= PIECE {
+    let plain = std.bytes.Bytes.with_capacity(payload.len + 1)
+    plain.push_byte(match kind { .Idle => 0, .Small => 1, .SmallEnd => 2, .Large => 3, .LargeEnd => 4, .DropLarge => 5 })
+    plain.push_bytes(payload)
+    let out = std.bytes.Bytes.with_capacity(payload.len + FRAME_EXTRA)
+    out.push_u16_be((payload.len + 17).to_u16())
+    let size: [u8; 2] = [out.view_of()[0], out.view_of()[1]]
+    assert (try std.crypto.chacha20_poly1305_seal(s.key, counted(s.count), size, plain, mut out)).is_ok()
+    s.count += 1
+    out.into_vec()
+}
+
+/// A whole small packet.
+fn Sealing.small(mut s: Sealing, whole: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at = 0u64
+    loop {
+        let end = std.num.min(at + PIECE, whole.len)
+        out.push_bytes(s.frame(if end == whole.len { .SmallEnd } else { .Small }, whole[at..end]))
+        if end == whole.len { return out }
+        at = end
+    }
+}
+
+@derive(Eq)
+enum Heard {
+    /// The next frame is not complete yet.
+    Nothing
+    Idle(Vec<u8>)
+    /// A piece of a larger packet, whose id is known by now or not.
+    Piece(Option<str>)
+    Packet { large: bool, packet: Packet }
+    /// The far side gave up its unfinished large packet.
+    Dropped
+    /// The connection cannot be trusted any more.
+    Bad(str)
+}
+
+/// One direction, at its receiver.
+struct Opening { key: [u8; 32], count: u64, raw: Vec<u8>, at: u64, small: Vec<u8>, large: Vec<u8> }
+
+fn Opening.new(key: [u8; 32]) -> Opening { Opening { key, count: 0, raw: [], at: 0, small: [], large: [] } }
+
+fn Opening.feed(mut o: Opening, bytes: [u8]) {
+    if o.at > 0 { o.raw = std.slice.to_vec(o.raw[o.at..]); o.at = 0 }
+    o.raw.push_bytes(bytes)
+}
+
+/// Bytes held for frames and packets that are not finished.
+fn Opening.held(o: Opening) -> u64 { o.raw.len() - o.at + o.small.len() + o.large.len() }
+
+/// Takes the next frame. Call it until it says `Nothing` or `Bad`.
+fn Opening.next(mut o: Opening) -> Heard {
+    let left = o.raw.len() - o.at
+    if left < 2 { return .Nothing }
+    let size: [u8; 2] = [o.raw[o.at], o.raw[o.at + 1]]
+    let n = size[0].to_u64() << 8 | size[1].to_u64()
+    if n < 17 || n > PIECE + 17 { return .Bad("a frame of a wrong size") }
+    if left < n + 2 { return .Nothing }
+    let plain = std.bytes.Bytes.with_capacity(n)
+    let opened = try std.crypto.chacha20_poly1305_open(o.key, counted(o.count), size, o.raw[o.at + 2..o.at + 2 + n], mut plain)
+    if opened.is_err() { return .Bad("a frame that does not open") }
+    o.at += n + 2
+    o.count += 1
+    let frame = plain.into_vec()
+    if frame[0].to_u64() >= 6 { return .Bad("a frame of an unknown kind") }
+    let kind = FRAME_KINDS[frame[0].to_u64()]
+    match kind {
+        .Idle => .Idle(std.slice.to_vec(frame[1..]))
+        .DropLarge => { o.large = []; .Dropped }
+        .Small | .SmallEnd => {
+            if o.small.len() + frame.len() - 1 > PACKET_HEAD + SMALL_MOST { return .Bad("a small packet that is too large") }
+            o.small.push_bytes(frame[1..])
+            if kind is .Small { return .Piece(named(o.small)) }
+            finished(false, std.mem.take(mut o.small))
+        }
+        .Large | .LargeEnd => {
+            if o.large.len() + frame.len() - 1 > PACKET_HEAD + MAX_PACKET { return .Bad("a large packet that is too large") }
+            o.large.push_bytes(frame[1..])
+            if kind is .Large { return .Piece(named(o.large)) }
+            finished(true, std.mem.take(mut o.large))
+        }
+    }
+}
+
+priv fn finished(large: bool, whole: Vec<u8>) -> Heard {
+    if Packet.read(whole) is .Some(packet) { .Packet { large, packet } } else { .Bad("a packet that cannot be read") }
+}

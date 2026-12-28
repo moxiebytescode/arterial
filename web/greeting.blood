@@ -1,0 +1,94 @@
+/// How two tabs find out that they belong to the same community, in three steps:
+///
+///     HELLO    dialer to acceptor, always 544 bytes:
+///              nd (32 random) | seal(hello key, length u16 BE | Greeting | zeros)
+///     WELCOME  acceptor to dialer: na (32 random) | its first frame, idle, with its run (16)
+///     READY    dialer to acceptor: its first frame, idle and empty
+///
+/// Every key comes from the community's secret, so relays and strangers can neither make nor read a greeting.
+/// The onion address already proved the acceptor. The hello proves the dialer: a card that the workspace
+/// signed, and a signature with that card's key. The acceptor answers nothing at all until the whole hello is
+/// right, and hands out nothing before READY, which shows that the dialer is here now and not a recording.
+namespace arterial.web
+
+const HELLO_SIZE: u64 = 544
+const NONCE_SIZE: u64 = 32
+priv const HELLO_PLAIN: u64 = 496
+
+/// `run` is new for each connection of a tab to Tor, so two browsers with one profile can be told apart.
+@derive(bind.Pack)
+priv struct Greeting { entry: arterial.Entry, run: arterial.Id, sign: Vec<u8> }
+
+/// A dialer who proved to be `entry`.
+struct Caller { entry: arterial.Entry, run: arterial.Id, nonce: arterial.Key }
+
+/// Keys for the frames of one connection.
+@derive(Copy)
+struct Pair { dialer: [u8; 32], acceptor: [u8; 32] }
+
+/// HKDF-Expand of RFC 5869 for one block.
+priv fn expand(prk: [u8; 32], info: [u8]) -> [u8; 32] {
+    let block = std.slice.to_vec(info)
+    block.push(1)
+    std.crypto.hmac_sha256(prk, block)
+}
+
+priv fn joined(label: str, parts: Vec<[u8]>) -> Vec<u8> {
+    let out = std.bytes.of_str(label)
+    for p in parts { out.push_bytes(p) }
+    out
+}
+
+fn hello_key(secret: [u8], nonce: arterial.Key, to: arterial.Key) -> [u8; 32] {
+    expand(std.crypto.hmac_sha256("", secret), joined("arterial link v1 hello", [nonce.raw, to.raw]))
+}
+
+priv fn signed_part(nonce: arterial.Key, to: arterial.Key, run: arterial.Id) -> Vec<u8> {
+    joined("arterial link v1 hello", [nonce.raw, to.raw, run.raw])
+}
+
+/// `to` is the signing key of the member whose address was dialed. `.None` if the card is too long.
+fn hello(me: arterial.Identity, card: arterial.Entry, secret: [u8], to: arterial.Key, run: arterial.Id, nonce: arterial.Key) -> Option<Vec<u8>> {
+    let sign = std.crypto.ed25519_sign_bytes(me.sign_secret.raw, signed_part(nonce, to, run)).to_vec()
+    sealed_hello(card, run, sign, secret, to, nonce)
+}
+
+fn sealed_hello(card: arterial.Entry, run: arterial.Id, sign: Vec<u8>, secret: [u8], to: arterial.Key, nonce: arterial.Key) -> Option<Vec<u8>> {
+    let body = arterial.pack(Greeting { entry: card.clone(), run, sign: sign.clone() })
+    if body.len() + 2 > HELLO_PLAIN { return .None }
+    let plain: Vec<u8> = [(body.len() >> 8).to_u8(), (body.len() & 255).to_u8()]
+    plain.push_bytes(body)
+    plain.resize_u8(HELLO_PLAIN, 0)
+    let none: [u8; 12] = [0; 12]
+    let out = std.bytes.Bytes.with_capacity(HELLO_SIZE)
+    out.push_bytes(nonce.raw)
+    // The key is used once, because the nonce in it is new.
+    assert (try std.crypto.chacha20_poly1305_seal(hello_key(secret, nonce, to), none, "", plain, mut out)).is_ok()
+    .Some(out.into_vec())
+}
+
+/// Checks a hello that arrived at the address of `me`. `proved` is the key that Tor's own handshake showed.
+/// Every failure looks the same.
+fn read_hello(me: arterial.Key, workspace: arterial.Key, secret: [u8], proved: arterial.Key, bytes: [u8]) -> Option<Caller> {
+    if bytes.len != HELLO_SIZE { return .None }
+    let nonce = arterial.Key { raw: [0; 32] }
+    for i in 0..NONCE_SIZE { nonce.raw[i] = bytes[i] }
+    let none: [u8; 12] = [0; 12]
+    let plain = std.bytes.Bytes.new()
+    if (try std.crypto.chacha20_poly1305_open(hello_key(secret, nonce, me), none, "", bytes[NONCE_SIZE..], mut plain)).is_err() { return .None }
+    let body = plain.into_vec()
+    let n = body[0].to_u64() << 8 | body[1].to_u64()
+    if n + 2 > body.len() { return .None }
+    let g = (try arterial.unpack<Greeting>(body[2..n + 2])).ok()?
+    if !g.entry.is_certified_by(workspace) || g.entry.sign != proved { return .None }
+    if !(std.crypto.ed25519_verify_bytes(g.entry.sign.raw, signed_part(nonce, me, g.run), g.sign) is .Valid) { return .None }
+    .Some(Caller { entry: g.entry, run: g.run, nonce })
+}
+
+fn link_keys(secret: [u8], dialed: arterial.Key, answered: arterial.Key, dialer: arterial.Key, acceptor: arterial.Key) -> Pair {
+    let prk = std.crypto.hmac_sha256(joined("", [dialed.raw, answered.raw]), secret)
+    Pair {
+        dialer: expand(prk, joined("arterial link v1 dialer", [dialer.raw, acceptor.raw]))
+        acceptor: expand(prk, joined("arterial link v1 acceptor", [acceptor.raw, dialer.raw]))
+    }
+}

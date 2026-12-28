@@ -1,0 +1,172 @@
+/// The promise, without the greeting's own types: who gets which bytes. A dialer sends a hello. The acceptor
+/// answers only if the hello is right in every way, and counts the connection only after the dialer's next
+/// frame opens. The dialer counts it once the answer opens. Someone who can only replay a hello gets the
+/// answer and never more.
+namespace arterial.web
+
+/// What is wrong with the hello.
+@derive(Copy, Eq, Hash, Show)
+priv enum Fault { None, Short, OtherSecret, OtherAddress, OtherWorkspace, OtherCard, Unsigned, OtherRun }
+priv const FAULTS: [Fault; 8] = [.None, .Short, .OtherSecret, .OtherAddress, .OtherWorkspace, .OtherCard, .Unsigned, .OtherRun]
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Meeting { Fresh, Greeted, Welcomed, Counted, Refused }
+@derive(Copy, Eq, Hash, Show)
+priv struct Seen { stage: Meeting, answered: bool, dialer_counts: bool, acceptor_counts: bool, replayed: bool }
+@derive(Copy, Eq, Show)
+priv enum Word { Hello(Fault), Replayed, Welcome, Ready, WrongReady }
+
+@derive(Copy)
+priv struct Greetings {}
+impl verify.Named<Word> for Greetings { fn action_name(_m: Self, a: Word) -> str { "$a" } }
+impl verify.Model<Seen, Word> for Greetings {
+    fn init(_m: Self, mut out: Vec<Seen>) { out.push(Seen { stage: .Fresh, answered: false, dialer_counts: false, acceptor_counts: false, replayed: false }) }
+    fn actions(m: Self, s: Seen, mut out: Vec<Word>) {
+        let all: Vec<Word> = [.Replayed, .Welcome, .Ready, .WrongReady]
+        for f in FAULTS { all.push(.Hello(f)) }
+        for a in all { if m.step(s, a).is_some() { out.push(a) } }
+    }
+    fn step(_m: Self, s: Seen, a: Word) -> Option<Seen> {
+        let n = s
+        match (s.stage, a) {
+            (.Fresh, .Hello(f)) => { n.stage = if f is .None { .Greeted } else { .Refused }; n.answered = f is .None }
+            (.Fresh, .Replayed) => { n.stage = .Greeted; n.answered = true; n.replayed = true }
+            (.Greeted, .Welcome) => { if s.replayed { return .None }; n.stage = .Welcomed; n.dialer_counts = true }
+            (.Welcomed, .Ready) => { n.stage = .Counted; n.acceptor_counts = true }
+            (.Greeted | .Welcomed, .WrongReady) => n.stage = .Refused
+            _ => return .None
+        }
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum GreetSlip { Nothing, AnswersFirst, CardUnchecked, CallerUnchecked, SignUnchecked, CountsAtHello }
+
+/// The real greeting. Each slip leaves out one check that `read_hello` makes, or its place.
+priv struct Greeter { seen: Seen, at_dialer: Opening, from_dialer: Sealing, at_acceptor: Opening, welcome: Vec<u8>, slip: GreetSlip }
+
+priv const SECRET: [u8; 32] = [5; 32]
+priv const ND: arterial.Key = arterial.Key { raw: [1; 32] }
+priv const NA: arterial.Key = arterial.Key { raw: [2; 32] }
+
+priv fn person(n: u8) -> arterial.Identity { arterial.Identity.from_seed(arterial.Key { raw: [n; 32] }) }
+priv fn card_of(n: u8, workspace: u8) -> arterial.Entry { arterial.Entry.certify(person(n), "Someone $n", arterial.Key { raw: [workspace; 32] }) }
+priv fn workspace_key(n: u8) -> arterial.Key { arterial.Key { raw: std.crypto.ed25519_public([n; 32]) } }
+
+priv fn Greeter.start(slip: GreetSlip) -> Greeter {
+    Greeter { seen: Seen { stage: .Fresh, answered: false, dialer_counts: false, acceptor_counts: false, replayed: false }
+        at_dialer: Opening.new([0; 32]), from_dialer: Sealing { key: [0; 32], count: 0 }, at_acceptor: Opening.new([0; 32]), welcome: [], slip }
+}
+
+/// A hello of member 1 to member 2 with one thing wrong.
+priv fn faulty(f: Fault) -> Vec<u8> {
+    let run = arterial.Id { raw: [6; 16] }
+    let to = if f is .OtherAddress { person(3).sign } else { person(2).sign }
+    let shown = match f { .OtherWorkspace => card_of(1, 91), .OtherCard => card_of(4, 90), _ => card_of(1, 90) }
+    // Member 4's card, signed by member 4: right in itself, but Tor saw member 1 call.
+    let who = match f { .OtherCard => person(4), .Unsigned => person(3), _ => person(1) }
+    if f is .OtherRun {
+        // Signed for one run, shown with another.
+        return remade(run)
+    }
+    let out = hello(who, shown, if f is .OtherSecret { [4; 32] } else { SECRET }, to, run, ND) ?? { assert false; return [] }
+    if f is .Short { out = std.slice.to_vec(out[..HELLO_SIZE - 1]) }
+    out
+}
+
+priv fn remade(run: arterial.Id) -> Vec<u8> {
+    let sign = std.crypto.ed25519_sign_bytes(person(1).sign_secret.raw, signed_part_of(run)).to_vec()
+    sealed_hello(card_of(1, 90), arterial.Id { raw: [7; 16] }, sign, SECRET, person(2).sign, ND) ?? { assert false; [] }
+}
+priv fn signed_part_of(run: arterial.Id) -> Vec<u8> {
+    let out = std.bytes.of_str("arterial link v1 hello")
+    out.push_bytes(ND.raw)
+    out.push_bytes(person(2).sign.raw)
+    out.push_bytes(run.raw)
+    out
+}
+
+priv fn Greeter.hear(mut t: Greeter, f: Fault, replayed: bool) {
+    let bytes = faulty(f)
+    let caller = read_hello(person(2).sign, workspace_key(90), SECRET, person(1).sign, bytes)
+    let skipped = match t.slip { .CardUnchecked => f is .OtherWorkspace, .CallerUnchecked => f is .OtherCard, .SignUnchecked => f is .Unsigned | .OtherRun, _ => false }
+    let good = caller is .Some(c) && c.entry == card_of(1, 90) && c.run == arterial.Id { raw: [6; 16] } && c.nonce == ND
+    assert caller.is_some() == good
+    if !(good || skipped) {
+        t.seen.answered = t.slip is .AnswersFirst
+        t.seen.stage = .Refused
+        return
+    }
+    let keys = link_keys(SECRET, ND, NA, person(1).sign, person(2).sign)
+    t.at_dialer = Opening.new(keys.acceptor)
+    t.from_dialer = Sealing { key: keys.dialer, count: 0 }
+    t.at_acceptor = Opening.new(keys.dialer)
+    let s = Sealing { key: keys.acceptor, count: 0 }
+    t.welcome = s.frame(.Idle, [8; 16])
+    assert t.welcome.len() + NONCE_SIZE == 67
+    t.seen.answered = true
+    t.seen.replayed = replayed
+    t.seen.acceptor_counts = t.slip is .CountsAtHello
+    t.seen.stage = .Greeted
+}
+
+impl verify.Sut<Seen, Word> for Greeter {
+    fn reset(mut t: Self) { t = Greeter.start(t.slip) }
+    fn apply(mut t: Self, a: Word) fails { verify.Refused } {
+        match (t.seen.stage, a) {
+            (.Fresh, .Hello(f)) => t.hear(f, false)
+            (.Fresh, .Replayed) => t.hear(.None, true)
+            (.Greeted, .Welcome) => {
+                if t.seen.replayed { fail verify.Refused {} }
+                t.at_dialer.feed(t.welcome)
+                t.seen.dialer_counts = t.at_dialer.next() == .Idle(many(8, 16))
+                t.seen.stage = .Welcomed
+            }
+            (.Welcomed, .Ready) | (.Greeted | .Welcomed, .WrongReady) => {
+                // Without the secret the best guess is a frame under some other key.
+                let frame = if a is .Ready { t.from_dialer.frame(.Idle, "") } else {
+                    let s = Sealing { key: [1; 32], count: 0 }
+                    s.frame(.Idle, "")
+                }
+                t.at_acceptor.feed(frame)
+                let opened = t.at_acceptor.next() is .Idle(_)
+                if opened { t.seen.acceptor_counts = true }
+                t.seen.stage = if opened { .Counted } else { .Refused }
+            }
+            _ => fail verify.Refused {}
+        }
+    }
+    fn observe(t: Self) -> Seen { t.seen }
+}
+
+test "only a member who is here now gets an answer and then data" {
+    let spec = verify.spec<Greetings, Seen, Word>(Greetings {})
+    let space = spec.explore(.{ name: "greeting", deadlock: false })
+    let t = Greeter.start(.Nothing)
+    spec.try_conform(space, mut t, .{ name: "greeting" }).assert_proved()
+    for (what, slip) in [("an answer goes out before the hello is checked", GreetSlip.AnswersFirst), ("nobody checks who signed the card", .CardUnchecked),
+        ("a member shows another member's card", .CallerUnchecked), ("nobody checks the hello's signature", .SignUnchecked),
+        ("a hello alone counts as a connection", .CountsAtHello)] {
+        t = Greeter.start(slip)
+        verify.breaks(what, spec.try_conform(space, mut t, .{ name: "greeting" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "a hello always has one size, and a name that does not fit is refused" {
+    for n in [0u64, 32, 128] {
+        let entry = arterial.Entry.certify(person(1), std.text.from_utf8_lossy(many(65, n)), arterial.Key { raw: [90; 32] })
+        let bytes = hello(person(1), entry, SECRET, person(2).sign, arterial.Id { raw: [6; 16] }, ND)
+        assert bytes is .Some(b) && b.len() == HELLO_SIZE
+    }
+    let long = arterial.Entry.certify(person(1), std.text.from_utf8_lossy(many(65, 400)), arterial.Key { raw: [90; 32] })
+    assert hello(person(1), long, SECRET, person(2).sign, arterial.Id { raw: [6; 16] }, ND) is .None
+}
+
+test "the keys of a connection are what HKDF gives" {
+    // Worked out with Python's hmac.
+    let keys = link_keys([5; 32], ND, NA, arterial.Key { raw: [3; 32] }, arterial.Key { raw: [4; 32] })
+    assert std.enc.hex_str(keys.dialer) == "1bc934b92955de030488e9140128b939faf98f749ce16e8a826aaed18278ef13"
+    assert std.enc.hex_str(keys.acceptor) == "711b32497ece0b751e836d9ba4d6d583dda290699971f65e44bba093b967a18d"
+    assert std.enc.hex_str(hello_key([5; 32], ND, arterial.Key { raw: [4; 32] })) == "774fcc07027b07e17102596a1498583339d3319db98c1775ef6ee88310d59b6d"
+}
