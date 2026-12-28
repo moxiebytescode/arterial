@@ -1,0 +1,89 @@
+namespace arterial.mailbox
+
+@derive(Copy, bind.Pack)
+priv struct Visit { token: arterial.Device, seen_ms: u64 }
+
+priv fn devices(who: arterial.Id) -> Vec<Visit>
+    needs { arterial.port.Store } fails { std.Malformed, arterial.port.Unavailable } {
+    if arterial.port.Store.get(mark("devices", who))? is .Some(bytes) { arterial.unpack<Vec<Visit>>(bytes)? } else { [] }
+}
+
+/// Only a direct check can replace a quiet device. Record a check at most
+/// every ten seconds, so forty seconds on disk gives at least thirty away.
+priv fn check_in(who: arterial.Id, b: arterial.Device, others: Vec<arterial.Device>, now: u64) -> Option<arterial.Answer>
+    needs { arterial.port.Store } fails { std.Malformed, arterial.port.Unavailable } {
+    let seen = devices(who)?
+    let was_full = seen.len() == arterial.MAX_DEVICES
+    let changed = false
+    if seen.find_index({ v => v.token == b }) is .Some(i) {
+        if was_full && now >= seen[i].seen_ms + 10_000 {
+            seen[i].seen_ms = now
+            changed = true
+        }
+    } else {
+        if was_full {
+            let .Some(i) = seen.find_index({ v => now >= v.seen_ms + 40_000 }) else { return .Some(.Refused(.Full)) }
+            let _ = seen.try_remove(i)
+        }
+        seen.push(Visit { token: b, seen_ms: now })
+        changed = true
+    }
+    for other in others {
+        if seen.len() >= arterial.MAX_DEVICES { break }
+        if !seen.any({ v => v.token == other }) { seen.push(Visit { token: other, seen_ms: now }); changed = true }
+    }
+    if !was_full && seen.len() == arterial.MAX_DEVICES { for v in mut seen { v.seen_ms = now } }
+    if changed { arterial.port.Store.put(mark("devices", who), arterial.pack(seen))? }
+    if others.len() + 1 < arterial.MAX_DEVICES {
+        for v in seen { if v.token != b && !others.contains(v.token) { return .Some(.Other(v.token)) } }
+    }
+    .None
+}
+
+@derive(bind.Pack)
+priv struct First { saved: Vec<arterial.Id>, count: u64, until: u64, to: arterial.Id, receipt: arterial.Receipt }
+
+priv fn first(key: str) -> Option<First> needs { arterial.port.Store } fails { std.Malformed, arterial.port.Unavailable } {
+    if arterial.port.Store.get("half/$key")? is .Some(bytes) { .Some(arterial.unpack<First>(bytes)?) } else { .None }
+}
+
+priv fn confirm(to: arterial.Id, r: arterial.Receipt, device: arterial.Id, count: u64, saved_ms: u64, now: u64)
+    needs { arterial.port.Store } fails { std.Malformed, arterial.port.Unavailable } {
+    let key = slot(.Message, to, r.from_id, r.id)
+    if arterial.port.Store.get("done/$key")?.is_some() { return }
+    let seen = devices(to)?
+    if seen.len() == arterial.MAX_DEVICES && !seen.any({ v => v.token.id == device }) { return }
+    let goal = std.num.max(count, seen.len())
+    let until = std.num.min(saved_ms, now) + arterial.CATCH_UP_MS
+    let f = first(key)? ?? First { saved: [], count: goal, until, to, receipt: r }
+    f.until = std.num.min(f.until, until)
+    f.count = std.num.max(goal, f.count)
+    // A device that took a quiet one's place still needs its own copy.
+    if seen.len() == arterial.MAX_DEVICES { f.saved.retain({ id => seen.any({ v => v.token.id == id }) }) }
+    if !f.saved.contains(device) { f.saved.push(device) }
+    if f.until <= now || f.saved.len() >= std.num.min(f.count, arterial.MAX_DEVICES) { finish_letter(to, f.receipt)?; return }
+    arterial.port.Store.put("half/$key", arterial.pack(f))?
+    if arterial.port.Store.get("next-expiry")? is .Some(bytes) && arterial.unpack<u64>(bytes)? <= f.until { return }
+    arterial.port.Store.put("next-expiry", arterial.pack(f.until))?
+}
+
+priv fn finish_letter(to: arterial.Id, r: arterial.Receipt) needs { arterial.port.Store } fails { arterial.port.Unavailable } {
+    finish(.Message, to, r.from_id, r.id)?
+    arterial.port.Store.remove("half/${slot(.Message, to, r.from_id, r.id)}")?
+}
+
+/// Sweep on the first request due, including requests from other members.
+priv fn expire(now: u64) needs { arterial.port.Store } fails { std.Malformed, arterial.port.Unavailable } {
+    let .Some(bytes) = arterial.port.Store.get("next-expiry")? else { return }
+    if now < arterial.unpack<u64>(bytes)? { return }
+    let next: Option<u64> = .None
+    for key in arterial.port.Store.keys("half/")? {
+        if arterial.port.Store.get(key)? is .Some(saved) {
+            let f = arterial.unpack<First>(saved)?
+            if f.until <= now { finish_letter(f.to, f.receipt)? }
+            else { next = .Some(std.num.min(next ?? f.until, f.until)) }
+        }
+    }
+    if next is .Some(at) { arterial.port.Store.put("next-expiry", arterial.pack(at))? }
+    else { arterial.port.Store.remove("next-expiry")? }
+}

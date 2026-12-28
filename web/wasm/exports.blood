@@ -144,6 +144,12 @@ pub fn app_open(member: u64, switcher: u64, invite: [u8], onion: bool, network: 
             if !(client.invite.policy is .TorOnly) { return 0 }
             if invite.len > 0 && (try arterial.port.Store.put("onion-network", std.crypto.sha256(network))).is_err() { return 0 }
         }
+        if m.slot > 1 && m.rooms.is_some() && std.mem.replace(mut shell.client, .None) is .Some(c) {
+            let id = provide { arterial.port.Entropy.Browser } { arterial.port.Entropy.key().to_id() }
+            let ok: Option<()> = try c.enrol(id)
+            if ok.is_none() { return 0 }
+            shell.client = .Some(c)
+        }
         shell.await_connection()
         let kem: Option<arterial.Key> = if pair.len == 0 { .None } else {
             let .Ok(key) = try arterial.unpack<arterial.Key>(pair) else { return 0 }
@@ -160,31 +166,37 @@ pub fn app_open(member: u64, switcher: u64, invite: [u8], onion: bool, network: 
 }
 
 @export("app_tick")
-pub fn app_tick(tab: u64) -> bool needs { Host } { run(tab, .Tick) }
+pub fn app_tick(tab: u64) -> bool needs { Host, Provider } { run(tab, .Tick) }
 
 @export("app_act")
-pub fn app_act(tab: u64, name: [u8], arg: [u8]) -> bool needs { Host } {
+pub fn app_act(tab: u64, name: [u8], arg: [u8]) -> bool needs { Host, Provider } {
     run(tab, .Act { name: std.text.from_utf8_lossy(name), arg: std.text.from_utf8_lossy(arg) })
 }
 
 @export("app_compose")
-pub fn app_compose(tab: u64, text: [u8]) -> bool needs { Host } {
+pub fn app_compose(tab: u64, text: [u8]) -> bool needs { Host, Provider } {
     run(tab, .Compose(std.text.from_utf8_lossy(text)))
 }
 
 @export("app_reply")
-pub fn app_reply(tab: u64, tag: u64, bytes: [u8]) -> bool needs { Host } {
+pub fn app_reply(tab: u64, tag: u64, bytes: [u8]) -> bool needs { Host, Provider } {
     run(tab, .Reply { tag, bytes: std.slice.to_vec(bytes) })
 }
 
 /// Request `tag` never left this tab.
 @export("app_lost")
-pub fn app_lost(tab: u64, tag: u64) -> bool needs { Host } { run(tab, .Lost(tag)) }
+pub fn app_lost(tab: u64, tag: u64) -> bool needs { Host, Provider } { run(tab, .Lost(tag)) }
 
 /// Handles one event and repaints. True only when a message was composed.
-priv fn run(handle: u64, event: arterial.web.Event) -> bool needs { Host } {
+priv fn run(handle: u64, event: arterial.web.Event) -> bool needs { Host, Provider } {
     let tab = std.hot.box_take<Tab>(handle)
     tab.shell.shown = in_front(tab)
+    if tab.shell.client is .Some(c) && !c.others.is_empty() && tab.pairs is .Some(keys) && !keys.any({ p => p.0 == c.me.box }) {
+        let key = provide { arterial.mailbox.Quantum.Browser } { held(tab.at).own_pair() }
+        let own = keys.clone()
+        if key is .Some(k) { own.push((c.me.box, k)) }
+        tab.pairs = .Some(own)
+    }
     provide {
         arterial.port.Store.Browser(tab.space.clone()), arterial.port.Clock.Browser, arterial.port.Entropy.Browser,
         arterial.port.Transport.Browser(tab.at), arterial.port.Sealer.Workspace(tab.kem, tab.pairs),
@@ -650,7 +662,7 @@ priv fn tell(tab: u64, news: Vec<arterial.mailbox.News>) -> bool needs { Host, P
     }
     if news.any({ n => n is .Lost(_) }) { t.shell.mark_seen() }
     // An answer changes the screen only when `app_reply` brings it.
-    if news.any({ n => n is .Lost(_) | .Letters(_) }) { t.paint() }
+    if news.any({ n => n is .Other(_) | .Lost(_) | .Letters(_) }) { t.paint() }
     std.hot.box_put<Tab>(tab, move t)
     let .Some(said) = answer else { return false }
     Portal.emit(6, arterial.pack(said))
