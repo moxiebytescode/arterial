@@ -9,6 +9,9 @@ extern service Host {
     /// a hosted address (u64 BE for its number, then the caller's key), 6 whether callers find address `conn` (one byte),
     /// 7 how much may not have arrived yet (u32 BE), and of how many bytes given to it (u64 BE).
     fn event(kind: u32, conn: u64, bytes: [u8]) = "host_event";
+    /// The last stamp saved under a name of 32 bytes, or 0. A new one is saved before the relay gets its bytes.
+    fn stamp(name: [u8]) -> u64 = "host_stamp";
+    fn save_stamp(name: [u8], stamp: u64) = "host_save_stamp";
 }
 
 /// `seeds` are the keys of the members whose addresses this client hosts, in the order of their numbers. Each also
@@ -70,8 +73,13 @@ pub fn tor_host(handle: u64, seed: [u8], factor: [u8], port: u32, callers: [u8],
     let held = std.hot.box_take<Held>(handle)
     let address = 0u64
     if seed.len == 32 && factor.len == 32 && port > 0 && port < 65536 {
-        address = held.client.host(tor.OnionKey.member(key32(seed), key32(factor)), port.to_u16(), .Listed(listed(callers)), saved, .Some(at))
-        if address > 0 { held.seeds.push(key32(seed)) }
+        let own = tor.OnionKey.member(key32(seed), key32(factor))
+        let name = own.stamp_name()
+        address = held.client.host(own, port.to_u16(), .Listed(listed(callers)), saved, .Some(at))
+        if address > 0 {
+            held.seeds.push(key32(seed))
+            held.client.continue_after(address, Host.stamp(name))
+        }
     }
     settle(handle, move held)
     address
@@ -125,7 +133,9 @@ pub fn tor_close(handle: u64, conn: u64) needs { Host } {
 fn settle(handle: u64, move held: Held) needs { Host } {
     let output = try held.client.output()
     let events = held.client.take_events()
+    let stamps = held.client.stamps()
     std.hot.box_put<Held>(handle, move held)
+    for (name, stamp) in stamps { Host.save_stamp(name, stamp) }
     match output {
         .Ok(bytes) => if !bytes.is_empty() { Host.relay(bytes) }
         .Err(e) => { Host.event(4, 0, e.why); return }

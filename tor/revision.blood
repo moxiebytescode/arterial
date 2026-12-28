@@ -1,0 +1,43 @@
+/// The revision number that relays see in a descriptor. It rises with time and hides the clock behind a key
+/// that only this service has (rend-spec-v3, Appendix F.2, "Encrypted time in period").
+namespace tor
+
+/// One number for every second since the run of the shared random values that belongs to the period began.
+fn encrypted_time(secret: [u8; 32], seconds: u64) -> u64 requires seconds > 0 {
+    let cipher = Ctr.new(sha3(["rev-counter-generation", secret]), [0u8; 16])
+    let sum = seconds
+    let left = seconds
+    while left > 0 {
+        let words: [u8; 256] = [0; 256]
+        cipher.apply(mut words)
+        let n = std.num.min(left, 128)
+        for i in 0..n { sum += words[2 * i].to_u64() + 256 * words[2 * i + 1].to_u64() }
+        left -= n
+    }
+    sum
+}
+
+/// `stamp` is the time of the upload in Unix seconds, as `Host` counts it: it never repeats at one relay and
+/// never goes back. Every period has its own secret, so its numbers start again and say nothing about the last.
+fn OnionKey.revision(k: OnionKey, period: Period, stamp: u64) -> u64 {
+    let start = period.number * period.minutes * 60
+    encrypted_time(k.at(period).secret.scalar, std.num.max(stamp, start) - start + 1)
+}
+
+/// Under which name the page keeps the last stamp of this address. It tells nobody which address that is.
+pub fn OnionKey.stamp_name(k: OnionKey) -> [u8; 32] { sha3(["arterial revision stamp", k.secret.prefix]) }
+
+/// Continues after the last stamp that an earlier client used for `address`, even if the clock went back since.
+/// A stamp from more than a day ahead is damaged, since no client runs with a relay list from another day.
+pub fn Client.continue_after(mut c: Client, address: u64, stamp: u64) requires address > 0 && address <= c.service.len() {
+    if stamp < c.now_ms / 1000 + 86_400 { c.service[address - 1].host.stamp = stamp + 1 }
+}
+
+/// The name and the last stamp of every address that used a new one. Save them before the next `output`.
+pub fn Client.stamps(mut c: Client) -> Vec<([u8; 32], u64)> {
+    let out: Vec<([u8; 32], u64)> = []
+    for s in mut c.service {
+        if s.host.stamp > s.saved { out.push((s.key.stamp_name(), s.host.stamp)); s.saved = s.host.stamp }
+    }
+    out
+}
