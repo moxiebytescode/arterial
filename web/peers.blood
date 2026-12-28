@@ -3,7 +3,7 @@
 /// whoever holds it moves the bytes.
 ///
 /// A seat is one tab at the far end: one run of one member. A tab gets a new run each time it connects to Tor,
-/// and it may hold two seats, for two browsers with one profile. Seat numbers are never used again.
+/// and one member may hold three seats, one per device. Seat numbers are never used again.
 /// A line is one connection of a seat. Line numbers belong to one Tor client and start again with the next.
 ///
 /// Two tabs that dial each other at once get two lines. The end with the lower member id, then the lower run,
@@ -88,8 +88,7 @@ const LINE_MOST: u64 = 1024 * 1024
 /// This tab's own large requests, for all members together, which hold each packet once.
 const LARGE_MOST: u64 = 20 * 1024 * 1024
 /// Seats of one member, and seats and unproved lines of all people who are not in this tab's roster.
-const SEATS: u64 = 2
-const UNPROVED: u64 = 2
+fn places(listed: bool) -> u64 { if listed { arterial.MAX_DEVICES } else { 2 } }
 /// Requests of one seat that wait for the page. At either limit its lines pause.
 const QUEUE: u64 = 64
 const QUEUE_BYTES: u64 = MAX_PACKET
@@ -103,6 +102,8 @@ pub struct Peers {
     record: Vec<u8>
     contacts: Vec<PeerContact>
     ready: bool
+    named: bool = false
+    search_ms: u64 = 0
     run: arterial.Id
     lines: Vec<PeerLine>
     seats: Vec<PeerSeat>
@@ -121,7 +122,10 @@ pub struct Peers {
 }
 
 /// A member in the roster, and when to dial them next.
-struct PeerContact { entry: arterial.Entry, asked: bool, next_ms: u64, rest_ms: u64 }
+struct PeerContact {
+    entry: arterial.Entry, asked: bool, next_ms: u64, rest_ms: u64
+    devices: Vec<Destination> = [], target: Option<arterial.Id> = .None
+}
 
 @derive(Copy, Eq, Show)
 enum PeerStage {
@@ -141,6 +145,8 @@ struct PeerLine {
     id: u64, dialed: bool, stage: PeerStage, since_ms: u64
     /// Who is at the other end: the member we dialed, or the key that Tor's handshake showed.
     member: arterial.Id, key: arterial.Key
+    target: Option<arterial.Id> = .None
+    others: Vec<arterial.Id> = [], told: Vec<arterial.Id> = []
     theirs: Option<Caller>
     nonce: arterial.Key
     raw: Vec<u8>
@@ -278,8 +284,11 @@ pub fn Peers.step(mut p: Peers, move input: PeerInput, now: u64, random: [u8; 32
                 return out
             }
             p.contacts[i].asked = false
-            if line == 0 { p.rest(i, now) } else {
-                p.lines.push(PeerLine.new(line, true, now, member, p.contacts[i].entry.sign))
+            let target = std.mem.replace(mut p.contacts[i].target, .None)
+            if line == 0 { if target.is_none() { p.rest(i, now) } } else {
+                let call = PeerLine.new(line, true, now, member, p.contacts[i].entry.sign)
+                call.target = target
+                p.lines.push(call)
             }
         }
         .Incoming { line, caller } => p.called(line, caller, now, mut out)
@@ -355,7 +364,9 @@ fn Peers.connected(mut p: Peers, ready: bool, mut out: Vec<PeerOrder>) {
     for c in p.cargo { if c.waited { out.push(.Gone(c.id.clone())) } }
     p.cargo = []
     p.ready = ready
-    for c in mut p.contacts { c.asked = false; c.next_ms = 0; c.rest_ms = 0 }
+    p.named = false
+    p.search_ms = 0
+    for c in mut p.contacts { c.devices = []; c.target = .None; c.asked = false; c.next_ms = 0; c.rest_ms = 0 }
     if !ready { return }
     p.run = p.draw().to_id()
     // Each Tor client starts without an address.
@@ -384,7 +395,7 @@ fn Peers.called(mut p: Peers, line: u64, caller: arterial.Key, now: u64, mut out
         if l.dialed || l.stage is .Up { continue }
         if if listed { l.key == caller } else { !p.is_listed(l.key) } { same.push(l.id) }
     }
-    if same.len() >= UNPROVED { p.cut(same[0], "a newer call took its place", now, mut out) }
+    if same.len() >= places(listed) { p.cut(same[0], "a newer call took its place", now, mut out) }
     p.lines.push(PeerLine.new(line, false, now, arterial.Id { raw: [0; 16] }, caller))
 }
 
@@ -427,6 +438,10 @@ fn Peers.answer(mut p: Peers, i: u64, now: u64, mut out: Vec<PeerOrder>) {
         return
     }
     // This address is ours, so a dial to it may reach this same tab.
+    if caller.entry.id == p.me.id && p.seats.any({ s => s.member == p.me.id && s.run == caller.run && s.until_ms.is_none() }) {
+        p.cut(line, "already connected to this device", now, mut out)
+        return
+    }
     if caller.run == p.run || p.place(caller.entry, caller.run, now) is .None {
         p.cut(line, "no place for this tab", now, mut out)
         return
@@ -456,7 +471,7 @@ fn Peers.place(p: Peers, entry: arterial.Entry, run: arterial.Id, now: u64) -> O
         taken += 1
         if !p.lines.any({ l => l.seat == s.id && (l.paused || now < l.heard_ms + SILENT_AFTER_MS) }) { silent = .Some(s.id) }
     }
-    if taken < SEATS { .Some(0) } else { silent }
+    if taken < places(listed) { .Some(0) } else { silent }
 }
 
 /// Both ends proved who they are. The line counts from now on.
@@ -555,9 +570,10 @@ fn Peers.cut(mut p: Peers, line: u64, why: str, now: u64, mut out: Vec<PeerOrder
 fn Peers.lose(mut p: Peers, line: u64, now: u64) {
     let .Some(i) = p.line(line) else { return }
     let (dialed, was_up, member, seat) = (p.lines[i].dialed, p.lines[i].stage is .Up, p.lines[i].member, p.lines[i].seat)
+    let target = p.lines[i].target
     let steady = was_up && now >= p.lines[i].since_ms + STEADY_MS
     let _ = try p.lines.remove(i)
-    if dialed && p.contacts.find_index({ c => c.entry.id == member }) is .Some(c) {
+    if dialed && target.is_none() && p.contacts.find_index({ c => c.entry.id == member }) is .Some(c) {
         if steady { p.contacts[c].rest_ms = 0 }
         p.rest(c, now)
     }
@@ -631,7 +647,7 @@ fn Peers.read(mut p: Peers, line: u64, now: u64, mut out: Vec<PeerOrder>) {
                 let run = arterial.Id { raw: [0; 16] }
                 if bytes.len() == 16 { for n in 0..16u64 { run.raw[n] = bytes[n] } }
                 let .Some(c) = p.contacts.find({ c => c.entry.id == p.lines[i].member }) else { return }
-                if bytes.len() != 16 || run == p.run { p.cut(line, "not a member's answer", now, mut out); return }
+                if bytes.len() != 16 || run == p.run || (p.lines[i].target is .Some(expected) && expected != run) { p.cut(line, "not a member's answer", now, mut out); return }
                 let entry = c.entry.clone()
                 let frame = p.lines[i].sealing.frame(.Idle, "")
                 p.write(i, frame, now, mut out)
@@ -642,7 +658,8 @@ fn Peers.read(mut p: Peers, line: u64, now: u64, mut out: Vec<PeerOrder>) {
                 p.up(i, caller.entry, caller.run, now, mut out)
             }
             _ if !(p.lines[i].stage is .Up) => { p.cut(line, "a packet before the greeting was over", now, mut out); return }
-            .Idle(_) | .Dropped => {}
+            .Idle(bytes) => p.learn(i, bytes)
+            .Dropped => {}
             .Piece { id, bytes } => if id is .Some(id) { p.progress(p.lines[i].seat, id, bytes, now, mut out) }
             .Packet { large, packet } => p.arrived(p.lines[i].seat, large, packet, now, mut out)
         }
@@ -766,6 +783,7 @@ fn Peers.settle(mut p: Peers, now: u64, mut out: Vec<PeerOrder>) {
         for l in mut p.lines { if l.seat == p.seats[s].id && l.paused { l.paused = false; l.heard_ms = now; on.push(l.id); out.push(.Pause { line: l.id, on: false }) } }
         for id in on { p.read(id, now, mut out) }
     }
+    p.introduce(now, mut out)
     p.send_small(now, mut out)
     while p.send_piece(now, mut out) {}
     p.report(now, mut out)
@@ -777,9 +795,15 @@ fn Peers.dial(mut p: Peers, now: u64, mut out: Vec<PeerOrder>) {
     if !p.ready { return }
     for i in 0..p.contacts.len() {
         let member = p.contacts[i].entry.id
+        if p.contacts[i].asked { continue }
+        p.destinations(i)
+        p.dial_devices(i, now, mut out)
         if p.contacts[i].asked || now < p.contacts[i].next_ms { continue }
-        // A dial of ours is under way, or they are here.
-        if p.lines.any({ l => l.member == member && (l.stage is .Up || l.dialed) }) { continue }
+        if p.lines.any({ l => l.member == member && l.dialed && !(l.stage is .Up) }) { continue }
+        if p.lines.any({ l => l.member == member && l.stage is .Up }) {
+            if member != p.me.id || now < p.search_ms || !p.looks() { continue }
+            p.search_ms = now + IDLE_MS
+        }
         p.contacts[i].asked = true
         out.push(.Dial { member, key: p.contacts[i].entry.sign, factor: arterial.onion_factor(p.record, p.contacts[i].entry.sign) })
     }

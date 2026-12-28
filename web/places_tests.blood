@@ -1,0 +1,266 @@
+namespace arterial.web
+
+/// A directory serves just one descriptor at an address. The last publisher wins.
+fn Town.route(mut w: Town, stop: bool = false, latest: u64 = 4) {
+    for i in 0..w.wires.len() {
+        let wire = w.wires[i]
+        if !wire.open[0] || wire.line[1] > 0 { continue }
+        if stop && w.tabs[wire.ends[0]].p.seats.any({ seat => seat.member == wire.to && seat.until_ms.is_none() }) {
+            w.close(i, 0)
+            continue
+        }
+        let dest: Option<u64> = .None
+        for j in 0..w.tabs.len() {
+            if w.tabs[j].p.ready && w.tabs[j].addresses.contains(wire.factor) { dest = .Some(j); if j == latest { break } }
+        }
+        if dest is .Some(t) && t != wire.ends[0] { w.connect(i, t) } else { w.close(i, 0) }
+    }
+    w.flow()
+    for i in 0..w.wires.len() {
+        for e in 0..2u64 {
+            if w.wires[i].line[e] != 0 && w.wires[i].open[e] && !w.wires[i].open[1-e] { w.close(i, e) }
+        }
+    }
+}
+
+test "two members with two devices each connect even the two that lost the address" {
+    let w = Town.new([1, 1, 2, 2], [1, 2])
+    for _ in 0..8u64 { w.pass(2000); w.nudge(); w.route() }
+    assert w.wire(0, 2).is_some() || w.wire(2, 0).is_some()
+    assert w.tabs.all({ t => t.p.count() == 3 })
+}
+
+/// After a change, let calls and closes finish on a reliable network. Each
+/// occupied pair must have one line, and just one device looks for a late
+/// arrival when several share a meeting address and a place is still free.
+@derive(Copy, Eq, Hash, Show)
+struct Present {
+    awake: u64 = 0, latest: u64 = 4, calm: bool = false
+    // One four-bit row per device. A change clears the guarantee until calls finish.
+    links: u64 = 0, stable: bool = true
+}
+
+fn Present.here(s: Present, i: u64) -> bool { s.awake & (1u64 << i) != 0 }
+fn pair(i: u64, j: u64) -> u64 { (1u64 << (4 * i + j)) | (1u64 << (4 * j + i)) }
+fn Present.all_pairs(s: Present) -> u64 {
+    let links = 0u64
+    for i in 0..4u64 { for j in 0..i { if s.here(i) && s.here(j) { links |= pair(i, j) } } }
+    links
+}
+@derive(Copy, Eq, Show)
+enum ChangePlace { Toggle(u64), Reconnect(u64), Together, Calm, Round }
+@derive(Copy)
+struct Places { members: [u8; 4] }
+
+/// First come calls to the two visible publishers. Anyone connected to
+/// a publisher can then call the other devices that publisher knows.
+fn Places.meet(p: Places, s: Present) -> u64 {
+    let links = 0u64
+    for member in [1u8, 2] {
+        let host = 4u64
+        for i in 0..4u64 {
+            if s.here(i) && p.members[i] == member { host = i; if i == s.latest { break } }
+        }
+        if host == 4 { continue }
+        for i in 0..4u64 { if s.here(i) && i != host { links |= pair(i, host) } }
+        for i in 0..4u64 {
+            if links & pair(i, host) == 0 { continue }
+            for j in 0..4u64 {
+                if i != j && p.members[j] == member && links & pair(j, host) != 0 { links |= pair(i, j) }
+            }
+        }
+    }
+    links
+}
+impl verify.Named<ChangePlace> for Places { fn action_name(_p: Self, a: ChangePlace) -> str { "$a" } }
+impl verify.Model<Present, ChangePlace> for Places {
+    fn init(_p: Self, mut out: Vec<Present>) { out.push(Present {}) }
+    fn actions(_p: Self, s: Present, mut out: Vec<ChangePlace>) {
+        out.push(.Round)
+        if s.calm { return }
+        out.push(.Calm)
+        out.push(.Together)
+        for i in 0..4u64 {
+            out.push(.Toggle(i))
+            if s.awake & (1u64 << i) != 0 { out.push(.Reconnect(i)) }
+        }
+    }
+    fn step(p: Self, s: Present, a: ChangePlace) -> Option<Present> {
+        let n = s
+        match a {
+            .Toggle(i) => {
+                n.awake = s.awake ^ (1u64 << i)
+                n.latest = if n.here(i) { i } else { 4 }
+            }
+            .Together => { n.awake = 15; n.latest = 4 }
+            .Reconnect(i) => n.latest = i
+            .Round => {}
+            .Calm => { n.calm = true; return .Some(n) }
+        }
+        n.stable = a is .Round || (s.stable && (a is .Reconnect(_) || (a is .Toggle(i) && s.here(i))))
+        n.links = if n.stable { p.meet(n) } else { 0 }
+        .Some(n)
+    }
+}
+
+/// After the last change, calls and closes eventually get a turn. A round
+/// represents six exchanges on a reliable network, including retry deadlines.
+@derive(Copy)
+enum Direct { Stable }
+impl verify.Temporal<Present, ChangePlace, Direct, u8> for Places {
+    fn law(_p: Self, a: ChangePlace) -> Option<u8> { match a { .Calm => .Some(0), .Round => .Some(1), _ => .None } }
+    fn law_bit(_p: Self, law: u8) -> u8 { law }
+    fn properties(_p: Self, mut props: Vec<verify.Property<Direct>>, mut fair: Vec<verify.Fairness<u8>>) {
+        props.push(.EventuallyAlways { pred: .Stable })
+        fair.push(.Weak { law: 0 })
+        fair.push(.Weak { law: 1 })
+    }
+    fn holds(_p: Self, _d: Direct, s: Present) -> bool { s.calm && s.stable && s.links == s.all_pairs() }
+}
+
+@derive(Copy, Eq, Show)
+enum PlaceFault { None, Shared, Stop, Both, Neither, Stuck }
+struct Street { w: Town, members: Vec<u8>, calm: bool = false, fault: PlaceFault, latest: u64 = 4, stable: bool = true, links: u64 = 0 }
+
+fn Town.off(mut w: Town, t: u64) {
+    for i in 0..w.wires.len() {
+        for e in 0..2u64 { if w.wires[i].ends[e] == t { w.wires[i].open[e] = false } }
+    }
+    w.tell(t, .Tor(false))
+}
+
+fn Street.new(members: Vec<u8>, fault: PlaceFault) -> Street {
+    let w = Town.new(members, [1, 2])
+    for i in 0..4u64 { w.off(i) }
+    Street { w, members: members.clone(), fault }
+}
+
+impl verify.Sut<Present, ChangePlace> for Street {
+    fn reset(mut s: Self) { s = Street.new(s.members, s.fault) }
+    fn apply(mut s: Self, a: ChangePlace) fails { verify.Refused } {
+        match a {
+            .Toggle(i) => {
+                if s.w.tabs[i].p.ready {
+                    s.w.off(i)
+                    s.latest = 4
+                } else { s.w.tell(i, .Tor(true)); s.latest = i; s.stable = false }
+            }
+            .Together => { s.stable = false; s.latest = 4; for i in 0..4u64 { if !s.w.tabs[i].p.ready { s.w.tell(i, .Tor(true)) } } }
+            .Reconnect(i) => { s.latest = i; s.w.off(i); s.w.tell(i, .Tor(true)) }
+            .Calm => { s.calm = true; return }
+            .Round => {}
+        }
+        s.links = 0
+        if !(a is .Round) && !s.stable { return }
+        let stable = s.stable && a is .Round
+        s.stable = true
+        let before = [s.w.tabs[i].hosted for i in 0..4u64]
+        for _ in 0..6u64 {
+            s.w.pass(REST_MOST_MS + GRACE_MS)
+            for i in 0..4u64 {
+                if s.fault is .Stuck {
+                    for seat in mut s.w.tabs[i].p.seats { if seat.until_ms.is_some() { seat.until_ms = .Some(s.w.now + GRACE_MS) } }
+                }
+                if s.w.tabs[i].p.ready { s.w.tell(i, .Tick) }
+                if s.fault is .Shared && s.w.tabs[i].addresses.len() > 1 { let _ = s.w.tabs[i].addresses.try_remove(1) }
+            }
+            s.w.route(s.fault is .Stop, s.latest)
+            s.w.sweep()
+        }
+        let awake = s.w.tabs.count({ t => t.p.ready })
+        for i in 0..4u64 {
+            let t = s.w.tabs[i]
+            if !t.p.ready { continue }
+            if t.p.seats.len() + 1 != awake || t.p.count() + 1 != awake || t.p.lines.count({ l => l.stage is .Up }) + 1 != awake { s.stable = false }
+            for j in 0..i {
+                if !s.w.tabs[j].p.ready { continue }
+                if s.w.wire(i, j).is_some() || s.w.wire(j, i).is_some() { s.links |= pair(i, j) }
+            }
+            if stable && t.hosted != before[i] { s.stable = false }
+        }
+        // Count new calls, including a failed lookup of our own address.
+        s.w.pass(REST_MOST_MS + GRACE_MS)
+        let first = s.w.wires.len()
+        for i in 0..4u64 {
+            if !s.w.tabs[i].p.ready { continue }
+            let who = s.members[i]
+            let group = s.w.tabs.count({ t => t.p.ready && t.who == who })
+            if group == 2 && s.fault is .Neither { s.w.tabs[i].p.search_ms = s.w.now + IDLE_MS }
+            s.w.tell(i, .Tick)
+            if group == 2 && s.fault is .Both {
+                let me = person(who)
+                let factor = arterial.onion_factor(s.w.tabs[i].p.record, me.sign)
+                if !s.w.wires.any({ x => x.ends[0] == i && x.line[1] == 0 && x.factor == factor }) {
+                    for contact in mut s.w.tabs[i].p.contacts { if contact.entry.id == me.id { contact.asked = true } }
+                    s.w.carry(i, [.Dial { member: me.id, key: me.sign, factor }])
+                }
+            }
+        }
+        for member in [1u8, 2] {
+            if s.w.tabs.count({ t => t.p.ready && t.who == member }) != 2 { continue }
+            let calls = 0u64
+            for j in first..s.w.wires.len() {
+                let x = s.w.wires[j]
+                let t = s.w.tabs[x.ends[0]]
+                if t.who == member && x.factor == t.addresses[0] { calls += 1 }
+            }
+            if calls != 1 { s.stable = false }
+        }
+        s.w.route(false, s.latest)
+        s.w.sweep()
+    }
+    fn observe(s: Self) -> Present {
+        let awake = 0u64
+        for i in 0..4u64 { if s.w.tabs[i].p.ready { awake |= 1u64 << i } }
+        Present { awake, latest: s.latest, stable: s.stable, links: s.links, calm: s.calm }
+    }
+}
+
+test "every remaining pair connects, even after losing Tor or starting together" {
+    for members in [[1u8, 1, 2, 2], [1, 1, 1, 2]] {
+        let spec = verify.spec<Places, Present, ChangePlace>(Places { members })
+        let space = spec.explore(.{ name: "device places", deadlock: true })
+        spec.try_liveness(spec.explore(.{ name: "device places", deadlock: true }), .{ name: "device places" }).assert_proved()
+        let s = Street.new(members.to_vec(), .None)
+        spec.try_conform(space, mut s, .{ name: "device places" }).assert_proved()
+        if members[2] == 1 { continue }
+        for fault in [PlaceFault.Shared, .Stop, .Both, .Neither, .Stuck] {
+            s.fault = fault
+            verify.breaks("$fault", spec.try_conform(space, mut s, .{ name: "device places" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+        }
+    }
+}
+
+/// A member with a valid key answers a call meant for a different run.
+@derive(Copy)
+struct ExpectedRun {}
+impl verify.Named<bool> for ExpectedRun { fn action_name(_p: Self, same: bool) -> str { if same { "right device" } else { "wrong device" } } }
+impl verify.Model<bool, bool> for ExpectedRun {
+    fn init(_p: Self, mut out: Vec<bool>) { out.push(false) }
+    fn actions(_p: Self, up: bool, mut out: Vec<bool>) { if !up { out.push(false); out.push(true) } }
+    fn step(_p: Self, _up: bool, same: bool) -> Option<bool> { .Some(same) }
+}
+@derive(Copy)
+struct Answered { up: bool = false, ignore: bool }
+impl verify.Sut<bool, bool> for Answered {
+    fn reset(mut a: Self) { a.up = false }
+    fn apply(mut a: Self, same: bool) fails { verify.Refused } {
+        let w = Town.new([1, 2, 2], [1, 2])
+        let i = w.dialed(0, 2) ?? fail verify.Refused {}
+        let l = w.tabs[0].p.line(w.wires[i].line[0]) ?? fail verify.Refused {}
+        if !a.ignore { w.tabs[0].p.lines[l].target = .Some(w.tabs[1].p.run) }
+        w.connect(i, if same { 1 } else { 2 })
+        w.flow()
+        a.up = w.tabs[0].p.count() > 0
+    }
+    fn observe(a: Self) -> bool { a.up }
+}
+
+test "only the requested run can answer a call to a temporary address" {
+    let spec = verify.spec<ExpectedRun, bool, bool>(ExpectedRun {})
+    let space = spec.explore(.{ name: "requested run", deadlock: false })
+    let a = Answered { ignore: false }
+    spec.try_conform(space, mut a, .{ name: "requested run" }).assert_proved()
+    a.ignore = true
+    verify.breaks("any device with the key", spec.try_conform(space, mut a, .{ name: "requested run" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
