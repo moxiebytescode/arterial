@@ -1,0 +1,85 @@
+/// The communities of one profile. The first keeps its saved entries under their plain names, as every profile
+/// did when it had only one. Each later community has a place of its own, named after its public key. A page that
+/// knows only the first leaves the other entries as they are.
+namespace arterial.mailbox
+
+priv const PLACES: str = "community/"
+
+priv fn place(roster: Roster) -> str { "$PLACES${std.enc.hex_str(roster.workspace.raw)}/" }
+
+/// The part of a profile's entries that belongs to one community. It cannot name an entry outside `space`.
+pub layer arterial.port.Store.Part(space: str): arterial.port.Store needs { arterial.port.Store } {
+    fn get(key: str) -> Option<Vec<u8>> fails { arterial.port.Unavailable } { arterial.port.Store.get("$space$key")? }
+    fn put(key: str, value: [u8]) fails { arterial.port.Unavailable } { arterial.port.Store.put("$space$key", value)? }
+    fn remove(key: str) fails { arterial.port.Unavailable } { arterial.port.Store.remove("$space$key")? }
+    fn keys(prefix: str) -> Vec<str> fails { arterial.port.Unavailable } {
+        arterial.port.Store.keys("$space$prefix")?.map({ k => k[space.len()..].clone() })
+    }
+}
+
+/// One community of the open profile. `space` is what its saved entries start with.
+pub struct Home { pub space: str, pub entered: Entered }
+
+/// Every place in use, in the order the communities were added.
+priv fn places() -> Vec<str> needs { arterial.port.Store } fails { arterial.port.Unavailable } {
+    let out: Vec<str> = [""]
+    for key in arterial.port.Store.keys(PLACES)? {
+        if key.ends_with("/ticket") && key.split("/").len() == 3 { out.push(key[..key.len() - "ticket".len()].clone()) }
+    }
+    out
+}
+
+/// Every community of a saved profile. All of them open, or none does.
+pub fn come_back(network: [u8]) -> Vec<Home>
+    needs { Quantum, arterial.port.Entropy, arterial.port.Store } fails { Unwelcome, arterial.port.Unavailable } {
+    let homes: Vec<Home> = []
+    for space in places()? {
+        let entered = provide { arterial.port.Store.Part(space) } { enter(.Return, network)? }
+        if !space.is_empty() {
+            if space != place(entered.roster) { fail Unwelcome { why: .Record } }
+            fits(homes, entered.member, entered.roster)?
+        }
+        homes.push(Home { space: space.clone(), entered })
+    }
+    homes
+}
+
+/// Whether a community may stand beside the ones in this profile. Tor and Standard never share a window: an open
+/// direct connection would show the address of someone who uses Tor next to it.
+priv fn fits(homes: Vec<Home>, m: Membership, roster: Roster) fails { Unwelcome } {
+    let first = homes[0].entered.member
+    if first.slot == 0 || m.slot == 0 { fail Unwelcome { why: .Volunteer } }
+    if m.is_onion() != first.is_onion() { fail Unwelcome { why: if m.is_onion() { .TorBeside } else { .StandardBeside } } }
+    if homes.any({ h => h.entered.roster.workspace == roster.workspace }) { fail Unwelcome { why: .Here } }
+}
+
+pub enum Addition {
+    /// The new community connects the way the profile's others do.
+    Create { title: str, owner: str }
+    Join(Vec<u8>)
+}
+
+/// Checks everything, then saves the community in a place of its own. The caller makes these writes durable
+/// together.
+pub fn add(what: Addition, network: [u8]) -> Home
+    needs { Quantum, arterial.port.Entropy, arterial.port.Store } fails { Unwelcome, arterial.port.Unavailable } {
+    let homes = come_back(network)?
+    let how: Arrival = match what {
+        .Create { title, owner } => .Create { title: title.clone(), owner: owner.clone(), onion: homes[0].entered.member.is_onion() }
+        .Join(text) => .Join(text.clone())
+    }
+    let entered = enter(how, network)?
+    fits(homes, entered.member, entered.roster)?
+    let space = place(entered.roster)
+    provide { arterial.port.Store.Part(space) } { save_entries(entered.entries)? }
+    Home { space, entered }
+}
+
+/// What a pasted invite says, if this profile can add it. `add` checks everything again.
+pub fn preview_added(text: [u8], network: [u8]) -> Preview
+    needs { Quantum, arterial.port.Entropy, arterial.port.Store } fails { Unwelcome, arterial.port.Unavailable } {
+    let seen = preview(text, network)?
+    let m = Membership.read(text, false, network)?
+    fits(come_back(network)?, m, m.roster() ?? fail Unwelcome { why: .Record })?
+    seen
+}
