@@ -103,6 +103,8 @@ pub fn run(chrome: str, page: str, dir: str) needs { std.sys.Clock, std.sys.Stdi
     b.wait_for("everything in Club", "['from Club','a draft for Club','again from Club','after the reload'].every(t => document.querySelector('#thread').innerText.includes(t)) && !document.body.innerText.includes('from Lab')")?
     apart(mut b)?
     std.sys.Stdio.eprintln(if earlier { "ok   the earlier page opens the first of two communities and leaves the other as it was" } else { "ok   a reload opens both communities" })
+    prepare_away(mut b, tabs, dir)?
+    std.sys.Stdio.eprintln("ok   a held file finishes in the original room after switching chats and communities")
     if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "a page reported an error: ${b.errors[0]}" } }
 
     let source = arterial.e2e.rules.any_script(std.text.from_utf8_lossy(std.sys.Fs.read(page)?))?
@@ -325,4 +327,63 @@ fn apart(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e
         return 'no profile';
     })()"#)?
     if found != "1 10000 1000" { fail arterial.e2e.Problem { what: "saved entries are mixed: $found" } }
+}
+
+fn prepare_away(mut b: arterial.e2e.Browser, tabs: Tabs, dir: str) needs { std.sys.Clock, std.sys.Fs }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    hold_part(mut b)?
+    b.click("#for-all")?
+    b.type_into("#text", "from the original room")?
+    b.click("#send")?
+    let halfway = "document.querySelector('#preparing').innerText==='Preparing held.bin · 50%'"
+    b.wait_for("the second part", "window.held && $halfway")?
+    b.click("[data-testid=contact]")?
+    b.type_into("#text", "a newer draft")?
+    arterial.e2e.baseline.file_screens(mut b, dir, "preparing")?
+    show(mut b, "Lab")?
+    truth(mut b, "progress follows the person", halfway)?
+    let _ = b.eval("window.held=false")?
+    b.wait_for("the write to finish in the background", "document.querySelector('#preparing').textContent===''")?
+    truth(mut b, "still in Lab", "$SEAT('Lab').getAttribute('aria-current')==='true' && !document.body.innerText.includes('held.bin')")?
+    show(mut b, "Club")?
+    truth(mut b, "the direct message draft is unchanged", "document.querySelector('#text').value==='a newer draft' && !document.querySelector('#thread').innerText.includes('held.bin')")?
+    b.switch_tab(tabs.club)
+    b.wait_for("the original message and offer", "[...document.querySelectorAll('#thread li')].some(x=>x.innerText.includes('from the original room') && x.innerText.includes('held.bin') && x.querySelector('[data-act=files-decline]'))")?
+    b.switch_tab(tabs.ada)
+
+    // Lock while the same write is held. One part is already committed.
+    let keys = r#"(async () => {
+        const read = r => new Promise(done => { r.onsuccess = () => done(r.result); });
+        const db = await read(indexedDB.open('arterial-files',1));
+        const keys = await read(db.transaction('parts').objectStore('parts').getAllKeys());
+        db.close();
+        return JSON.stringify(keys);
+    })()"#
+    let before = b.text(keys)?
+    hold_part(mut b)?
+    b.click("#send")?
+    b.wait_for("another unfinished file", "window.held && $halfway")?
+    b.click("#lock")?
+    b.wait_for("the locked profile", "document.querySelector('#gate')")?
+    if b.text(keys)? != before { fail arterial.e2e.Problem { what: "locking left unfinished parts or removed an earlier file" } }
+}
+
+fn hold_part(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    // Keep the second transaction open until the test releases it.
+    let _ = b.eval(r#"(() => {
+        const put = IDBObjectStore.prototype.put;
+        IDBObjectStore.prototype.put = function(bytes,key) {
+            if (this.name !== 'parts' || key[2] !== 1) return put.apply(this,arguments);
+            IDBObjectStore.prototype.put = put;
+            const request = put.call(this,bytes,key);
+            window.held = true;
+            const hold = () => { if (window.held && document.querySelector('#lock')) this.get(0).onsuccess = hold; };
+            hold();
+            return request;
+        };
+        const input = document.querySelector('#file'), files = new DataTransfer();
+        files.items.add(new File([new Uint8Array(524288)],'held.bin'));
+        input.files = files.files;
+        input.dispatchEvent(new Event('change',{bubbles:true}));
+    })()"#)?
 }
