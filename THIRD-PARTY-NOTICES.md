@@ -25,3 +25,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## QR codecs
+
+The desktop embeds [qrcode-generator 1.4.4](https://github.com/kazuhikoarase/qrcode-generator) (MIT, Kazuhiko Arase) and [jsQR 1.4.0](https://github.com/cozmo/jsQR) (Apache-2.0). The build verifies both archives and includes the licenses in the page.

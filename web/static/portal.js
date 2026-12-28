@@ -164,7 +164,8 @@ function showConnections(home) {
     : member && !auth.rooms ? "This is an earlier two-person community. Create a new community to use rooms."
     : "Tabs at the same address in one browser profile connect automatically. Every member’s open tab helps deliver messages.";
   $("inviteSelect").replaceChildren();
-  $("guestKey").value = $("hostKey").value = $("copyState").textContent = "";
+  stopFrames();
+  $("guestLink").value = $("guestKey").value = $("hostKey").value = $("copyState").textContent = "";
   for (const label of $("invitations").querySelectorAll(".inviteCommunity")) label.textContent = title;
   showRole(home);
   if (auth.invites.length) showInvite(auth.invites.at(-1));
@@ -193,7 +194,8 @@ function showRole({auth, tor}) {
   else if (shown) {
     // Another change came first, or the role ended. The notice says so.
     $("inviteSelect").replaceChildren();
-    $("guestKey").value = "";
+    stopFrames();
+    $("guestLink").value = $("guestKey").value = "";
     if (!$("share").hidden) $("invitations").close();
   }
 }
@@ -202,10 +204,11 @@ function showInvite(index) {
   const {auth} = front;
   $("copyState").textContent = "";
   $("manual").open = false;
-  $("copyGuest").textContent = "Copy invite";
+  stopFrames();
+  $("guestLink").value = $("guestKey").value = "";
   $("inviteName").textContent = "Invite " + auth.names[index-1];
   if (!call("app_invitation",auth.at,index)) return;
-  $("guestKey").value = decoded(0);
+  prepareInvite(decoded(0));
   $("inviteSelect").replaceChildren(...auth.invites.map(slot => new Option(auth.names[slot-1],String(slot))));
   $("inviteSelect").value = String(index);
   $("invitePicker").hidden = auth.invites.length < 2;
@@ -218,6 +221,7 @@ function manageInvites() {
     const page = call("app_invite_page", Number(auth.invites.length > 0), Number(auth.space), Number(share));
     if (!page) return;
     $("links").open = false;
+    stopFrames();
     $("share").hidden = page !== 2;
     $("addGuest").hidden = page !== 1;
     $("inviteTitle").textContent = page === 2 ? "Invite ready" : "Invite someone";
@@ -265,21 +269,21 @@ function manageInvites() {
     } finally { $("makeInvite").disabled = $("closeInvite").disabled = $("existingInvite").disabled = false; }
   };
   $("copyGuest").onclick = async () => {
-    const selected = $("guestKey").value;
+    const box = selectedInvite(), selected = box.value;
     try {
       await navigator.clipboard.writeText(selected);
-      if ($("guestKey").value !== selected) return;
+      if (box.hidden || box.value !== selected) return;
       $("copyState").textContent = "Copied. Now send it privately.";
       $("copyGuest").textContent = "Invite copied";
     } catch {
-      if ($("guestKey").value !== selected) return;
+      if (box.hidden || box.value !== selected) return;
       $("manual").open = true;
-      $("guestKey").select();
+      box.select();
       $("copyGuest").textContent = "Select Copy in your browser";
     }
   };
   $("closeInvite").onclick = () => dialog.close();
-  dialog.onclose = () => { $("manual").open = false; $("guest").value = ""; };
+  dialog.onclose = () => { stopFrames(); $("manual").open = false; $("guest").value = ""; };
 }
 
 // Joins or creates another community in the open profile. mailbox/profile.blood decides whether it may.
@@ -297,7 +301,7 @@ function manageCommunities() {
   }
   function inspect() {
     $("addSeen").textContent = wrong.textContent = "";
-    const value = field("addTicket");
+    const value = inviteField("addTicket");
     if (!value) return;
     if (!call("app_preview_added",utf8.encode(value),utf8.encode(torNetwork))) { wrong.textContent = decoded(31); return; }
     const {community,name} = JSON.parse(decoded(24));
@@ -565,7 +569,8 @@ async function accessProfile(action,selectedId) {
 // Check a pasted ticket before asking the guest to create a profile. Keep the
 // input local and recheck on submit.
 function inspectInvite() {
-  const value = field("ticket");
+  stopScan();
+  const value = inviteField("ticket");
   $("ticketStatus").textContent = "";
   $("problem").textContent = "";
   $("preview").hidden = true;
@@ -639,6 +644,7 @@ function desktop() {
     if ($("keyInfo").hidden) $("pass").focus();
   };
   function mode(id) {
+    stopScan();
     for (const button of $("modes").querySelectorAll("button")) {
       button.setAttribute("aria-pressed", String(button.dataset.mode === id));
     }
@@ -727,7 +733,16 @@ function desktop() {
   };
   return mode;
 }
+function readGuestLink() {
+  const hash = location.hash;
+  if (hash !== "#join" && !hash.startsWith("#join=")) return false;
+  history.replaceState(null, "", location.href.split("#")[0]);
+  if (!$("gate")) return false;
+  $("ticket").value = inviteFromHash(hash);
+  return true;
+}
 async function boot() {
+  const joining = readGuestLink();
   const mode = desktop();
   $("gate").inert = true;
   try { await loadProvider(); }
@@ -750,11 +765,11 @@ async function boot() {
   call("app_tor",utf8.encode(torNetwork));
   $("torNote").textContent = decoded(15);
   $("gate").dataset.preferKey = keys && !passwords && available ? "yes" : "no";
-  call("app_landing", Number(location.hash === "#join"), Number(known));
+  call("app_landing", Number(joining), Number(known));
   $("status").textContent = known ? "Profile locked" : "";
   mode(decoded(15));
   // A guest link selects Join once. Locking this tab must return to Unlock.
-  if (location.hash === "#join") history.replaceState(null, "", location.href.split("#")[0]);
+  addEventListener("hashchange", () => { if (readGuestLink()) mode("join"); });
   $("gate").inert = false;
   for (const id of ["create","accept","resume","volunteer"]) $(id).onclick = () => enter(id);
   // Someone who returns, or follows a guest link, has one thing to fill in.

@@ -1,0 +1,53 @@
+namespace arterial.web
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Scan { first: bool, last: bool, ready: bool }
+@derive(Copy)
+priv struct Camera {}
+priv fn empty_scan() -> Scan { Scan { first: false, last: false, ready: false } }
+impl verify.Named<u32> for Camera {
+    fn action_name(_m: Self, a: u32) -> str { "frame $a" }
+}
+impl verify.Model<Scan, u32> for Camera {
+    fn init(_m: Self, mut out: Vec<Scan>) { out.push(empty_scan()) }
+    fn actions(_m: Self, s: Scan, mut out: Vec<u32>) {
+        if !s.ready { for i in 0..5u32 { out.push(i) } }
+    }
+    fn step(_m: Self, s: Scan, a: u32) -> Option<Scan> {
+        if s.ready { return .None }
+        let first = s.first || a == 0
+        let last = s.last || a == 1
+        .Some(Scan { first, last, ready: first && last })
+    }
+}
+priv struct Reader { seen: Scan, broken: bool }
+impl verify.Sut<Scan, u32> for Reader {
+    fn reset(mut d: Self) { d.seen = empty_scan() }
+    fn apply(mut d: Self, a: u32) fails { verify.Refused } {
+        let s = d.seen
+        if s.ready { fail verify.Refused {} }
+        // 2 is out of range, 3 belongs to another invite, 4 is a short first frame.
+        let index: u32 = if a > 2 { 0 } else { a }
+        let size: u32 = if a == 4 { 3 } else { 400 }
+        let received: u32 = if s.first || s.last { 1 } else { 0 }
+        let duplicate = if index == 0 { s.first } else { s.last }
+        let decision = invite_part(2, index, received, size, a != 3, duplicate && !d.broken)
+        if decision > 0 {
+            d.seen = Scan { first: s.first || index == 0, last: s.last || index == 1, ready: decision == 2 }
+        }
+    }
+    fn observe(d: Self) -> Scan { d.seen }
+}
+test "invite frames require a complete set from one invite" {
+    let spec = verify.spec<Camera, Scan, u32>(Camera {})
+    let space = spec.explore(.{ name: "scan", deadlock: false })
+    assert space.states_len() == 4
+    let d = Reader { seen: empty_scan(), broken: false }
+    spec.try_conform(space, mut d, .{ name: "scan" }).assert_proved()
+    d.broken = true
+    verify.breaks("count repeated frames", spec.try_conform(space, mut d, .{ name: "scan" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    assert invite_part(512,511,511,1,true,false) == 2
+    assert invite_part(513,0,0,400,true,false) == 0
+    assert invite_part(1,0,0,401,true,false) == 0
+    assert invite_part(1,0,0,0,true,false) == 0
+}

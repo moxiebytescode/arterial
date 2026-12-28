@@ -1,0 +1,174 @@
+// The fragment is local to the browser. Never follow a pasted URL.
+function inviteFromHash(hash) {
+  if (!hash.startsWith("#join=") || hash.length > 1000000) return "";
+  try {
+    const code = decodeURIComponent(hash.slice(6));
+    return /^arterial-(rooms-1|pair-2)\./.test(code) ? code : "";
+  } catch { return ""; }
+}
+
+function inviteField(id) {
+  const value = field(id);
+  if (/^https?:\/\//i.test(value)) {
+    try {
+      const code = inviteFromHash(new URL(value).hash);
+      if (code) return $(id).value = code;
+    } catch {}
+  }
+  return value;
+}
+
+function prepareInvite(code) {
+  $("guestKey").value = code;
+  const hosted = location.protocol === "https:" || (location.protocol === "http:" && isSecureContext);
+  const link = hosted && !front.tor && !torNetwork && /^arterial-(rooms-1|pair-2)\./.test(code);
+  $("guestLink").value = link ? location.origin + location.pathname + "#join=" + encodeURIComponent(code) : "";
+  $("formats").querySelector('[data-format="link"]').disabled = !link;
+  selectFormat(link ? "link" : "code");
+}
+
+function selectedInvite() { return $("guestKey").hidden ? $("guestLink") : $("guestKey"); }
+
+function selectFormat(format) {
+  stopFrames();
+  for (const b of $("formats").children) b.setAttribute("aria-pressed", String(b.dataset.format === format));
+  $("manual").open = false;
+  $("copyState").textContent = "";
+  $("guestKey").hidden = format !== "code";
+  $("guestLink").hidden = format !== "link";
+  $("qrShare").hidden = format !== "qr";
+  $("manual").hidden = $("copyGuest").hidden = format === "qr";
+  $("copyGuest").textContent = format === "link" ? "Copy link" : "Copy code";
+  $("formatHelp").textContent = {
+    link: "Open the link to review the invite. If a chat app cuts it short, send the code as a text file.",
+    code: "Paste the entire code into Join." + ($("guestLink").value ? "" : " Links require a hosted Standard page."),
+    qr: "On the other device, choose Join → Scan QR Code. Keep the camera steady through the sequence. Missed frames repeat."
+  }[format];
+  if (format === "qr") showFrames($("guestKey").value);
+}
+for (const b of $("formats").children) b.onclick = () => selectFormat(b.dataset.format);
+
+async function inviteDigest(code) {
+  const bytes = await crypto.subtle.digest("SHA-256", utf8.encode(code));
+  return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2,"0")).join("");
+}
+
+let animation;
+function stopFrames() {
+  clearInterval(animation?.timer);
+  animation = null;
+  $("pauseQR").onclick = $("nextQR").onclick = null;
+  $("inviteQR").width = 0;
+  $("qrCount").textContent = "";
+}
+
+async function showFrames(code) {
+  const count = Math.ceil(code.length / 400);
+  const state = animation = {timer:null};
+  const canvas = $("inviteQR");
+  $("pauseQR").disabled = $("nextQR").disabled = true;
+  if (count > 512) {
+    $("formatHelp").textContent = "This invite is too large for the scanner. Choose Code.";
+    return;
+  }
+  try {
+    const digest = await inviteDigest(code);
+    if (animation !== state) return;
+    let i = 0;
+    function draw() {
+      const qr = qrcode(0,"M");
+      qr.addData(["art1",digest,count,i,code.slice(i*400,(i+1)*400)].join(":"),"Byte");
+      qr.make();
+      const n = qr.getModuleCount();
+      canvas.width = canvas.height = (n+8)*5;
+      const ctx = canvas.getContext("2d");
+      ctx.fillStyle = "white";
+      ctx.fillRect(0,0,canvas.width,canvas.height);
+      ctx.fillStyle = "black";
+      for (let y=0; y<n; y++) for (let x=0; x<n; x++) {
+        if (qr.isDark(y,x)) ctx.fillRect((x+4)*5,(y+4)*5,5,5);
+      }
+      $("qrCount").textContent = (i+1) + " / " + count;
+      i = (i+1)%count;
+    }
+    function play(on) {
+      clearInterval(state.timer);
+      state.timer = on ? setInterval(draw,500) : null;
+      $("pauseQR").textContent = on ? "Pause" : "Resume";
+    }
+    $("pauseQR").disabled = $("nextQR").disabled = false;
+    $("pauseQR").onclick = () => play(!state.timer);
+    $("nextQR").onclick = () => { play(false); draw(); };
+    draw();
+    play(true);
+  } catch {
+    if (animation === state) $("formatHelp").textContent = "QR unavailable. Choose Code.";
+  }
+}
+
+let camera;
+function stopScan(message = "") {
+  clearTimeout(camera?.timer);
+  camera?.stream?.getTracks().forEach(t => t.stop());
+  camera = null;
+  if (!$("inviteCamera")) return;
+  $("inviteCamera").srcObject = null;
+  $("inviteCamera").hidden = true;
+  $("scanInvite").textContent = "Scan QR Code";
+  $("scanProgress").textContent = message;
+}
+
+$("scanInvite").onclick = async () => {
+  if (camera) return stopScan();
+  const state = camera = {};
+  const video = $("inviteCamera");
+  $("scanInvite").textContent = "Stop scanning";
+  $("scanProgress").textContent = "Allow camera access to scan the invitation.";
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:"environment"}},audio:false});
+    if (camera !== state) return stream.getTracks().forEach(t => t.stop());
+    state.stream = video.srcObject = stream;
+    video.hidden = false;
+    await video.play();
+    if (camera !== state) return;
+    $("scanProgress").textContent = "Center the whole QR code in the camera.";
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d",{willReadFrequently:true});
+    const parts = new Map();
+    let group = "";
+    async function read() {
+      if (camera !== state) return;
+      try {
+        const scale = Math.min(1,960/Math.max(video.videoWidth,video.videoHeight));
+        const w = canvas.width = Math.round(video.videoWidth*scale);
+        const h = canvas.height = Math.round(video.videoHeight*scale);
+        ctx.drawImage(video,0,0,w,h);
+        const raw = self.jsQR(ctx.getImageData(0,0,w,h).data,w,h,{inversionAttempts:"dontInvert"})?.data;
+        const match = /^art1:([a-f0-9]{64}):([1-9]\d{0,2}):(0|[1-9]\d{0,2}):([ -~]{1,400})$/.exec(raw);
+        if (match) {
+          const [,digest,total,index,piece] = match;
+          const key = digest + ":" + total;
+          const action = call("app_invite_part",+total,+index,parts.size,piece.length,Number(!group || key === group),Number(parts.has(+index)));
+          if (action) {
+            group = key;
+            parts.set(+index,piece);
+            $("scanProgress").textContent = parts.size + " of " + total + " frames scanned";
+            if (action === 2) {
+              const code = Array.from({length:+total},(_,i) => parts.get(i)).join("");
+              const actual = await inviteDigest(code);
+              if (camera !== state) return;
+              if (actual !== digest) return stopScan("Frames did not match. Scan again.");
+              stopScan();
+              $("ticket").value = code;
+              inspectInvite();
+              return;
+            }
+          }
+        }
+        state.timer = setTimeout(read,110);
+      } catch { if (camera === state) stopScan("Could not read the camera. Try again or paste the code."); }
+    }
+    read();
+  } catch { if (camera === state) stopScan("Camera unavailable. Allow camera access or paste the code."); }
+};
+addEventListener("pagehide", () => { stopFrames(); stopScan(); });
