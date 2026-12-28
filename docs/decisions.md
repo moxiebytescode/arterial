@@ -82,6 +82,4 @@ Only steps signed by current admins travel with the charter, up to 16 steps and 
 The record limit is 1,200,000 bytes.
 
 The first appointment switches the community permanently to `arterial-admins-1`. Before then the old format stays
-unchanged. Ask everyone to reload first. An earlier page refuses the new invite or saved profile, but an already
-open page silently ignores the new record. A volunteer can follow it with the new page. Earlier two-person
-communities without rooms cannot appoint admins.
+unchanged.

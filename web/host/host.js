@@ -736,7 +736,7 @@ document.addEventListener("submit", async (event) => {
 // keeps one for each member.
 function launch(at, invite, onion, network, pair) {
   const tab = call("app_open", at, switcher, utf8.encode(invite), Number(onion), utf8.encode(network), pair);
-  if (!tab) return stop("Cannot open profile", onion ? "Invalid Tor invite or changed or missing network pin. No connection was made." : "This saved community could not be read.");
+  if (!tab) return stop("Cannot open profile", onion ? "This Tor invite is damaged or for another Tor network. No connection was made." : "This saved community could not be read.");
   return tab;
 }
 
