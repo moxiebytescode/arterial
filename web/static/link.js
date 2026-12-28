@@ -47,7 +47,7 @@ function communityLink({record,names,at}, receive, changed) {
   };
   // Only this community's way exists.
   const told = (what, id) => { for (const [n,{packet}] of waits) if (packet.id === id && !packet.reply) step(what,n); };
-  const way = tor ? torPeers(at,take,told,(chat,bulk) => step(3,0,chat,bulk)) : localBus(names,take);
+  const way = tor ? torPeers(at,take,told,(chat,bulk) => step(3,0,chat,bulk)) : localBus(names,take,!tor);
   return {
     tor,
     send: (bulk, packet) => new Promise(done => {
@@ -66,7 +66,7 @@ function communityLink({record,names,at}, receive, changed) {
 }
 
 // Tabs of this browser, and devices the person paired by hand.
-function localBus({room,workspace}, receive) {
+function localBus({room,workspace}, receive, standard) {
   const channel = new BroadcastChannel(room);
   const waiting = new Map();
   const inbox = id => new BroadcastChannel(room + "/reply/" + id);
@@ -76,7 +76,7 @@ function localBus({room,workspace}, receive) {
     to.postMessage(reply);
     to.close();
   });
-  const direct = devices(workspace,receive);
+  const direct = devices(workspace,receive,standard);
   return {
     send(bulk, packet) {
       if (packet.file) {
@@ -100,15 +100,16 @@ function localBus({room,workspace}, receive) {
   };
 }
 
-// Chrome supplies ordered data channels. No broker, ICE service or automatic dialing. The panel shows one
+// Chrome supplies ordered data channels. No broker or automatic dialing. STUN is opt-in. The panel shows one
 // community at a time. What it says about this one waits here while another is on screen.
-function devices(workspace,receive) {
+function devices(workspace,receive,standard) {
   const panel = {incoming:"",outgoing:"",paired:""};
-  let consent = false, shown = false;
+  let consent = false, internet = false, shown = false;
   const allowed = () => shown ? $("consent").checked : consent;
   function say(id, words) {
     panel[id] = words;
     if (shown) $(id).value = words;
+    if (shown && id === "outgoing") $("copyPair").disabled = !words;
   }
   const peers = new Set();
   const links = new Set();
@@ -148,32 +149,43 @@ function devices(workspace,receive) {
       } catch { dc.close(); }
     };
   }
-  function connection() {
+  function connection(route) {
     if (peers.size >= 7) throw Error();
-    const pc = new RTCPeerConnection({iceServers:[]});
+    const iceServers = route === 2 ? [{urls:"stun:stun.cloudflare.com:3478"}] : [];
+    const pc = new RTCPeerConnection({iceServers});
     peers.add(pc);
     pc.ondatachannel = e => {
       if (e.channel.label !== workspace || e.channel.id > 1) return e.channel.close();
       attach(e.channel);
     };
+    pc.oniceconnectionstatechange = () => {
+      if (peers.has(pc) && pc.iceConnectionState === "failed" && !links.size)
+        say("paired","Direct connection failed. Disconnect and try again on another network.");
+    };
     pc.onicecandidate = event => {
-      if (!event.candidate && peers.has(pc)) say("outgoing",JSON.stringify({workspace,description:pc.localDescription}));
+      if (event.candidate || !peers.has(pc)) return;
+      const description = pc.localDescription;
+      say("outgoing",JSON.stringify({workspace,description}));
+      if (route === 2 && !description.sdp.includes(" typ srflx ")) {
+        say("paired","No public address found. Try another network or pair on the same Wi-Fi.");
+      }
     };
     return pc;
   }
   async function pair(offer) {
-    if (!$("consent").checked) return say("paired","Confirm address sharing first.");
+    const route = call("app_pair_route",Number(standard),Number(allowed()),Number($("internetPair").checked),Number(shown));
+    if (!route) return say("paired","Confirm address sharing first.");
     say("outgoing","");
     try {
       if (offer) {
-        pendingOffer = connection();
+        pendingOffer = connection(route);
         attach(pendingOffer.createDataChannel(workspace));
         await pendingOffer.setLocalDescription(await pendingOffer.createOffer());
       } else {
         const code = JSON.parse(field("incoming"));
         if (code.workspace !== workspace) throw Error();
         if (code.description.type === "offer") {
-          const pc = connection();
+          const pc = connection(route);
           await pc.setRemoteDescription(code.description);
           await pc.setLocalDescription(await pc.createAnswer());
         } else {
@@ -186,7 +198,8 @@ function devices(workspace,receive) {
     } catch { say("paired","Cannot pair. Check that both sides opened the same community and pasted the whole code."); }
   }
   function end() {
-    consent = false;
+    consent = internet = false;
+    if (shown) $("internetPair").checked = false;
     if (shown) $("consent").checked = false;
     for (const pc of peers) pc.close();
     peers.clear();
@@ -199,12 +212,22 @@ function devices(workspace,receive) {
   function show(on) {
     if (!on) {
       consent = $("consent").checked;
+      internet = $("internetPair").checked;
       panel.incoming = $("incoming").value;
     }
     shown = on;
     if (!on) return;
     $("consent").checked = consent;
+    $("internetPair").checked = internet;
+    $("internetPair").onchange = () => {
+      if (!$("internetPair").checked && peers.size) end();
+    };
     for (const id in panel) $(id).value = panel[id];
+    $("copyPair").disabled = !panel.outgoing;
+    $("copyPair").onclick = async () => {
+      try { await navigator.clipboard.writeText(panel.outgoing); }
+      catch { if (shown) $("outgoing").select(); }
+    };
     $("offer").onclick = () => pair(true);
     $("apply").onclick = () => pair(false);
     $("disconnect").onclick = end;
