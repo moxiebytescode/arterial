@@ -1,0 +1,179 @@
+/// When unanswered Snowflake data is sent again. RFC 6298 says how long to wait, and the wait doubles each time.
+namespace tor
+
+/// Round trips measured so far, in milliseconds, and the first two waits of the latest piece.
+@derive(Copy, Eq, Hash, Show)
+priv struct Waits { trips: [u64; 3], count: u8, first: u64, second: u64 }
+
+@derive(Copy)
+priv struct Clock {}
+
+/// From the text of the RFC, over all measurements at once and in fractions of 4096, so nothing is rounded before the end.
+priv fn rfc_wait(trips: [u64; 3], count: u8) -> u64 {
+    if count == 0 { return 3000 }
+    let smooth = trips[0] * 4096
+    let varies = trips[0] * 2048
+    for i in 1..count.to_u64() {
+        let r = trips[i] * 4096
+        varies = (varies * 3 + (if r > smooth { r - smooth } else { smooth - r })) / 4
+        smooth = (smooth * 7 + r) / 8
+    }
+    let wait = (smooth + std.num.max(100 * 4096, varies * 4)) / 4096
+    std.num.min(60_000, std.num.max(500, wait))
+}
+
+impl verify.Named<u64> for Clock { fn action_name(_m: Self, a: u64) -> str { "answer after $a ms" } }
+impl verify.Model<Waits, u64> for Clock {
+    fn init(_m: Self, mut out: Vec<Waits>) { out.push(Waits { trips: [0; 3], count: 0, first: 0, second: 0 }) }
+    fn actions(_m: Self, s: Waits, mut out: Vec<u64>) { if s.count < 3 { for ms in [64u64, 512, 2048] { out.push(ms) } } }
+    fn step(_m: Self, s: Waits, ms: u64) -> Option<Waits> {
+        if s.count == 3 { return .None }
+        let n = s
+        n.first = rfc_wait(s.trips, s.count)
+        n.second = n.first * 2
+        n.trips[s.count.to_u64()] = ms
+        n.count += 1
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ClockSlip { Nothing, Fixed, NoClock, NoDoubling }
+
+priv struct Sender { t: Tunnel, now: u64, sn: u8, seen: Waits, slip: ClockSlip }
+
+priv fn Sender.answer(mut s: Sender, sent: u64) {
+    let ack = segment(s.sn, [])
+    ack[5] = 82
+    for i in 0..4u64 { ack[9 + i] = ((sent >> (8 * i)) & 255).to_u8() }
+    ack[17] = s.sn + 1
+    assert (try s.t.receive(ack, s.now)).is_ok()
+    s.sn += 1
+}
+
+/// Whether the tunnel sends data now.
+priv fn Sender.sends(mut s: Sender, data: [u8]) -> bool {
+    let .Ok(wire) = try s.t.output(data, s.now) else { return false }
+    !wire.is_empty()
+}
+
+impl verify.Sut<Waits, u64> for Sender {
+    fn reset(mut s: Self) {
+        s.t = Tunnel.open([0u8; 12])
+        s.t.next_ping = 1_000_000_000
+        s.t.limit = 1000
+        s.now = 7
+        s.sn = 0
+        assert s.sends([])
+        // The first piece only opens the stream. Its answer is not measured here: it names no time.
+        s.now = 100_000
+        s.answer(0)
+        s.seen = Waits { trips: [0; 3], count: 0, first: 0, second: 0 }
+    }
+    fn apply(mut s: Self, ms: u64) fails { verify.Refused } {
+        if s.seen.count == 3 { fail verify.Refused {} }
+        assert s.sends(b"x")
+        let waits = [0u64; 2]
+        for i in 0..2u64 {
+            let sent = s.now
+            loop {
+                s.now += 1
+                if s.sends([]) { break }
+            }
+            waits[i] = s.now - sent
+            if s.slip is .NoDoubling && i == 0 { s.t.flight[0].due -= waits[0] }
+        }
+        // The answer to the latest copy.
+        let sent = s.now
+        s.now += ms
+        s.answer(if s.slip is .NoClock { sent + ms } else { sent })
+        if s.slip is .Fixed { s.t.trip = 1; s.t.spread = 0 }
+        s.seen.first = waits[0]
+        s.seen.second = waits[1]
+        s.seen.trips[s.seen.count.to_u64()] = ms
+        s.seen.count += 1
+    }
+    fn observe(s: Self) -> Waits { s.seen }
+}
+
+test "data is repeated only after the time an answer needs, and then ever later" {
+    let spec = verify.spec<Clock, Waits, u64>(Clock {})
+    let space = spec.explore(.{ name: "waits", deadlock: false })
+    let s = Sender { t: Tunnel.open([0u8; 12]), now: 0, sn: 0, seen: Waits { trips: [0; 3], count: 0, first: 0, second: 0 }, slip: .Nothing }
+    spec.try_conform(space, mut s, .{ name: "waits" }).assert_proved()
+    for (slip, why) in [(ClockSlip.Fixed, "always half a second"), (.NoClock, "the answer's time is not used"), (.NoDoubling, "a silent line is asked as often as before")] {
+        s.slip = slip
+        verify.breaks(why, spec.try_conform(space, mut s, .{ name: "waits" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+/// Bytes on the way over a line that loses nothing: they leave in order at `rate` per ms and arrive `delay` later.
+priv struct Pipe { rate: u64, delay: u64, free: u64 = 0, chunks: Vec<(u64, Vec<u8>)> = [] }
+
+/// web/static/carrier.js sends messages of at most 16384 bytes, and each arrives whole.
+priv fn Pipe.put(mut p: Pipe, wire: [u8], now: u64) {
+    for i in 0..(wire.len + 16_383) / 16_384 {
+        let part = wire[i * 16_384..std.num.min(wire.len, (i + 1) * 16_384)]
+        p.free = std.num.max(p.free, now) + part.len / p.rate
+        p.chunks.push((p.free + p.delay, std.slice.to_vec(part)))
+    }
+}
+
+priv fn Pipe.arrived(mut p: Pipe, now: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for c in p.chunks { if c.0 <= now { out.push(c.1.clone()) } }
+    p.chunks.retain({ c => c.0 > now })
+    out
+}
+
+/// One message of a volunteer is never larger than 65536 bytes.
+fn in_parts(mut t: Tunnel, wire: [u8], now: u64) -> Vec<u8> fails { Bad } {
+    let out: Vec<u8> = []
+    for i in 0..(wire.len + 59_999) / 60_000 { out.push_bytes(t.receive(wire[i * 60_000..std.num.min(wire.len, (i + 1) * 60_000)], now)?) }
+    out
+}
+
+/// Sends 600 kB up a slow line. Returns the bytes on the wire and the time it took.
+priv fn upload(rate: u64, delay: u64, fixed: bool) -> (u64, u64) fails { Bad } {
+    let a = Tunnel.open([0u8; 12])
+    let b = Tunnel.open([0u8; 12])
+    let _ = a.output([], 0)?
+    let _ = b.output([], 0)?
+    a.flight.clear()
+    b.flight.clear()
+    a.send_sn = 0
+    b.send_sn = 0
+    let up = Pipe { rate, delay }
+    let down = Pipe { rate: rate * 4, delay }
+    let data = std.rand.stream_bytes(3, 600_000)
+    let (sent, got, at, now) = (0u64, 0u64, 0u64, 0u64)
+    while got < data.len() {
+        now += 20
+        if now > 200_000 { fail Bad { why: "too slow" } }
+        for wire in up.arrived(now) { got += in_parts(mut b, wire, now)?.len() }
+        for wire in down.arrived(now) { let _ = a.receive(wire, now)? }
+        if fixed {
+            // What the client did before: every copy half a second after the last.
+            a.heard = 0
+            for p in mut a.flight { if p.wait > 500 { p.due = p.due - p.wait + 500; p.wait = 500 } }
+        }
+        let end = std.num.min(at + 40_000, data.len())
+        let wire = a.output(data[at..end], now)?
+        at = end
+        sent += wire.len()
+        up.put(wire, now)
+        down.put(b.output([], now)?, now)
+    }
+    (sent, now)
+}
+
+test "a slow line carries hardly anything twice" {
+    for (rate, delay) in [(30u64, 100u64), (100, 300), (15, 400)] {
+        let (sent, took) = upload(rate, delay, false)?
+        assert sent < 640_000
+        assert took < 600_000 / rate + 6 * delay + 2_000
+    }
+    // The check can see waste: a fixed half second fills such a line with copies.
+    let old = try upload(100, 300, true)
+    assert if old is .Ok(r) { r.0 > 6_000_000 } else { false }
+}

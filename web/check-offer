@@ -1,0 +1,60 @@
+#!/bin/sh
+# What Chrome and Firefox tell the Snowflake broker about themselves. The STUN server here answers with a made-up public
+# address, as a home router would cause, and a second one never answers. The broker and its volunteer are inside the page.
+# Nothing is sent to the made-up address. Needs CHROME, FIREFOX and python3. Uses UDP ports TESTNET_BASE+813 and +814.
+set -eu
+cd "$(dirname "$0")/.."
+base=${TESTNET_BASE:-17000}
+blood=.toolchain/blood-0.0.24/blood
+dir=$(mktemp -d)
+trap 'kill ${stun:-} 2>/dev/null || true; rm -rf "$dir"' EXIT
+"$blood" build arterial.e2e.offer.main -o build/offer
+"$blood" build arterial.e2e.firefox.main -o build/firefox-pipe
+python3 -u - "$((base + 813))" "$((base + 814))" >"$dir/stun.log" <<'PY' &
+import socket, struct, sys
+sock, silent = (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2))
+sock.bind(('127.0.0.1', int(sys.argv[1])))
+silent.bind(('127.0.0.1', int(sys.argv[2])))
+address = int.from_bytes(socket.inet_aton('198.51.100.7'), 'big')
+print('ready')
+while True:
+    packet, peer = sock.recvfrom(2048)
+    if len(packet) >= 20 and packet[:2] == b'\x00\x01':
+        sock.sendto(struct.pack('!HH16sHHHHI', 257, 12, packet[4:20], 32, 8, 1, peer[1] ^ 0x2112, address ^ 0x2112a442), peer)
+PY
+stun=$!
+sleep 1
+kill -0 "$stun" || { echo "check-offer: the STUN ports are in use" >&2; exit 1; }
+id=0123456789abcdef0123456789abcdef01234567
+key=$(printf '%043d=' 0)
+printf 'authority %s\nentry 127.0.0.1:%s %s\nbridge %s\nbroker 127.0.0.1:%s\nstun 127.0.0.1:%s\nstun 127.0.0.1:%s\n' \
+  "$id" "$((base + 9))" "$key" "$id" "$((base + 815))" "$((base + 813))" "$((base + 814))" >"$dir/net"
+web/bundle "$dir/net" "$dir/page.html" >/dev/null
+# The broken copy asks only the server that never answers.
+sed "/^stun .*:$((base + 813))$/d" "$dir/net" >"$dir/silent"
+# Firefox asks no STUN server on this computer unless told to. It also shows the page this computer's real addresses here,
+# as it does after a person allowed the microphone.
+mkdir -p "$dir/firefox/profile"
+printf 'user_pref("media.peerconnection.ice.%s);\n' 'loopback", true' 'obfuscate_host_addresses", false' >"$dir/firefox/profile/prefs.js"
+web/bundle "$dir/silent" "$dir/silent.html" >/dev/null
+jobs=
+for engine in chrome firefox; do
+  program=${CHROME:-}
+  [ "$engine" = chrome ] || program=${FIREFOX:-}
+  build/offer "$program" "$dir/page.html" "$dir/$engine" 2>"$dir/$engine.log" &
+  jobs="$jobs $!:$engine"
+done
+build/offer "${CHROME:-}" "$dir/silent.html" "$dir/broken" 2>"$dir/broken.log" &
+broken=$!
+failed=
+for job in $jobs; do
+  wait "${job%:*}" || failed=1
+  echo "--- ${job#*:}"
+  cat "$dir/${job#*:}.log"
+done
+if wait "$broken" || ! grep -q 'the offers name no address' "$dir/broken.log"; then
+  cat "$dir/broken.log"
+  echo "a page that gets no address was not caught"
+  failed=1
+else echo "ok   a page that gets no address is caught"; fi
+[ -z "$failed" ] && echo "PASS" || { echo "FAIL" >&2; exit 1; }

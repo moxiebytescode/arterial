@@ -1,16 +1,29 @@
 namespace arterial.web
 
-/// The local volunteer advertises its own candidates. The browser initiates
-/// connectivity checks, so no browser candidate needs to go to the broker.
-pub fn snow_offer(sdp: str, fingerprint: str) -> str {
+/// The browser's own address as a volunteer can reach it, or nothing. A volunteer behind a router can send only to an
+/// address it was told, and nobody outside can use one from this person's own network. An address found through a STUN
+/// server comes with the one behind the router, which is left out.
+priv fn reachable(line: str) -> Option<str> {
+    let w = line.trim().split(" ")
+    if w.len() < 8 || w[2] != "udp" && w[2] != "UDP" || w[6] != "typ" || w[4].ends_with(".local") || is_local(w[4]) { return .None }
+    let head = std.text.join(std.slice.to_vec(w[..8]), " ")
+    .Some(if w[7] == "host" { head } else { "$head raddr 0.0.0.0 rport 0" })
+}
+
+/// The request to the broker, which passes the offer on to a volunteer.
+pub fn snow_offer(sdp: str, fingerprint: str, nat: str) -> str {
     let clean = ""
     for line in sdp.lines() {
-        if line.starts_with("a=candidate:") || line.starts_with("a=remote-candidates:") || line.starts_with("a=end-of-candidates") { continue }
-        if line.starts_with("c=") { clean.push("c=IN IP4 0.0.0.0\r\n") }
-        else if !line.is_empty() { clean.push(line.trim()); clean.push("\r\n") }
+        let kept = line.trim().clone()
+        if line.starts_with("a=candidate:") {
+            let .Some(candidate) = reachable(line) else { continue }
+            kept = candidate
+        } else if line.starts_with("a=remote-candidates:") { continue }
+        else if line.starts_with("c=") { kept = "c=IN IP4 0.0.0.0" }
+        if !kept.is_empty() { clean.push(kept); clean.push("\r\n") }
     }
     let offer = "{\"type\":\"offer\",\"sdp\":${std.json.encode(clean)}}"
-    "1.0\n{\"offer\":${std.json.encode(offer)},\"nat\":\"open\",\"fingerprint\":${std.json.encode(fingerprint)}}"
+    "1.0\n{\"offer\":${std.json.encode(offer)},\"nat\":${std.json.encode(nat)},\"fingerprint\":${std.json.encode(fingerprint)}}"
 }
 
 pub fn snow_answer(bytes: [u8]) -> str {
@@ -25,32 +38,50 @@ pub fn snow_answer(bytes: [u8]) -> str {
     sdp.as_str() ?? ""
 }
 
+/// The browser may wait long for a STUN server that does not answer. After this the offer has what is known by then.
+priv const GATHER_MS: u64 = 5_000
+priv const ASK_MS: u64 = 15_000
+/// As in the reference client: how long a volunteer has to connect, and the shortest time between two tries.
+priv const CONNECT_MS: u64 = 10_000
+priv const AGAIN_MS: u64 = 10_000
+
 @derive(Copy)
-priv enum SnowPhase { Waiting, Offering, Polling, Connecting, Carrying }
+priv enum SnowPhase { Waiting, Gathering, Late, Polling, Connecting, Carrying }
 
 @derive(Copy)
 pub struct Snow {
     priv phase: SnowPhase = .Waiting
-    priv generation: u32 = 0
+    /// The number of the try.
+    generation: u32 = 0
     priv deadline: u64 = 0
+    priv dialed: u64 = 0
     priv last_open: u64 = 0
+    priv careful: bool = false
 }
 
-/// One broker poll per fresh peer connection. A late answer, close or data
+/// What the broker is told about this person's router. The page cannot find out. Like the reference client it first
+/// claims an open one, which gets any volunteer, and after a volunteer that could not be reached asks for one
+/// that everybody can reach. Those are few. If there is none, it takes any again.
+pub fn Snow.nat(s: Snow) -> str { if s.careful { "unknown" } else { "unrestricted" } }
+
+/// One broker request per fresh peer connection. A late answer, close or data
 /// event cannot cross into the next one. A silent path also needs replacing.
+/// `event`: 0 time passed, 1 the addresses are known, 2 an answer, 3 open, 4 failed, 5 data, 7 no volunteer.
 pub fn Snow.step(mut s: Snow, event: u32, id: u32, now: u64) -> str {
     if event == 0 {
         if s.last_open > 0 && now >= s.last_open + 120000 { return "end" }
         if now < s.deadline { return "" }
         if s.phase is .Waiting {
             s.generation += 1
-            s.phase = .Offering
-            s.deadline = now + 15000
+            s.phase = .Gathering
+            s.dialed = now
+            s.deadline = now + GATHER_MS
             return "dial ${s.generation}"
         }
+        if s.phase is .Gathering { s.phase = .Late; s.deadline = now + 1000; return "offer ${s.generation}" }
     } else if id != s.generation || s.phase is .Waiting { return "" }
-    else if event == 1 && s.phase is .Offering { s.phase = .Polling; return "poll" }
-    else if event == 2 && s.phase is .Polling { s.phase = .Connecting; return "answer" }
+    else if event == 1 && s.phase is .Gathering | .Late { s.phase = .Polling; s.deadline = now + ASK_MS; return "poll" }
+    else if event == 2 && s.phase is .Polling { s.phase = .Connecting; s.deadline = now + CONNECT_MS; return "answer" }
     else if event == 3 && s.phase is .Connecting {
         s.phase = .Carrying
         s.deadline = now + 30000
@@ -60,9 +91,11 @@ pub fn Snow.step(mut s: Snow, event: u32, id: u32, now: u64) -> str {
         s.last_open = now
         s.deadline = now + 30000
         return "read"
-    } else if event != 4 { return "" }
+    } else if event != 4 && !(event == 7 && s.phase is .Polling) { return "" }
+    if s.phase is .Connecting { s.careful = true }
+    if event == 7 { s.careful = false }
     s.phase = .Waiting
-    s.deadline = now + 1000
+    s.deadline = std.num.max(now + 1000, s.dialed + AGAIN_MS)
     "close"
 }
 

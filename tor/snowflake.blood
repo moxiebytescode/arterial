@@ -7,7 +7,8 @@ priv const MTU: u64 = 1400
 priv const KCP_WINDOW: u64 = 128
 priv const MOD: u64 = 4294967296
 
-priv struct Piece { sn: u64, data: Vec<u8>, due: u64 = 0 }
+/// `wait` is how long the latest copy has to be acknowledged. 0: not sent on this link yet.
+priv struct Piece { sn: u64, data: Vec<u8>, due: u64 = 0, wait: u64 = 0 }
 
 pub struct Tunnel {
     id: Vec<u8>
@@ -20,6 +21,11 @@ pub struct Tunnel {
     remote: u64 = KCP_WINDOW
     next_ping: u64 = 0
     probe: u64 = 0
+    /// The round trip in eighths and its spread in quarters of a millisecond, as RFC 6298 counts them.
+    trip: u64 = 0
+    spread: u64 = 0
+    /// When something new was last acknowledged.
+    heard: u64 = 0
     conv: u64
     send_sn: u64
     recv_sn: u64
@@ -41,6 +47,22 @@ priv fn word(mut b: std.bytes.Bytes, n: u64) {
     for i in 0..4u64 { b.push_byte(((n >> (8 * i)) & 255).to_u8()) }
 }
 
+/// A volunteer's data channel and its link to the bridge lose nothing while they last, and pace the bytes themselves.
+/// Only a change of volunteer loses bytes, and `replace_link` sends those again at once. So a repeat before the
+/// answer could be there only fills a slow line, and nothing here guesses at congestion. The reference peers do
+/// not either.
+priv fn Tunnel.patience(t: Tunnel) -> u64 {
+    if t.trip == 0 { 3000 } else { std.num.min(60_000, std.num.max(500, t.trip / 8 + std.num.max(100, t.spread))) }
+}
+
+priv fn Tunnel.measure(mut t: Tunnel, ms: u64) {
+    if t.trip == 0 { t.trip = ms * 8; t.spread = ms * 2; return }
+    let usual = t.trip / 8
+    let off = if ms > usual { ms - usual } else { usual - ms }
+    t.spread = t.spread - t.spread / 4 + off
+    t.trip = t.trip - t.trip / 8 + ms
+}
+
 /// Fresh random client ID (8 bytes) and conversation ID (4 bytes) per connection.
 pub fn Tunnel.open(entropy: [u8]) -> Tunnel requires entropy.len == 12 {
     let t = Tunnel { id: std.slice.to_vec(entropy[..8]), conv: little(entropy[8..]), send_sn: 1, recv_sn: 0, sent: 0, received: 0,
@@ -55,7 +77,7 @@ pub fn Tunnel.replace_link(mut t: Tunnel) {
     t.tx = std.bytes.Bytes.new()
     t.tx.push_bytes([0x12u8, 0x93, 0x60, 0x5d, 0x27, 0x81, 0x75, 0xf5])
     t.tx.push_bytes(t.id)
-    for piece in mut t.flight { piece.due = 0 }
+    for piece in mut t.flight { piece.due = 0; piece.wait = 0 }
 }
 
 /// Snowflake length prefix followed by one KCP segment. Stream mode has no fragments.
@@ -107,18 +129,22 @@ pub fn Tunnel.output(mut t: Tunnel, link_bytes: [u8], timestamp_ms: u64) -> Vec<
         t.send_sn += 1
     }
     if at > 0 { t.queued = std.slice.to_vec(t.queued[at..]) }
+    let patience = t.patience()
     for i in 0..t.flight.len() {
-        if now >= t.flight[i].due {
+        let wait = t.flight[i].wait
+        // An answer to any piece shows that the line still moves.
+        if now >= t.flight[i].due && (wait == 0 || now >= t.heard + patience) {
             let sn = t.flight[i].sn
             let data = t.flight[i].data.clone()
             t.packet(81, now, sn, data)
-            t.flight[i].due = now + 500
+            t.flight[i].wait = if wait == 0 { patience } else { std.num.min(wait * 2, 60_000) }
+            t.flight[i].due = now + t.flight[i].wait
         }
     }
     std.mem.replace(mut t.tx, std.bytes.Bytes.new()).into_vec()
 }
 
-pub fn Tunnel.receive(mut t: Tunnel, bytes: [u8]) -> Vec<u8> fails { Bad } {
+pub fn Tunnel.receive(mut t: Tunnel, bytes: [u8], now: u64 = 0) -> Vec<u8> fails { Bad } {
     if t.broken { fail Bad { why: "Snowflake tunnel closed" } }
     t.broken = true
     if bytes.len > 65536 { fail Bad { why: "oversized Snowflake input" } }
@@ -141,7 +167,7 @@ pub fn Tunnel.receive(mut t: Tunnel, bytes: [u8]) -> Vec<u8> fails { Bad } {
         at += head
         if flag & 128 != 0 {
             let chunk = std.slice.to_vec(t.wire[at..at + n])
-            t.segments(chunk)?
+            t.segments(chunk, now)?
         }
         at += n
     }
@@ -151,7 +177,7 @@ pub fn Tunnel.receive(mut t: Tunnel, bytes: [u8]) -> Vec<u8> fails { Bad } {
     out
 }
 
-priv fn Tunnel.segments(mut t: Tunnel, chunk: [u8]) fails { Bad } {
+priv fn Tunnel.segments(mut t: Tunnel, chunk: [u8], now: u64) fails { Bad } {
     let r = Reader { at: 0 }
     loop {
         let h = take(chunk, mut r, 24)?
@@ -167,7 +193,12 @@ priv fn Tunnel.segments(mut t: Tunnel, chunk: [u8]) fails { Bad } {
         }
         let una = t.send_sn - behind
         t.remote = little(h[6..8])
+        // An answer carries the time of the copy it answers, so a repeat does not confuse the clock.
+        let taken = (now % MOD + MOD - little(h[8..12])) % MOD
+        if h[4] == 82 && taken < 60_000 && t.flight.any({ p => p.sn % MOD == sn }) { t.measure(taken) }
+        let before = t.flight.len()
         t.flight.retain({ p => p.sn >= una && !(h[4] == 82 && p.sn % MOD == sn) })
+        if t.flight.len() < before { t.heard = now }
         if h[4] == 81 {
             let distance = (sn + MOD - t.recv_sn % MOD) % MOD
             if distance < KCP_WINDOW {

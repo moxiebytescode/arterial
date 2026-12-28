@@ -867,20 +867,25 @@ pub fn app_passkey_ready(flags: u32, secret_bytes: u32, id_bytes: u32) -> bool {
     arterial.web.passkey_ready(flags, secret_bytes, id_bytes)
 }
 
-@export("app_snow_open")
-pub fn app_snow_open() -> u64 { std.hot.box_new<arterial.web.Snow>(arterial.web.Snow.open()) }
+priv struct Volunteers { snow: arterial.web.Snow, network: arterial.web.TorNetwork }
 
+/// `config` is the network file of this copy, which the build has checked. Emits where to ask for volunteers.
+@export("app_snow_open")
+pub fn app_snow_open(config: [u8]) -> u64 needs { Portal } {
+    let .Ok(network) = try arterial.web.TorNetwork.read(std.text.from_utf8_lossy(config)) else { return 0 }
+    Portal.emit(24, network.broker)
+    std.hot.box_new<Volunteers>(Volunteers { snow: arterial.web.Snow.open(), network })
+}
+
+/// The orders: `dial N` with STUN servers, `offer`, `poll` and `answer` with a text, and those without one.
 @export("app_snow")
-pub fn app_snow(handle: u64, event: u32, id: u32, now: u64, data: [u8], pin: [u8]) needs { Portal } {
-    let s = std.hot.box_take<arterial.web.Snow>(handle)
-    let order = s.step(event, id, now)
-    if order == "poll" {
-        Portal.emit(24, arterial.web.snow_offer(std.text.from_utf8_lossy(data), std.text.from_utf8_lossy(pin)))
-    } else if order == "answer" {
-        let answer = arterial.web.snow_answer(data)
-        if answer.is_empty() { order = s.step(4, id, now) }
-        else { Portal.emit(24, answer) }
-    }
-    std.hot.box_put<arterial.web.Snow>(handle, move s)
+pub fn app_snow(handle: u64, event: u32, id: u32, now: u64, data: [u8]) needs { Portal } {
+    let v = std.hot.box_take<Volunteers>(handle)
+    let answer = if event == 2 { arterial.web.snow_answer(data) } else { "" }
+    let order = v.snow.step(match event { 1 if data.len == 0 => 4u32, 2 if answer.is_empty() => 7, _ => event }, id, now)
+    if order.starts_with("dial") { Portal.emit(24, v.network.stun_for(v.snow.generation)) }
+    else if order == "poll" { Portal.emit(24, arterial.web.snow_offer(std.text.from_utf8_lossy(data), v.network.bridge, v.snow.nat())) }
+    else if order == "answer" { Portal.emit(24, answer) }
+    std.hot.box_put<Volunteers>(handle, move v)
     Portal.emit(30, order)
 }

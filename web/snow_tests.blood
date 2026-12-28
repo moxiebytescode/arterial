@@ -1,20 +1,103 @@
 namespace arterial.web
 
-test "the broker gets no browser addresses and the pinned bridge is named" {
-    let request = snow_offer("v=0\r\nc=IN IP4 private\r\na=candidate:1 1 UDP 1 private 1 typ host\r\na=ice-ufrag:session\r\n", "pin")
-    assert !request.contains("private") && request.contains("session") && request.contains("pin") && request.starts_with("1.0\n")
+/// What a browser may list about itself. The first four say something about the person's own network.
+@derive(Copy, Eq, Hash, Show)
+priv enum Told { Home, HomeName, HomeSix, Carrier, Router, OwnSix, Tcp }
+
+priv const TOLD: [Told; 7] = [.Home, .HomeName, .HomeSix, .Carrier, .Router, .OwnSix, .Tcp]
+
+priv fn Told.address(t: Told) -> str {
+    match t {
+        .Home => "192.168.1.23", .HomeName => "0f1e2d3c-name.local", .HomeSix => "fd12::7", .Carrier => "100.72.0.4"
+        .Router => "198.51.100.7", .OwnSix => "2001:db8::9", .Tcp => "203.0.113.5"
+    }
+}
+
+/// A line as Chrome or Firefox writes it. Only the router's comes from a STUN server, and names the address behind it.
+priv fn Told.line(t: Told) -> str {
+    match t {
+        .Router => "a=candidate:842163049 1 udp 1677729535 ${t.address()} 50123 typ srflx raddr 10.7.7.7 rport 50999 generation 0 network-cost 999\r\n"
+        .Tcp => "a=candidate:1 1 tcp 1518280447 ${t.address()} 9 typ host tcptype active\r\n"
+        _ => "a=candidate:2 1 UDP 2122252543 ${t.address()} 50999 typ host\r\n"
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Offered { listed: u8, sent: u8, behind: bool }
+
+@derive(Copy)
+priv struct Offers {}
+
+impl verify.Named<u8> for Offers { fn action_name(_m: Self, a: u8) -> str { "$a" } }
+impl verify.Model<Offered, u8> for Offers {
+    fn init(_m: Self, mut out: Vec<Offered>) { out.push(Offered { listed: 0, sent: 0, behind: false }) }
+    fn actions(_m: Self, s: Offered, mut out: Vec<u8>) { if s.listed == 0 { for n in 1..128u8 { out.push(n) } } }
+    /// Only a public address over UDP is of use to a volunteer, so nothing else is sent: 16 is the router, 32 the own IPv6.
+    fn step(_m: Self, s: Offered, a: u8) -> Option<Offered> { if s.listed != 0 || a == 0 { .None } else { .Some(Offered { listed: a, sent: a & 48, behind: false }) } }
+}
+
+@derive(Copy, Eq)
+priv enum OfferSlip { Nothing, AllGone, AllSent, KeepsBehind }
+
+@derive(Copy)
+priv struct Broker { slip: OfferSlip, seen: Offered }
+
+impl verify.Sut<Offered, u8> for Broker {
+    fn reset(mut b: Self) { b.seen = Offered { listed: 0, sent: 0, behind: false } }
+    fn apply(mut b: Self, a: u8) fails { verify.Refused } {
+        if b.seen.listed != 0 || a == 0 { fail verify.Refused {} }
+        let sdp = "v=0\r\nc=IN IP4 10.7.7.8\r\na=ice-ufrag:session\r\n"
+        for i in 0..7u64 { if a & (1u8 << i.to_u8()) != 0 { sdp.push(TOLD[i].line()) } }
+        sdp.push("a=end-of-candidates\r\n")
+        let body = match b.slip {
+            .AllSent => sdp.clone()
+            .AllGone => snow_offer("v=0\r\na=ice-ufrag:session\r\n", "pin", "unknown")
+            _ => snow_offer(sdp, "pin", "unknown")
+        }
+        if b.slip is .KeepsBehind { body = body.replace("raddr 0.0.0.0", "raddr 10.7.7.7") }
+        assert body.contains("session")
+        b.seen = Offered { listed: a, sent: 0, behind: body.contains("10.7.7.") }
+        for i in 0..7u64 { if body.contains(TOLD[i].address()) { b.seen.sent |= 1u8 << i.to_u8() } }
+    }
+    fn observe(b: Self) -> Offered { b.seen }
+}
+
+test "an offer names this browser's public address and nothing about the network behind the router" {
+    let spec = verify.spec<Offers, Offered, u8>(Offers {})
+    let space = spec.explore(.{ name: "offers", deadlock: false })
+    let b = Broker { slip: .Nothing, seen: Offered { listed: 0, sent: 0, behind: false } }
+    spec.try_conform(space, mut b, .{ name: "offers" }).assert_proved()
+    for (slip, why) in [(OfferSlip.AllGone, "a volunteer behind a router cannot answer"), (.AllSent, "home addresses are sent"), (.KeepsBehind, "the address behind the router is sent")] {
+        b.slip = slip
+        verify.breaks(why, spec.try_conform(space, mut b, .{ name: "offers" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "a request to the broker has the form the reference broker reads" {
+    let request = snow_offer("v=0\r\na=${Told.Router.line()[2..].trim()}\r\n", "pin", "unrestricted")
+    assert request.starts_with("1.0\n{\"offer\":") && request.contains("\"nat\":\"unrestricted\"") && request.contains("\"fingerprint\":\"pin\"")
+    assert request.contains("candidate:842163049 1 udp 1677729535 198.51.100.7 50123 typ srflx raddr 0.0.0.0 rport 0\\\\r\\\\n")
 }
 
 /// Exercise negotiation one callback at a time. Advance to each deadline
 /// from just before it. Old events may arrive during any part of a retry.
 @derive(Copy, Eq, Hash, Show)
-priv enum SnowStage { Rest, Offer, Broker, Answer, Online }
+priv enum SnowStage { Rest, Offer, Late, Broker, Answer, Online }
 
 @derive(Copy, Eq, Hash, Show)
-priv struct Path { phase: SnowStage = .Rest, started: bool = false, passed: bool = false, drift: bool = false }
+priv struct Path {
+    phase: SnowStage = .Rest
+    started: bool = false
+    passed: bool = false
+    drift: bool = false
+    /// A volunteer could not be reached, so the next offer no longer claims an open router.
+    careful: bool = false
+    /// The last try began less than ten seconds before it failed.
+    soon: bool = false
+}
 
 @derive(Copy, Eq, Show)
-priv enum SnowNotice { Next, Timeout, Leave, Data, LateData, LateAnswer, LateClose }
+priv enum SnowNotice { Next, Timeout, Leave, Nobody, Data, LateData, LateAnswer, LateClose }
 
 @derive(Copy)
 priv struct Volunteers {}
@@ -26,21 +109,29 @@ impl verify.Named<SnowNotice> for Volunteers {
 impl verify.Model<Path, SnowNotice> for Volunteers {
     fn init(_m: Self, mut out: Vec<Path>) { out.push(Path {}) }
     fn actions(_m: Self, _s: Path, mut out: Vec<SnowNotice>) {
-        for a in [SnowNotice.Next, .Timeout, .Leave, .Data, .LateData, .LateAnswer, .LateClose] { out.push(a) }
+        for a in [SnowNotice.Next, .Timeout, .Leave, .Nobody, .Data, .LateData, .LateAnswer, .LateClose] { out.push(a) }
     }
     fn step(_m: Self, s: Path, a: SnowNotice) -> Option<Path> {
         let n = s
         n.passed = s.phase is .Online && a is .Data
         if a is .Next {
-            n.phase = match s.phase { .Rest => .Offer, .Offer => .Broker, .Broker => .Answer, .Answer | .Online => .Online }
+            n.phase = match s.phase { .Rest => .Offer, .Offer | .Late => .Broker, .Broker => .Answer, .Answer | .Online => .Online }
             if n.phase is .Online { n.started = true }
-        } else if a is .Leave | .Timeout { n.phase = .Rest }
+            if s.phase is .Rest { n.soon = false }
+        } else if a is .Timeout && s.phase is .Offer { n.phase = .Late }
+        else if a is .Leave | .Timeout || a is .Nobody && s.phase is .Broker {
+            // Leaving is at once in this test, and every timeout but the one for addresses ends ten seconds or more later.
+            if s.phase != .Rest { n.soon = a != .Timeout }
+            if s.phase is .Answer { n.careful = true }
+            if a is .Nobody { n.careful = false }
+            n.phase = .Rest
+        }
         .Some(n)
     }
 }
 
 @derive(Copy)
-priv struct Trial { snow: Snow, view: Path, fault: u8, now: u64, current: u32 }
+priv struct Trial { snow: Snow, view: Path, fault: u8, now: u64, current: u32, dialed: u64 }
 
 impl verify.Sut<Path, SnowNotice> for Trial {
     fn reset(mut t: Self) {
@@ -48,27 +139,36 @@ impl verify.Sut<Path, SnowNotice> for Trial {
         t.view = Path {}
         t.now = 1
         t.current = 0
+        t.dialed = 0
     }
     fn apply(mut t: Self, a: SnowNotice) fails { verify.Refused } {
         t.view.passed = false
         let id = t.current
         let event = match a {
             .Next => match t.view.phase {
-                .Rest => { t.now += 1000; 0u32 }
-                .Offer => 1
+                .Rest => {
+                    // A second's rest, and ten seconds since the last try began.
+                    let at = std.num.max(t.now + 1000, if t.dialed > 0 { t.dialed + 10_000 } else { 0 })
+                    t.now = at - 1
+                    if t.dialed > 0 && !t.snow.step(0, 0, t.now).is_empty() { t.view.drift = true }
+                    t.now = if t.fault == 6 { at - 1 } else { at }
+                    0u32
+                }
+                .Offer | .Late => 1
                 .Broker => 2
                 .Answer => 3
                 .Online => 6
             }
             .Timeout => {
                 if t.view.phase is .Rest { return }
-                let delay: u64 = if t.view.phase is .Online { 30000 } else { 15000 }
+                let delay: u64 = match t.view.phase { .Online => 30000, .Offer => 5000, .Late => 1000, .Answer => 10000, _ => 15000 }
                 t.now += delay - 1
                 if !t.snow.step(0, 0, t.now).is_empty() { t.view.drift = true }
                 if t.fault != 2 { t.now += 1 }
                 0
             }
             .Leave | .LateClose => 4
+            .Nobody => if t.fault == 5 { 4 } else { 7 }
             .Data | .LateData => 5
             .LateAnswer => 2
         }
@@ -76,17 +176,21 @@ impl verify.Sut<Path, SnowNotice> for Trial {
         let order = t.snow.step(event, id, t.now)
         if order.starts_with("dial ") {
             t.current += 1
+            t.dialed = t.now
+            t.view.soon = false
             if order != "dial ${t.current}" { t.view.drift = true }
             t.view.phase = .Offer
-        } else if order == "poll" { t.view.phase = .Broker }
+        } else if order == "offer ${t.current}" { t.view.phase = .Late }
+        else if order == "poll" { t.view.phase = .Broker }
         else if order == "answer" { t.view.phase = .Answer }
-        else if order == "close" { t.view.phase = .Rest }
+        else if order == "close" { t.view.phase = .Rest; t.view.soon = !(a is .Timeout) }
         else if order == "read" { t.view.passed = true }
         else if order == "open" || order == "reopen" {
             if t.view.started != (order == "reopen" && t.fault != 3) { t.view.drift = true }
             t.view.phase = .Online
             t.view.started = true
         } else if !order.is_empty() { t.view.drift = true }
+        t.view.careful = t.snow.nat() == "unknown" && t.fault != 4
     }
     fn observe(t: Self) -> Path { t.view }
 }
@@ -94,9 +198,10 @@ impl verify.Sut<Path, SnowNotice> for Trial {
 test "only the current volunteer carries bytes" {
     let spec = verify.spec<Volunteers, Path, SnowNotice>(Volunteers {})
     let space = spec.explore(.{ name: "volunteers", deadlock: true })
-    let t = Trial { snow: Snow.open(), view: Path {}, fault: 0, now: 1, current: 0 }
+    let t = Trial { snow: Snow.open(), view: Path {}, fault: 0, now: 1, current: 0, dialed: 0 }
     spec.conform(space, mut t, .{ name: "volunteers" })
-    for (fault, reason) in [(1u8,"stale volunteer"), (2,"silent volunteer kept"), (3,"replacement starts Tor again")] {
+    for (fault, reason) in [(1u8,"stale volunteer"), (2,"silent volunteer kept"), (3,"replacement starts Tor again"),
+        (4,"an unreachable volunteer changes nothing"), (5,"nobody open to all, and no other is asked"), (6,"the broker is asked too often")] {
         t.fault = fault
         verify.breaks(reason, spec.try_conform(space, mut t, .{ name: "volunteers" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
     }

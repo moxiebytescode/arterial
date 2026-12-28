@@ -1,18 +1,17 @@
 // The only peer connection in a Tor profile. Keep the browser constructor
 // here before the profile removes it from the rest of the page.
 function snowflake(config, Peer) {
-  const broker = "http://" + config.match(/^broker (127\.0\.0\.1:\d+)$/m)[1] + "/client";
-  const stun = "stun:" + config.match(/^stun (127\.0\.0\.1:\d+)$/m)[1];
-  const pin = utf8.encode(config.match(/^bridge ([a-fA-F0-9]{40})$/m)[1]);
   return ({opened, bytes, lost, resume, pause}) => {
-    const state = call("app_snow_open");
+    const state = call("app_snow_open",utf8.encode(config)), broker = decoded(24);
     let pc, channel, request, done = false;
     function close() {
       request?.abort();
       pc?.close();
       pc = channel = request = null;
     }
-    async function dial(id) {
+    // The browser reports its addresses one by one. The offer has them all, or those known when Blood asks.
+    const offer = (id,peer) => step(1,id,utf8.encode(peer.localDescription?.sdp || ""));
+    async function dial(id,stun) {
       const peer = pc = new Peer({iceServers:[{urls:stun}]});
       const ch = channel = peer.createDataChannel("snowflake");
       ch.binaryType = "arraybuffer";
@@ -22,20 +21,20 @@ function snowflake(config, Peer) {
       peer.onconnectionstatechange = () => {
         if (["failed","disconnected"].includes(peer.connectionState)) step(4,id);
       };
-      const offer = await peer.createOffer();
-      await peer.setLocalDescription(offer);
-      step(1,id,utf8.encode(offer.sdp));
+      peer.onicegatheringstatechange = () => { if (peer.iceGatheringState === "complete") offer(id,peer); };
+      await peer.setLocalDescription();
     }
     async function poll(id,body) {
       request = new AbortController();
-      const reply = await fetch(broker,{method:"POST",body,signal:request.signal,credentials:"omit",redirect:"error"});
+      const reply = await fetch(broker,{method:"POST",body,signal:request.signal,credentials:"omit",referrerPolicy:"no-referrer",redirect:"error"});
       step(2,id,new Uint8Array(await reply.arrayBuffer()));
     }
     function step(event,id = 0,data = empty) {
       if (done || stopped) return;
-      call("app_snow",state,event,id,BigInt(Math.ceil(performance.now())),event === 5 ? empty : data,pin);
+      call("app_snow",state,event,id,BigInt(Math.ceil(performance.now())),event === 5 ? empty : data);
       const [order,n] = decoded(30).split(" ");
-      if (order === "dial") dial(Number(n)).catch(() => step(4,Number(n)));
+      if (order === "dial") dial(Number(n),decoded(24).split(" ")).catch(() => step(4,Number(n)));
+      if (order === "offer") offer(Number(n),pc);
       if (order === "poll") poll(id,decoded(24)).catch(() => step(4,id));
       if (order === "answer") pc.setRemoteDescription({type:"answer",sdp:decoded(24)}).catch(() => step(4,id));
       if (order === "open") opened();
