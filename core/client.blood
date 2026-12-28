@@ -28,6 +28,9 @@ priv struct Body { text: str, file: Option<File> }
 priv struct RoomRef { id: Id, epoch: u64 }
 
 @derive(bind.Pack)
+priv struct OwnPost { peer: Id, body: Body, act: Option<Act> }
+
+@derive(bind.Pack)
 priv struct RoomBody { target: RoomRef, body: Body }
 
 /// A poll or a vote. Copies from before polls cannot open these.
@@ -105,6 +108,10 @@ priv struct Flight { tag: u64, purpose: Purpose }
 pub enum Link { Connecting, Online, Offline, NoRoute, Removed }
 
 pub struct Client {
+    pub device: Option<Device> = .None
+    pub others: Vec<Device> = []
+    pub catch_up: Option<CatchUp> = .None
+    priv checked_ms: u64 = 0
     pub board: Option<Board> = .None
     /// Rooms this member let each package post in.
     pub allowed: Vec<(Key, Id)> = []
@@ -238,7 +245,7 @@ pub fn Client.post(mut c: Client, to: Id, text: str, file: Option<File>, build: 
     // has one item and one file even when a room has several recipients.
     let staged: Vec<(Job, Vec<u8>)> = []
     for person in recipients {
-        let message_id = if target.is_some() { port.Entropy.key().to_id() } else { id }
+        let message_id = if target.is_some() || !c.others.is_empty() { port.Entropy.key().to_id() } else { id }
         let content = Body { text: text.clone(), file: attached.clone() }
         let body = if target is .Some(r) {
             let out = std.bytes.of_str(if act.is_some() { "ARTROOM2" } else { "ARTROOM1" })
@@ -249,13 +256,24 @@ pub fn Client.post(mut c: Client, to: Id, text: str, file: Option<File>, build: 
         let job = Job { build, order, to: person.id, id: message_id, kind: .Message, item: key }
         staged.push((job, c.prepare(job, person.box, body)?))
     }
+    if !c.others.is_empty() {
+        // Use the timeline id so this device recognizes its own echo. A file travels as its entry only.
+        let body = pack(OwnPost { peer: to, body: Body { text: text.clone(), file: attached.clone() }, act: act.clone() })
+        if body.len() + port.SEAL_OVERHEAD > MAX_MESSAGE { fail .TextTooLong }
+        let job = Job { order, to: c.me.id, id, kind: .Message, item: key }
+        let .Some(writer) = c.device else { fail .Storage }
+        let copy = pack(OwnCopy { writer, count: c.others.len() + 1, saved_ms: item.at_ms, sealed: c.prepare(job, c.me.box, body)? })
+        if copy.len() > MAX_MESSAGE { fail .TextTooLong }
+        staged.push((job, copy))
+    }
     try {
         for (job, sealed) in staged {
             port.Store.put("sealed/${job.id.hex()}", sealed)?
-            if target is .Some(r) {
+            let destination = if job.to == c.me.id { Option<RoomRef>.None } else { target }
+            if destination is .Some(r) {
                 port.Store.put("room-upload/${job.id.hex()}", pack(RoomJob { target: r, job }))?
             } else { port.Store.put("upload/${job.id.hex()}", pack(job))? }
-            c.uploads.push(Pending { job, target })
+            c.uploads.push(Pending { job, target: destination })
         }
         if act is .Some(a) { c.keep_act(key, a)? }
         c.save(item)?
@@ -340,6 +358,7 @@ pub fn Client.reply(mut c: Client, tag: u64, bytes: [u8])
             c.listed = listed
             port.Store.put("joined", b"1")?
         }
+        .Other(other) => c.meet(other)?
         .Done => c.done(purpose)?
         .People(people) => {
             let known: Vec<Entry> = []
@@ -347,7 +366,10 @@ pub fn Client.reply(mut c: Client, tag: u64, bytes: [u8])
             c.people = known
             c.listed = people.any({ p => p.id == c.me.id })
         }
-        .Mail(letters) => for letter in letters { c.receive(letter)? }
+        .Mail(letters) => {
+            if !c.others.is_empty() && purpose is .Poll { c.checked(port.Clock.now_ms())? }
+            for letter in letters { c.receive(letter)? }
+        }
         .Refused(why) => c.refused(purpose, why)?
         // Only a mailbox takes these. The host turns them into mail first.
         .Packets(_) => {}
@@ -382,17 +404,23 @@ priv fn Client.refused(mut c: Client, purpose: Purpose, why: Refusal)
     }
 }
 
+priv fn Client.recipient_waits(c: Client, job: Job) -> bool {
+    c.uploads.any({ u => u.job.id != job.id && u.job.to != c.me.id && u.job.item == job.item })
+}
+
 priv fn Client.settle(mut c: Client, id: Id, state: ItemState) needs { port.Store } fails { port.Unavailable } {
     let .Some(job) = c.uploads.find({ u => u.job.id == id }) else { return }
-    let ends_item = !(state is .Sent) || !c.uploads.any({ u => u.job.id != id && u.job.item == job.job.item })
+    // A full mailbox for our own copy must not hold up the Sent mark.
+    let ends_item = job.job.to != c.me.id && (!(state is .Sent) || !c.recipient_waits(job.job))
+    let cancel = ends_item && !(state is .Sent)
     for up in c.uploads {
-        if up.job.id == id || ends_item && up.job.item == job.job.item {
+        if up.job.id == id || cancel && up.job.item == job.job.item {
             let path = if up.target.is_some() { "room-upload" } else { "upload" }
             port.Store.remove("$path/${up.job.id.hex()}")?
             port.Store.remove("sealed/${up.job.id.hex()}")?
         }
     }
-    c.uploads.retain({ u => !(u.job.id == id || ends_item && u.job.item == job.job.item) })
+    c.uploads.retain({ u => !(u.job.id == id || cancel && u.job.item == job.job.item) })
     if ends_item { c.set_state(job.job.item, state)? }
 }
 
@@ -405,10 +433,11 @@ priv fn Client.set_state(mut c: Client, key: ItemKey, state: ItemState) needs { 
 priv fn Client.receive(mut c: Client, letter: Letter)
     needs { port.Store, port.Clock, port.Sealer, port.Transport } fails { port.Unavailable } {
     let key = ItemKey { from_id: letter.sender.id, id: letter.id }
+    if key.from_id == c.me.id && c.others.is_empty() { return }
     if port.Store.get("item/${key.path()}")? is .None {
         let body = if c.remember(letter.sender)? { c.open_body(letter) } else { Option<Opened>.None }
         let state: ItemState = match body {
-            .Some(_) => .Received
+            .Some(_) => if key.from_id == c.me.id { .Sent } else { .Received }
             .None => .Broken
         }
         let Opened { body: shown, peer, act } = body ?? Opened { body: Body { text: "", file: .None }, peer: letter.sender.id }
@@ -425,8 +454,11 @@ priv fn Client.receive(mut c: Client, letter: Letter)
 }
 
 priv fn Client.advance(mut c: Client, key: ItemKey) needs { port.Clock, port.Transport } {
+    let .Some(item) = c.items.find({ i => i.key == key }) else { return }
     if !c.is_flying(.Confirm(key)) {
-        c.send(.Ack(Receipt { from_id: key.from_id, id: key.id }), .Chat, .Confirm(key))
+        let receipt = Receipt { from_id: key.from_id, id: key.id }
+        let op: Op = if c.device is .Some(b) { .Saved { device: b.id, count: c.others.len() + 1, saved_ms: item.at_ms, receipt } } else { .Ack(receipt) }
+        c.send(op, .Chat, .Confirm(key))
     }
 }
 
@@ -446,7 +478,13 @@ pub fn Client.confirm(mut c: Client, key: ItemKey) needs { port.Clock, port.Tran
 
 priv fn Client.open_body(c: Client, letter: Letter) -> Option<Opened> needs { port.Sealer } {
     let context = seal_context(c.invite.workspace, letter.sender.id, c.me.id, letter.id, .Message)
-    let .Some(plain) = open_payload(c.me, letter.sender.box, context, letter.sealed, MAX_MESSAGE - port.SEAL_OVERHEAD) else { return .None }
+    if letter.sender.id == c.me.id {
+        let copy = (try unpack<OwnCopy>(letter.sealed)).ok()?
+        let plain = open_payload(c.me, c.me.box, context, copy.sealed, MAX_MESSAGE - port.SEAL_OVERHEAD)?
+        let own = (try unpack<OwnPost>(plain)).ok()?
+        return .Some(Opened { body: own.body, peer: own.peer, act: own.act })
+    }
+    let plain = open_payload(c.me, letter.sender.box, context, letter.sealed, MAX_MESSAGE - port.SEAL_OVERHEAD)?
     if plain.len() >= 8 && plain[..8] == b"ARTROOM1" {
         let r = (try unpack<RoomBody>(plain[8..])).ok()?
         let .Some(b) = c.board else { return .None }
@@ -498,7 +536,8 @@ priv fn Client.pump(mut c: Client) needs { port.Store, port.Clock, port.Transpor
     }
     if now >= c.next_poll_ms && !c.is_flying(.Poll) {
         c.next_poll_ms = now + POLL_MS
-        c.send(.List, .Chat, .Poll)
+        let op: Op = if c.device is .Some(b) { .Check { device: b, others: c.others.clone() } } else { .List }
+        c.send(op, .Chat, .Poll)
     }
 }
 
@@ -507,6 +546,7 @@ priv fn Client.upload_next(mut c: Client, lane: port.Lane, now_ms: u64) needs { 
     if c.flights.any({ f => f.purpose is .Upload { lane: l, .. } && l == lane }) { return }
     for i in 0..c.uploads.len() {
         let up = c.uploads[i]
+        if up.job.to == c.me.id && c.recipient_waits(up.job) { continue }
         if up.due_ms <= now_ms {
             let sealed = (try port.Store.get("sealed/${up.job.id.hex()}")).ok() ?? .None
             if sealed is .Some(bytes) {

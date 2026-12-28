@@ -1,0 +1,81 @@
+/// Three groups of eight devices. Each group is fully connected. Device zero
+/// reaches everyone and comes last in each rotation. Between groups it is
+/// the only common mailbox. No files travel in this test.
+namespace arterial.replay
+
+fn neighbours(i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for j in 1..24u64 { if j != i && (i == 0 || i / 8 == j / 8) { out.push(j) } }
+    if i != 0 { out.push(0) }
+    out
+}
+
+fn Tabs.forward(mut t: Tabs, by: u64, poll: u64) -> u64 {
+    let checks = 0u64
+    let near = neighbours(by)
+    while t.w.people[by].flying.try_remove(0) is .Some(sent) {
+        let packet = wrap((by % 8).to_u32() + 1, sent.frame)
+        let tag = sent.tag
+        let news = t.ask(by, tag, packet)
+        t.pass(by, tag, news)
+        let topic = arterial.mailbox.turn(sent.frame)
+        if topic == .Some(0) { checks += 1 }
+        let round = topic.is_some() && poll > 0
+        for j in near {
+            if round && j != near[(poll - 1) % near.len()] { continue }
+            let .Some(reply) = t.serve(j, packet) else { assert false; continue }
+            let news = t.hear(by, tag, reply)
+            t.pass(by, tag, news)
+        }
+        let over = t.tabs[by].end(tag)
+        t.pass(by, tag, over)
+    }
+    checks
+}
+
+test "all 24 devices get each post exactly once with only one common mailbox" {
+    let t = Tabs.open([])
+    t.w = World.gather(8, .Standard, .Nothing)
+    let room = seed(81).to_id()
+    t.w.board = .Some(arterial.Board { members: t.w.roster.members.clone(), rooms: [
+        arterial.Room { id: room, name: "general", private_room: false, epochs: [255] }
+    ] })
+    t.tabs = []
+    t.disks = []
+    t.met = Vec.filled<bool>(24, false)
+    for i in 8..24u64 { t.w.people.push(t.w.people[i % 8].clone()) }
+    for i in 0..24u64 {
+        t.w.close(i)
+        t.w.open(i)
+        t.w.enrol(i)
+        t.tabs.push(t.delivery(i % 8))
+        t.disks.push(Disk.empty())
+    }
+    // New seats are asked immediately. Every device learns the other two.
+    for _ in 0..3u64 {
+        for i in 0..24u64 { t.w.pass(i, 6000); t.w.run(i, .Tick); let _ = t.forward(i, 0) }
+    }
+    for i in 0..24u64 {
+        assert t.w.people[i].app is .Some(c) && c.others.len() == 2
+        t.w.run(i, .Compose { to: room, text: "post $i", file: .None })
+        let _ = t.forward(i, 0)
+    }
+    let last = 0u64
+    for poll in 1..12u64 {
+        for i in 0..24u64 {
+            let before = t.w.items(i).len()
+            t.w.pass(i, 1000)
+            t.w.run(i, .Tick)
+            assert t.forward(i, poll) == 1
+            if t.w.items(i).len() > before { last = poll }
+        }
+    }
+    for i in 0..24u64 {
+        let items = t.w.items(i)
+        assert items.len() == 24
+        for j in 0..24u64 {
+            assert items.count({ item => item.text == "post $j" && item.peer == room && item.key.from_id == t.w.people[j].me.id && (item.state is .Sent) == (i % 8 == j % 8) }) == 1
+        }
+    }
+    assert last == 9
+}

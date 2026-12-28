@@ -1,0 +1,55 @@
+namespace arterial
+
+pub const MAX_DEVICES: u64 = 3
+pub const CATCH_UP_MS: u64 = 7 * 24 * 60 * 60 * 1000
+
+/// A mailbox can pass this on, but cannot invent another device.
+@derive(Copy, Eq, bind.Pack)
+pub struct Device { pub id: Id, proof: Id }
+
+/// In a signed upload to oneself, the writer has already saved the item.
+@derive(bind.Pack)
+pub struct OwnCopy { pub writer: Device, pub count: u64, pub saved_ms: u64, pub sealed: Vec<u8> }
+
+priv fn device(seed: Key, id: Id) -> Device {
+    let proof = Key { raw: std.crypto.hmac_sha256(seed.raw, "arterial device ${id.hex()}") }
+    Device { id, proof: proof.to_id() }
+}
+
+/// Once per community and device profile, before the first poll.
+pub fn Client.enrol(mut c: Client, random: Id) needs { port.Store } fails { port.Unavailable, std.Malformed } {
+    let id = if port.Store.get("device")? is .Some(bytes) { unpack<Id>(bytes)? } else {
+        port.Store.put("device", pack(random))?
+        random
+    }
+    c.device = .Some(device(c.invite.seed, id))
+    if port.Store.get("paired")? is .Some(saved) {
+        c.others = unpack<Vec<Device>>(port.Store.get("others")? ?? [])?
+        c.checked_ms = unpack<u64>(saved)?
+    }
+}
+
+pub fn Client.meet(mut c: Client, other: Device) needs { port.Store, port.Clock } fails { port.Unavailable } {
+    if c.others.len() + 1 >= MAX_DEVICES || c.others.contains(other) { return }
+    if c.device is .Some(mine) && mine.id != other.id && device(c.invite.seed, other.id) == other {
+        c.others.push(other)
+        port.Store.put("others", pack(c.others))?
+        if c.others.len() == 1 {
+            c.checked_ms = port.Clock.now_ms()
+            port.Store.put("paired", pack(c.checked_ms))?
+            c.catch_up = .Some(.Started)
+        }
+    }
+}
+
+@derive(Copy)
+pub enum CatchUp { Started, Late }
+
+/// Keep the last successful poll to within an hour without rewriting the vault every second.
+fn Client.checked(mut c: Client, now: u64) needs { port.Store } fails { port.Unavailable } {
+    if c.checked_ms > 0 && now >= c.checked_ms + CATCH_UP_MS { c.catch_up = .Some(.Late) }
+    if now >= c.checked_ms + 3_600_000 {
+        port.Store.put("paired", pack(now))?
+        c.checked_ms = now
+    }
+}

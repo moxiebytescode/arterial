@@ -26,6 +26,7 @@ priv fn decide(roster: Roster, frame: [u8], board: Option<arterial.Board>, me: O
     if is_marked("revoked", caller.id)? { return .Refused(.Denied) }
     let now = arterial.port.Clock.now_ms()
     if std.num.max(call.at_ms, now) - std.num.min(call.at_ms, now) > arterial.MAX_SKEW_MS { return .Refused(.Stale) }
+    expire(now)?
     match call.op {
         .Join => .Joined { listed: is_marked("listed", caller.id)? }
         .Publish(listed) => {
@@ -52,7 +53,15 @@ priv fn decide(roster: Roster, frame: [u8], board: Option<arterial.Board>, me: O
             if build is .Some(key) && (!may_post(caller.id, key, room)?) { return .Refused(.Conflict) }
             put(roster, caller.id, to, id, kind, sealed, now, me)?
         }
-        .List => list(roster, caller.id)?
+        .List => list(roster, caller.id, .None)?
+        .Check { device, others } => {
+            if check_in(caller.id, device, others, now)? is .Some(a) { a }
+            else { list(roster, caller.id, .Some(device.id))? }
+        }
+        .Saved { device, count, saved_ms, receipt } => {
+            confirm(caller.id, receipt, device, count, saved_ms, now)?
+            .Done
+        }
         .File { .. } => .Refused(.Malformed)
         .Ack(receipt) => {
             finish(.Message, caller.id, receipt.from_id, receipt.id)?
@@ -124,17 +133,24 @@ priv fn put(
         let mine = "mail/${id.hex()}/"
         if arterial.port.Store.keys("mail/")?.count({ k => !k.starts_with(mine) }) >= MAX_HELD_MESSAGES { return .Refused(.Full) }
     }
+    if from == to {
+        let copy = arterial.unpack<arterial.OwnCopy>(sealed)?
+        if devices(to)?.len() < arterial.MAX_DEVICES { let _ = check_in(to, copy.writer, [], now_ms)? }
+        confirm(to, arterial.Receipt { from_id: from, id }, copy.writer.id, copy.count, copy.saved_ms, now_ms)?
+        if arterial.port.Store.get("done/$key")?.is_some() { return .Done }
+    }
     arterial.port.Store.put(key, arterial.pack(Held { arrived_ms: now_ms, sealed: sealed.clone() }))?
     .Done
 }
 
 priv struct Waiting { arrived_ms: u64, letter: arterial.Letter }
 
-priv fn list(roster: Roster, to: arterial.Id) -> arterial.Answer
+priv fn list(roster: Roster, to: arterial.Id, reader: Option<arterial.Id>) -> arterial.Answer
     needs { arterial.port.Store } fails { std.Malformed, arterial.port.Unavailable } {
     let prefix = "mail/${to.hex()}/"
     let waiting: Vec<Waiting> = []
     for key in arterial.port.Store.keys(prefix)? {
+        if reader is .Some(b) && first(key)? is .Some(f) && f.saved.contains(b) { continue }
         let name: view str = key[prefix.len()..]
         if name.len() != 65 { continue }
         let from = arterial.Id.from_hex(name[..32])?

@@ -1,0 +1,297 @@
+/// Two devices share one mailbox. A third can join before, during or after delivery.
+/// Reading includes reopening, saving and confirming. The mailbox gets another
+/// request at each deadline. Any device can stay away throughout.
+namespace arterial.replay
+
+@derive(Copy, Eq, Hash, Show)
+struct Inboxes {
+    paired: bool = false, third: bool = false, posted: bool = false, shown: [u64; 3] = [0; 3]
+    admitted_fourth: bool = false, retry: bool = false, waiting: bool = false, almost: bool = false, late: bool = false
+}
+
+@derive(Copy, Eq, Show)
+enum InboxAction { Meet, Add, Fourth, Full, Post, Read(u64), Almost, Week, Return }
+
+@derive(Copy)
+struct Readers { own: bool }
+
+impl verify.Named<InboxAction> for Readers {
+    fn action_name(_m: Self, a: InboxAction) -> str { "$a" }
+}
+
+impl verify.Model<Inboxes, InboxAction> for Readers {
+    fn init(_m: Self, mut out: Vec<Inboxes>) { out.push(Inboxes {}) }
+    fn actions(m: Self, s: Inboxes, mut out: Vec<InboxAction>) {
+        if !s.paired { out.push(.Meet); return }
+        if s.retry { out.push(.Post); return }
+        if s.third && !s.posted { out.push(.Fourth) }
+        if m.own && !s.posted { out.push(.Full) }
+        if !s.third && !s.late { out.push(.Add) }
+        if !s.posted { out.push(.Post); return }
+        if !s.waiting { out.push(.Return); return }
+        out.push(.Read(0))
+        out.push(.Read(1))
+        if s.third { out.push(.Read(2)) }
+        if s.shown != [0; 3] && !s.almost { out.push(.Almost) }
+        out.push(.Week)
+    }
+    fn step(m: Self, s: Inboxes, a: InboxAction) -> Option<Inboxes> {
+        let next = s
+        match a {
+            .Meet => next.paired = true
+            .Add => next.third = true
+            .Fourth => {}
+            .Full => { next.retry = true; next.shown[0] = 1 }
+            .Post => { next.retry = false; next.posted = true; next.waiting = true; if m.own { next.shown[0] = 1 } }
+            .Read(i) => { next.shown[i] = 1; next.waiting = next.shown[0] == 0 || next.shown[1] == 0 || (s.third && next.shown[2] == 0) }
+            .Almost => next.almost = true
+            .Week => if s.shown != [0; 3] { next.waiting = false }
+            .Return => next.late = true
+        }
+        .Some(next)
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum ReaderFault { None, First, Twice, Forever, Early, Alone, NoCopy, NoWarning, Extra, Coupled }
+
+struct Household { start: World, w: World, own: bool, almost: bool = false, admitted_fourth: bool = false, mistake: ReaderFault }
+
+impl verify.Sut<Inboxes, InboxAction> for Household {
+    fn reset(mut h: Self) { h.w = h.start.clone(); h.almost = false; h.admitted_fourth = false }
+    fn apply(mut h: Self, a: InboxAction) fails { verify.Refused } {
+        let w = h.w.clone()
+        match a {
+            .Meet => for i in [1u64, 2, 1] {
+                if i == 2 { w.pass(i, 6000) }
+                if !(h.mistake is .Alone) { w.enrol(i) }
+                catch_up(mut w, i)
+            }
+            .Add => {
+                // Learn both other tokens before the first page of letters. No time passes.
+                w.people[3].now_ms = w.node_now_ms
+                w.enrol(3)
+                for i in [3u64, 3, 1, 2] {
+                    let .Some(c) = w.people[i].app else { fail verify.Refused {} }
+                    let .Some(device) = c.device else { fail verify.Refused {} }
+                    let check = arterial.Op.Check { device, others: c.others.clone() }
+                    if ask(mut w, i, check) is .Other(token) { let _ = w.tell(i, [.Other(token)]) }
+                }
+            }
+            .Fourth => {
+                w.enrol(4)
+                let .Some(c) = w.people[4].app else { fail verify.Refused {} }
+                let .Some(device) = c.device else { fail verify.Refused {} }
+                let poll: arterial.Op = if h.mistake is .Extra { .List } else { .Check { device, others: [] } }
+                h.admitted_fourth = !(ask(mut w, 4, poll) is .Refused(.Full))
+            }
+            .Post if h.own && w.items(1).len() > 0 => {
+                w.close(1)
+                w.open(1)
+                w.enrol(1)
+                w.run(1, .Tick)
+                w.serve_all(1)
+            }
+            .Full | .Post => {
+                let author = if h.own { 1u64 } else { 0 }
+                let to = who(w, 1-author).id
+                w.people[author].now_ms = w.node_now_ms
+                if h.mistake is .NoCopy { w.close(author); w.open(author) }
+                w.run(author, .Compose { to, text: "one", file: .None })
+                if a is .Full {
+                    // The recipient took the message. Only the upload to oneself is refused.
+                    while !w.people[author].flying.is_empty() {
+                        if w.people[author].flying[0].call().op is .Put { to, .. } && to == who(w, author).id {
+                            let packet = w.people[author].flying.remove(0) ?? fail verify.Refused {}
+                            w.run(author, .Reply { tag: packet.tag, answer: arterial.pack(arterial.Answer.Refused(.Full)) })
+                        } else { w.serve_first(author) }
+                    }
+                    if h.mistake is .Coupled && std.mem.replace(mut w.people[author].app, .None) is .Some(c) {
+                        c.items[0].state = .Queued
+                        w.people[author].app = .Some(c)
+                    }
+                } else { w.serve_all(author) }
+                if h.mistake is .NoCopy { w.enrol(author) }
+            }
+            .Read(i) => {
+                let reader = i+1
+                w.close(reader)
+                w.open(reader)
+                w.enrol(reader)
+                w.people[reader].now_ms = w.node_now_ms
+                w.run(reader, .Tick)
+                // A helper can still send two copies of what it saw before either receipt.
+                for l in h.letters() {
+                    for p in w.people[reader].flying.clone() {
+                        if p.call().op is .Check { .. } {
+                            if h.mistake is .Twice { w.fault = .Forgetful }
+                            let answer = arterial.pack(arterial.Answer.Mail([l.clone(), l.clone()]))
+                            w.run(reader, .Reply { tag: p.tag, answer })
+                            w.fault = .Nothing
+                        }
+                    }
+                    if h.mistake is .First {
+                        let _ = ask(mut w, 1, .Ack(arterial.Receipt { from_id: l.sender.id, id: l.id }))
+                    }
+                }
+                w.serve_all(reader)
+            }
+            .Almost => { w.node_now_ms += if h.mistake is .Early { 604_800_000 } else { 604_799_999 }; h.almost = true }
+            .Week => if !(h.mistake is .Forever) { w.node_now_ms += if h.almost { 1 } else { 604_800_000 } }
+            .Return => {
+                w.close(2)
+                w.open(2)
+                w.enrol(2)
+                if !(h.mistake is .NoWarning) { w.people[2].now_ms = w.node_now_ms + 604_800_000 }
+                catch_up(mut w, 2)
+            }
+        }
+        h.w = move w
+    }
+    fn observe(h: Self) -> Inboxes {
+        let paired = h.w.people[1].app is .Some(a) && !a.others.is_empty() && h.w.people[2].app is .Some(b) && !b.others.is_empty()
+        let third = h.w.people[3].app is .Some(c) && c.others.len() == 2
+        let late = h.w.people[2].app is .Some(b) && b.catch_up is .Some(.Late)
+        let shown = [h.w.items(1).len(), h.w.items(2).len(), h.w.items(3).len()]
+        let retry = h.own && shown[0] > 0 && h.w.items(1)[0].state is .Sent && h.w.people[1].disk.count("upload/") > 0
+        let posted = !retry && (h.w.items(0).len() == 1 || shown[0] > 0)
+        Inboxes { paired, third, admitted_fourth: h.admitted_fourth, retry, posted, shown, waiting: !h.letters().is_empty(), almost: h.almost, late }
+    }
+}
+
+fn Household.letters(h: Household) -> Vec<arterial.Letter> {
+    let w = h.w.clone()
+    if ask(mut w, 1, .List) is .Mail(all) { all.clone() } else { [] }
+}
+
+test "three devices each see a letter once within a week" {
+    for own in [false, true] {
+        let spec = verify.spec<Readers, Inboxes, InboxAction>(Readers { own })
+        let space = spec.explore(.{ name: "three devices", deadlock: true })
+        assert space.states_len() == (if own { 37u64 } else { 61 })
+        let start = World.start(.Standard, .Nothing)
+        start.people.push(start.people[1].clone())
+        start.people.push(start.people[1].clone())
+        start.people.push(start.people[1].clone())
+        let h = Household { start: start.clone(), w: start, own, mistake: .None }
+        spec.try_conform(space, mut h, .{ name: "three devices" }).assert_proved()
+        for mistake in [ReaderFault.First, .Twice, .Forever, .Early, .Alone, .NoCopy, .NoWarning, .Extra, .Coupled] {
+            if mistake is .NoCopy | .Coupled && !own { continue }
+            h.mistake = mistake
+            verify.breaks("$mistake", spec.try_conform(space, mut h, .{ name: "three devices" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+        }
+    }
+}
+
+fn World.enrol(mut w: World, i: u64) {
+    let .Some(c) = std.mem.replace(mut w.people[i].app, .None) else { assert false; return }
+    let disk = std.hot.box_new<Disk>(std.mem.replace(mut w.people[i].disk, Disk.empty()))
+    provide { DiskStore(disk, .Nothing) } { let ok: Option<()> = try c.enrol(seed(i).to_id()); assert ok.is_some() }
+    w.people[i].disk = std.hot.box_into_inner<Disk>(disk)
+    w.people[i].app = .Some(c)
+}
+
+test "a writer sends one entry to two other devices without uploading the file to itself" {
+    let w = World.start(.Standard, .Nothing)
+    w.people.push(w.people[1].clone())
+    w.people.push(w.people[1].clone())
+    for i in [1u64, 2, 3, 1, 2, 3, 1] {
+        w.enrol(i)
+        w.pass(i, 2000)
+        w.run(i, .Tick)
+        w.serve_all(i)
+    }
+    w.run(1, .Compose { to: who(w, 0).id, text: "ours", file: .Some(("name", [7])) })
+    w.serve_all(1)
+    assert w.node.count("mail/") == 2
+    for i in [1u64, 2, 3, 0] {
+        w.pass(i, 6000)
+        w.run(i, .Tick)
+        w.serve_all(i)
+    }
+    assert w.items(0).len() == 1 && w.items(0)[0].state == .Received
+    assert w.items(1).len() == 1
+    for i in [2u64, 3] {
+        assert w.items(i).len() == 1
+        let copy = w.items(i)[0]
+        assert copy.key == w.items(1)[0].key && copy.peer == who(w, 0).id
+        assert copy.state == .Sent && copy.text == "ours" && copy.file == w.items(1)[0].file
+    }
+}
+
+test "three devices receive a room file, a poll and votes, and vote as one member" {
+    let w = room_world()
+    w.people.push(w.people[1].clone())
+    w.people.push(w.people[1].clone())
+    for i in [1u64, 3, 4, 1, 3, 4, 1] { w.enrol(i); catch_up(mut w, i) }
+    let room = w.room(GENERAL)
+    w.run(0, .Compose { to: room, text: "file", file: .Some(("sample", [42])) })
+    w.run(0, .Ask { build: .None, room, question: "Coffee?", answers: answers() })
+    w.serve_all(0)
+    w.run(0, .Vote { on: w.items(0)[1].key, choice: 0 })
+    w.serve_all(0)
+    catch_up(mut w, 3)
+    catch_up(mut w, 1)
+    let .Some(poll) = w.items(1).find({ item => item.text == "Coffee?" }) else { assert false; return }
+    w.run(1, .Vote { on: poll.key, choice: 1 })
+    w.serve_all(1)
+    for i in [3u64, 1, 4] {
+        catch_up(mut w, i)
+        let .Some(c) = w.people[i].app else { assert false; return }
+        assert c.items.len() == 4
+        assert c.items.any({ item => item.state == .Received && item.file is .Some(f) && f.name == "sample" })
+        let votes = c.ballots(poll)
+        assert votes.len() == 2 && votes.any({ v => v.voter == c.me.id && v.choice == 1 })
+    }
+}
+
+test "a helper that missed the first receipt learns it on the next poll" {
+    let t = Tabs.open([])
+    t.w.people.push(t.w.people[1].clone())
+    t.w.enrol(1)
+    t.w.enrol(3)
+    let .Some(second) = t.w.people[3].app else { assert false; return }
+    let .Some(token) = second.device else { assert false; return }
+    let _ = t.w.tell(1, [.Other(token)])
+    t.w.run(0, .Compose { to: who(t.w, 1).id, text: "again", file: .None })
+    t.carry(0)
+    t.up[2] = false
+    t.later(1)
+    for i in 0..3u64 { t.w.pass(i, 86_400_000) }
+    t.up[2] = true
+    t.later(1)
+    assert t.w.items(1).len() == 1
+    for i in 0..3u64 { t.w.pass(i, 518_400_000) }
+    t.later(0)
+    assert t.disks[2].count("mail/") == 0
+}
+
+test "a fourth device waits, then replaces a quiet one without taking its receipt" {
+    let w = World.start(.Standard, .Nothing)
+    for i in 2..5u64 { w.people.push(w.people[1].clone()) }
+    let devices: Vec<arterial.Device> = []
+    for i in 1..5u64 {
+        w.enrol(i)
+        let .Some(c) = w.people[i].app else { assert false; return }
+        let .Some(b) = c.device else { assert false; return }
+        devices.push(b)
+        let reply = ask(mut w, i, .Check { device: b, others: [] })
+        assert (reply is .Refused(.Full)) == (i == 4)
+    }
+    let message = letter(w, 42, [1])
+    let _ = ask(mut w, 0, message)
+    let receipt = arterial.Receipt { from_id: who(w, 0).id, id: arterial.Id { raw: [42; 16] } }
+    let saved_ms = w.node_now_ms
+    for i in [0u64, 1, 3] {
+        let _ = ask(mut w, 1, .Saved { device: devices[i].id, count: 3, saved_ms, receipt })
+    }
+    assert w.node.count("mail/") == 1
+    w.node_now_ms += 20_000
+    for i in [1u64, 2] { let _ = ask(mut w, 1, .Check { device: devices[i], others: [] }) }
+    w.node_now_ms += 20_000
+    assert ask(mut w, 4, .Check { device: devices[3], others: [] }) is .Other(_)
+    let _ = ask(mut w, 4, .Saved { device: devices[3].id, count: 3, saved_ms, receipt })
+    assert w.node.count("mail/") == 1
+    let _ = ask(mut w, 3, .Saved { device: devices[2].id, count: 3, saved_ms, receipt })
+    assert w.node.count("mail/") == 0
+}
