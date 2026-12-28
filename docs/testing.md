@@ -72,6 +72,11 @@ blood=.toolchain/blood-0.0.24/blood
   twice, nobody watches the clock, and every connection counts as a good one. The model covers the
   decisions. That bytes arrive in order rests on the browser's WebSocket and Tor's own checks, and
   `web/check tor` tries a stalled and a damaged connection.
+- **Community updates** in `replay/membership_tests.blood`. One member joins at revision 2 and hears every later one, older
+  ones, a forgery and another community's update in any order, closes and reopens, and can be cut off before saving. The
+  model has 10 states and 80 steps, and says which members and rooms each revision shows. Broken cases: an unsigned update is
+  followed, an older one takes a newer one back, and an update is not saved. The step that also puts an update into the core and
+  the mailbox (`settle` in `web/wasm/exports.blood`) has no Blood test. The browser checks run it.
 - **Hardware keys** in `web/keys_tests.blood`. Two tabs, two keys of one profile, a third key and one that belongs to
   another profile. Keys are added and removed, tabs unlock, write, export and import, a record is damaged, and a change
   can stop before, during or after its write. The model has 465 states and 11,643 steps, and runs against the real rules
@@ -158,11 +163,10 @@ point replaced after 18 hours. Not checked at all: hosting for hours, in a brows
 
 `replay/membership_tests.blood` holds what the page's JavaScript did before the rules for invites, community records and room
 updates moved to Blood: hashes of 43 values it made, and 88 values with its answer to each. Both sides used the same
-stand-ins for randomness and the post-quantum provider. Copies without the signature check, without the ban on volunteers in
-Tor communities, or without the check of the creator's authority must be caught. `web/gate_tests.blood` does the same for the
-gate's buttons.
+stand-ins for randomness and the post-quantum provider. With a stand-in that accepts every signature, three forged records must
+get in. `web/gate_tests.blood` does the same for the gate's buttons, with copies that skip one question.
 
-One difference is deliberate: Blood refuses a number written as `3.0`, and drops unknown fields when it writes a record again. No
+Two differences are deliberate: Blood refuses a number written as `3.0`, and drops unknown fields when it writes a record again. No
 version of the page writes either.
 
 ## Real browsers
