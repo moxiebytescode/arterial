@@ -1,0 +1,122 @@
+/// How long the client waits for the relay list: while a document keeps arriving, but never more than ten minutes, and
+/// never more than a minute of silence. An error answer does not count as a document.
+namespace tor
+
+/// `quiet` and `spent` count half minutes. `noted` is how long it had been quiet when an error answer came, so that what
+/// follows each is looked at too. A client that already has a list gives up the request, not the link.
+@derive(Copy, Eq, Hash, Show)
+struct LoadState { ready: bool, quiet: u64, spent: u64, noted: u64, link: bool, asking: bool }
+
+@derive(Copy, Eq, Show)
+enum LoadAct { Piece, Note, HalfMinute }
+
+@derive(Copy)
+struct LoadRules { ready: bool }
+
+impl verify.Named<LoadAct> for LoadRules { fn action_name(_m: Self, a: LoadAct) -> str { "$a" } }
+impl verify.Model<LoadState, LoadAct> for LoadRules {
+    fn init(m: Self, mut out: Vec<LoadState>) { out.push(LoadState { ready: m.ready, quiet: 0, spent: 0, noted: 0, link: true, asking: true }) }
+    fn actions(_m: Self, s: LoadState, mut out: Vec<LoadAct>) { if s.asking && s.spent <= 21 { for a in [LoadAct.Piece, .Note, .HalfMinute] { out.push(a) } } }
+    fn step(_m: Self, s: LoadState, a: LoadAct) -> Option<LoadState> {
+        if !s.asking || s.spent > 21 { return .None }
+        let n = s
+        match a {
+            .Piece => n.quiet = 0
+            .Note => n.noted = s.quiet
+            .HalfMinute => {
+                n.quiet += 1
+                n.spent += 1
+                if n.quiet > 2 || !n.ready && n.spent > 20 { n.asking = false; n.link = n.ready }
+            }
+        }
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq)
+enum LoadSlip { Nothing, Hurry, Endless, NotesCount }
+
+struct LoadTrial { c: Client, slip: LoadSlip, seen: LoadState }
+
+fn LoadTrial.new(ready: bool, slip: LoadSlip) -> LoadTrial {
+    let c = ready_fixture()
+    c.start_deadline_ms = 61_000
+    if ready {
+        let far = Consensus { valid_after: 1, interval: 80_000, valid_until: 200_000, current: .None, previous: .None, params: Map.new(), listed: [] }
+        c.consensus = .Some(far)
+    } else { c.consensus = .None; c.directory_ms = std.u64.MAX }
+    c.tls.stage = .Open
+    c.link = .Open
+    c.load_directory()
+    c.circuits[0].hops.push(Hop.relay(std.rand.stream_bytes(1, 72)))
+    c.get(0, .Consensus, "/")
+    c.get(0, .Relays, "/")
+    for i in 0..2u64 { c.circuits[0].streams[i].is_open = true }
+    c.circuits[0].streams[0].body = Vec.filled<u8>(RELAY_DATA, 65)
+    LoadTrial { c, slip, seen: LoadState { ready, quiet: 0, spent: 0, noted: 0, link: true, asking: true } }
+}
+
+impl verify.Sut<LoadState, LoadAct> for LoadTrial {
+    fn reset(mut t: Self) { t = LoadTrial.new(t.seen.ready, t.slip) }
+    fn apply(mut t: Self, a: LoadAct) fails { verify.Refused } {
+        if !t.seen.asking { fail verify.Refused {} }
+        let size = match a { .Piece => RELAY_DATA, _ => 40 }
+        match a {
+            .Piece | .Note => {
+                let i = if a is .Piece { 0u64 } else { 1 }
+                // The same short answer again, never a growing one.
+                if a is .Note { t.c.circuits[0].streams[1].body = if t.slip is .NotesCount { Vec.filled<u8>(RELAY_DATA, 65) } else { [] } }
+                t.c.circuits[0].streams[i].room = WINDOW
+                let cell = RelayCell { hop: 0, command: 2, stream: t.c.circuits[0].streams[i].id, data: Vec.filled<u8>(size, 65), digest: [0; 20] }
+                if (try t.c.stream_cell(0, cell)).is_err() { fail verify.Refused {} }
+                if a is .Piece { t.seen.quiet = 0 } else { t.seen.noted = t.seen.quiet }
+            }
+            .HalfMinute => {
+                t.seen.quiet += 1
+                t.seen.spent += 1
+                if t.slip is .Hurry { t.c.start_deadline_ms = 61_000 }
+                if t.slip is .Endless { t.c.start_deadline_ms = t.c.now_ms + START_MS }
+                let _ = try t.c.tick(1000 + t.seen.spent * 30_000)
+            }
+        }
+        t.seen.link = !t.c.broken
+        t.seen.asking = !t.c.broken && t.c.circuits.any({ x => x.goal is .Directory && !x.dead && !x.streams.is_empty() })
+    }
+    fn observe(t: Self) -> LoadState { t.seen }
+}
+
+test "a slow relay list arrives in full, and neither silence nor a trickle without end keeps the client waiting" {
+    for ready in [false, true] {
+        let spec = verify.spec<LoadRules, LoadState, LoadAct>(LoadRules { ready })
+        let space = spec.explore(.{ name: "loading", deadlock: false })
+        let t = LoadTrial.new(ready, .Nothing)
+        spec.try_conform(space, mut t, .{ name: "loading" }).assert_proved()
+        t.slip = .NotesCount
+        verify.breaks("error answers count as progress", spec.try_conform(space, mut t, .{ name: "loading" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+        if ready { continue }
+        for (slip, why) in [(LoadSlip.Hurry, "a minute for everything"), (.Endless, "no limit for everything")] {
+            t.slip = slip
+            verify.breaks(why, spec.try_conform(space, mut t, .{ name: "loading" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+        }
+    }
+}
+
+test "a compressed document is unpacked, and one that is damaged or unpacks to too much is refused" {
+    let text = std.bytes.of_str("a relay list, again and again: a relay list, a relay list")
+    let head = "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n"
+    let packed = std.bytes.of_str("${head}Content-Encoding: deflate\r\n\r\n")
+    let bomb = packed.clone()
+    packed.push_bytes(std.compress.deflate.deflate_zlib(text))
+    assert unpacked(packed)? == text
+    assert (try unpacked(packed[0..packed.len() - 6])).is_err()
+    bomb.push_bytes(std.compress.deflate.deflate_zlib(Vec.filled<u8>(MAX_DOCUMENT + 1, 65)))
+    assert bomb.len() < 100_000 && (try unpacked(bomb)).is_err()
+    for said in ["", "Content-Encoding: identity\r\n"] {
+        let plain = std.bytes.of_str("$head$said\r\n")
+        plain.push_bytes(text)
+        assert unpacked(plain)? == text
+    }
+    // What a document says about itself does not count.
+    let liar = std.bytes.of_str("$head\r\n\r\ncontent-encoding: deflate\r\n")
+    assert unpacked(liar)? == std.bytes.of_str("\r\ncontent-encoding: deflate\r\n")
+}

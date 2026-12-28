@@ -52,7 +52,7 @@ For the standalone probe only, `tor/live DIR` runs the test network and its forw
 
 - **Native client.** It loads the directory, gets a page from an onion service, and moves 3 MB down and 1.5 MB up at the same time without damage. It gives a reason when an address is not served.
 - **Refusals.** It refuses an entry relay with the wrong key, and a relay list that one of three authorities signed.
-- **A network that is not ready.** The client keeps asking for up to a minute when the entry relay is busy or lists too few relays. A forged list still ends the connection at once.
+- **A network that is not ready.** The client keeps asking for up to a minute when the entry relay is busy or lists too few relays. A list that is still arriving may take longer. A forged list still ends the connection at once.
 - **Lost relays.** Two of the eight relays are killed while a client keeps connecting. The client builds new paths. Every connection must be answered. One that meets a dead relay can take 15 seconds longer, or more if it meets several.
 - **One local file in Chrome.** The whole client is one HTML file opened from disk. It reaches the onion service. The forwarder's record of the traffic contains no onion address, request, or answer. The page contacts nothing else.
 - **Failures in Chrome.** Without the forwarder, the page stops. When the forwarder changes one bit, the page notices and stops.
@@ -110,16 +110,46 @@ A relay keeps only the descriptor with the highest revision number. `tor/revisio
 - **It hides the exact clock.** It does not hide the time altogether. A relay that knows how large the steps are on average can estimate the seconds since the period began, to about three minutes after one day. It already knows when the upload arrived, so it learns only whether the clock is wrong by much more than that.
 - **Two tabs with one address.** They do not share a saved time unless they share a browser. A tab whose clock is behind is refused until its clock passes the other's last upload.
 
-## Check against the public directory
+## The full relay list
 
-`tor.archive` runs the client's directory code on public Tor documents saved from [CollecTor](https://collector.torproject.org). It opens no connection.
+A saved list of the real network shows what the client does with one of full size. By hand, and once:
+
+```sh
+tor/fetch-archive ~/tor-list
+```
+
+It downloads about 30 MB from the Tor Project's websites: the relay list of 13 December 2026, 12:00, the authorities' certificates, the microdescriptors of that month and the one before from [CollecTor](https://collector.torproject.org), and the authorities' identities from Tor's source. It contacts no relay. The directory must be outside the repository. No check downloads anything.
+
+`tor.archive` runs the client's directory code on it, natively and without a network:
 
 ```sh
 .toolchain/blood-0.0.24/blood build tor.archive.main -o build/tor-archive
-build/tor-archive AUTHORITIES CERTS CONSENSUS MICRODESCS "$(date +%s)"
+cd ~/tor-list && build/tor-archive authorities certs consensus microdescs "$(cat time)"
 ```
 
-`AUTHORITIES` lists the `v3ident` values from Tor's `auth_dirs.inc`, one per line. Remove the `@type` lines from the saved documents first. On 27 December 2026 it accepted a list of 9,969 relays signed by nine authorities. It refused the same list with one changed byte, with four signatures, and a day later. This is a manual check, not part of the test suite.
+It accepts the list of 9,953 relays, finds the keys of all 9,938 that can be used, and refuses the same list a day later.
+
+`tor/check-list` loads the list in the real page, in Chrome and Firefox, through the reference Snowflake broker, volunteer and server:
+
+```sh
+tor/check-list ~/tor-list
+RATE=100000 DELAY=300 CPU=6 ENGINES=chrome LIMIT_MS=100000 tor/check-list ~/tor-list
+```
+
+Behind the server is `tor/stand`, a stand-in for the bridge. It has the bridge's half of the link and serves the saved documents. A real bridge with this list would try to reach the public relays in it. The page's clock is set to the time of the list. `RATE` is in bytes for each second, `DELAY` in milliseconds, and `CPU` makes Chrome's processor slower. Measured on 28 December 2026, one run each:
+
+| Connection | Before compression | Now |
+| --- | --- | --- |
+| Chrome, no limit | 1.2 s, 9.4 MB | 0.5 s, 2.2 MB |
+| Firefox, no limit | 1.2 s, 9.4 MB | 0.7 s, 2.2 MB |
+| Chrome, 200 kB/s and 200 ms | 47 s | 14 s |
+| Chrome, 500 kB/s and 100 ms, processor six times slower | | 6 s |
+| Chrome, 100 kB/s and 300 ms, processor six times slower | never: it stopped after 60 s | 26 s |
+
+The Tor client's memory grows to 19 MB. The tab's process needs up to 60 MB more than before. The longest pause of the page is 0.14 s, or 0.9 s with the slower processor, while it checks the list. How fast real volunteers are is not known.
+
+- The client asks for compressed documents. It gives up after a minute in which no document grows, and after ten minutes in any case.
+- Every visit loads the whole list again. If the page saved it, about 0.9 MB would be left, because the signed list is new every hour and 300 to 650 relays change their details each day. That is not built.
 
 ## First test on the public network
 
@@ -201,8 +231,8 @@ revive the link. The host must bootstrap a fresh client. A wrong system
 clock can therefore prevent a connection.
 
 The workspace onion bundle allows ten seconds for the first volunteer
-to open, then 65 seconds for Wasm initialization and directory readiness.
-The Tor client also has its own 60-second startup deadline. On failure the
+to open, then 605 seconds for Wasm initialization and directory readiness.
+The Tor client itself gives up sooner, after a minute without progress. On failure the
 browser retires that attempt once, detaches its handlers and reports every
 pending job lost to the core. The existing sealed queue controls resends.
 A delayed close or error from a retired attempt cannot replace the new

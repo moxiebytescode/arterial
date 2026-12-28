@@ -1,0 +1,347 @@
+/// `tor.stand DIR PORT`: a stand-in for the bridge behind a Snowflake server. It answers one-hop directory circuits
+/// from the documents that tor/fetch-archive saved in DIR, and nothing else. It connects to nobody, and has one client at
+/// a time, the newest. DIR/bridge has what tor/stand/serve made for it. RATE limits the bytes it sends each second and DELAY adds milliseconds to them, as a
+/// distant network would.
+namespace tor.stand
+
+/// One request and its answer.
+struct Page { id: u64, asked: Vec<u8>, body: Vec<u8> = [], sent: u64 = 0, credit: u64 = 500, answered: bool = false }
+
+/// The bridge's TLS certificate, and the seeds of its Ed25519 identity and signing key.
+struct Badge { cert: Vec<u8>, identity: [u8; 32], signing: [u8; 32] }
+
+/// What a client asked for. TLS is outside.
+struct Visitor {
+    /// Cells begin once the client has said which versions it knows.
+    greeted: bool = false
+    cells: Vec<u8> = []
+    circuit: u32 = 0
+    hops: Vec<tor.Hop> = []
+    credit: u64 = 1000
+    pages: Vec<Page> = []
+}
+
+struct Library { badge: Badge, certs: Vec<u8>, papers: Vec<u8>, consensus: Vec<u8>, micros: Map<str, str> }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let a = std.os.args()
+            if a.len() != 2 { fail tor.Bad { why: "usage: tor.stand DIR PORT" } }
+            let port = tor.number(a[1])?
+            let library = open_library(a[0])?
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Stdio.eprintln("stand-in bridge: ${library.micros.len()} microdescriptors")
+            let server = tls_server(a[0])?
+            defer server.close()
+            serve(listener, server, library)?
+            0
+        } catch {
+            tor.Bad { why } => { std.sys.Stdio.eprintln("FAIL $why"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("FAIL $kind at $path"); 1 }
+        }
+    }
+}
+
+fn open_library(dir: str) -> Library needs { std.sys.Fs } fails { tor.Bad, std.sys.IoError } {
+    let raw: Vec<Vec<u8>> = []
+    for line in std.text.from_utf8_lossy(std.sys.Fs.read("$dir/bridge/keys")?).lines() {
+        raw.push((try std.enc.hex_decode_vec(line)).ok() ?? fail tor.Bad { why: "bad key file" })
+    }
+    if raw.len() != 2 { fail tor.Bad { why: "bad key file" } }
+    let chain = (try tls.cfg_chain_pem(std.sys.Fs.read("$dir/bridge/cert.pem")?)).ok() ?? fail tor.Bad { why: "bad certificate" }
+    let badge = Badge { cert: chain[0].clone(), identity: tor.array32(raw[0]), signing: std.crypto.sha256(raw[0]) }
+    let papers = "master-key-ed25519 ${std.enc.base64_str(std.crypto.ed25519_public(badge.identity), .StandardNoPad)}\nfingerprint ${std.enc.hex_str(raw[1])}\nntor-onion-key ${std.enc.base64_str(std.crypto.x25519_public(badge.signing), .StandardNoPad)}\n"
+    let micros: Map<str, str> = Map.new()
+    let text = "\n${tor.text_of(std.sys.Fs.read("$dir/microdescs")?)?}"
+    for part in text.split("\nonion-key\n") {
+        if part.is_empty() { continue }
+        let whole = if part.ends_with("\n") { "onion-key\n$part" } else { "onion-key\n$part\n" }
+        micros.insert(tor.digest_name(std.crypto.sha256(whole)), whole)
+    }
+    Library { badge, certs: std.sys.Fs.read("$dir/certs")?, papers: std.bytes.of_str(papers), consensus: std.sys.Fs.read("$dir/consensus")?, micros }
+}
+
+fn tls_server(dir: str) -> tls.TlsServer needs { std.sys.Fs } fails { tor.Bad, std.sys.IoError } {
+    let (cert, key) = (std.sys.Fs.read("$dir/bridge/cert.pem")?, std.sys.Fs.read("$dir/bridge/key.pem")?)
+    let own = match try tls.ServerIdentity.from_pem(cert, key, []) {
+        .Ok(own) => own
+        .Err(e) => fail tor.Bad { why: "the bridge's certificate: $e" }
+    }
+    match move (try tls.TlsServer.from_config(tls.ServerConfig { identities: [own], fallback: .Some(0) })) {
+        .Ok(server) => server
+        .Err(e) => fail tor.Bad { why: "the bridge's TLS: $e" }
+    }
+}
+
+fn serve(listener: std.os.Fd, server: tls.TlsServer, library: Library)
+    needs { std.sys.Net, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let (rate, delay) = (setting("RATE"), setting("DELAY"))
+    std.sys.Net.set_nonblocking(listener, true)?
+    let fd = newcomer(listener)
+    while true {
+        // A browser that starts again has a new connection, so a newcomer ends the talk before.
+        let next = try talk(fd, listener, server, library, rate, delay)
+        std.sys.Net.close_quiet(move fd)
+        match move next {
+            .Ok(other) => fd = other
+            .Err(e) => { std.sys.Stdio.eprintln("a client left: ${e.why}"); fd = newcomer(listener) }
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn newcomer(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        if (try std.sys.Net.accept_nonblocking(listener)) is .Ok(fd) { return fd }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// Reads what is there. An end or an error ends the client.
+fn hear(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net } fails { tor.Bad } {
+    let n = try { std.sys.Net.recv_upto(fd, mut rx, 65536)? } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return false
+        std.sys.IoError { .. } => fail tor.Bad { why: "its connection broke" }
+    }
+    if n == 0 { fail tor.Bad { why: "it closed the connection" } }
+    true
+}
+
+fn talk(fd: std.os.Fd, listener: std.os.Fd, server: tls.TlsServer, library: Library, rate: u64, delay: u64)
+    -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { tor.Bad } {
+    let lost = "its connection broke"
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() { fail tor.Bad { why: lost } }
+    // What follows the handshake may arrive with its end.
+    let rx = std.bytes.Bytes.new()
+    let session = shake(fd, server, mut rx)?
+    let tls_done = std.bytes.Bytes.new()
+    defer session.close_notify(mut tls_done)
+    let visitor = Visitor {}
+    let plain = std.bytes.Bytes.new()
+    // Bytes and when they leave.
+    let late: Vec<(u64, Vec<u8>)> = []
+    let wire = std.bytes.Bytes.new()
+    let sent = 0u64
+    let (allowed, last) = (0u64, now_ms())
+    loop {
+        let busy = hear(fd, mut rx)?
+        let out = std.bytes.Bytes.new()
+        loop {
+            let control = std.bytes.Bytes.new()
+            let opened = (try session.open(mut rx, mut plain, mut control)).ok() ?? fail tor.Bad { why: "bad TLS record" }
+            wire.push_bytes(control)
+            match opened {
+                .NeedMore => break
+                .PeerClosed => fail tor.Bad { why: "it said goodbye" }
+                _ => {}
+            }
+        }
+        if !plain.is_empty() { visitor.hear(library, plain, mut out)?; plain.clear() }
+        let now = now_ms()
+        allowed = if rate == 0 { 1 << 20 } else { std.num.min(allowed + rate * (now - last), 65_536_000) }
+        last = now
+        let room = if rate == 0 { allowed } else { allowed / 1000 }
+        if room >= 514 && wire.len() - sent < 1 << 18 {
+            let used = visitor.speak(room, mut out)
+            if rate > 0 { allowed -= used * 1000 }
+        }
+        if !out.is_empty() { late.push((now + delay, out.into_vec())) }
+        while late.len() > 0 && late[0].0 <= now {
+            let .Some(part) = late.try_remove(0) else { break }
+            let at = 0u64
+            while at < part.1.len() {
+                let end = std.num.min(at + 16384, part.1.len())
+                let tx = std.bytes.Bytes.with_capacity(tls.sealed_len(end - at))
+                if session.seal(part.1[at..end], mut tx).is_err() { fail tor.Bad { why: "TLS failed" } }
+                wire.push_bytes(tx)
+                at = end
+            }
+        }
+        while sent < wire.len() {
+            let n = try { std.sys.Net.send_from(fd, wire, sent)? } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => break
+                std.sys.IoError { .. } => fail tor.Bad { why: lost.clone() }
+            }
+            sent += n
+        }
+        if sent == wire.len() { wire.clear(); sent = 0 }
+        if !busy {
+            if (try std.sys.Net.accept_nonblocking(listener)) is .Ok(other) { return other }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+}
+
+fn shake(fd: std.os.Fd, server: tls.TlsServer, mut rx: std.bytes.Bytes) -> tls.Session needs { std.sys.Net, std.sys.Clock } fails { tor.Bad } {
+    let hs = server.handshake(std.crypto.sha256("stand-in ${std.sys.Clock.now()}"))
+    let tx = std.bytes.Bytes.new()
+    loop {
+        match try hear(fd, mut rx) {
+            .Ok(true) => {}
+            .Ok(false) => { std.sys.Clock.sleep(std.time.millis(1)); continue }
+            .Err(e) => { let _ = hs.abort(); fail tor.Bad { why: e.why.clone() } }
+        }
+        let step = try hs.step(mut rx, mut tx)
+        let _ = try std.sys.Net.send(fd, tx)
+        tx.clear()
+        match move step {
+            .Ok(.NeedMore { hs: next }) => hs = next
+            .Ok(.Established { session, .. }) => return session
+            .Err(e) => fail tor.Bad { why: "TLS handshake: $e" }
+        }
+    }
+}
+
+fn setting(name: str) -> u64 needs { std.sys.Env } { tor.parsed(std.sys.Env.var(name) ?? "0") ?? 0 }
+fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+fn Visitor.hear(mut v: Visitor, library: Library, bytes: [u8], mut tx: std.bytes.Bytes) fails { tor.Bad } {
+    v.cells.push_bytes(bytes)
+    loop {
+        let r = tor.Reader { at: 0 }
+        let .Ok((circuit, command, body)) = try tor.read_cell(v.cells, mut r, !v.greeted) else { break }
+        v.cells = std.slice.to_vec(v.cells[r.at..])
+        if !v.greeted {
+            v.greeted = true
+            tx.push_bytes(library.badge.greeting())
+            continue
+        }
+        match command {
+            5 => {
+                // CREATED_FAST: our half, and a proof that both sides have the same keys.
+                let ours = tor.sha3(["stand-in circuit", library.badge.identity, body[0..20]])
+                let seed = std.slice.to_vec(body[0..20])
+                seed.push_bytes(ours[0..20])
+                seed.push(0)
+                let answer = std.slice.to_vec(ours[0..20])
+                answer.push_bytes(std.crypto.sha1(seed))
+                v.hops = [tor.fast_keys(body[0..20], answer)?.reversed()]
+                v.circuit = circuit
+                v.credit = 1000
+                v.pages = []
+                put(circuit, 6, answer, mut tx)
+            }
+            3 if circuit == v.circuit => v.relayed(library, tor.open_relay(mut v.hops, move body)?, mut tx)
+            // No other circuit begins here: this bridge knows no relay.
+            10 => put(circuit, 4, [0u8], mut tx)
+            _ => {}
+        }
+    }
+}
+
+fn Visitor.relayed(mut v: Visitor, library: Library, cell: tor.RelayCell, mut tx: std.bytes.Bytes) {
+    match cell.command {
+        13 => { v.pages.push(Page { id: cell.stream, asked: [] }); v.relay(4, cell.stream, [], mut tx) }
+        2 => for p in mut v.pages {
+            if p.id != cell.stream || p.answered { continue }
+            p.asked.push_bytes(cell.data)
+            let line = std.text.from_utf8_lossy(p.asked)
+            if !line.ends_with("\r\n\r\n") { continue }
+            p.answered = true
+            p.body = library.answer(line)
+        }
+        5 => {
+            if cell.stream == 0 { v.credit += 100 }
+            for p in mut v.pages { if p.id == cell.stream { p.credit += 50 } }
+        }
+        _ => {}
+    }
+}
+
+fn put(circuit: u32, command: u8, body: [u8], mut tx: std.bytes.Bytes) {
+    let end = tx.len() + 514
+    tx.push_u32_be(circuit)
+    tx.push_byte(command)
+    tx.push_bytes(body)
+    while tx.len() < end { tx.push_byte(0) }
+}
+
+fn Visitor.relay(mut v: Visitor, command: u8, stream: u64, data: [u8], mut tx: std.bytes.Bytes) {
+    let (body, _) = tor.seal_relay(mut v.hops, command, stream, data)
+    put(v.circuit, 3, body, mut tx)
+}
+
+/// One cell of each answer in turn, as a relay does, until `allowed` bytes or the windows end. Returns the bytes used.
+fn Visitor.speak(mut v: Visitor, allowed: u64, mut tx: std.bytes.Bytes) -> u64 {
+    let used = 0u64
+    let moved = true
+    while moved {
+        moved = false
+        for i in 0..v.pages.len() {
+            if used + 514 > allowed || v.credit == 0 { return used }
+            let p = v.pages[i]
+            if !p.answered || p.credit == 0 { continue }
+            let id = p.id
+            let end = std.num.min(p.sent + tor.RELAY_DATA, p.body.len())
+            if p.sent == end {
+                v.pages[i].answered = false
+                v.pages[i].body = []
+                v.relay(3, id, [6u8], mut tx)
+                continue
+            }
+            let part = std.slice.to_vec(p.body[p.sent..end])
+            v.pages[i].sent = end
+            v.pages[i].credit -= 1
+            v.credit -= 1
+            v.relay(2, id, part, mut tx)
+            used += 514
+            moved = true
+        }
+    }
+    used
+}
+
+/// VERSIONS, CERTS and NETINFO: the identity certifies a signing key, which certifies the TLS certificate.
+fn Badge.greeting(b: Badge) -> Vec<u8> {
+    let cell = std.bytes.Bytes.new()
+    cell.push_bytes([0u8, 0, 7, 0, 4, 0, 4, 0, 5])
+    let signing = certificate(4, 1, std.crypto.ed25519_public(b.signing), b.identity, true)
+    let link = certificate(5, 3, std.crypto.sha256(b.cert), b.signing, false)
+    cell.push_bytes([0u8, 0, 0, 0, 129])
+    cell.push_u16_be((1 + 3 + signing.len() + 3 + link.len()).to_u16())
+    cell.push_byte(2)
+    for (kind, cert) in [(4u8, signing), (5, link)] {
+        cell.push_byte(kind)
+        cell.push_u16_be(cert.len().to_u16())
+        cell.push_bytes(cert)
+    }
+    cell.push_bytes([0u8, 0, 0, 0, 8])
+    for _ in 0..tor.CELL_BODY { cell.push_byte(0) }
+    cell.into_vec()
+}
+
+/// cert-spec, "Ed25519 certificates". It lasts for ever, because the page's clock is set to the time of the list.
+fn certificate(kind: u8, subject: u8, key: [u8; 32], signer: [u8; 32], names: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([1u8, kind])
+    out.push_u32_be(0x7fffffff)
+    out.push_byte(subject)
+    out.push_bytes(key)
+    if names { out.push_bytes([1u8, 0, 32, 4, 0]); out.push_bytes(std.crypto.ed25519_public(signer)) } else { out.push_byte(0) }
+    let signature = std.crypto.ed25519_sign_bytes(signer, out)
+    out.push_bytes(signature)
+    out.into_vec()
+}
+
+/// The document is compressed if the request accepts that, as at every directory cache.
+fn Library.answer(l: Library, request: str) -> Vec<u8> {
+    let packed = request.contains("\r\nAccept-Encoding: deflate\r\n")
+    let name = request.split(" ")[1].clone()
+    let body: Vec<u8> = []
+    match name {
+        "/tor/server/authority" => body = l.papers.clone()
+        "/tor/keys/all" => body = l.certs.clone()
+        "/tor/status-vote/current/consensus-microdesc" => body = l.consensus.clone()
+        _ if name.starts_with("/tor/micro/d/") => for digest in name["/tor/micro/d/".len()..].clone().split("-") {
+            if l.micros.lookup(digest) is .Some(text) { body.push_bytes(std.bytes.of_str(text)) }
+        }
+        _ => {}
+    }
+    if body.is_empty() { return std.bytes.of_str("HTTP/1.0 404 Not found\r\n\r\n") }
+    if packed { body = std.compress.deflate.deflate_zlib(body) }
+    let out = std.bytes.of_str("HTTP/1.0 200 OK\r\nContent-Encoding: ${if packed { "deflate" } else { "identity" }}\r\nContent-Length: ${body.len()}\r\n\r\n")
+    out.push_bytes(body)
+    out
+}
