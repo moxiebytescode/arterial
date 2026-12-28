@@ -126,7 +126,7 @@ Opening an app brings up one opaque window. The app keeps its icon in the title 
 | Chat | Overlapping bubbles | Rooms and direct messages |
 | Directory | Address book | Find people and list your profile |
 | Files | Folder | Organize and share files |
-| Settings | Gear | Motion and workspace details |
+| Settings | Gear | Animation, file limit and community key |
 
 Pulse has no dock icon. The heartbeat in the system bar opens it and hides it again.
 
@@ -194,7 +194,7 @@ Corners are square everywhere. Draw icons for Arterial in its 64-unit SVG view b
 
 **Help.** Keep Help available in the system bar before and after unlock. Each app has a question mark in its title bar that opens the relevant topic without changing the app. Pair the topic list with a scrollable article. On narrow screens, use a native topic selector above the article.
 
-**Chat and Directory.** Mark the selected conversation with a red rule on its left. Keep the thread header visible while messages scroll. Limit each message to the smaller of 75% and 560px on wider screens, or 88% on narrow screens. In Directory, pair the profile visibility explanation with its button inside one outlined group. Separate members with rules.
+**Chat and Directory.** Mark the selected conversation with a red rule on its left. Keep the thread header visible while messages scroll. Limit each message to the smaller of 75% and 560px on wider screens, or 88% on narrow screens. In Directory, pair the profile visibility explanation with its button inside one outlined group. Separate members with rules. Show part of a key beside a name only where two people share that name.
 
 **Files.** Show the current folder path above the file list. On narrow screens, place locations in one row and let the selected file fill the window. When opened from Chat, keep the destination and Cancel visible above the toolbar.
 
