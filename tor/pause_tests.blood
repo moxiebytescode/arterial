@@ -1,0 +1,93 @@
+/// A paused connection. The window is 500 cells, counted here in fifties, because Tor grants room for 50 at a
+/// time. While paused nothing is granted, so at most ten fifties arrive. A far side that sends more is cut off.
+namespace tor
+
+@derive(Copy, Eq, Hash, Show)
+struct PauseRoom { fifties: u64, paused: bool, cut: bool }
+@derive(Copy, Eq, Show)
+enum PauseAct { Fifty, Pause, Resume }
+@derive(Copy)
+struct PauseRule {}
+impl verify.Named<PauseAct> for PauseRule { fn action_name(_m: Self, a: PauseAct) -> str { "$a" } }
+impl verify.Model<PauseRoom, PauseAct> for PauseRule {
+    fn init(_m: Self, mut out: Vec<PauseRoom>) { out.push(PauseRoom { fifties: 10, paused: false, cut: false }) }
+    fn actions(_m: Self, s: PauseRoom, mut out: Vec<PauseAct>) { if !s.cut { for a in [PauseAct.Fifty, .Pause, .Resume] { out.push(a) } } }
+    fn step(_m: Self, s: PauseRoom, a: PauseAct) -> Option<PauseRoom> {
+        if s.cut { return .None }
+        .Some(match a {
+            .Fifty => if s.fifties == 0 { PauseRoom { fifties: 0, paused: true, cut: true } } else { PauseRoom { fifties: s.fifties - if s.paused { 1 } else { 0 }, paused: s.paused, cut: false } }
+            .Pause => PauseRoom { fifties: s.fifties, paused: true, cut: false }
+            .Resume => PauseRoom { fifties: 10, paused: false, cut: false }
+        })
+    }
+}
+
+/// The real host and a real caller who sends whatever it wants. With `deaf`, the host forgets the pause.
+struct PauseCall { t: CallsTown, h: u64, e: u64, here: u64, there: u64, sent: u64, paused: bool, deaf: bool }
+fn PauseCall.start(deaf: bool) -> PauseCall {
+    (try PauseCall.connect(deaf)).ok() ?? { assert false; PauseCall.start(deaf) }
+}
+fn PauseCall.connect(deaf: bool) -> PauseCall fails { Bad } {
+    let t = calls_town(8)
+    let h = t.host([calls_member(1)])?
+    let e = t.enter()
+    t.list(e, CALLS_LIST, [])?
+    let there = t.call(e, 1, CALLS_PORT, 1)?
+    let here = t.incoming(h)[0].0
+    PauseCall { t, h, e, here, there, sent: 0, paused: false, deaf }
+}
+fn PauseCall.is_cut(p: PauseCall) -> bool { p.t.ends[p.h].heard.contains(.Closed(p.here)) }
+
+impl verify.Sut<PauseRoom, PauseAct> for PauseCall {
+    fn reset(mut p: Self) { p = PauseCall.start(p.deaf) }
+    fn apply(mut p: Self, a: PauseAct) fails { verify.Refused } {
+        if p.is_cut() { fail verify.Refused {} }
+        match a {
+            .Pause => { p.paused = true; if !p.deaf { p.t.ends[p.h].c.pause(p.here, true) } }
+            .Resume => { p.paused = false; p.t.ends[p.h].c.pause(p.here, false) }
+            .Fifty => {
+                // Whatever the host allowed, this caller sends.
+                for x in mut p.t.ends[p.e].c.circuits { if x.goal == .Meeting(p.there) { x.credit = 1000; for s in mut x.streams { s.credit = WINDOW } } }
+                p.sent += 1
+                assert p.t.ends[p.e].c.send(p.there, std.rand.stream_bytes(p.sent, 50 * RELAY_DATA))
+            }
+        }
+        if (try p.t.settle()).is_err() { fail verify.Refused {} }
+    }
+    fn observe(p: Self) -> PauseRoom {
+        let got = 0u64
+        for event in p.t.ends[p.h].heard { if event is .Data { bytes, .. } { got += bytes.len() } }
+        if p.is_cut() { return PauseRoom { fifties: 0, paused: true, cut: true } }
+        assert got == p.sent * 50 * RELAY_DATA
+        let room = 99u64
+        for x in p.t.ends[p.h].c.circuits { if x.goal == .Answer(p.here) { for s in x.streams { room = s.room / 50 } } }
+        PauseRoom { fifties: room, paused: p.paused, cut: false }
+    }
+}
+
+test "a paused connection brings at most one window, and a far side that sends more is cut off" {
+    let spec = verify.spec<PauseRule, PauseRoom, PauseAct>(PauseRule {})
+    let space = spec.explore(.{ name: "pause", deadlock: false })
+    let p = PauseCall.start(false)
+    spec.try_conform(space, mut p, .{ name: "pause" }).assert_proved()
+    p = PauseCall.start(true)
+    verify.breaks("the pause is forgotten", spec.try_conform(space, mut p, .{ name: "pause" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "a paused honest far side waits, keeps the rest and sends it later" {
+    let p = PauseCall.start(false)
+    let all = std.rand.stream_bytes(7, 700_000)
+    p.t.ends[p.h].c.pause(p.here, true)
+    assert p.t.ends[p.e].c.send(p.there, all)
+    p.t.settle()?
+    assert p.t.got(p.h, p.here).len() == WINDOW * RELAY_DATA
+    // The sender hears how much is not there yet: only what fits is reported, in steps of 50 cells.
+    assert !p.t.ends[p.e].heard.any({ x => x is .Pending { .. } })
+    p.t.ends[p.h].c.pause(p.here, false)
+    p.t.settle()?
+    assert p.t.got(p.h, p.here) == all
+    let last = 0u64
+    for x in p.t.ends[p.e].heard { if x is .Pending { conn, bytes } && conn == p.there { last = bytes } }
+    // 1406 cells: the last six were never confirmed.
+    assert last == 6 * RELAY_DATA
+}
