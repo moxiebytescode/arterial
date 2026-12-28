@@ -1,8 +1,5 @@
 // The Tor network this copy of the page was built for, or nothing.
 const torNetwork = $("network") ? text.decode(asBytes($("network").textContent)) : "";
-// The one address a Tor community dials. A page on HTTPS reaches the forwarder through its own host.
-const torForwarder = torNetwork.match(/^forwarder (127\.0\.0\.1:\d+)$/m)?.[1] ?? "127.0.0.1:17800";
-const torEndpoint = () => location.protocol === "https:" ? "wss://" + location.host + "/tor" : "ws://" + torForwarder + "/";
 const PORT = 80;
 
 // The tab has one Tor client. The first page starts it before a profile exists, and every community of the profile
@@ -12,10 +9,10 @@ let torLine = null;
 function torOpen(changed) {
   if (!torLine) {
     const line = torLine = {up:false,changed:new Set(),heard() {}};
-    line.client = torClient(torNetwork,forwarder(torEndpoint()),ready => {
+    line.client = torClient(torNetwork,snowflake(torNetwork,globalThis.RTCPeerConnection),ready => {
       line.up = ready;
       for (const hears of line.changed) hears(ready);
-    },(...event) => line.heard(...event));
+    },(...event) => line.heard(...event), paused => line.paused?.(paused));
   }
   torLine.changed.add(changed);
   return torLine;
@@ -28,7 +25,7 @@ function torEnd() {
 
 // Runs the Blood Tor client in this tab over a carrier, and knows no other way out. web/reconnect.blood
 // decides when to try again. A lost carrier ends every connection. The caller decides what to send again.
-function torClient(config, carrier, changed, heard) {
+function torClient(config, carrier, changed, heard, paused) {
   const now = () => BigInt(Date.now());
   const dialer = call("app_dialer_open");
   let current = null, live = null, timer, ended = false;
@@ -99,11 +96,16 @@ function torClient(config, carrier, changed, heard) {
       opened: () => step(1,n),
       // The relay speaks only after the client does.
       bytes: data => { if (!handle || !invoke("tor_receive",handle,data,now())) lost(); },
+      pause: () => { if (usable()) paused(true); },
+      resume: () => {
+        if (!handle || !invoke("tor_replace",handle)) return lost();
+        if (usable()) paused(false);
+      },
       lost
     });
     const self = {
       start: () => { start().catch(lost); },
-      tick() { if (handle && !gone && !invoke("tor_receive",handle,empty,now())) lost(); },
+      tick() { link.tick(); if (handle && !gone && !invoke("tor_receive",handle,empty,now())) lost(); },
       drop() {
         if (gone) return;
         gone = true;

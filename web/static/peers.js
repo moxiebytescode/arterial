@@ -48,7 +48,7 @@ function openPeers() {
       const address = client.host(name,bytes.subarray(0,32),bytes.subarray(32),BigInt(joined.size));
       name.fill(0);
       step(11,address,empty,at);
-      home?.changed(!!address,!!address);
+      if (home) { home.chat = home.bulk = !!address; home.changed(home.chat,home.bulk); }
     } else if (kind === 2) client.callers(about,bytes);
     else if (kind === 3) step(9,client.dial(about,bytes.subarray(0,32),bytes.subarray(32)),name,at);
     else if (kind === 4) {
@@ -73,6 +73,9 @@ function openPeers() {
   };
   const tor = torOpen(route);
   tor.heard = step;
+  tor.paused = paused => {
+    for (const home of joined.values()) home.changed(!paused && home.chat,!paused && home.bulk);
+  };
   if (tor.up) step(8,1n);
   return {
     join(at, home) {

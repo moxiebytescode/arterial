@@ -1,0 +1,67 @@
+namespace arterial.web
+
+/// The local volunteer advertises its own candidates. The browser initiates
+/// connectivity checks, so no browser candidate needs to go to the broker.
+pub fn snow_offer(sdp: str, fingerprint: str) -> str {
+    let clean = ""
+    for line in sdp.lines() {
+        if line.starts_with("a=candidate:") || line.starts_with("a=remote-candidates:") || line.starts_with("a=end-of-candidates") { continue }
+        if line.starts_with("c=") { clean.push("c=IN IP4 0.0.0.0\r\n") }
+        else if !line.is_empty() { clean.push(line.trim()); clean.push("\r\n") }
+    }
+    let offer = "{\"type\":\"offer\",\"sdp\":${std.json.encode(clean)}}"
+    "1.0\n{\"offer\":${std.json.encode(offer)},\"nat\":\"open\",\"fingerprint\":${std.json.encode(fingerprint)}}"
+}
+
+pub fn snow_answer(bytes: [u8]) -> str {
+    let .Ok(reply) = try std.json.Value.parse_bytes(bytes) else { return "" }
+    if reply.get_view("error").is_some() { return "" }
+    let .Some(answer) = reply.get_view("answer") else { return "" }
+    let .Some(text) = answer.as_str() else { return "" }
+    let .Ok(desc) = try std.json.Value.parse_bytes(text) else { return "" }
+    let .Some(kind) = desc.get_view("type") else { return "" }
+    if kind.as_str() != .Some("answer") { return "" }
+    let .Some(sdp) = desc.get_view("sdp") else { return "" }
+    sdp.as_str() ?? ""
+}
+
+priv enum SnowPhase { Waiting, Offering, Polling, Connecting, Carrying }
+
+pub struct Snow {
+    priv phase: SnowPhase = .Waiting
+    priv generation: u32 = 0
+    priv deadline: u64 = 0
+    priv last_open: u64 = 0
+}
+
+/// One broker poll per fresh peer connection. A late answer, close or data
+/// event cannot cross into the next one. A silent path also needs replacing.
+pub fn Snow.step(mut s: Snow, event: u32, id: u32, now: u64) -> str {
+    if event == 0 {
+        if s.last_open > 0 && now >= s.last_open + 120000 { return "end" }
+        if now < s.deadline { return "" }
+        if s.phase is .Waiting {
+            s.generation += 1
+            s.phase = .Offering
+            s.deadline = now + 15000
+            return "dial ${s.generation}"
+        }
+    } else if id != s.generation || s.phase is .Waiting { return "" }
+    else if event == 1 && s.phase is .Offering { s.phase = .Polling; return "poll" }
+    else if event == 2 && s.phase is .Polling { s.phase = .Connecting; return "answer" }
+    else if event == 3 && s.phase is .Connecting {
+        s.phase = .Carrying
+        s.deadline = now + 30000
+        if s.last_open == 0 { s.last_open = now; return "open" }
+        return "reopen"
+    } else if event == 5 && s.phase is .Carrying {
+        s.last_open = now
+        s.deadline = now + 30000
+        return "read"
+    } else if event != 4 { return "" }
+    s.phase = .Waiting
+    s.deadline = now + 1000
+    "close"
+}
+
+pub fn Snow.open() -> Snow { Snow {} }
