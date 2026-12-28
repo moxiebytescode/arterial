@@ -1,0 +1,37 @@
+#!/bin/bash
+set -euo pipefail
+export BLOOD_NO_VERDICT_CACHE=1 LC_ALL=C
+blood=.toolchain/blood-0.0.24/blood
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+suite=$1
+digest() { sort | sha256sum | cut -d' ' -f1; }
+# The three large packages can compile immediately. Discover the remaining
+# tests on a fourth runner and independently inventory all four groups there.
+case "$suite" in
+  replay|web) args=(-k "arterial.$suite.") ;;
+  tor) args=(-k tor.) ;;
+  other)
+    "$blood" test --list --skip-tag tape --json >"$dir/list"
+    jq -e '.ok and .listed > 0 and .listed == (.choices | length)' "$dir/list" >/dev/null
+    jq -r '.choices[].name' "$dir/list" | sort >"$dir/all"
+    for group in replay web tor other; do
+      .github/slice "$group" <"$dir/all" >"$dir/$group"
+      echo "expected_$group=$(digest <"$dir/$group")" >>"$GITHUB_OUTPUT"
+    done
+    cat "$dir"/{replay,web,tor,other} | sort | diff -u "$dir/all" -
+    args=(--exact)
+    while IFS= read -r name; do args+=(-k "$name"); done <"$dir/other"
+    ;;
+  *) exit 2 ;;
+esac
+if ! "$blood" test --release --skip-tag tape --json "${args[@]}" >"$dir/result"; then
+  cat "$dir/result" >&2
+  exit 1
+fi
+jq '{picked,executed,passed,cached,failed,skipped,refused}' "$dir/result"
+jq -e '.ok and .picked > 0 and .picked == (.choices | length) and
+  .picked == .executed and .executed == .passed and .cached == 0 and
+  .failed == 0 and .skipped == 0 and .refused == 0' "$dir/result" >/dev/null
+actual=$(jq -r '.choices[].name' "$dir/result" | digest)
+echo "$suite=$actual" >>"$GITHUB_OUTPUT"

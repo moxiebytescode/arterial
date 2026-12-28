@@ -155,12 +155,12 @@ fn outside(tor: bool) -> Outside fails { arterial.mailbox.Unwelcome, arterial.po
 /// Ada's browser, and Grace's in each community. `saved` is what a reload finds.
 struct Browser {
     out: Outside, tor: bool, slip: Mixup, saved: Disk, disk: Disk, sides: Vec<Side>, window: arterial.web.Window
-    grace: Vec<Side>, theirs: Vec<Disk>, now_ms: u64, drawn: u64, said: Said, history: str, reached: Map<str, Browser>
+    grace: Vec<Side>, theirs: Vec<Disk>, now_ms: u64, drawn: u64, said: Said
 }
 
 fn Browser.new(out: Outside, tor: bool, slip: Mixup) -> Browser fails { arterial.mailbox.Unwelcome, arterial.port.Unavailable, std.Malformed, std.NotFound } {
     let b = Browser { saved: out.mine.clone(), disk: Disk.empty(), sides: [], window: arterial.web.Window {}, grace: [], theirs: [], now_ms: START_MS, drawn: 0
-        said: .Quiet, history: "", reached: Map.new(), out: out.clone(), tor, slip }
+        said: .Quiet, out: out.clone(), tor, slip }
     for i in 0..2u64 {
         let files = std.hot.box_new<Disk>(b.out.graces[i].clone())
         let count = std.hot.box_new<u64>(900)
@@ -401,48 +401,52 @@ fn Browser.found(b: Browser) -> Vec<(str, Vec<arterial.Item>)> {
     out
 }
 
-impl verify.Sut<Homes, HomeAct> for Browser {
-    fn reset(mut b: Self) {
-        let slip = b.slip
-        let reached = std.mem.replace(mut b.reached, Map.new())
-        if reached.lookup("") is .Some(first) { b = first } else { let _ = reached.insert("", b.clone()) }
-        b.slip = slip
-        b.history = ""
-        b.reached = reached
-    }
-    fn apply(mut b: Self, a: HomeAct) fails { verify.Refused } {
-        // Every step is checked from the beginning, so the tabs after each history are remembered.
-        let history = "${b.history} $a"
-        let reached = std.mem.replace(mut b.reached, Map.new())
-        if reached.lookup(history) is .Some(then) { b = then } else {
+/// Conformance starts every trace at the root. Only an identical action prefix can
+/// reuse its snapshot. A new edge still runs on an independent copy of the real tabs.
+struct HomeWalk { initial: Homes, path: str, reached: Map<str, Browser>, seen: Map<str, Homes> }
+
+fn HomeWalk.start(b: Browser) -> HomeWalk {
+    let w = HomeWalk { initial: b.observe(), path: "", reached: Map.new(), seen: Map.new() }
+    w.reached.insert("", b.clone())
+    w
+}
+
+impl verify.Sut<Homes, HomeAct> for HomeWalk {
+    fn reset(mut w: Self) { w.path = "" }
+    fn apply(mut w: Self, a: HomeAct) fails { verify.Refused } {
+        let path = "${w.path} $a"
+        if w.seen.lookup(path).is_none() {
+            let .Some(b) = w.reached.lookup(w.path) else { fail verify.Refused {} }
             b.carry_out(a)
-            b.history = history.clone()
-            reached.insert(history, b.clone())
+            w.seen.insert(path.clone(), b.observe())
+            w.reached.insert(path.clone(), b)
         }
-        b.reached = reached
+        w.path = path
     }
-    fn observe(b: Self) -> Homes {
-        let found = b.found()
-        let s = Homes { open: b.sides.len() > 0, club: found.len() > 1, front: b.window.front, reading: [false; 2], got: [0; 2], unread: [0; 2]
-            direct: false, tor: false, strange: found.len() > 2 || b.sides.len() > 2, said: b.said }
-        for i in 0..std.num.min(found.len(), 2) {
-            let (name, items) = found[i]
-            if name != TITLES[i] { s.strange = true }
-            for item in items { if item.state is .Received && item.text == "Hello from ${TITLES[i]}" { s.got[i] += 1 } else { s.strange = true } }
-        }
-        for i in 0..std.num.min(b.sides.len(), 2) {
-            let side = b.sides[i]
-            s.unread[i] = b.window.seats[i].unread
-            s.reading[i] = side.shell.peer.is_some()
-            if b.window.seats[i].name != TITLES[i] { s.strange = true }
-            for item in if side.shell.client is .Some(c) { c.items.clone() } else { [] } { if item.text != "Hello from ${TITLES[i]}" { s.strange = true } }
-        }
-        for side in b.sides {
-            let record = if side.m.rooms is .Some(r) { r.tor.clone() } else { [] }
-            if arterial.web.Link.open(record, b.out.network) is .Some(link) { match link.way() { .Local => s.direct = true, .Tor => s.tor = true } }
-        }
-        s
+    fn observe(w: Self) -> Homes { w.seen.lookup(w.path) ?? w.initial }
+}
+
+fn Browser.observe(b: Browser) -> Homes {
+    let found = b.found()
+    let s = Homes { open: b.sides.len() > 0, club: found.len() > 1, front: b.window.front, reading: [false; 2], got: [0; 2], unread: [0; 2]
+        direct: false, tor: false, strange: found.len() > 2 || b.sides.len() > 2, said: b.said }
+    for i in 0..std.num.min(found.len(), 2) {
+        let (name, items) = found[i]
+        if name != TITLES[i] { s.strange = true }
+        for item in items { if item.state is .Received && item.text == "Hello from ${TITLES[i]}" { s.got[i] += 1 } else { s.strange = true } }
     }
+    for i in 0..std.num.min(b.sides.len(), 2) {
+        let side = b.sides[i]
+        s.unread[i] = b.window.seats[i].unread
+        s.reading[i] = side.shell.peer.is_some()
+        if b.window.seats[i].name != TITLES[i] { s.strange = true }
+        for item in if side.shell.client is .Some(c) { c.items.clone() } else { [] } { if item.text != "Hello from ${TITLES[i]}" { s.strange = true } }
+    }
+    for side in b.sides {
+        let record = if side.m.rooms is .Some(r) { r.tor.clone() } else { [] }
+        if arterial.web.Link.open(record, b.out.network) is .Some(link) { match link.way() { .Local => s.direct = true, .Tor => s.tor = true } }
+    }
+    s
 }
 
 /// The copies that must be caught, each with what it breaks.
@@ -460,7 +464,7 @@ fn apart(tor: bool) needs { std.test.Asserts } fails { arterial.mailbox.Unwelcom
     let spec = verify.spec<Together, Homes, HomeAct>(Together { tor })
     let space = spec.explore(.{ name: "communities", deadlock: true })
     assert space.states_len() == 262 && space.generated_edges() == 2229
-    let b = Browser.new(outside(tor)?, tor, .Nothing)?
+    let b = HomeWalk.start(Browser.new(outside(tor)?, tor, .Nothing)?)
     spec.try_conform(space, mut b, .{ name: "communities" }).assert_proved()
 }
 
@@ -469,7 +473,7 @@ fn caught(tor: bool) needs { std.test.Asserts } fails { arterial.mailbox.Unwelco
     let space = spec.explore(.{ name: "communities", deadlock: true })
     let out = outside(tor)?
     for (slip, what) in mixups() {
-        let broken = Browser.new(out, tor, slip)?
+        let broken = HomeWalk.start(Browser.new(out, tor, slip)?)
         verify.breaks(what, spec.try_conform(space, mut broken, .{ name: "communities" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
     }
 }
@@ -575,4 +579,28 @@ test "a new community connects the way the profile does, and a profile that hold
 
 test "the limit explains why a larger saved profile cannot add another community" {
     assert arterial.mailbox.Unfit.TorFull.words().contains("eight Tor communities or more")
+}
+
+/// The model visits each state once. Follow two longer paths through the same
+/// states and compare the walk with tabs that replay from scratch on every reset.
+test "a repeated prefix can branch after a crash without changing the other branch" {
+    for tor in [false, true] {
+        let first = Browser.new(outside(tor)?, tor, .Nothing)?
+        let cached = HomeWalk.start(first)
+        for fate in [Fate.Before, .After, .Before, .Lives, .After] {
+            let fresh = first.clone()
+            cached.reset()
+            assert cached.observe() == fresh.observe()
+            let actions: Vec<HomeAct> = [.Unlock, .Hear(0), .Read, .Lock, .Unlock, .AddClub(fate)]
+            if fate is .Lives { actions.push(.Lock) }
+            actions.push(.Unlock)
+            if fate is .Before { actions.push(.AddClub(.Lives)) }
+            for a in [HomeAct.Show(0), .Hear(1), .Stray(0), .Show(1), .Read, .Lock, .Unlock] { actions.push(a) }
+            for a in actions {
+                fresh.carry_out(a)
+                cached.apply(a)?
+                assert cached.observe() == fresh.observe()
+            }
+        }
+    }
 }

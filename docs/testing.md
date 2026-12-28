@@ -150,7 +150,7 @@ blood=.toolchain/blood-0.0.24/blood
   `web/link_tests.blood` catches a switch to a direct route. The startup regression in
   `tor/client.blood` also checks that rolling the clock back after timeout
   cannot revive the link. These checks cover neither anonymity nor public Tor.
-- **The network of a build** in `web/network_tests.blood`. 2,048 network files and builds: an ordinary build takes
+- **The network of a build** in `web/network_tests.blood`. 2,560 combinations with one or two STUN servers. An ordinary build takes
   only a file on this computer, one with the word `public` only a public file, and a check, release or CI
   run never one. Broken cases: a build that needs no word, one that ignores who runs it, and one that
   looks only at the entry. `web/check-build` shows the same with the real `web/bundle`, and catches a copy
@@ -296,8 +296,11 @@ code. `FIREFOX` names the program if `firefox` is not on the path. Firefox hides
 direct links need multicast DNS (UDP port 5353) on this computer. A firewall that drops it makes that part fail.
 
 `e2e/rules.blood`, part of `web/check peers`, checks three rules that live in the page's JavaScript, where
-no Blood test sees them. It runs the real page, then copies with one rule taken out. The run fails unless
-every copy is caught.
+no Blood test sees them. Three independent profiles run the original and permissive pages
+(`signatures`), both early-reply copies (`durability`), and both held-file cases (`revision`).
+Every copy must be caught. Each held write still gets the full 1.5-second observation window.
+The community checks split the live switching and reload sequence (`switching`) from the
+broken routing and transport separation cases (`isolation`).
 
 | Rule | How it is checked | Copies that must be caught |
 | --- | --- | --- |
@@ -319,7 +322,13 @@ copies above drop the rule too, since a changed script no longer matches the has
 The passkeys part of `web/check peers` uses Chrome's simulated keys. It also runs a copy of the page that keeps the profile
 key when a key is removed. There the removed key must get in again, so the new profile key is what keeps it out.
 
-The communities part of `web/check peers` runs two communities in one tab. It must fail for a copy that sends frames over the
+The devices check starts the three guest vaults independently and gathers
+their WebRTC offers concurrently. Ada accepts one offer at a time through her
+single pairing form. Both returning devices stay closed until the offline
+messages have reached the active participants. The test then reopens both
+profiles and checks each device’s delivery separately.
+
+The community checks in `web/check peers` run two communities in one tab. They must fail for a copy that sends frames over the
 link of whichever community is on screen, and for one that checks signatures with that community's keys. With `EARLIER`, the
 profile starts in the earlier page, and that page opens it once more after the second community was added. Its Tor
 communities use a stand-in for the network.
@@ -328,22 +337,93 @@ The last check in the table uses a stand-in for Tor and the other tabs' connecti
 
 ## How the checks stay fast
 
-`./check` and GitHub run the same commands.
+Run `./check` to execute all Blood tests, Chrome and Firefox (when installed).
+It sets `BLOOD_NO_VERDICT_CACHE=1` so Blood recomputes every verdict. Compiled
+artifacts can still be reused. The build policy check builds one plain page
+for both browsers. Rejected networks stop before the Wasm builds. Standalone
+browser checks build their own page.
+
+The mount test signals the wrapper immediately after writing the marker.
+It requires exit status 130 and checks the mount and encrypted files. A
+15-second watchdog fails the test if the wrapper hangs.
+
+The queue and two-tab models in `web/homes_tests.blood` and `web/peers_tests.blood`
+use `web/branch_tests.blood` to keep the previous path through each deterministic
+fixture. Each new branch starts from a copy of the live machine at the fork.
+The verifier observes the machine after each step. No snapshot survives the test.
+The queue check also compares five paths against newly opened tabs, changing
+which of four senders crosses the limit. The one-MiB packets still cross the real
+framing and transport code. Disabling the limit, leaving duplicate connections
+open, dropping both connections and missing dead lines must all cause drift.
+
+The community and onion address checks save snapshots by the entire action history
+within each test. Every new edge still runs against the implementation. The community
+test also compares branching histories after crashes with independent, uncached replays.
+The existing nine community mixups and three address faults still have to be caught.
 
 - **The Blood tests run optimized**, as the page itself is built. Overflow, bounds, contracts and assertions are checked
-  as before, and the slow models finish in under a second each. Only Blood's interpreter can hand a test a `std.Tape`,
+  as before. Only Blood's interpreter can hand a test a `std.Tape`,
   so such a test carries the tag `tape` and runs in a second pass. The optimized pass refuses an untagged one, which
   fails the run.
-- **`web/check peers` runs its parts at the same time.** Each part has its own directory and its own Chrome profiles.
+- **Local runs use the same scenario list as CI.** Each part has its own directory and profiles.
+  The launcher runs up to seven Chrome or two Firefox scenarios at once. A single browser command
+  checks a control and clicks it, or focuses a field and inserts text in Firefox. Chrome retains
+  its native input command. The driver retries only when the page confirms it took no action.
 
-On GitHub two more things apply. A release uses neither and runs everything from scratch.
+### Measuring test execution
 
-- **A job that passed is not run again while its inputs are the same.** The inputs are every tracked file except
-  Markdown, and the runner image, which supplies Clang, LLD, the browsers and FUSE. The compiler, the packages and the other
-  downloads are pinned in those files. `Secrets and scripts` always runs.
-- **Blood's build cache is kept between runs.** Blood names each entry by the hash of the sources, compiler and flags
-  that made it, and rebuilds whatever changed. Main saves the cache after a merge. Pull requests read it and cannot
-  write it.
+After `./setup`, run this twice to separate the first build from execution with
+compiled artifacts present. Compare the same invocation on both revisions and
+check the executed count. The real browser runs in `./check` are separate.
+
+```sh
+export BLOOD_NO_VERDICT_CACHE=1
+blood=.toolchain/blood-0.0.24/blood
+time "$blood" test --release --skip-tag tape --slowest 14
+time "$blood" test --tag tape
+```
+
+On the eight-core Linux machine, a repeat build with all verdicts recomputed
+took 51.16 seconds for the 372 optimized tests at `da6bcc4` and 21.50 seconds
+for 374 after the changes. GNU time reported 1,148,960 and 1,149,532 KiB peak RSS.
+The separate interpreter test took 1.41 seconds after the changes. These are
+single observations with different background load. The two-tab queue and
+connection tests still use the original packet sizes and state spaces.
+
+The full local `./check` took 238.36 seconds and passed in Chrome and Firefox.
+Firefox used disposable profiles with `media.peerconnection.ice.obfuscate_host_addresses`
+disabled. The original run with default address masking timed out on local pairing,
+so there is no comparable full-suite baseline. Public Tor was outside this run.
+
+### GitHub
+
+Every run checks secrets, scripts, types, lint, both Blood test modes and both
+browsers. Blood verdict reuse is off. Main saves compiled artifacts, pull requests
+can restore them, and version tags start from scratch.
+
+Replay, web and Tor tests compile in separate jobs. A fourth job lists every
+non-tape test and runs all remaining packages, including new ones. The Tests
+gate compares SHA-256 digests of sorted executed test names with the complete
+inventory. It requires zero cached verdicts, skips and refusals in each optimized
+job. The interpreter runs the tape tests separately.
+
+The build job runs the policy checks and packages the plain page with the three
+browser drivers. Each browser job verifies the archive digest before extracting
+it and runs its scenarios in a separate encrypted mount. Each line of
+`.github/browser-plan` starts a job. Jobs that need the localhost origin start one
+loopback server for their scenarios. More jobs can reduce
+elapsed time at the cost of more runner minutes and possible queueing.
+
+`e2e/pipeline_tests.blood` checks all 28 browser and scenario combinations
+against the plan. Every supported pair occurs exactly once. Only Chrome runs
+the passkey check. Copies missing or repeating the direct connection scenario
+must fail. GitHub runs the generated matrix with fail-fast disabled. The
+required Chrome and Firefox checks both wait for the entire matrix.
+
+For a tag, the independent release build runs alongside verification. The draft
+job requires both to succeed. It compares the release page with the SHA-256
+of the browser-tested page and checks the attached checksum before creating
+the draft. Only that job can write to the repository. It has no checkout.
 
 ## Not covered
 

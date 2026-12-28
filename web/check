@@ -20,9 +20,17 @@ finish_batch() {
   done >&2
 }
 blood=.toolchain/blood-0.0.24/blood
+prepared=false
+case "$mode/${2:-}" in
+  peers/--prepared|firefox/--prepared)
+    prepared=true
+    : "${3:?expected browser scenarios}"
+    case "$3" in *[!a-z" "]*|" "*) echo "check: invalid scenarios" >&2; exit 2 ;; esac
+    ;;
+esac
 if [ "$mode" = firefox ]; then
   browser=${FIREFOX:-$(command -v firefox)}
-  "$blood" build arterial.e2e.firefox.main -o build/firefox-pipe
+  $prepared || "$blood" build arterial.e2e.firefox.main -o build/firefox-pipe
 else
   browser=${CHROME:-$(command -v google-chrome || command -v chromium)}
 fi
@@ -75,14 +83,18 @@ if [ "$mode" = tor ]; then
   echo "PASS tor" >&2
   exit
 fi
-web/bundle
+# ./check can supply the plain page it just built. Standalone checks build their own.
+case "$mode/${2:-}" in
+  peers/--built|firefox/--built|peers/--prepared|firefox/--prepared) ;;
+  *) web/bundle ;;
+esac
 page=$PWD/build/arterial.html
 if [ "$mode" = interop ]; then
   # An edited page cannot keep the rule that only the original script runs.
   sed -e "s/script-src 'sha256-[^;]*; //" -e '/^boot().catch(crash);/r web/pq/interop.js' "$page" >"$dir/interop.html"
   page=$dir/interop.html
 fi
-"$blood" build arterial.e2e.baseline.main -o build/baseline
+$prepared || "$blood" build arterial.e2e.baseline.main -o build/baseline
 if [ "$mode" = files ]; then
   mkdir -p "$dir/out"
   dd if=/dev/urandom of="$dir/limit.bin" bs=1048576 count=256 status=none
@@ -96,36 +108,57 @@ if [ "$mode" = interop ]; then
   build/baseline "$browser" "$page" "$dir" interop
   exit
 fi
-"$blood" build arterial.e2e.site.main -o build/passkey-site
+$prepared || "$blood" build arterial.e2e.site.main -o build/passkey-site
 # With EARLIER naming a page built from an earlier version, a profile made there must open in this one.
 own=$dir
 [ "$mode" = passkeys ] || own=$dir/passkeys
 mkdir -p "$own"
 [ -z "${EARLIER:-}" ] || cp "$EARLIER" "$own/earlier.html"
-build/passkey-site "$own" &
-site=$!
-trap 'kill "$site" 2>/dev/null || true' EXIT
+# Only scenarios using the localhost origin need the shared fixture.
+if [ "$mode" = passkeys ]; then
+  parts=passkeys
+elif $prepared; then
+  parts=$3
+else
+  engine=Chrome
+  if [ "$mode" = firefox ]; then engine=Firefox; fi
+  parts=$(awk -v engine="$engine" '$1==engine { for (i=2;i<=NF;i++) print $i }' .github/browser-plan)
+  : "${parts:?missing browser plan}"
+fi
+site=
+for part in $parts; do
+  case "$part" in
+    passkeys|admins|switching|communities)
+      build/passkey-site "$own" &
+      site=$!
+      trap 'kill "$site" 2>/dev/null || true' EXIT
+      break ;;
+  esac
+done
 if [ "$mode" = passkeys ]; then
   build/baseline "$browser" "$page" "$dir" passkeys
 else
-  # The parts share nothing. Each has its own directory and its own browser profiles, so they run at the same time.
-  parts="focus keyless scripts rooms tabs direct devices rules communities admins"
-  # Only Chrome can simulate a security key.
-  [ "$mode" = firefox ] || parts="passkeys $parts"
   batch=
+  count=0
+  limit=7
+  if [ "$mode" = firefox ]; then limit=2; fi
   for part in $parts; do
     mkdir -p "$dir/$part"
     build/baseline "$browser" "$page" "$dir/$part" "$part" >"$dir/$part.log" 2>&1 &
     batch="$batch $!:$part"
-    # Keep at most two Firefox scenarios in memory.
-    if [ "$mode" = firefox ]; then
-      case $batch in *:*:*) finish_batch $batch; batch= ;; esac
+    count=$((count + 1))
+    if [ "$count" -eq "$limit" ]; then
+      finish_batch $batch
+      batch=
+      count=0
     fi
   done
   finish_batch $batch
   [ -z "$failed" ] || { echo "FAIL$failed" >&2; exit 1; }
   echo "PASS $mode" >&2
 fi
-kill "$site"
-wait "$site"
-trap - EXIT
+if [ -n "$site" ]; then
+  kill "$site"
+  wait "$site"
+  trap - EXIT
+fi
