@@ -1,0 +1,170 @@
+namespace arterial.e2e.baseline
+
+/// Each browser has one page. Read the high water mark of its largest renderer,
+/// including Wasm, before closing it or asking it to make the plaintext export.
+fn peak(dir: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    cmd.args = ["-c", r#"
+        for p in $(ps -eo pid,args | awk -v dir="$1" '/--type=renderer / && index($0,"--user-data-dir=" dir " ") {print $1}'); do
+            awk '/VmHWM/ {print $2}' "/proc/$p/status" 2>/dev/null
+        done | sort -nr | head -1
+    "#, "sh", dir.clone()]
+    std.sys.Process.run_status(cmd)?.stdout.trim().clone()
+}
+
+fn measure_files(s: Lab) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    let dir = s.dir
+    let a = arterial.e2e.Browser.start(s.chrome, "$dir/owner", "Owner")?
+    defer a.quit()
+    let b = arterial.e2e.Browser.start(s.chrome, "$dir/reader", "Reader")?
+    defer b.quit()
+    open(mut a, s, "create", "")?
+    invite_later(mut a)?
+    let invite = a.text("document.querySelector('#guestKey').value")?
+    a.click("#closeInvite")?
+    open(mut b, s, "accept", invite)?
+    pair(mut a, mut b)?
+    a.click("#nav-chat")?
+    a.click(".rooms [data-name=general]")?
+    b.click("#nav-chat")?
+    b.click(".rooms [data-name=general]")?
+    a.choose_file("#file", "$dir/over.bin")?
+    a.wait_for("one byte too many", "document.querySelector('#notice').innerText.includes('256') && !document.querySelector('#file').files.length")?
+    a.choose_file("#file", "$dir/limit.bin")?
+    a.click("#for-all")?
+    let start = std.sys.Clock.now()
+    a.click("#send")?
+    b.wait_for("the offer", "document.querySelector('[data-act=files-decline]')", 180_000)?
+    let offered = std.sys.Clock.now()
+    b.click("[data-act=files-take]")?
+    let progress = "Number(document.querySelector('#thread .progress')?.innerText.match(/([0-9]+)\\//)?.[1])"
+    b.wait_for("the first parts", "$progress >= 16", 120_000)?
+    let owner = peak("$dir/owner")?
+    let reader = peak("$dir/reader")?
+    b.click("#lock")?
+    b.wait_for("locked", "document.querySelector('#gate')")?
+    open(mut b, s, "resume", "")?
+    pair(mut a, mut b)?
+    b.click("#nav-chat")?
+    b.click(".rooms [data-name=general]")?
+    b.wait_for("the saved parts", "$progress >= 16")?
+    b.wait_for("more parts after reload", "$progress >= 100", 120_000)?
+    a.type_into("#text", "While the file is moving")?
+    let sent = std.sys.Clock.now()
+    a.click("#send")?
+    b.wait_for("chat during transfer", "document.querySelector('#thread').innerText.includes('While the file is moving') && document.querySelector('#thread .progress')")?
+    let delay = (std.sys.Clock.now() - sent) / 1_000_000
+    b.wait_for("a complete file", "document.querySelector('#thread [data-testid=save]')", 600_000)?
+    let end = std.sys.Clock.now()
+    std.sys.Stdio.eprintln("ok   268435456 bytes, 268435457 refused. Import ${(offered-start)/1_000_000} ms, transfer with reload ${(end-offered)/1_000_000} ms, chat $delay ms")
+    std.sys.Stdio.eprintln("     renderer peak KiB before reload: owner $owner, reader $reader. At completion: owner ${peak("$dir/owner")?}, reader ${peak("$dir/reader")?}")
+    std.sys.Stdio.eprintln("     storage: ${b.text("navigator.storage.estimate().then(x=>JSON.stringify(x))")?}")
+    b.click("#nav-Files")?
+    b.click(".places [data-arg=shared]")?
+    b.click(".entry[title='limit.bin']")?
+    b.download_to("$dir/out")?
+    let _ = b.eval("window.confirm = words => { window.warning=words; return true }; 0")?
+    b.click("[data-act=files-plain]")?
+    b.wait_for("an unencrypted copy warning", "window.warning?.includes('without encryption')")?
+    let path = "$dir/out/limit.bin"
+    let until = std.sys.Clock.now() + 180_000_000_000
+    while std.sys.Clock.now() < until {
+        if std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.len == 268435456 { return }
+        b.idle(100)?
+    }
+    fail arterial.e2e.Problem { what: "the copy did not finish" }
+}
+
+/// Watch the third member from before the first connection. All the tabs
+/// share one origin, so count writes by this tab, not by the entire browser.
+const OBSERVE: str = r#"(() => {
+    window.traffic = {packets:0, parts:0, replies:0, max:0, entries:[]};
+    window.BroadcastChannel = class extends BroadcastChannel {
+        constructor(name) {
+            super(name);
+            this.addEventListener('message', ({data}) => {
+                traffic.packets++;
+                traffic.max = Math.max(traffic.max,data.bytes.length);
+                if (data.reply && data.file) traffic.replies++;
+            });
+        }
+    };
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function(...args) {
+        if (this.name==='parts') traffic.parts++;
+        return put.apply(this,args);
+    };
+    const encrypt = crypto.subtle.encrypt.bind(crypto.subtle);
+    crypto.subtle.encrypt = (alg,key,plain) => {
+        if (alg.additionalData) traffic.entries = JSON.parse(new TextDecoder().decode(plain));
+        return encrypt(alg,key,plain);
+    };
+})()"#
+
+fn file_screens(mut b: arterial.e2e.Browser, dir: str, name: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    if b.firefox { return }
+    for width in [1280u64, 360] {
+        let _ = b.call("Emulation.setDeviceMetricsOverride", "{\"width\":$width,\"height\":800,\"deviceScaleFactor\":1,\"mobile\":false}")?
+        let _ = b.eval("Promise.all(document.getAnimations().filter(a=>a.effect.getTiming().iterations!==Infinity).map(a=>a.finished.catch(()=>{}))).then(()=>true)")?
+        b.screenshot("$dir/$name-$width.png")?
+    }
+    let _ = b.call("Emulation.clearDeviceMetricsOverride", "{}")?
+}
+
+fn folder(mut b: arterial.e2e.Browser, s: Lab, ada: str, grace: str, dee: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    b.switch_tab(grace)
+    b.click("#nav-chat")?
+    b.click(".rooms [data-name=general]")?
+    b.choose_file("#file", "${s.dir}/room.bin")?
+    b.click("#for-all")?
+    file_screens(mut b, s.dir, "for-all")?
+    b.click("#send")?
+    b.switch_tab(dee)
+    b.click("#nav-chat")?
+    b.click(".rooms [data-name=general]")?
+    b.wait_for("an offer for everyone", "document.querySelector('[data-act=files-decline]')")?
+    file_screens(mut b, s.dir, "offer")?
+    b.click("[data-act=files-decline]")?
+    b.click("[data-act=files-take]")?
+    b.wait_for("the accepted copy", "document.querySelectorAll('#thread [data-testid=save]').length===2")?
+    b.switch_tab(grace)
+    b.click("#nav-Files")?
+    b.click(".places [data-arg=my]")?
+    b.click(".entry[title='room.bin']")?
+    b.click("[data-act=files-publish]")?
+    b.switch_tab(dee)
+    b.click("#nav-Files")?
+    b.click(".places [data-arg=folders]")?
+    b.click(".entry[title=Grace]")?
+    b.click(".entry[title='room.bin']")?
+    b.wait_for("an entry in Grace’s Shared folder", "document.querySelector('.inspector [data-act=files-take]')?.textContent==='Download'")?
+    file_screens(mut b, s.dir, "shared")?
+    let _ = b.eval(r#"(() => {
+        const put = IDBObjectStore.prototype.put;
+        IDBObjectStore.prototype.put = function(...args) {
+            if (this.name !== 'parts') return put.apply(this,args);
+            IDBObjectStore.prototype.put = put;
+            throw new DOMException('Full','QuotaExceededError');
+        };
+    })()"#)?
+    b.click(".inspector [data-act=files-take]")?
+    b.wait_for("storage full", "document.querySelector('.inspector')?.innerText.includes('Free some browser storage')")?
+    b.click(".inspector [data-act=files-take]")?
+    b.wait_for("a separate download", "document.querySelector('#file-info')?.textContent.includes('SHA-256')")?
+    file_screens(mut b, s.dir, "save")?
+    b.click("[data-help=Files]")?
+    file_screens(mut b, s.dir, "files-help")?
+    b.click("#closeHelp")?
+    std.sys.Stdio.eprintln("ok   a failed part write can resume. Storage: ${b.text("navigator.storage.estimate().then(x=>JSON.stringify(x))")?}")
+    b.switch_tab(ada)
+    b.click("#nav-chat")?
+    b.click(".rooms [data-name=general]")?
+    b.wait_for("the untouched offer", "document.querySelector('#thread [data-act=files-decline]')")?
+    arterial.e2e.communities.truth(mut b, "only entries reached the third member", r#"traffic.packets>0 && !traffic.parts && !traffic.replies && traffic.max<262144 &&
+        traffic.entries.some(([k,v])=>k.startsWith('item/') && atob(v).includes('room.bin')) &&
+        traffic.entries.every(([k,v])=>!k.startsWith('files/') && atob(v).length<262144) &&
+        !document.querySelector('#thread [data-testid=save]')"#)?
+    std.sys.Stdio.eprintln("ok   room, For all and Shared, with only entries in the third member’s profile, parts store and traffic")
+}
