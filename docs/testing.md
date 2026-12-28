@@ -201,8 +201,9 @@ refuse, fall silent or die. The first two parts below are exhaustive. The storie
   circuit stays whole, and the caller gets through at the second call at the latest. A relay leaves the list. The roster changes. The period changes. A missing descriptor makes the caller wait between attempts, checked just before and at the end of each retry window.
 
 `tor/revision_tests.blood` reloads that host, sets its clock back an hour and right again, and starts a new period: every order
-of these, 4 states. Relays must take each new descriptor, and its revision must not be the time or the time in the period. The
-numbers are compared with sums made by OpenSSL. Broken cases: no saved time, the clock as the revision, and the seconds
+of these, 4 states. Each run also hosts a second address of its own, as one of several devices does, and the page may keep a time
+for the first only. Relays must take each new descriptor of both, and its revision must not be the time or the time in the period. The
+numbers are compared with sums made by OpenSSL. Broken cases: no saved time, a trace of every second address, the clock as the revision, and the seconds
 of the period as the revision.
 
 `tor/path_tests.blood` writes relay lists in which one relay, or two, differ in one thing: network, family lists, family ids,
