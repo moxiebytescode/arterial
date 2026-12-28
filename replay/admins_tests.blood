@@ -46,6 +46,8 @@ enum ReignAct {
     Change(bool)
     /// Max tries what admins can do in his own tab.
     MaxTries
+    /// Dee opened the private room at the start, then heard a new charter before saving.
+    StaleRoom
     /// A step that Max signed, or a charter of his own that calls him an admin, reaches this tab.
     Forged { to: u64, charter: bool }
     /// Ada takes Grace's role back, or gives it again.
@@ -64,6 +66,7 @@ struct Rules {
     tabs: u64 = 4
     turns: u8 = 2
     cheats: bool = true
+    editor: bool = false
 }
 
 fn Rules.view(m: Rules, s: Reign, k: Known) -> Line {
@@ -117,6 +120,7 @@ impl verify.Model<Reign, ReignAct> for Rules {
         if s.on[1].is_none() { out.push(.Change(true)) }
         if s.tabs[0].term < m.turns { out.push(.Turn) }
         if m.cheats { out.push(.MaxTries) }
+        if m.editor && s.tabs[2].rev > 0 && s.on[1].is_none() { out.push(.StaleRoom) }
         for to in 0..m.tabs {
             for from in 0..m.tabs { if to != from { out.push(.Hear { to, from }) } }
             if !m.cheats { continue }
@@ -147,7 +151,7 @@ impl verify.Model<Reign, ReignAct> for Rules {
     fn step(m: Self, s: Reign, a: ReignAct) -> Option<Reign> {
         let next = s
         match a {
-            .MaxTries | .Forged { .. } => {}
+            .StaleRoom | .MaxTries | .Forged { .. } => {}
             .Hear { to, from } => return .Some(m.shows(m.hear(s, to, s.tabs[from])))
             .Copy(to) => if s.copy is .Some(k) { return .Some(m.shows(m.hear(s, to, k))) }
             .Turn => { next.tabs[0].rev += 1; next.tabs[0].term += 1 }
@@ -216,9 +220,9 @@ struct Stay { hash: str, disk: Disk, m: arterial.mailbox.Membership, packet: Vec
 struct Says { rev: u64, line: Line, shown: Line, grace: bool, lasts: Vec<arterial.Key>, steps: Vec<arterial.Key> }
 
 @derive(Copy, Eq, Show)
-enum CourtSlip { Nothing, AnySignature, ForgetsTheEnd, FirstHeard, Silent }
+enum CourtSlip { Nothing, AnySignature, ForgetsTheEnd, FirstHeard, Silent, IgnoreMark }
 
-enum Deed { Follow { packet: Vec<u8>, strict: bool }, Change(u64), Appoint { who: u64, on: bool }, Read }
+enum Deed { Follow { packet: Vec<u8>, strict: bool }, Change(u64), SaveRoom(str), Appoint { who: u64, on: bool }, Read }
 
 fn deed(m: arterial.mailbox.Membership, d: Deed, invites: bool, room: str) -> arterial.mailbox.Change
     needs { arterial.port.Entropy, arterial.mailbox.Quantum, arterial.port.Store } fails { arterial.mailbox.Unwelcome, arterial.port.Unavailable } {
@@ -227,6 +231,7 @@ fn deed(m: arterial.mailbox.Membership, d: Deed, invites: bool, room: str) -> ar
         // Grace invites Xia or takes Max out of the room. Dee invites Yan or leaves the room.
         .Change(who) => if invites { m.invite(match who { 1 => "Xia", 2 => "Yan", _ => "Zoe" }, "")? }
             else { m.edit_room(room, "", match who { 1 => 7, 2 => 11, _ => 9 }, "")? }
+        .SaveRoom(mark) => m.edit_room_from(room, "", 11, mark, "")?
         .Appoint { who: place, on } => m.appoint((m.roster() ?? fail arterial.mailbox.Unwelcome { why: .Record }).members[place].id, on, "")?
         .Read => m.read_lost()
     }
@@ -390,6 +395,11 @@ impl verify.Sut<Reign, ReignAct> for Court {
                 c.names[i] = if dee { steps[steps.len() - 1] } else { steps[0] }
                 if !dee { c.copy = .Some(c.tabs[1]); c.term = c.known(c.tabs[1]).term }
             }
+            .StaleRoom => {
+                let at = if c.slip is .IgnoreMark { c.tabs[2] } else { c.start[2] }
+                let mark = c.kept[at].m.mark()
+                let _ = c.at(2, 8, .SaveRoom(mark))
+            }
             .MaxTries => { let _ = c.at(3, 3, .Change(3)) }
             .Forged { to, charter } => {
                 let name: u64 = if charter { 5 } else { 4 }
@@ -434,6 +444,15 @@ fn court_conforms(invites: bool) needs { std.test.Asserts } fails { arterial.mai
     let spec = verify.spec<Rules, Reign, ReignAct>(Rules {})
     let c = court(invites)?
     spec.try_conform(spec.explore(.{ name: "admins" }), mut c, .{ name: "admins" }).assert_proved()
+}
+
+test "a private room selection made before an update cannot be saved" {
+    let spec = verify.spec<Rules, Reign, ReignAct>(Rules { tabs: 3, editor: true, cheats: false, turns: 1 })
+    let space = spec.explore(.{ name: "room editor" })
+    let c = court(false)?
+    spec.try_conform(space, mut c, .{ name: "room editor" }).assert_proved()
+    let broken = court(false, .IgnoreMark)?
+    verify.breaks("old room selection", spec.try_conform(space, mut broken, .{ name: "room editor" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
 }
 
 test "broken copies of the real code are caught" {

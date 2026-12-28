@@ -31,9 +31,11 @@ function connect(at) {
     if (outcome === 2) return stop("Invalid roster","Reopen this workspace.");
     if (!outcome) throw refusal();
     auth = membership(at);
+    const applied = auth;
     await durable;
     if (front === home) showRole(home);
     publishPolicy();
+    return applied;
   }
   // Negotiate the signed roster before processing application frames. Revision
   // hints are untrusted. Blood checks what the other tab knows and says which of the two is behind.
@@ -238,11 +240,14 @@ function manageInvites() {
     $("makeInvite").disabled = $("closeInvite").disabled = $("existingInvite").disabled = true;
     try {
       const home = front;
-      await home.addMember(name);
+      const applied = await home.addMember(name);
       // The browser may let the person close this and open another community while it was saved.
       if (stopped || home !== front) return;
       $("guest").value = "";
-      showInvite(front.auth.names.length);
+      // Blood checks the saved guest’s identity against the current roster, even if their slot was reused.
+      const slot = applied.names.length;
+      if (!home.auth.invites.includes(slot)) return dialog.close();
+      showInvite(slot);
       openInvites(true);
     } catch (error) {
       if (!stopped) $("inviteError").textContent = error.message;
