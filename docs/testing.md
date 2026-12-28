@@ -308,8 +308,9 @@ every copy is caught.
 `e2e/focus.blood`, also part of `web/check peers`, walks the page by the control that has the focus. After each step the focus
 must be on a named control: the one that replaced it, the one that opened a dialog, or the first field still empty. One copy
 forgets the focus when it paints and one when a dialog closes. Each must fail at its own step.
-The same run shortens the conversation, as a phone’s keyboard does. The newest message must stay in view, and in a third
-copy it must not.
+The same run shortens the conversation, as a phone’s keyboard does. The newest message must stay in view, also in a
+Chat opened again after scrolling up. A third copy never follows, and a fourth forgets it once Chat was closed. Both must
+hide the message.
 
 `web/check peers` also plants an inline script and an `onerror` handler in the finished page. Neither may run, because the
 page's policy names one script by its hash. In a copy without that rule both run, so the rule is what stops them. The edited
