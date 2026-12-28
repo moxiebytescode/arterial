@@ -322,6 +322,12 @@ copies above drop the rule too, since a changed script no longer matches the has
 The passkeys part of `web/check peers` uses Chrome's simulated keys. It also runs a copy of the page that keeps the profile
 key when a key is removed. There the removed key must get in again, so the new profile key is what keeps it out.
 
+The devices check starts the three guest vaults independently and gathers
+their WebRTC offers concurrently. Ada accepts one offer at a time through her
+single pairing form. Both returning devices stay closed until the offline
+messages have reached the active participants. The test then reopens both
+profiles and checks each device’s delivery separately.
+
 The community checks in `web/check peers` run two communities in one tab. They must fail for a copy that sends frames over the
 link of whichever community is on screen, and for one that checks signatures with that community's keys. With `EARLIER`, the
 profile starts in the earlier page, and that page opens it once more after the second community was added. Its Tor
@@ -394,6 +400,12 @@ so there is no comparable full-suite baseline. Public Tor was outside this run.
 Every run checks secrets, scripts, types, lint, both Blood test modes and both
 browsers. Blood verdict reuse is off. Main saves compiled artifacts, pull requests
 can restore them, and version tags start from scratch.
+
+Replay, web and Tor tests compile in separate jobs. A fourth job lists every
+non-tape test and runs all remaining packages, including new ones. The Tests
+gate compares SHA-256 digests of sorted executed test names with the complete
+inventory. It requires zero cached verdicts, skips and refusals in each optimized
+job. The interpreter runs the tape tests separately.
 
 The build job runs the policy checks and packages the plain page with the three
 browser drivers. Each browser job verifies the archive digest before extracting
