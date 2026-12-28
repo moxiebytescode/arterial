@@ -124,7 +124,7 @@ function torClient(config, carrier, changed, heard) {
   const ask = (...args) => current?.ask(...args) || 0;
   return {
     // Returns the number of the hosted address. The other calls take it. 0n: it is not hosted.
-    host: (seed, factor, callers) => ask("tor_host",seed,factor,PORT,callers) || 0n,
+    host: (seed, factor, callers, saved) => ask("tor_host",seed,factor,PORT,callers,saved) || 0n,
     callers: (address, keys) => ask("tor_callers",address,keys),
     // Returns the line, or 0n when nothing can be dialed now.
     dial: (address, key, factor) => ask("tor_dial",address,key,factor,PORT,now()) || 0n,
