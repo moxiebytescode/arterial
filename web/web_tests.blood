@@ -117,8 +117,8 @@ test "a hostile name and message are shown as text everywhere" {
     let peer = card(HOSTILE).id
     assert s.render(.People).contains("data-name='$ESCAPED'")
     let _ = b.send(mut s, act("talk", peer.hex()))?
-    let file: Option<CopyFile> = .Some(sample_copy(HOSTILE, b"hello"))
-    assert b.send(mut s, .Compose { text: HOSTILE, file })? is .Composed
+    let copy = sample_copy(HOSTILE, b"hello")
+    assert b.send(mut s, .Prepared { target: .Chat { peer, words: HOSTILE }, copy, reveal: false })? is .Composed
     for pane in PANES { assert !s.render(pane).contains("<img") }
     let shown = s.render(.Thread)
     assert shown.contains("<p class='text' dir='auto'>$ESCAPED</p>")
@@ -130,7 +130,7 @@ test "a queued message is counted while offline and survives reopening" {
     let b = Bench.new()
     let s = b.joined("Grace")?
     let _ = b.send(mut s, act("talk", card("Grace").id.hex()))?
-    let _ = b.send(mut s, .Compose { text: "hi", file: .None })?
+    let _ = b.send(mut s, .Compose("hi"))?
     let _ = b.send(mut s, .Lost(3))?
     assert s.render(.Status).contains("Offline, 1 queued")
     let _ = b.send(mut s, act("dock", "Pulse"))?
@@ -147,7 +147,7 @@ test "an attachment can be saved with its bytes" {
     let b = Bench.new()
     let s = b.joined("Grace")?
     let _ = b.send(mut s, act("talk", card("Grace").id.hex()))?
-    let _ = b.send(mut s, .Compose { text: "", file: .Some(sample_copy("a.txt", b"hello")) })?
+    let _ = b.send(mut s, .Prepared { target: .Chat { peer: card("Grace").id, words: "" }, copy: sample_copy("a.txt", b"hello"), reveal: false })?
     let .Some(c) = s.client else { return }
     let path = c.items[0].key.path()
     let got = b.send(mut s, act("save", path))?
@@ -158,7 +158,7 @@ test "an empty message is refused with a reason" {
     let b = Bench.new()
     let s = b.joined("Grace")?
     let _ = b.send(mut s, act("talk", card("Grace").id.hex()))?
-    assert b.send(mut s, .Compose { text: "  ", file: .None })? is .Nothing
+    assert b.send(mut s, .Compose("  "))? is .Nothing
     assert s.render(.Notice).contains("Write something")
 }
 
@@ -485,7 +485,7 @@ test "every connection state has its own words, and a flat line whenever message
     let b = Bench.new()
     let s = b.joined("Grace")?
     let _ = b.send(mut s, act("talk", card("Grace").id.hex()))?
-    let _ = b.send(mut s, .Compose { text: "hi", file: .None })?
+    let _ = b.send(mut s, .Compose("hi"))?
     for (link, words, waits) in [(arterial.Link.Connecting, "Connecting", false), (.Online, "Online", false),
         (.Offline, "Offline", true), (.NoRoute, "No Tor route", true), (.Removed, "Removed", true)] {
         if std.mem.replace(mut s.client, .None) is .Some(c) { c.link = link; s.client = .Some(c) }
@@ -588,7 +588,7 @@ impl verify.Sut<LibraryState, str> for LibraryCheck {
                 t.event(act("files-edit","new"))
                 t.event(act("files-confirm","Work"))
             }
-            "import" => t.event(.Import { parent: "my", copy: sample_copy("draft.txt", b"example") })
+            "import" => t.event(.Prepared { target: .Folder("my"), reveal: true, copy: sample_copy("draft.txt", b"example") })
             "delete folder" | "cycle" => {
                 t.event(act("files-select",parent))
                 t.event(act("files-edit",if a == "cycle" { "move" } else { "delete" }))
@@ -640,16 +640,17 @@ test "imports require a live session, validate the active folder and keep hostil
     let s = b.joined("Grace")?
     let _ = b.send(mut s, act("dock","Files"))?
     for name in ["", "..", "one/two", " x\ny "] {
-        let _ = b.send(mut s, .Import { parent: "my", copy: sample_copy(name.clone(), b"1") })?
+        let _ = b.send(mut s, .Prepared { target: .Folder("my"), reveal: true, copy: sample_copy(name, b"1") })?
     }
-    let _ = b.send(mut s, .Import { parent: "missing", copy: sample_copy("stale", b"1") })?
     assert s.explorer.entries.is_empty()
-    for _ in 0..2 { let _ = b.send(mut s, .Import { parent: "my", copy: sample_copy(HOSTILE, b"") })? }
+    for _ in 0..2 { let _ = b.send(mut s, .Prepared { target: .Folder("my"), reveal: true, copy: sample_copy(HOSTILE, b"") })? }
     assert s.explorer.entries.len() == 2 && s.explorer.entries[0].name != s.explorer.entries[1].name
     assert s.render(.Dock).contains(ESCAPED) && !s.render(.Dock).contains("<img")
+    let _ = b.send(mut s, .Prepared { target: .Folder("missing"), reveal: true, copy: sample_copy("stale", b"1") })?
+    assert s.explorer.entries[2].parent == "my" && s.notice.contains("My Files")
     s.await_connection()
-    let _ = b.send(mut s, .Import { parent: "my", copy: sample_copy("blocked", b"1") })?
-    assert s.explorer.entries.len() == 2
+    let _ = b.send(mut s, .Prepared { target: .Folder("my"), reveal: true, copy: sample_copy("blocked", b"1") })?
+    assert s.explorer.entries.len() == 3
     assert Bench.new().joined("Grace")?.explorer.entries.is_empty()
 }
 
@@ -689,7 +690,7 @@ impl verify.Sut<PickerState,str> for PickerCheck {
         let .Some(s) = (try t.b.joined("Grace")).ok() else { assert false; return }
         t.s = s
         t.staged = false
-        for e in [act("dock","Files"), Event.Import { parent: "my", copy: sample_copy("item", b"draft") }, act("talk",card("Grace").id.hex())] {
+        for e in [act("dock","Files"), Event.Prepared { target: .Folder("my"), reveal: true, copy: sample_copy("item", b"draft") }, act("talk",card("Grace").id.hex())] {
             assert (try t.b.send(mut t.s, e)).is_ok()
         }
     }
@@ -1032,7 +1033,7 @@ test "Shared gives each member one entry including people who join later" {
     s.client = .Some(c)
     let copy = sample_copy("shared.txt", b"private content")
     copy.file.shared = true
-    let _ = b.send(mut s, .Import { parent: "my", copy })?
+    let _ = b.send(mut s, .Prepared { target: .Folder("my"), reveal: true, copy })?
     let .Some(before) = std.mem.replace(mut s.client, .None) else { assert false; return }
     assert before.items.len() == 1 && before.items[0].peer == card("Grace").id
     before.board = .Some(community())
@@ -1041,4 +1042,120 @@ test "Shared gives each member one entry including people who join later" {
     let .Some(after) = s.client else { assert false; return }
     assert after.items.len() == 2 && after.items[1].peer == card("Dee").id
     assert after.items[0].file == after.items[1].file && after.items[1].text.is_empty()
+}
+
+/// Each edge starts a preparation, changes the view or its permissions,
+/// then finishes. Navigation must have no effect on delivery.
+@derive(Copy, Eq, Show, Hash)
+enum PreparedState { Ready, Sent, Stored, Shared, Fallback, Refused, Wrong }
+@derive(Copy)
+struct Preparation {}
+impl verify.Named<str> for Preparation {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+impl verify.Model<PreparedState, str> for Preparation {
+    fn init(_m: Self, mut out: Vec<PreparedState>) { out.push(.Ready) }
+    fn actions(_m: Self, s: PreparedState, mut out: Vec<str>) {
+        if s is .Ready {
+            for a in ["conversation","community","folder","window","publish","deleted","lost room","removed","lost contact","progress","details"] { out.push(a.clone()) }
+        } else { out.push("reset") }
+    }
+    fn step(_m: Self, _s: PreparedState, a: str) -> Option<PreparedState> {
+        .Some(match a {
+            "conversation" | "community" => .Sent
+            "lost room" | "removed" | "lost contact" => .Refused
+            "deleted" => .Fallback
+            "publish" => .Shared
+            "reset" => .Ready
+            _ => .Stored
+        })
+    }
+}
+
+struct PreparingCheck { state: PreparedState = .Ready, broken: str }
+impl verify.Sut<PreparedState, str> for PreparingCheck {
+    fn reset(mut t: Self) { t.state = .Ready }
+    fn observe(t: Self) -> PreparedState { t.state }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        if a == "reset" { t.reset(); return }
+        let b = Bench.new()
+        let .Some(s) = (try b.joined("Grace")).ok() else { assert false; return }
+        let file = sample_copy("limit.bin", b"hello")
+        let shared = a == "publish"
+        let chat = a == "conversation" || a == "community" || a == "lost room" || a == "removed" || a == "lost contact"
+        file.file.ask = chat
+        file.file.shared = shared
+        let value = "original words"
+        if chat {
+            b.enter(mut s, "general")
+            if a == "lost contact" { s.talk_to(.Some(card("Grace").id)) }
+        } else {
+            for e in [act("dock","Files"),act("files-edit","new"),act("files-confirm","Work")] {
+                assert (try b.send(mut s, e)).is_ok()
+            }
+            value = s.explorer.selected.clone()
+            s.explorer.visit(value)
+        }
+        let .Some(target) = s.file_target(if chat { "chat" } else if shared { "publish" } else { "import" }, value) else { assert false; return }
+        if chat {
+            s.talk_to(.Some(card("Dee").id))
+            if std.mem.replace(mut s.client, .None) is .Some(c) {
+                if a == "removed" { c.link = .Removed }
+                if c.board is .Some(board) {
+                    let next = board.clone()
+                    if a == "lost room" { next.rooms.clear() }
+                    if a == "lost contact" { assert (try next.members.remove(1)).is_ok() }
+                    c.board = .Some(next)
+                }
+                s.client = .Some(c)
+            }
+        } else {
+            s.explorer.visit("my")
+            if a == "deleted" { s.explorer.entries.clear() }
+            else { s.explorer.selected = value.clone() }
+        }
+        if a == "window" || shared { assert (try b.send(mut s, act("home",""))).is_ok() }
+        if a == "community" { s.shown = false }
+        let front = s.front
+        let selected = s.explorer.selected.clone()
+        let peer = s.peer
+        if t.broken == "current" && chat { target = .Chat { peer: card("Dee").id, words: value.clone() } }
+        if t.broken == "folder" && !chat { target = .Folder(s.explorer.dir.clone()) }
+        let result = try b.send(mut s, .Prepared { target, copy: file.clone(), reveal: t.broken == "selection" })
+        t.state = .Wrong
+        if s.front != front || s.peer != peer || s.explorer.selected != selected || (!chat && s.explorer.dir != "my") { return }
+        if chat {
+            let .Some(c) = s.client else { return }
+            if c.items.is_empty() && !s.notice.is_empty() && result is .Ok(.Nothing) { t.state = .Refused }
+            if c.items.len() == 1 && c.items[0].peer == secret("general").to_id() && c.items[0].text == value &&
+                c.items[0].file is .Some(entry) && entry.ask { t.state = .Sent }
+        } else if shared {
+            if s.explorer.copies.any({ f => f.file.shared }) { t.state = .Shared }
+        } else if s.explorer.entries.find({ f => !f.folder }) is .Some(row) {
+            if row.parent == value { t.state = .Stored }
+            if row.parent == "my" && s.notice.contains("My Files") { t.state = .Fallback }
+            if a == "progress" {
+                file.file.size = 2 * PART
+                if t.broken == a { file.done = 0 }
+                if file.preparing() != "Preparing limit.bin · 50%" { t.state = .Wrong }
+            }
+            if a == "details" {
+                let m = Markup.new()
+                file_codes(mut m, file.file, true)
+                let html = if t.broken == a { std.enc.hex_str(file.file.root.raw) } else { m.finish() }
+                if !html.contains("Show fingerprint") || !html.contains("<textarea hidden") || !html.contains("Copy SHA-256") { t.state = .Wrong }
+            }
+        }
+    }
+}
+
+test "preparing a file keeps the chosen destination and leaves the new view alone" {
+    let spec = verify.spec<Preparation, PreparedState, str>(Preparation {})
+    let space = spec.explore(.{ name: "prepared files", deadlock: true })
+    let t = PreparingCheck { broken: "" }
+    spec.try_conform(space, mut t, .{ name: "finish" }).assert_proved()
+    for fault in ["current","folder","selection","progress","details"] {
+        t.broken = fault.clone()
+        verify.breaks(fault, spec.try_conform(space, mut t, .{ name: "finish" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
 }

@@ -381,10 +381,9 @@ async function openExport(open, bytes) {
   return attempt(open.key);
 }
 
-// Import is the only path from the device into My Files. The active folder
-// must still be the one the user chose when the asynchronous read finishes.
+// Capture both destinations before opening an encrypted export can yield.
 async function importFile(input, file) {
-  const dir = input.closest(".explorer").dataset.dir;
+  const at = tab, dir = input.closest(".explorer").dataset.parent;
   const encrypted = input.id === "open-export";
   const limit = Number($("local-file").dataset.max);
   input.value = "";
@@ -394,9 +393,9 @@ async function importFile(input, file) {
       const restored = JSON.parse(text.decode(await openExport(vault,new Uint8Array(await file.arrayBuffer()))));
       file = new File([Uint8Array.fromBase64(restored[1])],restored[0]);
     }
-    if (input.isConnected) await writeFile(tab,file,input,dir,false);
+    await writeFile(at,file,input,"import",dir);
   } catch {
-    if (input.isConnected) act(encrypted ? "invalid-export" : "unreadable-file", "");
+    fileProblem(at,encrypted ? "invalid-export" : "unreadable-file");
   }
 }
 
@@ -408,7 +407,8 @@ function previewFile(bytes) {
   if (!pane || !info) return;
   const name = pane.closest(".inspector").querySelector("h2").textContent;
   crypto.subtle.digest("SHA-256", bytes).then(hash => {
-    info.textContent = name + " · " + bytes.length + " bytes · SHA-256 " + new Uint8Array(hash).toHex();
+    info.querySelector("textarea").textContent = new Uint8Array(hash).toHex();
+    info.hidden = false;
   });
   const signature = bytes.subarray(0,12).toHex();
   const type = signature.startsWith("89504e470d0a1a0a") ? "png" :
@@ -662,7 +662,7 @@ document.addEventListener("submit", async (event) => {
   try {
     // Detach this draft while the browser reads the file. Typing and
     // sending another message must not overwrite either draft.
-    const sending = file ? writeFile(tab,file,form,words,true) : call("app_compose",tab,utf8.encode(words));
+    const sending = file ? writeFile(tab,file,form,"chat",words) : call("app_compose",tab,utf8.encode(words));
     if (!sending || !form.isConnected) return;
     form.reset();
     if ($("ask-all")) $("ask-all").hidden = true;

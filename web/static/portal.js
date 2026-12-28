@@ -378,7 +378,7 @@ function openProfile(ats) {
     for (const home of homes.values()) home.close();
     stopped = true;
     document.body.replaceChildren();
-    await durable;
+    await Promise.all([durable,Promise.allSettled(Array.from(preparing.keys(),eraseParts))]);
     location.reload();
   };
   $("import-list").onclick = importListings;

@@ -23,52 +23,83 @@ async function recordPart(place, index, bytes) {
 
 async function eraseParts(place) {
   const db = await partStore();
-  db.transaction("parts","readwrite").objectStore("parts").delete(IDBKeyRange.bound([vault.id,place],[vault.id,place,[]]));
+  return new Promise((resolve,reject) => {
+    const tx = db.transaction("parts","readwrite");
+    tx.objectStore("parts").delete(IDBKeyRange.bound([vault.id,place],[vault.id,place,[]]));
+    tx.oncomplete = resolve;
+    tx.onabort = () => reject(tx.error);
+  });
 }
 
-const fileProblem = (at,why) => call("app_act",at,utf8.encode(why),empty);
+const preparing = new Map();
+function progress(place,label) {
+  if (label) preparing.set(place,label);
+  else preparing.delete(place);
+  if (!stopped) $("preparing").textContent = Array.from(preparing.values()).at(-1) ?? "";
+}
 
-async function writeFile(at,file,element,value,chat,shared = false) {
-  const handle = call("app_begin_file",at,utf8.encode(file.name),BigInt(file.size),chat && !!$("for-all")?.checked,shared);
+// The originating community's notice pane may be off screen.
+function fileNotice(at,previous) {
+  if (stopped || at===tab) return;
+  call("app_file_notice",at);
+  if (!decoded(36) || decoded(36)===previous) return;
+  const notice = $("file-notice"), button = document.createElement("button");
+  button.textContent = "Dismiss";
+  button.onclick = () => notice.replaceChildren();
+  notice.replaceChildren(decoded(36),button);
+}
+function fileProblem(at,why) {
+  call("app_act",at,utf8.encode(why),empty);
+  fileNotice(at);
+}
+
+async function writeFile(at,file,element,kind,value) {
+  const handle = call("app_begin_file",at,utf8.encode(file.name),BigInt(file.size),kind==="chat" && !!$("for-all")?.checked,utf8.encode(kind),utf8.encode(value));
   if (!handle) return fileProblem(at,"unreadable-file");
   const place = decoded(32), step = Number(decoded(33));
-  let kept = false;
+  progress(place,decoded(35));
   try {
     for (let pos=0; pos<file.size && !stopped; pos+=step) {
       const bytes = new Uint8Array(await file.slice(pos,pos+step).arrayBuffer());
       if (!call("app_slice",handle,bytes)) throw Error();
+      const label = decoded(35);
       await recordPart(place,pos/step,outputs[34]);
+      progress(place,label);
     }
-    kept = call("app_finish_file",handle,element.isConnected && at===tab,chat,utf8.encode(value));
-    return kept;
   } catch (error) {
-    call("app_finish_file",handle,false,false,empty);
+    call("app_drop_file",handle);
     fileProblem(at,error.name==="QuotaExceededError" ? "file-space" : "unreadable-file");
+    if (!stopped) await eraseParts(place);
+    return false;
   } finally {
-    if (!kept) await eraseParts(place);
+    progress(place);
   }
+  if (stopped) return false;
+  if (at!==tab) call("app_file_notice",at);
+  const previous = at!==tab && decoded(36);
+  const kept = call("app_finish_file",handle,element.isConnected && at===tab);
+  fileNotice(at,kept && previous);
+  if (!kept) await eraseParts(place);
+  return kept;
 }
 
 async function readFile(at,kind,name,place,count,peer) {
   if (kind==="erase") return durable.then(() => eraseParts(place));
-  const pane = $("file-preview");
+  const pane = $("file-preview"), explorer = document.querySelector(".explorer");
   if (kind==="plain" && !confirm("Anyone with access to the saved copy can read it. Save without encryption?")) return;
   const pieces = [];
   for (let i=0; i<count; i++) {
     const bytes = await recordPart(place,i);
-    if (stopped || at!==tab || (kind==="preview" && !pane?.isConnected)) return;
+    if (stopped || (kind==="preview" && !pane?.isConnected)) return;
     if (!bytes || !call("app_read_file",at,utf8.encode(place),BigInt(i),bytes)) throw Error();
     pieces.push(new Blob([outputs[34]]));
   }
   const file = new File(pieces,name,{type:"application/octet-stream"});
+  if (kind==="publish") return writeFile(at,file,explorer,"publish","");
+  if (kind==="copy") return writeFile(at,file,explorer,"import","my");
+  if (at!==tab) return;
   if (kind==="stage") return stageFile(peer,name,file);
   if (kind==="plain") return saveBlob(file,name);
-  if (kind==="publish") return writeFile(at,file,$("dock"),"",false,true);
-  if (kind==="copy") {
-    const explorer = document.querySelector(".explorer");
-    if (explorer) return writeFile(at,file,explorer,explorer.dataset.dir,false);
-    return;
-  }
   const bytes = new Uint8Array(await file.arrayBuffer());
   if (stopped || tab!==at) return;
   if (kind==="encrypted") return download(name,bytes);

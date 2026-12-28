@@ -1,20 +1,26 @@
 namespace arterial.wasm
 
 /// A file being imported is invisible until the last part is durable.
-priv struct Writing { tab: u64, copy: arterial.web.CopyFile }
+priv struct Writing { tab: u64, target: arterial.web.FileTarget, copy: arterial.web.CopyFile }
 
 @export("app_begin_file")
-pub fn app_begin_file(tab: u64, name: [u8], size: u64, ask: bool, shared: bool) -> u64 needs { Host, Portal } {
+pub fn app_begin_file(tab: u64, name: [u8], size: u64, ask: bool, kind: [u8], value: [u8]) -> u64 needs { Host, Portal } {
     let title = std.text.from_utf8_lossy(name)
     if size > arterial.MAX_FILE || !arterial.valid_filename(title) { return 0 }
     let owner = std.hot.with_box<Tab, Option<arterial.Id>>(tab, { t => .Some(t.shell.client?.me.id) })
     let .Some(id) = owner else { return 0 }
+    let action = std.text.from_utf8_lossy(kind)
+    let words = std.text.from_utf8_lossy(value)
+    let .Some(target) = std.hot.with_box<Tab, Option<arterial.web.FileTarget>>(tab, { t =>
+        t.shell.file_target(action, words)
+    }) else { return 0 }
     provide { arterial.port.Entropy.Browser } {
-        let file = arterial.File { name: title, id: arterial.port.Entropy.key().to_id(), size, root: arterial.Key { raw: [0; 32] }, ask, shared }
+        let file = arterial.File { name: title, id: arterial.port.Entropy.key().to_id(), size, root: arterial.Key { raw: [0; 32] }, ask, shared: target is .Shared }
         let copy = arterial.web.CopyFile.new(id, file)
         Portal.emit(32, copy.place.hex())
         Portal.emit(33, "${arterial.web.PART}")
-        std.hot.box_new<Writing>(Writing { tab, copy })
+        Portal.emit(35, copy.preparing())
+        std.hot.box_new<Writing>(Writing { tab, target, copy })
     }
 }
 
@@ -22,6 +28,7 @@ pub fn app_begin_file(tab: u64, name: [u8], size: u64, ask: bool, shared: bool) 
 pub fn app_slice(handle: u64, bytes: [u8]) -> bool needs { Portal } {
     let w = std.hot.box_take<Writing>(handle)
     let sealed = w.copy.append(bytes)
+    Portal.emit(35, w.copy.preparing())
     std.hot.box_put<Writing>(handle, move w)
     let .Some(data) = sealed else { return false }
     Portal.emit(34, data)
@@ -29,12 +36,20 @@ pub fn app_slice(handle: u64, bytes: [u8]) -> bool needs { Portal } {
 }
 
 @export("app_finish_file")
-pub fn app_finish_file(handle: u64, keep: bool, chat: bool, value: [u8]) -> bool needs { Host } {
+pub fn app_finish_file(handle: u64, reveal: bool) -> bool needs { Host } {
     let w = std.hot.box_into_inner<Writing>(handle)
-    if !keep || !w.copy.finish() { return false }
-    let words = std.text.from_utf8_lossy(value)
-    if chat { run(w.tab, .Compose { text: words, file: .Some(w.copy) }) }
-    else { run(w.tab, .Import { parent: words, copy: w.copy }) }
+    if !w.copy.finish() { return false }
+    run(w.tab, .Prepared { target: w.target, copy: w.copy, reveal })
+}
+
+@export("app_drop_file")
+pub fn app_drop_file(handle: u64) {
+    let _ = std.hot.box_into_inner<Writing>(handle)
+}
+
+@export("app_file_notice")
+pub fn app_file_notice(tab: u64) needs { Portal } {
+    Portal.emit(36, std.hot.with_box<Tab, str>(tab, { t => t.shell.notice.clone() }))
 }
 
 @export("app_read_file")
