@@ -106,9 +106,9 @@ TOR=/path/to/tor TOR_GENCERT=/path/to/tor-gencert tor/check-host long
 
 A relay keeps only the descriptor with the highest revision number. `tor/revision.blood` makes the number as [rend-spec, Appendix F.2](https://spec.torproject.org/rend-spec/encrypted-time-in-period.html) describes: a key that only this address has turns each second of the period into a random step, and the number is the sum of the steps so far.
 
-- **It never goes down.** The page saves the time of the last upload in the browser's storage under a hashed name. A new client continues after it, even if the clock was set back. A saved time more than a day ahead is ignored as damaged.
+- **It never goes down.** The page saves the time of the last upload in the browser's storage under a hashed name. A new client continues after it, even if the clock was set back. A saved time more than a day ahead is ignored as damaged. A device's temporary address is new for every run, so nothing is saved for it.
 - **It hides the exact clock.** It does not hide the time altogether. A relay that knows how large the steps are on average can estimate the seconds since the period began, to about three minutes after one day. It already knows when the upload arrived, so it learns only whether the clock is wrong by much more than that.
-- **Two tabs with one address.** They do not share a saved time unless they share a browser. A tab whose clock is behind is refused until its clock passes the other's last upload. If the other tab is gone by then, nobody finds the address meanwhile. That can last as long as the clocks differ, at most about three hours, because no client works with a clock outside the life of the relay list.
+- **Two devices with one meeting address.** They do not share a saved time. A device whose clock is behind is refused until its clock passes the other's last upload. If the other device is gone by then, nobody finds the address meanwhile. That can last as long as the clocks differ, at most about three hours, because no client works with a clock outside the life of the relay list.
 
 ## The full relay list
 

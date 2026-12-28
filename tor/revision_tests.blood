@@ -14,9 +14,10 @@ test "the number for each second is the one that the specification gives" {
     }
 }
 
-/// `back`: the clock is an hour behind the start. `late`: the next period has begun.
+/// `back`: the clock is an hour behind the start. `late`: the next period has begun. `names`: how many addresses the
+/// page has kept a stamp of. An address for one run of one device never comes back, so it leaves none.
 @derive(Copy, Eq, Hash, Show)
-struct RevisionDay { back: bool, late: bool, accepted: bool, hidden: bool }
+struct RevisionDay { back: bool, late: bool, accepted: bool, hidden: bool, names: u64 = 1 }
 
 /// Every action ends with new descriptors. `Reload`: the tab closed and opened again. `Wrong`: the clock goes back
 /// at the same time. `Right`: it is set right again.
@@ -42,11 +43,11 @@ impl verify.Model<RevisionDay, RevisionAct> for RevisionDays {
     }
 }
 
-/// `Forgets`: the tab saves no stamp. `Clock` and `Seconds`: the revision is the time, or the time in the period.
+/// `Forgets`: the tab saves no stamp. `Apart`: the client does not know that the second address belongs to the first. `Clock` and `Seconds`: the revision is the time, or the time in the period.
 @derive(Copy, Eq)
-enum RevisionSlip { Nothing, Forgets, Clock, Seconds }
+enum RevisionSlip { Nothing, Forgets, Apart, Clock, Seconds }
 
-struct RevisionTown { t: CallsTown, stamp: u64, slip: RevisionSlip, seen: RevisionDay }
+struct RevisionTown { t: CallsTown, stamp: u64, runs: u64 = 0, names: Vec<[u8; 32]> = [], slip: RevisionSlip, seen: RevisionDay }
 
 fn RevisionTown.new(slip: RevisionSlip) -> RevisionTown fails { Bad } {
     let r = RevisionTown { t: calls_town(8), stamp: 0, slip, seen: RevisionDay { back: false, late: false, accepted: true, hidden: true } }
@@ -58,7 +59,7 @@ fn RevisionTown.list_time(r: RevisionTown) -> u64 {
     CALLS_LIST + (if r.seen.late { CALLS_RUN } else { 0 }) - (if r.seen.back { 3600 } else { 0 })
 }
 
-/// A new client with the same address publishes. Then every relay that holds a descriptor must have taken a new one.
+/// A new client with the same address and a new second one publishes both. Then every relay that holds a descriptor must have taken a new one.
 fn RevisionTown.publish(mut r: RevisionTown) fails { Bad } {
     let after = r.list_time()
     r.t.now = std.num.max((after + 60) * 1000, if r.seen.back { 0 } else { r.t.now })
@@ -67,14 +68,22 @@ fn RevisionTown.publish(mut r: RevisionTown) fails { Bad } {
     r.t.wire = []
     let e = r.t.enter()
     let before = r.t.shelves()
-    assert r.t.ends[e].c.host(OnionKey.of_seed(calls_key("address", 0)), CALLS_PORT, .Anyone) == 1
+    assert r.t.ends[e].c.host(OnionKey.of_seed(calls_key("address", 0)), CALLS_PORT, .Anyone, 1, .Some(1)) == 1
+    r.runs += 1
+    let group: Option<u64> = if r.slip is .Apart { .None } else { .Some(1) }
+    assert r.t.ends[e].c.host(OnionKey.of_seed(calls_key("device", r.runs)), CALLS_PORT, .Anyone, 1, group) == 2
     if r.stamp > 0 && !(r.slip is .Forgets) { r.t.ends[e].c.continue_after(1, r.stamp) }
     r.t.list(e, after, [])?
     r.t.wait(1)?
-    for (_, stamp) in r.t.ends[e].c.stamps() { r.stamp = stamp }
-    r.seen.accepted = r.t.ends[e].heard.contains(.Found { address: 1, found: true })
+    let own = r.t.ends[e].c.service[0].key.stamp_name()
+    for (name, stamp) in r.t.ends[e].c.stamps() {
+        if name == own { r.stamp = stamp }
+        if !r.names.contains(name) { r.names.push(name) }
+    }
+    r.seen.names = r.names.len()
+    r.seen.accepted = [1u64, 2].all({ a => r.t.ends[e].heard.contains(.Found { address: a, found: true }) })
     let current: Vec<[u8; 32]> = []
-    for period in r.t.ends[e].c.service[0].periods { current.push(r.t.ends[e].c.service[0].key.at(period).blinded()) }
+    for s in r.t.ends[e].c.service { for period in s.periods { current.push(s.key.at(period).blinded()) } }
     r.seen.hidden = true
     for (n, blinded, revision) in r.t.shelves() {
         if !current.contains(blinded) { continue }
@@ -127,6 +136,7 @@ test "relays take every new descriptor and cannot read the clock from its revisi
     spec.try_conform(space, mut r, .{ name: "revisions" }).assert_proved()
     for (slip, why, kind) in [
         (RevisionSlip.Forgets, "a revision goes down after a reload with the clock set back", verify.FailureKind.ConformDrift),
+        (.Apart, "every run of a device leaves a trace", .ConformReset),
         (.Clock, "the revision is the clock", .ConformReset), (.Seconds, "the revision is the time in the period", .ConformReset),
     ] {
         r.slip = slip
