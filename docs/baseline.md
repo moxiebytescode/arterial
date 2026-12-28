@@ -217,7 +217,7 @@ One profile can hold several communities. In the member menu, choose **Add a com
 
 - **Saved apart.** The first community keeps its entries under the names that every profile used before. Each later one has the same names under `community/<its public key>/`. All of them are in one encrypted snapshot, so a change is saved whole or not at all. [`mailbox/profile.blood`](../mailbox/profile.blood) holds these rules.
 - **Connected apart.** Each has its own keys, roster, mailbox, link and channel name. The core marks every frame with its community, and the page gives it to that community’s link only.
-- **At most eight with Tor.** Each has [its own address in the tab](tor-hosting.md#several-communities-in-one-tab). A ninth is refused.
+- **Adding Tor communities.** Each has [its own address in the tab](tor-hosting.md#several-communities-in-one-tab). At eight you cannot add another. An older profile keeps all its communities.
 - **One kind.** [Tor and Standard communities do not share a profile](decisions.md#several-communities-in-one-profile).
 - **Older pages.** A profile with one community needs no conversion. An older page that opens a profile with several shows the first one and writes the others back unchanged.
 - **Shared by the profile:** the password or keys, and files made with **Save encrypted**. Such a file can be imported into any community of the profile.

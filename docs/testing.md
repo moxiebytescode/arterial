@@ -158,7 +158,7 @@ refuse, fall silent or die. The first two parts below are exhaustive. The storie
   port opens, and a silent point is waited for.
 - **Stories.** Both sides send more than their windows hold. One member calls without end while another gets
   through. Two of eight relays die, one with an introduction point. Two of eight fall silent, while one introduction
-  circuit stays whole. A relay leaves the list. The roster changes. The period changes.
+  circuit stays whole. A relay leaves the list. The roster changes. The period changes. A missing descriptor makes the caller wait between attempts, checked just before and at the end of each retry window.
 
 The rules on their own are in `tor/host_tests.blood`. The periods, descriptors, keys and handshake have tests beside them.
 
@@ -185,13 +185,13 @@ in one program, with a stand-in for Tor that can lose, delay and close connectio
 | --- | --- | --- |
 | `web/peers_tests.blood` | Two tabs that stay end up with one connection, whoever calls first, leaves or returns, and can use it | The second connection stays. Each side closes the other's. A dead connection goes unseen |
 | `web/seats_tests.blood` | Two browsers for each member, few callers that prove nothing, and hosting after every new connection to Tor | One browser. The newest pushes the others out. A silent one stays. Hosted only once |
-| `web/cargo_tests.blood` | A request that lost its connection goes out again, or its end is told. Large data keeps to its budget. A member's pile is bounded. Questions in turn reach everyone, a rare one too | Not sent again. A loss untold. The first member takes the whole budget. A frozen one keeps it. No budget. A pause ignored. Always the same tab asked. One circle for all questions |
+| `web/cargo_tests.blood` | A request that lost its connection goes out again, or its end is told. Large data keeps to its budget. A member's pile stays bounded when a paused line is replaced. Questions in turn reach everyone, a rare one too | Not sent again. A loss untold. The first member takes the whole budget. A frozen one keeps it. No budget. A pause ignored. Always the same tab asked. One circle for all questions |
 | `web/greeting_tests.blood` | No answer before everything is proved | An answer before the check. Another member's card. A card or signature that nobody checks |
 | `web/frames_tests.blood` | Small packets pass large ones, and packets arrive whole | One queue. A dropped packet joined to the next. A repeated number. Damage unseen |
 | `web/unkind_tests.blood` | One member cannot make the others wait for long: an answer in crumbs, a slow reader, a question ignored, a call refused again and again. Only a right greeting gets an answer | Any piece counts as progress. The others wait for a slow reader. Only one tab is asked. Late reports taken for new ones. Rests that never grow, or start again after any connection |
 | `web/storm_tests.blood` | One connection for every two, and every request ends, after random events. 12 samples | The second connection stays |
-| `web/homes_tests.blood` | One tab in two communities: a caller gets into the one whose address they called, with its card only. The two share one budget for files and one limit for what they hold, and their greetings have nothing in common | One community's connections answer for the other. Every call goes to the first. A member of one is let into the other. No common limit. A whole budget for each |
-| `tor/addresses_tests.blood` | Two addresses of one Tor client have their own rosters, places for calls and points. A ninth address is refused | One roster for both. One set of places. The points of one looked up at the other |
+| `web/homes_tests.blood` | One tab in two communities: a caller gets into the one whose address they called, with its card only. The two share one budget for files and one limit for what they hold, and their greetings have nothing in common | One community's connections answer for the other. Every call goes to the first. A member of one is let into the other. No common limit. A whole budget for each. Losing Tor without telling each waiting community |
+| `tor/addresses_tests.blood` | Two addresses of one Tor client have their own rosters, places for calls and points. A ninth address is refused unless already saved | The wrong profile size. One roster for both. One set of places. The points of one looked up at the other |
 | `tor/calls_tests.blood`, `tor/pause_tests.blood` | The host shows which member calls, and holds back a sender | A pause forgotten |
 
 Some mistakes are tried on the model only, because the real tab has no switch for them: one browser, the newest pushing others
@@ -283,7 +283,7 @@ On GitHub two more things apply. A release uses neither and runs everything from
 - Two physical computers in one community.
 - Delivery speed. The earlier measurements used the native node, which has been removed.
 - A browser with a visible window, and any browser other than Chrome and Firefox. Safari is one.
-- More than two Tor communities in one tab over a real network.
+- Simultaneous traffic in more than two Tor communities in one tab over a real network.
 - In Firefox: passkeys, Tor communities, the list of communities on a 360-pixel page, and the `interop` check.
 - macOS and Linux arm64. The launcher pins their compilers, but nobody has run them.
 - A single 100 MB file, sustained load for hours, many members, and slow or lossy real networks.

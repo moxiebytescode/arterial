@@ -55,12 +55,12 @@ The network takes about a minute to agree on its first relay list. It uses ports
 
 ## Hosting an onion address
 
-The same client can host one onion address on the circuits it already has. `Client.host` starts it, and the events `Incoming`, `Data` and `Closed` report its callers.
+The same client can host several onion addresses on the circuits it already has. `Client.host` starts it, and the events `Incoming`, `Data` and `Closed` report its callers.
 
 - It keeps three introduction points, each at a different relay from its directory and never at its first relay. It replaces a point that is lost or worn out.
 - It publishes two signed descriptors, for the present time period and its neighbour, and publishes again when a point, the period or a responsible relay changes. The revision number is the time in seconds, so a tab that starts again replaces its old descriptor at once.
 - It accepts one connection for each call, and only on its own port. Anything else ends the circuit.
-- A caller can prove a member key inside the sealed part of the introduction, where relays cannot see it. If only listed keys may call, a call without a proved key gets no answer. A key that is proved but not listed shares two places with all others like it, and the event names that key. The program must decide whether to talk to it. Each member has three places for unfinished calls, so nobody can fill another member's.
+- A caller can prove a member key inside the sealed part of the introduction, where relays cannot see it. With a roster, a call without a proved key gets no answer. A key that is proved but not listed shares two places with all others like it, and the event names that key. The program must decide whether to talk to it. Each member has three places for unfinished calls, so nobody can fill another member's.
 - It meets callers only at relays from its own directory, and never at its own bridge.
 
 A caller uses only introduction points that its own directory lists. It keeps one key for each attempt, so a call still connects if the relay passed it on and the acknowledgment got lost. It starts up to eight attempts within 45 seconds, with growing pauses. A relay that takes a request and stays silent is given up after five seconds, and new paths avoid it for five minutes. A later attempt tries other introduction points first.
@@ -117,7 +117,7 @@ Arterial seals messages and files with ML-KEM-768 and X25519 before Tor carries 
 
 - **Anonymity.** The client weighs relays by bandwidth only. It ignores the position weights and has no guard rotation and no protection against guard discovery. Its TLS traffic does not look like that of the standard client.
 - **Protocol.** It does not support IPv6, negotiated adaptive congestion control, the newest circuit handshake, or onion services that admit only known clients.
-- **Slow readers.** An app cannot ask the client to slow down incoming data.
+- **Slow readers.** An app can pause a stream. Up to 500 cells already allowed by the receive window can still arrive.
 - **Forwarder.** `tor/pipe` serves up to 64 browsers and connects only to the one relay in its configuration. It has no limits per person.
 - **Apps.** The desktop can create [Tor communities](baseline.md#tor-communities) on a private network.
 - **Hosting.** In a Tor community every open tab hosts [its member's onion address](tor-hosting.md). A descriptor's revision number shows the relays that store it this computer's clock. An introduction relay that stops answering without closing its circuit is not noticed until the point is replaced after 18 to 24 hours. The other two still take calls.

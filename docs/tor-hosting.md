@@ -15,14 +15,14 @@ A shared address would need every member to hold its private key, and tabs would
 
 ## Several communities in one tab
 
-A profile can hold up to eight Tor communities. All of them stay connected, on screen or not, through one Tor client.
+A profile can add Tor communities until it has eight. An older profile that already has more keeps them all. All of them stay connected, on screen or not, through one Tor client.
 
 - **Apart.** Each has its own onion address, keys, roster, connections and random numbers. A call belongs to the community whose address it came in on. A member of one community who calls at another's address is a stranger there: they use up only the places for strangers and get no answer.
 - **Shared.** The connection to Tor, its relay list, the clock, and the two limits for the whole tab below.
 - **Can be linked.** One tab brings all its addresses online and offline together. Someone who knows two of them can notice that.
 - **Locking** the profile ends all of them.
 
-A ninth is refused when it is added, and the page says to make a separate profile. One tab cannot host more than eight addresses.
+At eight or more, the page refuses another community and says to make a separate profile. Only the saved profile can raise the hosting limit.
 
 | Part | Decided in | Model and checks |
 | --- | --- | --- |
@@ -58,8 +58,8 @@ One confirmation counts for the whole member. If a member has two browsers open,
 | The tab's own files waiting to leave | 20 MiB | 40 MiB | 160 MiB |
 
 - Above 128 MiB the tab hangs up on the browser that has sent most of what waits, in whichever community. It calls again and sends the rest again. Nobody else is cut off.
-- Communities that send files at the same time divide the 256 KiB evenly. Just after a second one starts, up to one and a half times as much can be on its way. One that sends alone has all of it.
-- The last two rows grow with each community, up to eight. The 15 are seven other members with two browsers each, and this member's second browser. Two browsers of people who are not on the roster yet can come on top. Answers to the others also take memory, at most one file for each member at a time.
+- Communities that send files at the same time divide the 256 KiB evenly. The last piece can cross the limit by about 16 KiB. A new transfer counts data already handed to Tor in the other communities, including answers. One that sends alone has all of it.
+- The last two rows grow with each community, including any saved above eight. The 15 are seven other members with two browsers each, and this member's second browser. Two browsers of people who are not on the roster yet can come on top. Answers to the others also take memory. Up to four requests per member can be in progress, and each browser can have up to four large answers waiting to leave.
 
 ## Measured
 
@@ -75,13 +75,13 @@ One confirmation counts for the whole member. If a member has two browsers open,
 | The same when the sender has 1 Mbit/s | 2.4 s in the middle, 3.2 s at most. The first copy of the file took 41 s |
 | A frozen tab | The others got the file in 12 s. They gave the frozen tab up after 61 s |
 
-The 17 MB without questions are mostly relay lists. The test network makes a new one every 20 seconds, and the public network every hour. The table is why an idle tab asks one other tab in turn.
+These are estimates from 15 seconds per idle setting. The 17 MB without questions are mostly relay lists. The test network makes a new one every 20 seconds, and the public network every hour. The table is why an idle tab asks one other tab in turn.
 
 ## Not checked
 
 - The public Tor network, real distances, phones and battery savers. Chrome's Energy Saver may freeze a hidden tab, which then stops hosting until it is opened.
 - Eight members in browsers. The numbers above come from native programs.
-- More than two Tor communities in one browser tab, and the traffic and memory of a second one. The limits above are checked in Blood tests.
+- Traffic and memory with several Tor communities, and simultaneous delivery in more than two. The limits above are checked in Blood tests.
 - Removing a member. A roster only grows, so nobody loses the right to call.
 - Reaching a member who just left can take a while, because their old descriptor remains for up to three hours. Nobody else waits for that.
 
