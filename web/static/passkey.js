@@ -62,7 +62,10 @@ async function savedKeys() {
       const row = scan.result;
       if (!row) return resolve(rows);
       const {keys} = row.value;
-      rows.push({slot:row.key,keys:keys === undefined ? null : Array.from(keys,key => key.id.toBase64())});
+      let ids = null;
+      // A damaged record opens with no key. It must not keep the other profiles closed.
+      try { if (keys !== undefined) ids = Array.from(keys,key => key.id.toBase64()); } catch { ids = []; }
+      rows.push({slot:row.key,keys:ids});
       row.continue();
     };
   });
@@ -110,6 +113,7 @@ function manageKeys(open) {
     return "Key removed. Only the key you unlocked with opens this profile now.";
   }
   async function run(work, waiting) {
+    if (busy) return;
     busy = true;
     wrong.textContent = "";
     state.textContent = waiting;
@@ -138,7 +142,7 @@ function manageKeys(open) {
     }
   };
   document.addEventListener("click", event => {
-    if (!event.target.closest("#me-keys")) return;
+    if (busy || !event.target.closest("#me-keys")) return;
     wrong.textContent = state.textContent = "";
     show();
     dialog.showModal();
