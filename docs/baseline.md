@@ -282,6 +282,7 @@ Use the pinned Blood 0.0.24 compiler through the scripts. Set CHROME to a deskto
 | `./web/check interop` | Embedded provider compatibility with Chrome Web Crypto |
 | `./web/check tor` | Tor community across three Chrome profiles: rooms, 400,000-byte file, a member away, the creator away and locked, a stalled and a damaged connection, forwarder loss and return, refusal by a copy without Tor or with a changed network, no other connection attempts, no plaintext at the exchange or forwarder |
 | `./tor/check` | Native and Wasm private Tor probes, relay loss, altered traffic and passphrase-protected restart |
+| `./tor/check-host network`, `host` and `long` | The client as an onion service: [what each mode covers](testing.md#hosting-an-onion-address) |
 | `./tor/check-resume` | The onion service of a restarted private network starts from a new relay list. A copy that keeps the saved lists is caught |
 | `SNOWFLAKE_SERVER=/path/to/snowflake-server ./tor/check-snow` | Isolated reference Snowflake v2.15.5 endpoint, wrong bridge pin, native and Chrome fetch |
 

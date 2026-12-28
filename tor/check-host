@@ -1,17 +1,22 @@
 #!/bin/sh
-# Checks hosting on private networks from tor/testnet. The peers and the callers are the standard Tor program.
+# Checks hosting on private networks from tor/testnet, against the standard Tor program.
 #   tor/check-host network    the networks themselves: a standard caller reaches a standard service, and on
 #                             the strict network (one replica, one holder) exactly one relay, the one the
-#                             specification names, has each descriptor
-# Nothing of our own client runs in `network`. If it fails, no later result about our host means anything.
-# Also runs a copy of tor/testnet that ignores VOTE and PARAMS, and puts one descriptor on a wrong relay.
-# Both must be caught. Needs the standard Tor program (TOR and TOR_GENCERT), curl, nc, openssl
-# and xxd.
-# Uses ports TESTNET_BASE+1 to +203, +900, and +1001 to +1203. Takes about two minutes.
+#                             specification names, has each descriptor. Nothing of our own client runs here.
+#                             If it fails, no later result about our host means anything
+#   tor/check-host host       our host: a standard caller and our caller reach it, it survives a restart and
+#                             the loss of an introduction point, and its descriptor is where it belongs
+#   tor/check-host long       our host while the time period changes, twice
+# Each part also runs copies with one mistake, and each copy must be caught for its own reason: a testnet
+# that ignores its settings, a copy on a wrong relay, a descriptor for the wrong period, a revision that
+# starts at 1, a proof keyed from the wrong place, a layer that is not reversed, and no renewal.
+# Needs the standard Tor program (TOR and TOR_GENCERT), curl, nc, openssl and xxd.
+# Uses ports TESTNET_BASE+1 to +203, +900, and +1001 to +1203. Takes about two minutes, and `long` about nine.
 set -eu
 export LC_ALL=C
 cd "$(dirname "$0")/.."
-[ $# = 1 ] && [ "$1" = network ] || { echo "usage: tor/check-host network" >&2; exit 2; }
+mode=${1:-}
+case $#$mode in 1network | 1host | 1long) ;; *) echo "usage: tor/check-host network | host | long" >&2; exit 2 ;; esac
 for need in curl nc openssl xxd pgrep "${TOR:-tor}" "${TOR_GENCERT:-tor-gencert}"; do
     command -v "$need" >/dev/null || { echo "tor/check-host: needs $need" >&2; exit 1; }
 done
@@ -249,8 +254,9 @@ wrong_stored() { [ "$(new_since "$net/before")" = "$wrong" ]; }
 caught() { # REASON COMMAND...: the command must fail with exactly this reason
     reason=$1
     shift
-    if ("$@") >"$net/caught" 2>&1; then fail "not caught: $reason"; fi
-    [ "$(tail -1 "$net/caught")" = "FAIL $name: $reason" ] || { cat "$net/caught" >&2; fail "caught for another reason than: $reason"; }
+    out=$(mktemp "$net/caught.XXXXXX")
+    if ("$@") >"$out" 2>&1; then fail "not caught: $reason"; fi
+    [ "$(tail -1 "$out")" = "FAIL $name: $reason" ] || { cat "$out" >&2; fail "caught for another reason than: $reason"; }
     ok "caught: $reason"
 }
 ignores() { # The same questions to a network whose script ignores VOTE and PARAMS. It is today's network.
@@ -258,6 +264,201 @@ ignores() { # The same questions to a network whose script ignores VOTE and PARA
     standard strict
     caught "the relay list changes every 20 s, not 10" settings
     caught "8 relays have the descriptor, not 1" one_copy one
+}
+
+
+# --- Our own host, tor.probe with a fixed key for each address.
+hosts() { # PROGRAM LABEL KEY: starts a host and sets onion
+    "$1" "$net/client.conf" host "$(printf %064d "$3")" 2>"$net/$2.log" 3>&- 4>&- &
+    echo $! >"$work/$name-$2.job"
+    until_true 10 "starting a host" grep -qs '^address ' "$net/$2.log"
+    onion=$(sed -n 's/^address //p' "$net/$2.log")
+}
+stops() { # LABEL
+    job=${work:?}/${name:?}-${1:?}.job
+    kill -9 "$(cat "$job")"
+    rm "$job"
+}
+found() { grep -q '^found ' "$net/$1.log"; }
+calls() { grep -c '^call ' "$net/$1.log" || true; }
+relays_say() { cat "$net"/auth*/log "$net"/relay*/log | grep -q "$1"; }
+page() { [ "$(get "$1" "$2" / -m "$3" 2>/dev/null)" = "$(cat "$work/greeting")" ]; } # USER ADDRESS SECONDS
+heard_of() { said caller | grep -q "^650 HS_DESC $1 ${2%.onion} "; }
+is_found() { # LABEL: both descriptors are stored, or says why not
+    tries=0
+    until found "$1"; do
+        tries=$((tries + 1))
+        if [ $tries = 100 ]; then
+            relays_say 'ESTABLISH_INTRO handshake_auth not as expected' && fail "relays refused the introduction points"
+            relays_say 'revision counter in our cache' && fail "relays refused the descriptors as old ones"
+            fail "the host never said that it can be found"
+        fi
+        sleep 0.2
+    done
+}
+serves() { # LABEL: a standard caller gets the page, or says how far it came
+    if page "standard-$1" "$onion" 20; then return; fi
+    heard_of RECEIVED "$onion" || fail "no relay has the descriptor that a standard caller looks for"
+    [ "$(calls "$1")" -gt 0 ] || fail "a standard caller read the descriptor and could not open a connection"
+    fail "a standard caller got no answer"
+}
+works() { hosts "$@"; is_found "$2"; serves "$2"; }
+gate() {
+    works "$ours" gate 1
+    ok "a standard caller reached our host, $(sed -n 's/^found after //p' "$net/gate.log" | head -1) after it started"
+    before=$(calls gate)
+    ! get wrong "$onion:81" / -m 20 >/dev/null 2>&1 || fail "a wrong port answered"
+    [ "$(calls gate)" = "$before" ] || fail "a wrong port opened a connection"
+    ok "a wrong port gets nothing"
+    get large "$onion" /large -o "$net/large" & large=$!
+    get sum "$onion" /sum -H 'Expect:' --data-binary "@$work/upload" -o "$net/sum" & sum=$!
+    "$ours" "$net/client.conf" call "$onion" 2>"$net/call.log" & call=$!
+    wait $large && cmp -s "$net/large" "$work/large" || fail "3 MB did not arrive intact"
+    wait $sum && [ "$(cat "$net/sum")" = "$(openssl dgst -sha256 -r "$work/upload" | cut -d' ' -f1)" ] || fail "1.5 MB was not delivered intact"
+    ok "a standard caller moved 3 MB down and 1.5 MB up at once, intact"
+    wait $call || { cat "$net/call.log" >&2; fail "our caller did not reach our host"; }
+    ok "our caller reached our host and moved the same amounts"
+}
+restarts() { # PROGRAM LABEL KEY: the second start is by PROGRAM
+    works "$ours" "$2-1" "$3"
+    stops "$2-1"
+    again=$(date +%s)
+    hosts "$1" "$2-2" "$3"
+    is_found "$2-2"
+    tries=0
+    until_true 30 "a standard caller reaching the restarted host" back "$2-2"
+}
+back() { tries=$((tries + 1)); page "$1-$tries" "$onion" 20; }
+returned() { restarts "$@"; ok "a host that restarts with the same key is reached again after $(($(date +%s) - again)) s"; }
+
+asked() { grep -c 'Received an ESTABLISH_INTRO request' "$net/$1/log" || true; }
+all_asked() { for relay in $relays; do echo "$relay $(asked "$relay")"; done; }
+asked_since() { all_asked | diff "$1" - | sed -n 's/^> \([a-z0-9]*\) .*/\1/p' | sort; }
+replaced() { [ -n "$(asked_since "$net/asked-then")" ] && [ -n "$(new_since "$net/stored-then")" ]; }
+no_standard_service() {
+    printf 'RESETCONF HiddenServiceDir\r\n' >&4
+    until_true 10 "removing the standard service" accepted onion 3
+}
+loses() { # A relay with an introduction point dies. No other host may run, because the relays do not say whose point it is.
+    no_standard_service
+    all_asked >"$net/asked"
+    works "$ours" loses 6
+    points=$(asked_since "$net/asked")
+    [ "$(echo "$points" | wc -w)" = 3 ] || fail "our host has $(echo "$points" | wc -w) introduction points, not 3"
+    ! echo "$points" | grep -qx relay4 || fail "the first relay is an introduction point"
+    # The last in the alphabet: an authority only if all three are.
+    gone=$(echo "$points" | tail -1)
+    kill -9 "$(cat "$net/$gone/pid")"
+    all_asked >"$net/asked-then"
+    all_stored >"$net/stored-then"
+    "$ours" "$net/client.conf" call "$onion" 2>"$net/call-lost.log" & call=$!
+    tries=0
+    until_true 60 "a standard caller getting through after a point died" back loses
+    until_true 60 "replacing the lost point and publishing again" replaced
+    wait $call || { cat "$net/call-lost.log" >&2; fail "our caller did not get through after a point died"; }
+    ! asked_since "$net/asked-then" | grep -qx "$gone" || fail "the dead relay is a point again"
+    page after "$onion" 60 || fail "a standard caller did not reach the host with its new point"
+    ok "$gone died with an introduction point: both callers got through, and the host has a new point and new descriptors"
+}
+
+right_relay() { # USER: the only relay with the current descriptor is the one the specification names
+    mark_caller
+    page "$1" "$onion" 30 || fail "a standard caller did not reach our host"
+    has=$(relays_with "${onion%.onion}" | xargs)
+    list onion
+    if [ $((after / half % 2)) = 0 ]; then now_used=first; else now_used=second; fi
+    blinded=$(base64_hex "$(answers "$mark" "${onion%.onion}" | sed -n 's/.* RECEIVED [^ ]* [^ ]* [^ ]* \([^ ]*\).*/\1/p' | head -1)")
+    named=$(holder $now_used "$blinded" | cut -d' ' -f2)
+    [ "$has" = "$named" ] || fail "the descriptor is on ${has:-no relay}, not on $named"
+}
+copies() { all_stored | awk '{ n += $2 } END { print n }'; }
+placed() {
+    settings
+    no_standard_service
+    until_true 200 "a quiet moment between two turns" settled
+    before=$(copies)
+    hosts "$ours" placed 1
+    is_found placed
+    right_relay placed
+    [ $(($(copies) - before)) = 2 ] || fail "relays stored $(($(copies) - before)) descriptors, not 2"
+    ok "each descriptor is stored once, and the current one is on $has, where the specification says"
+}
+
+turns() { # A run of the shared random values has two halves, and callers change to the other descriptor in the middle.
+    settings
+    no_standard_service
+    until_true 200 "a quiet moment between two turns" settled
+    hosts "$broken-renewal" stale 2
+    stale=$onion
+    hosts "$ours" turns 1
+    is_found turns
+    is_found stale
+    page stale "$stale" 20 || fail "the copy that never renews did not work before the turn either"
+    # A host that never renews has nothing for callers from the middle of the next run.
+    last=$(((after / half / 2 + 1) * 2 + 1))
+    seen=
+    tries=0
+    while :; do
+        tries=$((tries + 1))
+        page "turns-$tries" "$onion" 30 || fail "a standard caller did not reach our host at $(date +%T), after $((tries - 1)) that did"
+        if settled && [ "$((after / half))" != "$seen" ]; then
+            seen=$((after / half))
+            right_relay "half-$seen"
+            ok "half $seen: the descriptor is only on $has, where the specification says"
+            [ $seen -lt $last ] || break
+        fi
+        sleep 3
+    done
+    ok "$tries standard callers in a row reached our host through $(($(date +%s) - started)) s and every turn"
+    "$ours" "$net/client.conf" call "$onion" 2>"$net/call.log" || { cat "$net/call.log" >&2; fail "our caller did not reach our host after the turns"; }
+    ok "our caller reached it afterwards"
+    onion=$stale
+    mark_caller
+    caught "no relay has the descriptor that a standard caller looks for" outdated
+}
+outdated() {
+    ! page late "$onion" 20 || return 0
+    said_since caller "$mark" | grep "^650 HS_DESC FAILED ${onion%.onion} " | grep -q REASON=NOT_FOUND ||
+        fail "a standard caller did not say why"
+    fail "no relay has the descriptor that a standard caller looks for"
+}
+
+mistake() { # LABEL FILE SED: builds the probe from a copy of the sources with one edit
+    copy=$work/src-$1
+    mkdir "$copy"
+    tar -cf - --exclude=./build --exclude=./.git --exclude=./.toolchain . | tar -xf - -C "$copy"
+    ln -s "$PWD/.toolchain" "$copy/.toolchain"
+    sed -i "$3" "$copy/$2"
+    [ "$(diff "$2" "$copy/$2" | grep -c '^>')" = 1 ] || { echo "the broken copy $1 is not broken" >&2; return 1; }
+    (cd "$copy" && .toolchain/blood-0.0.24/blood build tor.probe.main -o "$broken-$1") >"$work/build-$1.log" 2>&1 || { cat "$work/build-$1.log" >&2; return 1; }
+}
+all_of() { # PART...: runs them at the same time, and fails if one does
+    parts=
+    for part in "$@"; do ($part) & parts="$parts $!"; done
+    failed=0
+    for part in $parts; do wait "$part" || failed=1; done
+    return $failed
+}
+wrong_period() { caught "no relay has the descriptor that a standard caller looks for" works "$broken-period" period 3; }
+wrong_layer() { caught "a standard caller read the descriptor and could not open a connection" works "$broken-layer" layer 4; }
+wrong_revision() { caught "relays refused the descriptors as old ones" restarts "$broken-revision" revision 5; }
+wrong_proof() { caught "relays refused the introduction points" works "$broken-proof" proof 9; }
+comes_back() { returned "$ours" returns 2; }
+open_part() {
+    begin open "$base"
+    # Nothing else is worth a look before a standard caller gets through.
+    gate
+    all_of comes_back wrong_period wrong_layer wrong_revision || exit 1
+    for label in gate returns-2 period layer revision-2; do stops $label; done
+    loses
+}
+strict_part() {
+    begin strict $((base + 1000))
+    all_of placed wrong_proof
+}
+long_part() {
+    begin strict $((base + 1000))
+    turns
 }
 
 name=setup
@@ -271,12 +472,42 @@ kill -0 "$(cat "$work/site.job")" 2>/dev/null || fail "another program uses $sit
 curl -sf "http://$site/large" -o "$work/large"
 [ "$(wc -c <"$work/large")" = 3000000 ] || fail "the site does not serve 3 MB"
 head -c 1500000 /dev/urandom >"$work/upload"
+export CALLER=1 VOTE=10
+strict="hsdir_n_replicas=1 hsdir_spread_store=1 hsdir_spread_fetch=1"
+started=$(date +%s)
+if [ $mode != network ]; then
+    ours=$PWD/build/tor-probe broken=$work/probe
+    .toolchain/blood-0.0.24/blood build tor.probe.main -o "$ours"
+    if [ $mode = host ]; then
+        TESTNET_BASE=$base tor/testnet start "$work/net-open" "${site#*:}" >/dev/null & one=$!
+        echo $one >"$work/one.job"
+    fi
+    PARAMS=$strict TESTNET_BASE=$((base + 1000)) tor/testnet start "$work/net-strict" "${site#*:}" >/dev/null & two=$!
+    echo $two >"$work/two.job"
+    if [ $mode = host ]; then
+        mistake period tor/onion.blood 's/Period.of(number - 1, minutes, c.previous), Period.of(number,/Period.of(number - 2, minutes, c.previous), Period.of(number + 1,/'
+        mistake layer tor/answer.blood 's/, Hop.service(\(.*\)).reversed())$/, Hop.service(\1))/'
+        mistake revision tor/host.blood 's/c.revision = std.num.max(h.now_ms \/ 1000, c.revision + 1)/c.revision += 1/'
+        mistake proof tor/hop.blood 's/keys\[72..92\]/keys[0..20]/'
+        wait $one || fail "the open network did not start"
+        rm "$work/one.job"
+    else
+        mistake renewal tor/client.blood 's/^    c.place_host()$/    if first { c.place_host() }/'
+    fi
+    wait $two || fail "the strict network did not start"
+    rm "$work/two.job"
+    echo "the networks and the broken copies were ready after $(($(date +%s) - started)) s"
+    if [ $mode = host ]; then all_of open_part strict_part || { echo "FAIL host" >&2; exit 1; }
+    else (long_part) || { echo "FAIL long" >&2; exit 1; }; fi
+    passed=1
+    echo "PASS $mode in $(($(date +%s) - started)) s"
+    exit 0
+fi
 sed -e 's/^\( *\)\[ -z "$params" \] || /\1: /' -e 's/vote=${VOTE:-20}/vote=20/' tor/testnet >"$work/ignores"
 chmod +x "$work/ignores"
 [ "$(diff tor/testnet "$work/ignores" | grep -c '^>')" = 2 ] || fail "the broken copy of tor/testnet is not broken"
 
-export CALLER=1 VOTE=10 PARAMS="hsdir_n_replicas=1 hsdir_spread_store=1 hsdir_spread_fetch=1"
-started=$(date +%s)
+export PARAMS=$strict
 TESTNET_BASE=$base "$work/ignores" start "$work/net-ignores" "${site#*:}" >/dev/null & one=$!
 echo $one >"$work/one.job"
 TESTNET_BASE=$((base + 1000)) tor/testnet start "$work/net-strict" "${site#*:}" >/dev/null & two=$!

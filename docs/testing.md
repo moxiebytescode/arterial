@@ -83,6 +83,7 @@ blood=.toolchain/blood-0.0.24/blood
   observed replies and call intervals. The intervals are simulated. This does
   not check thread safety or every possible history. A store that forgets
   receipts must fail.
+- **Calls to a hosted address** in `tor/calls_tests.blood`. See [below](#hosting-an-onion-address).
 - **Snowflake** in `tor/transport_tests.blood`. All 32 transitions of a
   three-packet model run against the Blood decoder, including duplicates, gaps,
   a foreign conversation and inputs after closure. The startup regression in
@@ -112,6 +113,38 @@ name with `--replay TOKEN` instead of `--fuzz 256`. For an in-process
 (`replay_simulate`, `replay_trace` or the driver's `replay` option). These
 tokens are scoped to the driver. Keep the test name and generator unchanged
 when replaying.
+
+## Hosting an onion address
+
+**In Blood.** `tor/calls_tests.blood` runs real clients, a host and its callers, on a small network inside the
+test. The relays there follow the specification with code of their own. They can lose an acknowledgment, refuse,
+or die.
+
+- **Commands.** A table says which relay command may do something, on which kind of circuit and at which stage: 414
+  cases. Broken cases: a relay on the way opens the port, a second stream opens, and a repeated word from the
+  meeting relay starts a second introduction.
+- **One attempt.** Each of the three introduction points works, loses the acknowledgment, refuses, or is missing
+  from the caller's relay list. The port is right or wrong, and the caller is a member or not: 256 cases. Broken
+  cases: an unlisted point is used, every introduction has a new key, only the last tried point is checked, and a
+  wrong port opens.
+- **Stories.** Both sides send more than their windows hold. One member calls without end while another gets
+  through. Two of eight relays die, one with an introduction point. A relay leaves the list. The period changes.
+
+The rules on their own are in `tor/host_tests.blood`. The periods, descriptors, keys and handshake have tests beside them.
+
+**Against the standard Tor program.** `tor/check-host` needs `TOR` and `TOR_GENCERT`. Run its modes one at a time.
+`TESTNET_BASE` moves its ports.
+
+| Mode | What must hold | Copies that must be caught |
+| --- | --- | --- |
+| `network` | A standard caller reaches a standard service. On a network with one replica and one holder, the only copy is on the relay that the specification names | Settings ignored. A second copy on a wrong relay |
+| `host` | A standard caller and our caller reach our host, with 3 MB down and 1.5 MB up intact. A wrong port gets nothing. A host that restarts with its key is reached again within seconds. When a relay with an introduction point is killed, both callers get through and the point is replaced. Each descriptor is stored once, in the right place | Wrong period. Revision that starts at 1. Proof keyed from the wrong place. Layer not reversed |
+| `long` | Standard callers reach our host every few seconds through two changes of the period, and the descriptor is always in the right place | No renewal |
+
+Each copy must fail for its own reason, such as a relay that refuses an old revision. GitHub does not run these.
+
+Not checked: a relay that stops answering without closing, the replacement of a point after 18 hours on a real
+network, hosting for hours, hosting in a browser, and the public network.
 
 ## Real browsers
 
