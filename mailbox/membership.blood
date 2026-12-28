@@ -1,0 +1,520 @@
+/// One profile's membership of one community: its private record, every check on it, and each change to it.
+/// A record pins the creator's signing key. Later updates carry only certified public cards, the rooms,
+/// verification keys and KEM ciphertexts. Nothing here knows how many communities a page has open.
+namespace arterial.mailbox
+
+/// ML-DSA-65 and ML-KEM-768. `.None` for a key or value of the wrong size.
+pub service Quantum {
+    fn public_key(seed: [u8]) -> Option<Vec<u8>>;
+    fn sign(seed: [u8], message: [u8], coins: [u8]) -> Option<Vec<u8>>;
+    fn verifies(key: [u8], message: [u8], signature: [u8]) -> bool;
+    /// The ciphertext and the shared secret.
+    fn encap(secret: [u8], coins: [u8]) -> Option<(Vec<u8>, Vec<u8>)>;
+    fn decap(secret: [u8], ciphertext: [u8]) -> Option<Vec<u8>>;
+}
+
+priv const ROOMS: str = "arterial-rooms-1"
+/// A Tor community has its own prefix, so a copy that predates Tor refuses it instead of using Standard.
+priv const TOR: str = "arterial-tor-1"
+/// An earlier community of two people, without rooms.
+priv const PAIR: str = "arterial-pair-2"
+pub const MAX_RECORD: u64 = 262144
+/// JavaScript wrote the revisions, so none is above its largest exact integer.
+priv const MAX_REV: u64 = 9_007_199_254_740_991
+
+@derive(Copy, Eq, Show)
+pub enum Unfit {
+    Size
+    /// Made before post-quantum keys.
+    Classical
+    Record
+    Update
+    OtherNetwork
+    TorVolunteer
+    Role
+    Creator
+    Name
+    Room
+}
+
+pub struct Unwelcome { pub why: Unfit }
+
+/// What the person reads.
+pub fn Unfit.words(why: Unfit) -> str {
+    match why {
+        .Size => "Invalid invite size."
+        .Classical => "This profile or invite has no post-quantum keys, so Arterial won’t open it. Nothing was changed."
+        .Record => "This profile or invite is damaged. Nothing was changed."
+        .Update => "Invalid community membership or room update."
+        .OtherNetwork => "This community uses a Tor network that this copy of Arterial doesn’t include. Nothing was sent."
+        .TorVolunteer => "Tor communities don’t use volunteer mailboxes. Every member’s open tab helps. Ask the creator for a personal invite."
+        .Role => "Check that you used a personal invite for Join or a volunteer ticket for Host mailbox."
+        .Creator => "Could not verify the creator’s mailbox."
+        .Name => "Choose a name that isn’t already in this community."
+        .Room => "Use a unique room name up to 64 bytes and include the creator. Limit 24 rooms."
+    }
+}
+
+/// What to say about a pasted invite. Most faults mean the text was cut short on the way.
+pub fn Unfit.invite_words(why: Unfit) -> str {
+    if why is .OtherNetwork | .TorVolunteer { why.words() }
+    else { "Invite not recognized. Ask the creator to resend the full private invite." }
+}
+
+/// The creator's signed description of the community, as sent to members.
+pub struct Update { priv body: str, priv signature: str }
+
+pub struct Rooms {
+    pub rev: u64
+    pub board: arterial.Board
+    /// The signed transport record. Empty means Standard.
+    pub tor: Vec<u8>
+    /// 32 bytes for each member, in their order. This member's own are zero.
+    pub pairs: Vec<u8>
+    priv update: Update
+    priv host: str
+    priv board_text: str
+    priv keys: Vec<str>
+    priv boxes: Vec<Vec<str>>
+}
+
+/// The texts are kept as they were read, so writing a record again changes only what changed.
+pub struct Membership {
+    /// Counted from 1. 1 is the creator and 0 a volunteer.
+    pub slot: u32
+    /// This member's ticket, or the one without a seed for a volunteer.
+    pub ticket: str
+    pub keys: Vec<Vec<u8>>
+    pub seed: Vec<u8>
+    /// The key shared with the other person of an earlier community. Empty until there is one.
+    pub pair: Vec<u8>
+    pub rooms: Option<Rooms>
+    priv private: Private
+}
+
+priv struct Private { slot: u32, ticket: str = "", seed: str = "", secret: str = "", shared: Vec<str> = [] }
+
+/// The new membership, and every saved entry that changes with it. `.None` removes an entry.
+pub struct Change { pub member: Membership, pub entries: Vec<(str, Option<Vec<u8>>)> }
+
+pub fn Membership.is_onion(m: Membership) -> bool { if m.rooms is .Some(r) { r.tor.len() > 0 } else { false } }
+pub fn Membership.revision(m: Membership) -> u64 { if m.rooms is .Some(r) { r.rev } else { 0 } }
+
+
+/// Everyone in the community now. A member's own ticket can be older.
+pub fn Membership.roster(m: Membership) -> Option<Roster> {
+    let ticket = (try Ticket.read(if m.rooms is .Some(r) { r.host.clone() } else { m.ticket.clone() })).ok()?
+    .Some(ticket.roster)
+}
+
+/// Reads a saved record or a pasted invite. `alone` allows an earlier community that has only its creator.
+pub fn Membership.read(bytes: [u8], alone: bool, network: [u8]) -> Membership needs { Quantum } fails { Unwelcome } {
+    if bytes.len == 0 || bytes.len > MAX_RECORD { fail Unwelcome { why: .Size } }
+    let (prefix, record) = open_token(std.text.from_utf8_lossy(bytes))?
+    if prefix == PAIR { return read_pair(record, alone)? }
+    let private = read_private(record)?
+    let update = read_update(member(record, "update")?)?
+    let m = judge(private, update, .None, network)?
+    if (prefix == TOR) != m.is_onion() { fail Unwelcome { why: .Record } }
+    m
+}
+
+/// Takes in an announcement. Only the pinned creator can make one, and the creator's own tab follows nobody.
+pub fn Membership.follow(m: Membership, packet: [u8], network: [u8]) -> Change needs { Quantum } fails { Unwelcome } {
+    if m.slot == 1 || m.rooms.is_none() || packet.len > MAX_RECORD { fail Unwelcome { why: .Update } }
+    let update = read_update(parse(std.text.from_utf8_lossy(packet))?)?
+    m.changed(judge(m.private, update, m.rooms, network)?, .None)
+}
+
+/// The entries of a room community after an update, and a new member's invite if there is one.
+priv fn Membership.changed(m: Membership, move next: Membership, guest: Option<str>) -> Change {
+    let entries: Vec<(str, Option<Vec<u8>>)> = [("ticket", .Some(std.bytes.of_str(next.token())))]
+    if guest is .Some(text) { entries.push(("invite/${next.keys.len()}", .Some(std.bytes.of_str(text)))) }
+    if m.slot == 1 { entries.push(("host", .Some(std.bytes.of_str(next.volunteer_token())))) }
+    Change { member: next, entries }
+}
+
+// Reading. A browser's base64 reader made the first records, so what it took is taken here.
+
+/// Skips whitespace, and allows missing padding.
+priv fn unbase64(text: str) -> Vec<u8> fails { Unwelcome } {
+    let kept: Vec<u8> = []
+    for c in std.bytes.of_str(text) { if !(c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == 12) { kept.push(c) } }
+    let end = kept.len()
+    while end > 0 && kept[end - 1] == '=' { end -= 1 }
+    let padding = kept.len() - end
+    if padding > 2 || (padding > 0 && kept.len() % 4 != 0) || end % 4 == 1 { fail Unwelcome { why: .Record } }
+    try { std.enc.base64_decode_vec_with(kept.view_of()[0..end], .Standard, .Lenient)? } catch { std.Malformed { .. } => fail Unwelcome { why: .Record } }
+}
+
+priv fn to_base64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .Standard) }
+
+priv fn parse(text: str) -> std.json.Value fails { Unwelcome } {
+    try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail Unwelcome { why: .Record } }
+}
+
+priv fn member(v: std.json.Value, key: str) -> std.json.Value fails { Unwelcome } {
+    let .Some(found) = v.get_view(key) else { fail Unwelcome { why: .Record } }
+    found.to_owned()
+}
+
+priv fn words(v: std.json.Value, key: str) -> str fails { Unwelcome } {
+    member(v, key)?.as_str() ?? fail Unwelcome { why: .Record }
+}
+
+priv fn texts_in(v: std.json.Value) -> Vec<str> fails { Unwelcome } {
+    if !v.is_array() { fail Unwelcome { why: .Record } }
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        let .Some(item) = v.at_view(i) else { break }
+        out.push(item.as_str() ?? fail Unwelcome { why: .Record })
+    }
+    out
+}
+
+priv fn open_token(token: str) -> (str, std.json.Value) fails { Unwelcome } {
+    let parts = token.split(".")
+    if parts.len() < 2 || !(parts[0] == ROOMS || parts[0] == TOR || parts[0] == PAIR) { fail Unwelcome { why: .Classical } }
+    // The earlier reader took everything after the first point.
+    if parts[0] == PAIR && parts.len() != 2 { fail Unwelcome { why: .Record } }
+    (parts[0].clone(), parse(std.text.from_utf8_lossy(unbase64(parts[1])?))?)
+}
+
+priv fn slot_of(record: std.json.Value) -> u32 fails { Unwelcome } {
+    let slot = member(record, "slot")?.as_u64() ?? fail Unwelcome { why: .Record }
+    if slot > arterial.MAX_MEMBERS { fail Unwelcome { why: .Record } }
+    slot.to_u32()
+}
+
+priv fn read_private(record: std.json.Value) -> Private fails { Unwelcome } {
+    let slot = slot_of(record)?
+    if slot == 0 { return Private { slot } }
+    Private { slot, ticket: words(record, "ticket")?, seed: words(record, "seed")?, secret: words(record, "secret")?,
+        shared: texts_in(member(record, "shared")?)? }
+}
+
+priv fn read_update(v: std.json.Value) -> Update fails { Unwelcome } {
+    Update { body: words(v, "body")?, signature: words(v, "signature")? }
+}
+
+/// The verification keys. One key has one spelling, or two members could share it.
+priv fn read_keys(texts: Vec<str>) -> Vec<Vec<u8>> fails { Unwelcome } {
+    let keys: Vec<Vec<u8>> = []
+    for text in texts {
+        let key = unbase64(text)?
+        if key.len() != 1952 || to_base64(key) != text || texts.count({ t => t == text }) != 1 { fail Unwelcome { why: .Record } }
+        keys.push(key)
+    }
+    keys
+}
+
+/// The bytes the creator signs for an update.
+priv fn announcement(body: str) -> Vec<u8> { std.bytes.of_str("$ROOMS/policy/$body") }
+
+/// Every check on a room community. `before` is what this member holds already: an update may add to it and
+/// never rewrite it.
+priv fn judge(private: Private, update: Update, before: Option<Rooms>, network: [u8]) -> Membership
+    needs { Quantum } fails { Unwelcome } {
+    let catalog = parse(update.body)?
+    let slot = private.slot.to_u64()
+    let rev = member(catalog, "rev")?.as_u64() ?? fail Unwelcome { why: .Update }
+    let key_texts = texts_in(member(catalog, "keys")?)?
+    let rows = member(catalog, "boxes")?
+    if rev < 1 || rev > MAX_REV || key_texts.len() == 0 || key_texts.len() > arterial.MAX_MEMBERS || slot > key_texts.len() ||
+        !rows.is_array() || rows.len() != key_texts.len() { fail Unwelcome { why: .Update } }
+    let boxes: Vec<Vec<str>> = []
+    for i in 0..rows.len() { if rows.at_view(i) is .Some(row) { boxes.push(texts_in(row)?) } }
+    if before is .Some(b) {
+        if rev <= b.rev || b.keys.len() > key_texts.len() { fail Unwelcome { why: .Update } }
+        for i in 0..b.keys.len() { if b.keys[i] != key_texts[i] { fail Unwelcome { why: .Update } } }
+    }
+    let keys = read_keys(key_texts)?
+    if !Quantum.verifies(keys[0], announcement(update.body), unbase64(update.signature)?) { fail Unwelcome { why: .Update } }
+
+    let has_tor = catalog.get_view("tor").is_some()
+    let tor = if has_tor { unbase64(words(catalog, "tor")?)? } else { [] }
+    let onion = match arterial.plan(tor, if before is .Some(b) { .Some(b.tor.clone()) } else { .None }, network) {
+        .OtherNetwork => fail Unwelcome { why: .OtherNetwork }
+        .Refused => fail Unwelcome { why: .Update }
+        .Standard => false
+        .Tor => true
+    }
+    if onion != has_tor { fail Unwelcome { why: .Update } }
+    if onion && slot == 0 { fail Unwelcome { why: .TorVolunteer } }
+
+    let host = words(catalog, "host")?
+    let board_text = words(catalog, "board")?
+    let ticket = if slot == 0 { host.clone() } else { private.ticket.clone() }
+    let .Some(board) = read_board(unbase64(board_text)?, ticket, host, slot, keys.len()) else { fail Unwelcome { why: .Update } }
+    if before is .Some(b) && !board.extends_board(b.board) { fail Unwelcome { why: .Update } }
+
+    let seed: Vec<u8> = []
+    let pairs: Vec<u8> = []
+    if slot > 0 {
+        seed = unbase64(private.seed)?
+        if Quantum.public_key(seed) != .Some(keys[slot - 1].clone()) { fail Unwelcome { why: .Update } }
+        for i in 0..keys.len() {
+            if i + 1 == slot { pairs.append_move(Vec.filled<u8>(32, 0)); continue }
+            let shared = if i + 1 < slot {
+                if i >= private.shared.len() { fail Unwelcome { why: .Update } }
+                unbase64(private.shared[i])?
+            } else {
+                if boxes[i].len() < slot { fail Unwelcome { why: .Update } }
+                Quantum.decap(unbase64(private.secret)?, unbase64(boxes[i][slot - 1])?) ?? fail Unwelcome { why: .Update }
+            }
+            if shared.len() != 32 { fail Unwelcome { why: .Update } }
+            if before is .Some(b) && i < b.keys.len() && b.pairs.view_of()[i * 32..i * 32 + 32] != shared.view_of() { fail Unwelcome { why: .Update } }
+            pairs.append_move(shared)
+        }
+    }
+    Membership {
+        slot: private.slot, ticket, keys, seed, pair: [], private: private.clone()
+        rooms: .Some(Rooms { rev, board, tor, pairs, update: update.clone(), host, board_text, keys: key_texts, boxes })
+    }
+}
+
+/// Binds each ML-DSA slot to its exact identity and the certified roster. A volunteer's ticket has no seed.
+priv fn read_board(bytes: [u8], ticket: str, host: str, slot: u64, count: u64) -> Option<arterial.Board> {
+    let t = (try Ticket.read(ticket)).ok()?
+    let h = (try Ticket.read(host)).ok()?
+    let b = (try arterial.unpack<arterial.Board>(bytes)).ok()?
+    if !b.valid() || b.members != h.roster.members || count != b.members.len() || t.roster.workspace != h.roster.workspace ||
+        t.roster.name != h.roster.name || h.seed.is_some() || t.roster.members.len() > b.members.len() { return .None }
+    for i in 0..t.roster.members.len() { if t.roster.members[i] != b.members[i] { return .None } }
+    if t.seed is .Some(seed) {
+        if slot == 0 || arterial.Identity.from_seed(seed).id != b.members[slot - 1].id { return .None }
+    } else if slot != 0 { return .None }
+    .Some(b)
+}
+
+priv fn read_pair(record: std.json.Value, alone: bool) -> Membership needs { Quantum } fails { Unwelcome } {
+    let slot = slot_of(record)?
+    let texts = texts_in(member(record, "keys")?)?
+    if slot > 2 || texts.len() != (if alone { 1u64 } else { 2 }) || (alone && slot != 1) { fail Unwelcome { why: .Record } }
+    let keys = read_keys(texts)?
+    let ticket = words(record, "ticket")?
+    let m = Membership { slot, ticket: ticket.clone(), keys, seed: [], pair: [], rooms: .None, private: Private { slot, ticket } }
+    if slot == 0 { return m }
+    m.private.seed = words(record, "seed")?
+    m.seed = unbase64(m.private.seed)?
+    if Quantum.public_key(m.seed) != .Some(m.keys[slot.to_u64() - 1].clone()) { fail Unwelcome { why: .Record } }
+    if alone { return m }
+    m.pair = if slot == 1 { unbase64(words(record, "shared")?)? } else {
+        Quantum.decap(unbase64(words(record, "secret")?)?, unbase64(words(record, "ciphertext")?)?) ?? fail Unwelcome { why: .Record }
+    }
+    if m.pair.len() != 32 { fail Unwelcome { why: .Record } }
+    m
+}
+
+// Writing. The order of the names is part of the format: the same record is always the same text.
+
+priv fn quoted(text: str) -> str { std.json.encode(text) }
+priv fn quoted_list(texts: Vec<str>) -> str { "[${std.text.join([quoted(t) for t in texts], ",")}]" }
+priv fn token_of(prefix: str, json: str) -> str { "$prefix.${to_base64(std.bytes.of_str(json))}" }
+priv fn Update.json(u: Update) -> str { "{\"body\":${quoted(u.body)},\"signature\":${quoted(u.signature)}}" }
+
+priv fn Private.json(p: Private, update: Update) -> str {
+    if p.slot == 0 { return "{\"slot\":0,\"update\":${update.json()}}" }
+    "{\"slot\":${p.slot},\"ticket\":${quoted(p.ticket)},\"seed\":${quoted(p.seed)},\"secret\":${quoted(p.secret)},\"shared\":${quoted_list(p.shared)},\"update\":${update.json()}}"
+}
+
+priv fn Rooms.token(r: Rooms, p: Private) -> str { token_of(if r.tor.len() > 0 { TOR } else { ROOMS }, p.json(r.update)) }
+
+/// The saved record of a room community. An earlier community writes its record once, when it gains its guest.
+priv fn Membership.token(m: Membership) -> str { if m.rooms is .Some(r) { r.token(m.private) } else { "" } }
+/// For a trusted host outside the community. It holds the private roster and no member's key.
+priv fn Membership.volunteer_token(m: Membership) -> str { if m.rooms is .Some(r) { r.token(Private { slot: 0 }) } else { "" } }
+
+/// What every member hears about the community. Empty in an earlier community.
+pub fn Membership.packet(m: Membership) -> Vec<u8> { if m.rooms is .Some(r) { std.bytes.of_str(r.update.json()) } else { [] } }
+
+/// Signs one state of the community with the creator's seed.
+priv fn sign_update(seed: [u8], rev: u64, host: str, board: str, keys: Vec<str>, boxes: Vec<Vec<str>>, tor: [u8]) -> Update
+    needs { Quantum, arterial.port.Entropy } fails { Unwelcome } {
+    let rows = std.text.join([quoted_list(row) for row in boxes], ",")
+    let last = if tor.len == 0 { "" } else { ",\"tor\":${quoted(to_base64(tor))}" }
+    let body = "{\"rev\":$rev,\"host\":${quoted(host)},\"board\":${quoted(board)},\"keys\":${quoted_list(keys)},\"boxes\":[$rows]$last}"
+    let signature = Quantum.sign(seed, announcement(body), arterial.port.Entropy.key().raw) ?? fail Unwelcome { why: .Record }
+    Update { body, signature: to_base64(signature) }
+}
+
+priv fn public_text(seed: arterial.Key) -> str needs { Quantum } fails { Unwelcome } {
+    to_base64(Quantum.public_key(seed.raw) ?? fail Unwelcome { why: .Record })
+}
+
+/// An ML-KEM-768 seed is twice as long as one draw.
+priv fn kem_seed() -> Vec<u8> needs { arterial.port.Entropy } {
+    let out = arterial.port.Entropy.key().raw.to_vec()
+    out.push_bytes(arterial.port.Entropy.key().raw)
+    out
+}
+
+// Changing.
+
+/// A new community with only its creator. `network` is the Tor network it is bound to, or empty for Standard.
+pub fn found(title: str, owner: str, network: [u8]) -> Change needs { Quantum, arterial.port.Entropy } fails { Unwelcome } {
+    let authority = arterial.port.Entropy.key()
+    let ticket = solo(title, owner, authority, arterial.port.Entropy.key())
+    let text = ticket.text()
+    ticket.seed = .None
+    let host = ticket.text()
+    let seed = arterial.port.Entropy.key()
+    let key = public_text(seed)?
+    let board = arterial.Board { members: ticket.roster.members.clone(), rooms: [] }
+    for label in ["general", "development", "random"] {
+        if !board.edit(board.members[0].id, .None, label, 0) { fail Unwelcome { why: .Room } }
+    }
+    let tor = if network.len == 0 { [] } else { arterial.tor_record(network, arterial.port.Entropy.key()) }
+    let private = Private { slot: 1, ticket: text, seed: to_base64(seed.raw), secret: to_base64(kem_seed()) }
+    let update = sign_update(seed.raw, 1, host, to_base64(arterial.pack(board)), [key], [[]], tor)?
+    let m = judge(private, update, .None, network)?
+    let entries: Vec<(str, Option<Vec<u8>>)> = [("ticket", .Some(std.bytes.of_str(m.token()))), ("authority", .Some(authority.raw.to_vec())),
+        ("public", .Some(std.bytes.of_str(listing(authority, title))))]
+    Change { member: m, entries }
+}
+
+/// Adds a member. The creator makes each identity, and each new pair gets its own encapsulation. There is no
+/// key for the whole room.
+pub fn Membership.invite(m: Membership, name: str, network: [u8]) -> Change
+    needs { Quantum, arterial.port.Entropy, arterial.port.Store } fails { Unwelcome, arterial.port.Unavailable } {
+    let authority: arterial.Key = try { arterial.unpack<arterial.Key>(arterial.port.Store.get("authority")? ?? [])? } catch {
+        std.Malformed { .. } => fail Unwelcome { why: .Name }
+        _ => ?
+    }
+    let second = arterial.port.Entropy.key()
+    let ticket = add_guest(m.ticket, authority, name, second) ?? fail Unwelcome { why: .Name }
+    let own = ticket.text()
+    ticket.seed = .Some(second)
+    let theirs = ticket.text()
+    ticket.seed = .None
+    let host = ticket.text()
+    let .Some(r) = m.rooms else { return m.pair_up(own, theirs, host)? }
+
+    let seed = arterial.port.Entropy.key()
+    let key = public_text(seed)?
+    let row: Vec<str> = []
+    let shared: Vec<str> = []
+    for i in 0..m.keys.len() {
+        let secret = if i == 0 { unbase64(m.private.secret)? } else { unbase64(m.invited(i + 1)?.secret)? }
+        let (sealed, common) = Quantum.encap(secret, arterial.port.Entropy.key().raw) ?? fail Unwelcome { why: .Record }
+        row.push(to_base64(sealed))
+        shared.push(to_base64(common))
+    }
+    let board = arterial.Board { members: ticket.roster.members.clone(), rooms: r.board.rooms.clone() }
+    let everyone = board.all()
+    for room in mut board.rooms { if !room.private_room { room.epochs.push(everyone) } }
+    let keys = r.keys.clone()
+    keys.push(key)
+    let boxes = r.boxes.clone()
+    boxes.push(row)
+    let update = sign_update(m.seed, r.rev + 1, host, to_base64(arterial.pack(board)), keys, boxes, r.tor)?
+    let guest = Private { slot: keys.len().to_u32(), ticket: theirs, seed: to_base64(seed.raw), secret: to_base64(kem_seed()), shared }
+    let mine = Private { ticket: own, ..m.private.clone() }
+    let next = judge(mine, update, m.rooms, network)?
+    let invite = if next.rooms is .Some(now) { now.token(guest) } else { "" }
+    m.changed(next, .Some(invite))
+}
+
+/// The private half of an invite this creator made before.
+priv fn Membership.invited(_m: Membership, slot: u64) -> Private needs { arterial.port.Store } fails { Unwelcome, arterial.port.Unavailable } {
+    let saved = arterial.port.Store.get("invite/$slot")? ?? fail Unwelcome { why: .Record }
+    let (_, record) = open_token(std.text.from_utf8_lossy(saved))?
+    read_private(record)?
+}
+
+/// An earlier community gains its only guest.
+priv fn Membership.pair_up(m: Membership, own: str, theirs: str, host: str) -> Change
+    needs { Quantum, arterial.port.Entropy } fails { Unwelcome } {
+    let secret = kem_seed()
+    let (sealed, common) = Quantum.encap(secret, arterial.port.Entropy.key().raw) ?? fail Unwelcome { why: .Record }
+    let seed = arterial.port.Entropy.key()
+    let keys = "\"keys\":${quoted_list([to_base64(m.keys[0]), public_text(seed)?])}"
+    let ticket = token_of(PAIR, "{\"ticket\":${quoted(own)},$keys,\"slot\":1,\"seed\":${quoted(m.private.seed)},\"shared\":${quoted(to_base64(common))}}")
+    let guest = token_of(PAIR, "{\"ticket\":${quoted(theirs)},$keys,\"slot\":2,\"seed\":${quoted(to_base64(seed.raw))},\"secret\":${quoted(to_base64(secret))},\"ciphertext\":${quoted(to_base64(sealed))}}")
+    // The volunteer receives only the verification keys and the roster.
+    let helper = token_of(PAIR, "{\"ticket\":${quoted(host)},$keys,\"slot\":0}")
+    let member = Membership.read(std.bytes.of_str(ticket), false, [])?
+    Change { member, entries: [("ticket", .Some(std.bytes.of_str(ticket))), ("guest", .Some(std.bytes.of_str(guest))),
+        ("host", .Some(std.bytes.of_str(helper))), ("authority", .None)] }
+}
+
+/// Makes a room when `room` is empty, or else changes who is in that private room.
+pub fn Membership.edit_room(m: Membership, room: str, title: str, mask: u32, network: [u8]) -> Change
+    needs { Quantum, arterial.port.Entropy } fails { Unwelcome } {
+    let .Some(r) = m.rooms else { fail Unwelcome { why: .Room } }
+    let id: Option<arterial.Id> = if room.is_empty() { .None } else {
+        .Some(try { arterial.Id.from_hex(room)? } catch { std.Malformed { .. } => fail Unwelcome { why: .Room } })
+    }
+    let board = r.board.clone()
+    if m.slot != 1 || !board.edit(board.members[0].id, id, title, mask) || !board.valid() { fail Unwelcome { why: .Room } }
+    let update = sign_update(m.seed, r.rev + 1, r.host, to_base64(arterial.pack(board)), r.keys, r.boxes, r.tor)?
+    m.changed(judge(m.private, update, m.rooms, network)?, .None)
+}
+
+/// The invite of member `slot` as the creator shares it now: made earlier, with the latest update.
+pub fn Membership.invitation(m: Membership, slot: u64) -> Vec<u8> needs { arterial.port.Store } fails { Unwelcome, arterial.port.Unavailable } {
+    let .Some(r) = m.rooms else { return arterial.port.Store.get("guest")? ?? [] }
+    std.bytes.of_str(r.token(m.invited(slot)?))
+}
+
+// Entering a community from the gate.
+
+pub enum Arrival { Create { title: str, owner: str, onion: bool }, Join(Vec<u8>), Volunteer(Vec<u8>), Return }
+
+pub struct Entered {
+    pub member: Membership
+    /// Everything a new profile saves. Empty on return.
+    pub entries: Vec<(str, Option<Vec<u8>>)>
+    /// The member's own invite to the core. `.None` for a volunteer.
+    pub invite: Option<arterial.Invite>
+    pub roster: Roster
+}
+
+pub fn Entered.is_owner(e: Entered) -> bool { e.member.slot == 1 }
+
+/// Checks everything before anything is saved or opened.
+pub fn enter(how: Arrival, network: [u8]) -> Entered
+    needs { Quantum, arterial.port.Entropy, arterial.port.Store } fails { Unwelcome, arterial.port.Unavailable } {
+    // The creator's profile holds the authority or, in an earlier community, the guest's invite.
+    let creator = if how is .Return { arterial.port.Store.get("authority")?.is_some() || arterial.port.Store.get("guest")?.is_some() }
+        else { how is .Create { .. } }
+    let change = match how {
+        .Create { title, owner, onion } => found(title, owner, if onion { network } else { network[0..0] })?
+        .Join(text) | .Volunteer(text) =>
+            Change { member: Membership.read(text, false, network)?, entries: [("ticket", .Some(text.clone()))] }
+        .Return => {
+            let alone = arterial.port.Store.get("authority")?.is_some()
+            Change { member: Membership.read(arterial.port.Store.get("ticket")? ?? [], alone, network)?, entries: [] }
+        }
+    }
+    let m = change.member
+    let ticket = try { Ticket.read(m.ticket)? } catch { std.Malformed { .. } => fail Unwelcome { why: .Role } }
+    let invite = ticket.invite(if m.is_onion() { .TorOnly } else { .Standard })
+    if invite.is_some() != (m.slot != 0) || (how is .Volunteer(_) && m.slot != 0) || (how is .Join(_) && m.slot == 0) { fail Unwelcome { why: .Role } }
+    // Slot 1 opens only with what the creator's profile holds, and that profile opens as nothing else.
+    if creator != (m.slot == 1) || (creator && creator_roster(m.ticket).is_none()) { fail Unwelcome { why: .Creator } }
+    if !(how is .Return) {
+        let name = if invite is .Some(i) { i.name.clone() } else { "Mailbox" }
+        change.entries.push(("profile-label", .Some(std.bytes.of_str("$name · ${ticket.roster.name}"))))
+    }
+    Entered { member: m, entries: change.entries, invite, roster: ticket.roster }
+}
+
+/// What a pasted invite says, before there is a profile. Joining checks the whole invite again.
+pub struct Preview { pub community: str, pub name: str, pub volunteer: bool, pub onion: bool }
+
+pub fn preview(text: [u8], network: [u8]) -> Preview needs { Quantum } fails { Unwelcome } {
+    let m = Membership.read(text, false, network)?
+    let ticket = try { Ticket.read(m.ticket)? } catch { std.Malformed { .. } => fail Unwelcome { why: .Record } }
+    let invite = ticket.invite()
+    // The creator's own record is not an invite.
+    if m.slot == 1 || invite.is_none() != (m.slot == 0) { fail Unwelcome { why: .Record } }
+    Preview { community: ticket.roster.name, name: if invite is .Some(i) { i.name.clone() } else { "" }, volunteer: m.slot == 0, onion: m.is_onion() }
+}
+
+/// Saves the entries of a change.
+pub fn save_entries(entries: Vec<(str, Option<Vec<u8>>)>) needs { arterial.port.Store } fails { arterial.port.Unavailable } {
+    for (key, value) in entries {
+        match value { .Some(bytes) => arterial.port.Store.put(key, bytes)?, .None => arterial.port.Store.remove(key)? }
+    }
+}
