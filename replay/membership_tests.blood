@@ -38,14 +38,17 @@ priv layer Draws(count: u64): arterial.port.Entropy {
     }
 }
 
-/// Has the sizes and the matching halves of the real provider, and none of its strength.
-priv layer Toy: arterial.mailbox.Quantum {
+/// Has the sizes and the matching halves of the real provider, and none of its strength. If it is not
+/// `strict`, it accepts every signature.
+priv layer Toy(strict: bool): arterial.mailbox.Quantum {
     fn public_key(seed: [u8]) -> Option<Vec<u8>> { if seed.len != 32 { .None } else { .Some(mix("public", seed, 1952)) } }
     fn sign(seed: [u8], message: [u8], coins: [u8]) -> Option<Vec<u8>> {
         if seed.len != 32 || coins.len != 32 { return .None }
         .Some(mix("sign", joined(mix("public", seed, 1952), message), 3309))
     }
-    fn verifies(key: [u8], message: [u8], signature: [u8]) -> bool { key.len == 1952 && signature == mix("sign", joined(key, message), 3309).view_of() }
+    fn verifies(key: [u8], message: [u8], signature: [u8]) -> bool {
+        !strict || (key.len == 1952 && signature == mix("sign", joined(key, message), 3309).view_of())
+    }
     fn encap(secret: [u8], coins: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
         if secret.len != 64 || coins.len != 32 { return .None }
         let sealed = mix("kem", secret, 32)
@@ -81,7 +84,7 @@ fn Story.take(mut s: Story, name: str, change: arterial.mailbox.Change) {
 /// Two guests join, one open and one private room are made, and the private one changes hands.
 fn Story.tell(mut s: Story, p: str, network: str) fails { arterial.mailbox.Unwelcome, arterial.port.Unavailable, std.NotFound } {
     let count = std.hot.box_new<u64>(0)
-    let m = provide { Draws(count), Toy } {
+    let m = provide { Draws(count), Toy(true) } {
         let first = arterial.mailbox.found("Lab", "Ada", network)?
         s.disk = Disk.empty()
         s.take("$p.start", first)
@@ -106,14 +109,14 @@ fn Story.tell(mut s: Story, p: str, network: str) fails { arterial.mailbox.Unwel
     }
     let _ = std.hot.box_into_inner<u64>(count)
     if m.rooms is .Some(r) { s.made.insert("${p}pairs", r.pairs.clone()) }
-    let dee = provide { Toy } { arterial.mailbox.Membership.read(s.value("${p}Dee.invite"), false, network)? }
+    let dee = provide { Toy(true) } { arterial.mailbox.Membership.read(s.value("${p}Dee.invite"), false, network)? }
     if dee.rooms is .Some(r) { s.made.insert("${p}Dee.pairs", r.pairs.clone()) }
 }
 
 /// An earlier community of two. No page starts one now, but its creator can still invite the guest.
 fn Story.pair(mut s: Story) fails { arterial.mailbox.Unwelcome, arterial.port.Unavailable, std.NotFound } {
     let count = std.hot.box_new<u64>(0)
-    provide { Draws(count), Toy } {
+    provide { Draws(count), Toy(true) } {
         let secret = arterial.port.Entropy.key()
         let ticket = arterial.mailbox.solo("Old lab", "Ada", secret, arterial.port.Entropy.key())
         let seed = std.enc.base64_str(arterial.port.Entropy.key().raw, .Standard)
@@ -196,8 +199,8 @@ priv fn verdict(why: arterial.mailbox.Unfit) -> str {
     match why { .OtherNetwork => "other network", .TorVolunteer => "no volunteers", _ => "refused" }
 }
 
-/// Every row of READ whose answer from Blood differs from what the page answered. `rule` stands in for a broken copy.
-priv fn differs(s: Story, rule: (str, str) -> str) -> Vec<str> fails { std.json.Bad, std.NotFound, std.Malformed } {
+/// Every row of READ whose answer from Blood differs from what the page answered.
+priv fn differs(s: Story, strict: bool = true) -> Vec<str> fails { std.json.Bad } {
     let out: Vec<str> = []
     for (base, where, old, new, network, alone, hash, want) in READ {
         let p = if base.starts_with("tor.") { "tor." } else { "" }
@@ -212,7 +215,7 @@ priv fn differs(s: Story, rule: (str, str) -> str) -> Vec<str> fails { std.json.
                 packet = std.bytes.of_str(edit_update(std.json.Value.parse_bytes(packet)?, old, new, if where == "body" { .Some(seed) } else { .None }))
             }
             assert (base.clone(), digest(packet)) == (base.clone(), hash.clone())
-            got = provide { Toy } { try {
+            got = provide { Toy(strict) } { try {
                 let held = arterial.mailbox.Membership.read(s.value(names[0]), false, network)?
                 let next = held.follow(packet, network)?
                 assert next.member.revision() > held.revision()
@@ -221,31 +224,156 @@ priv fn differs(s: Story, rule: (str, str) -> str) -> Vec<str> fails { std.json.
         } else {
             let value = edit(s.value(base), where, old, new, seed)?
             assert (base.clone(), digest(value)) == (base.clone(), hash.clone())
-            got = provide { Toy } { try { let _ = arterial.mailbox.Membership.read(value, alone, network)?; "ok" } catch {
+            got = provide { Toy(strict) } { try { let _ = arterial.mailbox.Membership.read(value, alone, network)?; "ok" } catch {
                 arterial.mailbox.Unwelcome { why } => verdict(why)
             } }
         }
-        if rule(where, got) != want { out.push("$base $where $old -> $new: $got, not $want") }
+        if got != want { out.push("$base $where $old -> $new: $got, not $want") }
     }
     out
 }
 
 test "Blood reads and refuses the same records and updates as the page did" {
     let s = told()?
-    assert differs(s, { _, got => got.clone() })? == []
+    assert differs(s)? == []
     assert READ.len() == 88
-    // Copies with one rule gone must differ.
-    assert differs(s, { where, got => if where == "raw" { "ok" } else { got.clone() } })?.len() == 2
-    assert differs(s, { _, got => if got == "no volunteers" { "ok" } else { got.clone() } })?.len() == 1
+    // With a provider that accepts every signature, two changed bodies and a longer signature get in.
+    assert differs(s, false)?.len() == 3
+}
+
+/// What Grace's open tab hears after she joined at revision 2. Ada's later revisions add Dee, an open room, a
+/// private room with Grace, and then take Grace out of it. The forgery is the last one with a higher number and
+/// the old signature. The foreign one comes from another community.
+@derive(Copy, Eq, Hash, Show)
+enum News { Revision(u64), Forged, Foreign }
+
+@derive(Copy, Eq, Hash, Show)
+enum MemberAct {
+    /// `dies` closes the tab before the profile is saved.
+    Hear { news: News, dies: bool }
+    Close
+    Open
+}
+
+/// Both are revisions, and `seen` is 0 while the tab is closed. `shows` is what an open tab must show then:
+/// how many members and rooms there are (three to begin with), and whether she is in the last room.
+@derive(Copy, Eq, Hash, Show)
+struct Followed { seen: u64, saved: u64, shows: (u64, u64, bool) }
+
+fn Followed.at(seen: u64, saved: u64) -> Followed {
+    Followed { seen, saved, shows: match seen { 0 => (0, 0, false), 2 => (2, 3, true), 3 => (3, 3, true), 4 => (3, 4, true), 5 => (3, 5, true), _ => (3, 5, false) } }
+}
+
+@derive(Copy)
+struct Follows {}
+impl verify.Named<MemberAct> for Follows { fn action_name(_m: Self, a: MemberAct) -> str { "$a" } }
+impl verify.Model<Followed, MemberAct> for Follows {
+    fn init(_m: Self, mut out: Vec<Followed>) { out.push(Followed.at(2, 2)) }
+    fn actions(_m: Self, s: Followed, mut out: Vec<MemberAct>) {
+        if s.seen == 0 { out.push(.Open); return }
+        out.push(.Close)
+        for dies in [false, true] {
+            for rev in 2..7u64 { out.push(.Hear { news: .Revision(rev), dies }) }
+            out.push(.Hear { news: .Forged, dies })
+            out.push(.Hear { news: .Foreign, dies })
+        }
+    }
+    fn check(_m: Self, s: Followed, mut broken: Vec<verify.FailureId>) {
+        if s.seen != 0 && s.seen != s.saved { broken.push(verify.FailureId.invariant("a tab shows what is not saved", .Custom("broken"))) }
+    }
+    fn step(_m: Self, s: Followed, a: MemberAct) -> Option<Followed> {
+        match a {
+            .Close => .Some(Followed.at(0, s.saved))
+            .Open => .Some(Followed.at(s.saved, s.saved))
+            .Hear { dies: true, .. } => .Some(Followed.at(0, s.saved))
+            .Hear { news, .. } => {
+                let .Revision(rev) = news else { return .Some(s) }
+                if rev <= s.seen { .Some(s) } else { .Some(Followed.at(rev, rev)) }
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum FollowSlip { Nothing, AnySignature, ForgetsRevision, SavesNothing }
+
+/// Grace's tab, with the real rules. It holds what the page holds, and saves as the page does.
+struct GraceTab { story: Story, forged: Vec<u8>, disk: Disk, member: Option<arterial.mailbox.Membership>, slip: FollowSlip }
+
+fn GraceTab.open(mut t: GraceTab) {
+    let files = std.hot.box_new<Disk>(t.disk.clone())
+    let count = std.hot.box_new<u64>(0)
+    t.member = provide { Draws(count), Toy(true), DiskStore(files, .Nothing) } {
+        match (try arterial.mailbox.enter(.Return, "")).ok() { .Some(e) => .Some(e.member), .None => .None }
+    }
+}
+
+fn GraceTab.hear(mut t: GraceTab, news: News, dies: bool) {
+    let .Some(m) = t.member else { return }
+    let packet = match news {
+        .Revision(rev) => t.story.value("${["Grace", "Dee", "open", "private", "moved"][rev - 2]}.packet")
+        .Forged => t.forged.clone()
+        .Foreign => t.story.value("tor.moved.packet")
+    }
+    let from = m.clone()
+    provide { Toy(t.slip != .AnySignature) } {
+        if t.slip is .ForgetsRevision && (try arterial.mailbox.Membership.read(t.story.value("Grace.invite"), false, "")).ok() is .Some(first) { from = first }
+        if dies { t.member = .None; return }
+        let .Some(change) = (try from.follow(packet, "")).ok() else { return }
+        t.member = .Some(change.member)
+        if t.slip is .SavesNothing { return }
+        let files = std.hot.box_new<Disk>(t.disk.clone())
+        provide { DiskStore(files, .Nothing) } { assert (try arterial.mailbox.save_entries(change.entries)).is_ok() }
+        t.disk = std.hot.box_into_inner<Disk>(files)
+    }
+}
+
+impl verify.Sut<Followed, MemberAct> for GraceTab {
+    fn reset(mut t: Self) {
+        t.disk = Disk.empty()
+        t.disk.files.insert("ticket", t.story.value("Grace.invite"))
+        t.open()
+    }
+    fn apply(mut t: Self, a: MemberAct) fails { verify.Refused } {
+        match a { .Open => t.open(), .Close => t.member = .None, .Hear { news, dies } => t.hear(news, dies) }
+    }
+    fn observe(t: Self) -> Followed {
+        let saved = provide { Toy(true) } { (try arterial.mailbox.Membership.read(t.disk.files.lookup("ticket") ?? [], false, "")).ok() }
+        let s = Followed { seen: 0, saved: if saved is .Some(m) { m.revision() } else { 0 }, shows: (0, 0, false) }
+        if t.member is .Some(m) && m.rooms is .Some(r) {
+            let last = r.board.rooms[r.board.rooms.len() - 1]
+            s.seen = m.revision()
+            s.shows = (r.board.members.len(), r.board.rooms.len(), r.board.includes(last, r.board.members[1].id, last.epochs.len()))
+        }
+        s
+    }
+}
+
+test "a member follows only the creator's newer updates, and returns to the last one saved" {
+    let story = told()?
+    let last = std.json.Value.parse_bytes(story.value("moved.packet"))?
+    let forged = std.bytes.of_str(edit_update(last, "\"rev\":6", "\"rev\":7", .None))
+    let tab = GraceTab { story, forged, disk: Disk.empty(), member: .None, slip: .Nothing }
+    let spec = verify.spec<Follows, Followed, MemberAct>(Follows {})
+    let space = spec.explore(.{ name: "membership updates", deadlock: true })
+    assert (space.states_len(), space.generated_edges()) == (10, 80)
+    spec.try_conform(space, mut tab, .{ name: "membership updates" }).assert_proved()
+    for (slip, what) in [
+        (FollowSlip.AnySignature, "an update that the creator did not sign is followed")
+        (.ForgetsRevision, "an older update takes a newer one back"), (.SavesNothing, "an update is gone after reopening")
+    ] {
+        tab.slip = slip
+        verify.breaks(what, spec.try_conform(space, mut tab, .{ name: "membership updates" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
 }
 
 /// Enters with `how` on a profile that holds `held` except `lost`, and says what came of it.
-priv fn entered(s: Story, held: Vec<(str, str)>, how: arterial.mailbox.Arrival, network: str, lost: str) -> str fails { arterial.port.Unavailable } {
+priv fn entered(s: Story, held: Vec<(str, str)>, how: arterial.mailbox.Arrival, network: str, lost: str) -> str {
     let disk = Disk.empty()
     for (key, name) in held { if key != lost { disk.files.insert(key.clone(), s.value(name)) } }
     let files = std.hot.box_new<Disk>(disk)
     let count = std.hot.box_new<u64>(0)
-    provide { Draws(count), Toy, DiskStore(files, .Nothing) } {
+    provide { Draws(count), Toy(true), DiskStore(files, .Nothing) } {
         try {
             let e = arterial.mailbox.enter(how, network)?
             let label = e.entries.find({ entry => entry.0 == "profile-label" })
@@ -256,32 +384,34 @@ priv fn entered(s: Story, held: Vec<(str, str)>, how: arterial.mailbox.Arrival, 
 }
 
 /// The page refused a role that a button does not offer, and a creator's profile without its authority.
-priv fn doors(s: Story, lost: str = "") -> Vec<(str, str)> fails { arterial.port.Unavailable } {
+priv fn doors(s: Story, lost: str = "") -> Vec<(str, str)> {
     let mine: Vec<(str, str)> = [("ticket", "ticket"), ("authority", "authority"), ("host", "Grace.host")]
     [
-        ("1 Ada · Lab", entered(s, [], .Create { title: "Lab", owner: "Ada", onion: false }, "", lost)?)
-        ("2 Grace · Lab", entered(s, [], .Join(s.value("Grace.invite")), "", lost)?)
-        ("0 Mailbox · Lab", entered(s, [], .Volunteer(s.value("Grace.host")), "", lost)?)
-        ("Unfit.Role", entered(s, [], .Join(s.value("Grace.host")), "", lost)?)
-        ("Unfit.Role", entered(s, [], .Volunteer(s.value("Grace.invite")), "", lost)?)
-        ("Unfit.Creator", entered(s, [], .Join(s.value("Grace.ticket")), "", lost)?)
-        ("1 back", entered(s, mine, .Return, "", lost)?)
-        ("2 back", entered(s, [("ticket", "Grace.invite")], .Return, "", lost)?)
-        ("0 back", entered(s, [("ticket", "Grace.host")], .Return, "", lost)?)
-        ("Unfit.Creator", entered(s, [("ticket", "Grace.ticket")], .Return, "", lost)?)
-        ("Unfit.Creator", entered(s, [("ticket", "Grace.invite"), ("authority", "authority")], .Return, "", lost)?)
-        ("2 Grace · Lab", entered(s, [], .Join(s.value("tor.Grace.invite")), NETWORK, lost)?)
-        ("Unfit.OtherNetwork", entered(s, [], .Join(s.value("tor.Grace.invite")), "another network", lost)?)
-        ("1 back", entered(s, [("ticket", "pair.ticket"), ("guest", "pair.guest")], .Return, "", lost)?)
-        ("2 back", entered(s, [("ticket", "pair.guest")], .Return, "", lost)?)
+        ("1 Ada · Lab", entered(s, [], .Create { title: "Lab", owner: "Ada", onion: false }, "", lost))
+        ("2 Grace · Lab", entered(s, [], .Join(s.value("Grace.invite")), "", lost))
+        ("0 Mailbox · Lab", entered(s, [], .Volunteer(s.value("Grace.host")), "", lost))
+        // A copy without Tor, and Tor chosen all the same.
+        ("Unfit.OtherNetwork", entered(s, [], .Create { title: "Lab", owner: "Ada", onion: true }, "", lost))
+        ("Unfit.Role", entered(s, [], .Join(s.value("Grace.host")), "", lost))
+        ("Unfit.Role", entered(s, [], .Volunteer(s.value("Grace.invite")), "", lost))
+        ("Unfit.Creator", entered(s, [], .Join(s.value("Grace.ticket")), "", lost))
+        ("1 back", entered(s, mine, .Return, "", lost))
+        ("2 back", entered(s, [("ticket", "Grace.invite")], .Return, "", lost))
+        ("0 back", entered(s, [("ticket", "Grace.host")], .Return, "", lost))
+        ("Unfit.Creator", entered(s, [("ticket", "Grace.ticket")], .Return, "", lost))
+        ("Unfit.Creator", entered(s, [("ticket", "Grace.invite"), ("authority", "authority")], .Return, "", lost))
+        ("2 Grace · Lab", entered(s, [], .Join(s.value("tor.Grace.invite")), NETWORK, lost))
+        ("Unfit.OtherNetwork", entered(s, [], .Join(s.value("tor.Grace.invite")), "another network", lost))
+        ("1 back", entered(s, [("ticket", "pair.ticket"), ("guest", "pair.guest")], .Return, "", lost))
+        ("2 back", entered(s, [("ticket", "pair.guest")], .Return, "", lost))
     ]
 }
 
 test "each button opens only its own role, and a creator's profile needs its authority" {
     let s = told()?
-    for (want, got) in doors(s)? { assert got == want }
-    // Copies that do not look at the creator's authority.
-    assert doors(s, "authority")?.filter({ door => door.0 != door.1 }).len() == 2
+    for (want, got) in doors(s) { assert got == want }
+    // With a store that loses the creator's authority.
+    assert doors(s, "authority").filter({ door => door.0 != door.1 }).len() == 2
 }
 
 test "an invite shows its community and member before a profile exists, and the creator's record shows nothing" {
@@ -291,7 +421,7 @@ test "an invite shows its community and member before a profile exists, and the 
         ("tor.Grace.invite", NETWORK, "Lab Grace false true"), ("tor.Grace.invite", "", "refused")
         ("Grace.ticket", "", "refused"), ("ticket", "", "refused"), ("pair.guest", "", "Old lab Grace false false")
     ] {
-        let got = provide { Toy } { try {
+        let got = provide { Toy(true) } { try {
             let p = arterial.mailbox.preview(s.value(name), network)?
             "${p.community} ${p.name} ${p.volunteer} ${p.onion}"
         } catch { arterial.mailbox.Unwelcome { .. } => "refused" } }
