@@ -141,7 +141,7 @@ web/check tor
 web/check tor hidden
 ```
 
-`web/check tor` builds the page for a private network on the same computer. Each scenario has its own broker and volunteer. The broker has one bridge and a one-second proxy poll interval. The proxy's NAT probe goes to the local broker, where the missing probe service gives it unknown NAT. Both peers can initiate checks on this host. The client reports open NAT for this fixture. The proxy's non-TLS and local address options are for this test alone. The proxy connects to the reference server, which connects to the unpublished Tor bridge.
+`web/check tor` builds the page for a private network on the same computer. The authorities vote every 30 seconds, so the signed relay list lasts 90 seconds. Each scenario has its own broker and volunteer. The broker has one bridge and a one-second proxy poll interval. The proxy's NAT probe goes to the local broker, where the missing probe service gives it unknown NAT. Both peers can initiate checks on this host. The client reports open NAT for this fixture. The proxy's non-TLS and local address options are for this test alone. The proxy connects to the reference server, which connects to the unpublished Tor bridge.
 
 `web/bundle CLIENT_CONF OUT.html` requires the test network's authorities, entry and onion lines plus `bridge` with the bridge's RSA fingerprint, `broker` and `stun`, each with a loopback IPv4 address and port. See `web/snow-net` and `tor/snow-server`. The page pins the file. The bridge's entry key must match the TLS link and its own descriptor must have both pinned identities. The descriptor signature is not checked separately. The bridge cannot hold onion descriptors. Other relays still need the signed directory.
 
@@ -152,11 +152,13 @@ The wire references are Snowflake [v2.15.5](https://gitlab.torproject.org/tpo/an
 - A replacement starts with the same Turbo Tunnel token and client ID. It discards an incomplete outer chunk, keeps the KCP conversation and partial smux frames and repeats outstanding segments. It does not restart TLS or Tor. A prolonged outage can still end the session, for example when the signed relay list expires.
 - `tor/check-snow` tests the server directly over its WebSocket with losses, repeats and reordered outbound datagrams. It also tests a wrong bridge fingerprint and a Chrome fetch. The desktop uses the volunteer. Neither check contacts public infrastructure.
 
+The browser check watches fetch destinations, STUN settings, data channels and remote descriptions. Each answer must come from the broker. It checks offers for candidates, records uses of other transports and checks page requests. It does not capture packets from the operating system or audit browser background services. The rooms check opens another community while offline. The handoff check kills a real volunteer and checks that both clients keep their Tor session. It also makes a data channel throw on a write before the browser reports closure.
+
 ### Local measurements
 
 Two Chrome profiles, a private network and synthetic data. One warm-up followed by five messages took a median 1,002 ms with Snowflake and 996 ms with the test forwarder. This measures typing through display, including mailbox polling. The two runs used the same browser driver, network and page with the carrier and network settings changed for the forwarder. Five samples cannot establish a speed difference.
 
-One Chrome run created a community and connected in 1.66 s. A 4 MB file including volunteer loss took 25.84 s (155 kB/s). Tor Wasm memory after delivery was 2,304 KiB. The tab exchanged 216,449 data-channel bytes during ten idle seconds. In Firefox those figures were 4.29 s, 17.84 s (224 kB/s), 2,688 KiB and 236,968 bytes. These are individual samples. Memory is allocated linear memory, not total browser usage. Idle traffic includes directory refresh and peer polling. The private network votes every 20 seconds.
+One Chrome run created a community and connected in 1.66 s. A 4 MB file including volunteer loss took 25.84 s (155 kB/s). Tor Wasm memory after delivery was 2,304 KiB. The tab exchanged 216,449 data-channel bytes during ten idle seconds. In Firefox those figures were 4.29 s, 17.84 s (224 kB/s), 2,688 KiB and 236,968 bytes. These are individual samples. Memory is allocated linear memory, not total browser usage. Idle traffic includes directory refresh and peer polling. These measurements used a 20-second voting interval.
 
 ## Connection lifetime and recovery
 

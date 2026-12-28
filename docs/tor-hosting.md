@@ -92,9 +92,3 @@ These are estimates from 15 seconds per idle setting. The 17 MB without question
 - Traffic and memory with several Tor communities, and simultaneous delivery in more than two. The limits above are checked in Blood tests.
 - General member removal. Competing guest invites can change who holds a place.
 - Reaching a member who just left can take a while, because their old descriptor remains for up to three hours. Nobody else waits for that.
-
-## Moving over
-
-Communities made before keep their records, invites and secret, and need nothing new. An earlier page knows only the old exchange, and this page never calls it. The two cannot meet, so every member has to reload. Messages that waited go out afterwards. `EARLIER=DIR web/check tor` checks this with the page that `DIR/web/bundle` builds.
-
-The network file still has an `onion` line from the time of the exchange. Every community pins that file, so it must not change.

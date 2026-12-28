@@ -306,7 +306,6 @@ Use the pinned Blood 0.0.24 compiler through the scripts. Set CHROME to a deskto
 | `./web/check interop` | Embedded provider compatibility with Chrome Web Crypto |
 | `./web/check tor` | Chrome and Firefox profiles on a private network through Snowflake. Rooms, a file, members and creator away, volunteer loss during a transfer, queued mail, network pins, two browsers for one member, reloads during a file, two communities in one tab and an admin invite |
 | `./web/check tor hidden` | A tab hidden for six minutes keeps its clock, is found at its address and gets messages. About eight minutes |
-| `EARLIER=DIR ./web/check tor` | Also a community made by the page that an earlier version in `DIR` builds |
 | `./tor/check-crowd` | [Members' tabs](testing.md#members-tabs-over-tor) without a browser: a stranger, a newcomer, overload, a frozen tab and eight members |
 | `./tor/check` | Native and Wasm private Tor probes, relay loss, altered traffic and passphrase-protected restart |
 | `./tor/check-host network`, `host` and `long` | The client as an onion service: [what each mode covers](testing.md#hosting-an-onion-address) |

@@ -114,7 +114,11 @@ blood=.toolchain/blood-0.0.24/blood
 - **Calls to a hosted address** in `tor/calls_tests.blood`. See [below](#hosting-an-onion-address).
 - **Snowflake** in `tor/transport_tests.blood`. All 64 transitions of a
   three-packet model run against the Blood decoder, including duplicates, gaps,
-  a foreign conversation and inputs after closure. A 4 MB replay loses and reorders batches. The volunteer model in `web/snow_tests.blood` catches stale data and direct fallback. The startup regression in
+  a foreign conversation and inputs after closure. A 4 MB replay compares each batch with a separate
+  record of the bytes that can pass the first gap. The sender model in
+  `tor/snow_sender_tests.blood` checks credit, retries and acknowledgments across handoff.
+  `web/snow_tests.blood` checks deadlines and stale volunteer data.
+  `web/link_tests.blood` catches a switch to a direct route. The startup regression in
   `tor/client.blood` also checks that rolling the clock back after timeout
   cannot revive the link. These checks cover neither anonymity nor public Tor.
 
