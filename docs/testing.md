@@ -117,18 +117,20 @@ when replaying.
 ## Hosting an onion address
 
 **In Blood.** `tor/calls_tests.blood` runs real clients, a host and its callers, on a small network inside the
-test. The relays there follow the specification with code of their own. They can lose an acknowledgment, refuse,
-or die.
+test. What the relays there do, and their half of the key exchange, are written from the specification. They share the
+client's encryption, digests and parsing, which the checks against standard Tor cover. They can lose an acknowledgment,
+refuse, fall silent or die. The first two parts below are exhaustive. The stories are samples.
 
 - **Commands.** A table says which relay command may do something, on which kind of circuit and at which stage: 414
   cases. Broken cases: a relay on the way opens the port, a second stream opens, and a repeated word from the
   meeting relay starts a second introduction.
-- **One attempt.** Each of the three introduction points works, loses the acknowledgment, refuses, or is missing
-  from the caller's relay list. The port is right or wrong, and the caller is a member or not: 256 cases. Broken
-  cases: an unlisted point is used, every introduction has a new key, only the last tried point is checked, and a
-  wrong port opens.
+- **One attempt.** Each of the three introduction points works, loses the acknowledgment, refuses, stays silent, or is
+  missing from the caller's relay list. The port is right or wrong, and the caller is a member or not: 500 cases. Broken
+  cases: an unlisted point is used, every introduction has a new key, only the last tried point is checked, a wrong
+  port opens, and a silent point is waited for.
 - **Stories.** Both sides send more than their windows hold. One member calls without end while another gets
-  through. Two of eight relays die, one with an introduction point. A relay leaves the list. The period changes.
+  through. Two of eight relays die, one with an introduction point. Two of eight fall silent, while one introduction
+  circuit stays whole. A relay leaves the list. The roster changes. The period changes.
 
 The rules on their own are in `tor/host_tests.blood`. The periods, descriptors, keys and handshake have tests beside them.
 
@@ -139,12 +141,12 @@ The rules on their own are in `tor/host_tests.blood`. The periods, descriptors, 
 | --- | --- | --- |
 | `network` | A standard caller reaches a standard service. On a network with one replica and one holder, the only copy is on the relay that the specification names | Settings ignored. A second copy on a wrong relay |
 | `host` | A standard caller and our caller reach our host, with 3 MB down and 1.5 MB up intact. A wrong port gets nothing. A host that restarts with its key is reached again within seconds. When a relay with an introduction point is killed, both callers get through and the point is replaced. Each descriptor is stored once, in the right place | Wrong period. Revision that starts at 1. Proof keyed from the wrong place. Layer not reversed |
-| `long` | Standard callers reach our host every few seconds through two changes of the period, and the descriptor is always in the right place | No renewal |
+| `long` | Standard callers reach our host every few seconds through the end of a run of the shared random values, when the periods change, and the middle of the next, when callers change to the other period. The place of the descriptor is checked once in each half | No renewal |
 
 Each copy must fail for its own reason, such as a relay that refuses an old revision. GitHub does not run these.
 
-Not checked: a relay that stops answering without closing, the replacement of a point after 18 hours on a real
-network, hosting for hours, hosting in a browser, and the public network.
+Not checked on a real network: a silent relay, a member's proof, a descriptor published again after an hour, and a
+point replaced after 18 hours. Not checked at all: hosting for hours, in a browser, or on the public network.
 
 ## Real browsers
 

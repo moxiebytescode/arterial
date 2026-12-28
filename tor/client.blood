@@ -29,8 +29,12 @@ const PAUSE_MOST_MS: u64 = 8_000
 const MAX_REBUILDS: u64 = 4
 const ATTEMPT_MS: u64 = 15_000
 const START_MS: u64 = 60_000
-/// A relay that neither answers nor refuses holds nothing up for longer than this.
-const HOP_MS: u64 = 15_000
+/// How long one relay may leave a question open. Far shorter than an attempt, which can then go around a relay
+/// that takes everything and never answers.
+const HOP_MS: u64 = 5_000
+/// New paths go around a silent relay for this long.
+const SILENT_MS: u64 = 300_000
+/// How long the whole directory may take.
 const DIRECTORY_MS: u64 = 60_000
 const DIRECTORY_RETRY_MS: u64 = 3_000
 const MAX_DOCUMENT: u64 = 16 * 1024 * 1024
@@ -80,6 +84,7 @@ struct Circuit {
     received: u64
     /// How many circuits for the same step failed before this one.
     again: u64
+    /// When the circuit began, or got its last relay so far.
     since_ms: u64
     dead: bool
 }
@@ -97,6 +102,9 @@ struct Conn {
     /// The points this attempt has tried, the present one last. All got the same key and cookie, because a point
     /// may pass a call on and lose the acknowledgment. The service then answers the first of them.
     tried: Vec<Intro>
+    /// The keys of points that earlier attempts tried. A point may say it passed the call on when the service's own
+    /// circuit to it is dead, so the others come first now.
+    failed: Vec<[u8; 32]>
     /// A point may have passed the call on, though it did not say so. Then the answer is worth waiting for.
     maybe_called: bool
     secret: [u8; 32]
@@ -139,8 +147,10 @@ pub struct Client {
     priv known: Map<str, Relay>
     priv relays: Vec<Relay>
     priv bridge: Option<Relay>
+    /// Relays that left a request to join a circuit unanswered, and until when to avoid them.
+    priv silent: Vec<([u8; 20], u64)>
     priv tunnel: Option<Tunnel>
-    /// What this client hosts: nothing, or one address.
+    /// What this client hosts: nothing, or one address. A list, because its parts are changed in place.
     priv service: Vec<Service>
 }
 
@@ -156,7 +166,7 @@ pub fn Client.start(move config: Config, seed: [u8; 32], now_ms: u64) -> Client 
     Client {
         tunnel, config, broken: false, random, now_ms, start_deadline_ms: now_ms + START_MS, directory_ms: 0, tls: link, tx, cells: [], link: .Tls,
         link_checked: false, circuits: [], next_circuit: 0x80000001, conns: [], next_conn: 1, events: [],
-        authorities: [], consensus: .None, loading: .None, known: Map.new(), relays: [], bridge: .None, service: [],
+        authorities: [], consensus: .None, loading: .None, known: Map.new(), relays: [], bridge: .None, silent: [], service: [],
     }
 }
 
@@ -237,10 +247,17 @@ pub fn Client.tick(mut c: Client, now_ms: u64) fails { Bad } {
         .Some(d) => due = now_ms / 1000 > d.valid_after + d.interval * 3 / 2
     }
     if due && now_ms >= c.directory_ms && !c.circuits.any({ x => x.goal is .Directory }) { c.load_directory() }
+    c.silent.retain({ x => now_ms < x.1 })
     for i in 0..c.circuits.len() {
         if c.circuits[i].dead { continue }
         if c.circuits[i].goal is .Directory { if now_ms > c.circuits[i].since_ms + DIRECTORY_MS { c.directory_later(i) } }
-        else if c.circuits[i].hops.len() < c.circuits[i].path.len() && now_ms > c.circuits[i].since_ms + HOP_MS { c.lost(i, "a relay did not answer in time")? }
+        else if now_ms > c.circuits[i].since_ms + HOP_MS && c.circuits[i].is_waiting() {
+            let at = c.circuits[i].hops.len()
+            if at < c.circuits[i].path.len() { c.silent.push((c.circuits[i].path[at].rsa, now_ms + SILENT_MS)) }
+            // If only the last relay is missing, that one is silent, and another path to it would end the same way.
+            if at + 1 == c.circuits[i].path.len() && !(c.circuits[i].goal is .Meeting(_)) { c.circuits[i].again = MAX_REBUILDS }
+            c.lost(i, "a relay did not answer in time")?
+        }
     }
     let late: Vec<u64> = []
     let rested: Vec<u64> = []
@@ -254,6 +271,12 @@ pub fn Client.tick(mut c: Client, now_ms: u64) fails { Bad } {
     c.circuits.retain({ x => !x.dead })
 }
 
+/// Whether a relay owes an answer on this circuit, and the work can go on elsewhere without it. Other finished
+/// circuits have limits of their own.
+fn Circuit.is_waiting(x: Circuit) -> bool {
+    x.hops.len() < x.path.len() || x.goal is .Descriptor(_) | .Introduction(_)
+}
+
 /// Starts a connection to an onion service. `Connected` or `Failed` follows. `pass` tells the service, and
 /// nobody else, who is calling.
 pub fn Client.connect(mut c: Client, onion: Onion, port: u16, now_ms: u64, tries: u64 = MAX_TRIES, pass: Option<Pass> = .None) -> u64 requires c.is_ready() && tries > 0 {
@@ -261,7 +284,7 @@ pub fn Client.connect(mut c: Client, onion: Onion, port: u16, now_ms: u64, tries
     let id = c.next_conn
     c.next_conn += 1
     c.conns.push(Conn {
-        id, onion, port, is_open: false, blinded: [0; 32], sub: [0; 32], places: [], intros: [], tried: [], maybe_called: false,
+        id, onion, port, is_open: false, blinded: [0; 32], sub: [0; 32], places: [], intros: [], tried: [], failed: [], maybe_called: false,
         secret: [0; 32], cookie: [0; 20], pass, meeting: .None, meeting_ready: false, tries: 0, most: tries, start_ms: now_ms, deadline_ms: 0,
         pause_ms: .None,
     })
@@ -442,7 +465,7 @@ fn Client.relay_cell(mut c: Client, i: u64, cell: RelayCell) fails { Bad } {
             let .Some(at) = c.conns.find_index({ x => x.id == conn }) else { return }
             if c.conns[at].tried.is_empty() { fail Bad { why: "unexpected rendezvous" } }
             if c.conns[at].is_open || c.circuits[i].streams.len() > 0 { fail Bad { why: "repeated rendezvous" } }
-            c.circuits[i].hops.push(met(c.conns[at].tried, c.conns[at].secret, cell.data)?)
+            c.circuits[i].hops.push(meet_any(c.conns[at].tried, c.conns[at].secret, cell.data)?)
             c.begin(i, .Connection(conn), 1, ":${c.conns[at].port}\0", [])
         }
         _ => {}
@@ -472,6 +495,7 @@ fn Client.open_circuit(mut c: Client, goal: Goal, move path: Vec<Relay>) {
 
 fn Client.extend(mut c: Client, i: u64) fails { Bad } {
     let at = c.circuits[i].hops.len()
+    c.circuits[i].since_ms = c.now_ms
     if at == c.circuits[i].path.len() { c.built(i)?; return }
     let next = c.circuits[i].path[at]
     let secret = c.random.next()
@@ -568,8 +592,15 @@ fn Client.rebuild(mut c: Client, goal: Goal, old: Relay) -> bool {
     true
 }
 
-/// A relay chosen by bandwidth, other than those in `not`.
+/// A relay chosen by bandwidth, other than those in `not`. A silent one only if there is no other.
 fn Client.pick(mut c: Client, not: Vec<[u8; 20]>) -> Option<Relay> {
+    let avoid = not.clone()
+    for x in c.silent { avoid.push(x.0) }
+    let found = c.draw(avoid)
+    if found.is_some() { found } else { c.draw(not) }
+}
+
+fn Client.draw(mut c: Client, not: Vec<[u8; 20]>) -> Option<Relay> {
     let total = 0u64
     for r in c.relays { if !not.contains(r.rsa) { total += r.weight } }
     if total == 0 { return .None }
@@ -799,7 +830,7 @@ fn Client.attempt(mut c: Client, id: u64) {
     c.conns[x].cookie = array20(c.random.next()[0..20])
     c.conns[x].secret = c.random.next()
     c.conns[x].intros = []
-    c.conns[x].tried = []
+    for p in std.mem.take(mut c.conns[x].tried) { c.conns[x].failed.push(p.auth) }
     c.conns[x].maybe_called = false
     c.conns[x].pause_ms = .None
     c.conns[x].meeting_ready = false
@@ -854,7 +885,10 @@ fn Client.introduce_next(mut c: Client, id: u64) {
         if !c.conns[x].tried.is_empty() && !c.conns[x].maybe_called { c.retry(id, "no introduction point answered") }
         return
     }
-    let at = be64(c.random.next(), 0) % c.conns[x].intros.len()
+    let open: Vec<u64> = []
+    for k in 0..c.conns[x].intros.len() { if !c.conns[x].failed.contains(c.conns[x].intros[k].auth) { open.push(k) } }
+    if open.is_empty() { for k in 0..c.conns[x].intros.len() { open.push(k) } }
+    let at = open[be64(c.random.next(), 0) % open.len()]
     let intro = c.conns[x].intros[at]
     let _ = try c.conns[x].intros.remove(at)
     c.conns[x].tried.push(intro)
