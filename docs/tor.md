@@ -58,6 +58,26 @@ For the standalone probe only, `tor/live DIR` runs the test network and its forw
 - **Failures in Chrome.** Without the forwarder, the page stops. When the forwarder changes one bit, the page notices and stops.
 - **Hostile input.** Unit tests feed random and damaged bytes to every parser. The client must refuse them without crashing.
 
+## Which relays a path uses
+
+`tor/path.blood` chooses them as [path-spec](https://spec.torproject.org/path-spec/path-selection-constraints.html) says.
+
+- The first relay is the configured entry. A path is entry, middle and target. A target that is also the entry gets a second middle.
+- A relay in the middle, an introduction point and a meeting point are drawn by bandwidth times the signed weight for the middle position. If one of the four weights is missing or wrong, bandwidth alone counts.
+- No two relays of a path are the same, in one family, or in the same /16 network. Family means that both list each other, or that they share a family id. The relay list can switch either rule off. Relays on `127.0.0.0/8` are exempt from the network rule, because a private network has only those.
+- A chosen relay needs the Fast flag, and the Stable flag for introductions and meetings. If no such relay is left, one without the flags has to do. An introduction or meeting point is never a relay with the MiddleOnly flag.
+- If the rules leave no path to a relay that holds a descriptor, or to an introduction point, the client goes to the next one.
+
+What still differs from standard Tor:
+
+- **Guards.** The browser's bridge is fixed. There is no list of guards, and no replacement if the bridge is down.
+- **Length.** Standard Tor puts [layers of longer-lived relays](https://spec.torproject.org/vanguards-spec/) in onion paths, so that a hostile relay cannot find the guard by causing many circuits. Every onion service should at least have the light form. Arterial does not, and its paths to introduction and meeting points are one relay shorter.
+- **Family and network rules.** With those layers, standard Tor drops these rules for onion paths, because a missing relay hints at the guard. Arterial keeps them. A relay that shares a network with the bridge is therefore never used, and someone who watches for long could notice.
+- **Bridge.** The rules use the bridge's address from the configuration. Its own family is not known.
+- **Timeouts.** A relay has five seconds to join a circuit. Standard Tor learns the limit from the network it is on.
+- **Padding.** There is none, so a relay can tell from its cells what a circuit is for.
+- **Other addresses.** IPv6 rules are missing, as is IPv6 itself.
+
 ## Hosting an onion address
 
 The same client can host several onion addresses on the circuits it already has. `Client.host` starts it, and the events `Incoming`, `Data` and `Closed` report its callers.
@@ -128,7 +148,7 @@ Arterial seals messages and files with ML-KEM-768 and X25519 before Tor carries 
 
 ## Known limits
 
-- **Anonymity.** The client weighs relays by bandwidth only. It ignores the position weights and has no guard rotation and no protection against guard discovery. Its TLS traffic does not look like that of the standard client.
+- **Anonymity.** The client has one fixed entry, so no choice of guards, and no protection against guard discovery. Its TLS traffic does not look like that of the standard client.
 - **Protocol.** It does not support IPv6, negotiated adaptive congestion control, the newest circuit handshake, or onion services that admit only known clients.
 - **Slow readers.** An app can pause a stream. Up to 500 cells already allowed by the receive window can still arrive.
 - **Forwarder.** `tor/pipe` serves up to 64 browsers and connects only to the one relay in its configuration. It has no limits per person.

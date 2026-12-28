@@ -10,6 +10,14 @@ pub struct Relay {
     pub port: u16
     pub hsdir: bool
     pub weight: u64
+    fast: bool = true
+    stable: bool = true
+    /// Authorities let it stand in the middle only.
+    middle_only: bool = false
+    /// 1 for the Guard flag and 2 for the Exit flag: which of `Consensus.weights` counts.
+    position: u64 = 0
+    /// Its place in `Client.families`, counted from 1, or 0.
+    family: u64 = 0
 }
 
 /// A relay the consensus lists. The rest of its keys are in the microdescriptor with this digest.
@@ -24,6 +32,8 @@ struct Consensus {
     current: Option<[u8; 32]>
     previous: Option<[u8; 32]>
     params: Map<str, u64>
+    /// How much bandwidth counts in the middle of a path, by `Relay.position`.
+    weights: [u64; 4] = [10_000; 4]
     listed: Vec<Listed>
 }
 
@@ -180,10 +190,18 @@ fn read_consensus(body: [u8], keys: Vec<Authority>, trusted: Vec<[u8; 20]>, now:
         if keys.any({ k => k.id == id && rsa_signed(k.modulus, k.exponent, digest, signature) }) { signers.push(id) }
     }
     if signers.len() * 2 <= trusted.len() { fail Bad { why: "too few directory authorities signed the consensus" } }
+    let c = read_list(text[0..end])?
+    // The dates allow the clock skew that Tor clients allow.
+    if c.valid_after > now + 1800 || c.valid_until + 1800 < now { fail Bad { why: "the consensus is not current" } }
+    c
+}
 
+/// The signed part of a consensus.
+fn read_list(text: str) -> Consensus fails { Bad } {
     let c = Consensus { valid_after: 0, interval: 0, valid_until: 0, current: .None, previous: .None, params: Map.new(), listed: [] }
     let running = false
-    for line in text[0..end].lines() {
+    let weights = ""
+    for line in text.lines() {
         let words = line.split(" ")
         match words[0] {
             "valid-after" => c.valid_after = seconds(line[12..])?
@@ -212,16 +230,22 @@ fn read_consensus(body: [u8], keys: Vec<Authority>, trusted: Vec<[u8; 20]>, now:
             "m" if c.listed.len() > 0 && words.len() >= 2 => c.listed[c.listed.len() - 1].digest = unbase64_32(words[1])?
             "s" if c.listed.len() > 0 => {
                 running = words.contains("Running") && words.contains("Valid")
-                c.listed[c.listed.len() - 1].relay.hsdir = running && words.contains("HSDir")
+                let i = c.listed.len() - 1
+                c.listed[i].relay.hsdir = running && words.contains("HSDir")
+                c.listed[i].relay.fast = words.contains("Fast")
+                c.listed[i].relay.stable = words.contains("Stable")
+                c.listed[i].relay.middle_only = words.contains("MiddleOnly")
+                let exit = words.contains("Exit") && !words.contains("BadExit")
+                c.listed[i].relay.position = (if words.contains("Guard") { 1 } else { 0 }) + (if exit { 2 } else { 0 })
             }
             "w" if c.listed.len() > 0 && running && words.len() >= 2 && words[1].starts_with("Bandwidth=") =>
                 c.listed[c.listed.len() - 1].relay.weight = std.num.min(number(words[1][10..])?, 1 << 32)
+            "bandwidth-weights" => weights = line.clone()
             _ => {}
         }
     }
-    if c.interval > 86400 || c.valid_after < 40 * 86400 { fail Bad { why: "bad consensus dates" } }
-    // The dates allow the clock skew that Tor clients allow.
-    if c.interval == 0 || c.valid_after > now + 1800 || c.valid_until + 1800 < now { fail Bad { why: "the consensus is not current" } }
+    if c.interval == 0 || c.interval > 86400 || c.valid_after < 40 * 86400 { fail Bad { why: "bad consensus dates" } }
+    c.weights = middle_weights(weights, std.num.clamp(c.params.lookup("bwweightscale") ?? 10_000, 1, 0x7fffffff))
     c
 }
 
@@ -242,24 +266,37 @@ fn port_of(text: str) -> u16 fails { Bad } {
     n.to_u16()
 }
 
-/// Completes each listed relay whose microdescriptor is in `body`. The consensus signed the digests.
-fn read_microdescriptors(body: [u8], wanted: Vec<Listed>) -> Vec<Relay> fails { Bad } {
-    let out: Vec<Relay> = []
-    let text = "\n${text_of(body)?}"
-    for part in text.split("\nonion-key\n") {
+/// What a microdescriptor adds to a relay's line in the consensus.
+struct Micro { ed: [u8; 32], ntor: [u8; 32], family: Family }
+
+/// Every readable microdescriptor in `body` by the digest that names it. Only a digest that the consensus signed
+/// makes one worth anything.
+fn read_microdescriptors(body: [u8]) -> Vec<([u8; 32], Micro)> fails { Bad } {
+    let out: Vec<([u8; 32], Micro)> = []
+    for part in "\n${text_of(body)?}".split("\nonion-key\n") {
         if part.trim().is_empty() { continue }
         let whole = if part.ends_with("\n") { "onion-key\n$part" } else { "onion-key\n$part\n" }
-        let digest = std.crypto.sha256(whole)
-        let .Some(listed) = wanted.find({ l => l.digest == digest }) else { continue }
-        let relay = listed.relay
-        let keys = 0u64
-        for line in whole.lines() {
-            if line.starts_with("ntor-onion-key ") { relay.ntor = unbase64_32(line[15..])?; keys += 1 }
-            if line.starts_with("id ed25519 ") { relay.ed = unbase64_32(line[11..])?; keys += 1 }
-        }
-        if keys == 2 { out.push(relay) }
+        if (try read_micro(whole)) is .Ok(m) { out.push((std.crypto.sha256(whole), move m)) }
     }
     out
+}
+
+fn read_micro(text: str) -> Micro fails { Bad } {
+    let ed: Option<[u8; 32]> = .None
+    let ntor: Option<[u8; 32]> = .None
+    let family = Family {}
+    for line in text.lines() {
+        if line.starts_with("ntor-onion-key ") { ntor = .Some(unbase64_32(line[15..])?) }
+        if line.starts_with("id ed25519 ") { ed = .Some(unbase64_32(line[11..])?) }
+        // `$` and a fingerprint, and maybe a name after it. A name alone proves nothing.
+        if line.starts_with("family ") {
+            for word in line.split(" ") {
+                if word.len() >= 41 && word.starts_with("$") { family.listed.push(hex20(word[1..41])?) }
+            }
+        }
+        if line.starts_with("family-ids ") { family.ids = line[11..].clone().split(" ").map({ id => id.clone() }) }
+    }
+    Micro { ed: ed ?? fail Bad { why: "a relay without an identity" }, ntor: ntor ?? fail Bad { why: "a relay without a key" }, family }
 }
 
 /// An Ed25519 certificate (cert-spec.txt).

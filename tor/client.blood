@@ -153,9 +153,11 @@ pub struct Client {
     priv consensus: Option<Consensus>
     /// A newer consensus whose relays are still loading.
     priv loading: Option<Consensus>
-    /// Relay keys by `digest_name`.
-    priv known: Map<str, Relay>
+    /// Microdescriptors by `digest_name`.
+    priv known: Map<str, Micro>
     priv relays: Vec<Relay>
+    /// Which relays may belong to one owner. `Relay.family` points here.
+    priv families: Vec<Family>
     priv bridge: Option<Relay>
     /// Relays that left a request to join a circuit unanswered, and until when to avoid them.
     priv silent: Vec<([u8; 20], u64)>
@@ -176,7 +178,7 @@ pub fn Client.start(move config: Config, seed: [u8; 32], now_ms: u64) -> Client 
     Client {
         tunnel, config, broken: false, random, now_ms, start_deadline_ms: now_ms + START_MS, directory_ms: 0, tls: link, tx, cells: [], link: .Tls,
         link_checked: false, circuits: [], next_circuit: 0x80000001, conns: [], next_conn: 1, events: [],
-        authorities: [], consensus: .None, loading: .None, known: Map.new(), relays: [], bridge: .None, silent: [], service: [],
+        authorities: [], consensus: .None, loading: .None, known: Map.new(), relays: [], families: [], bridge: .None, silent: [], service: [],
     }
 }
 
@@ -612,43 +614,12 @@ fn Client.rebuild(mut c: Client, goal: Goal, old: Relay) -> bool {
     if goal is .Meeting(conn) {
         let .Some(x) = c.conns.find_index({ x => x.id == conn }) else { return false }
         let .Some(entry) = c.relays.find({ r => r.ed == c.config.entry }) else { return false }
-        target = c.pick([entry.rsa, old.rsa]) ?? return false
+        target = c.pick([entry], .End, [old.rsa]) ?? return false
         c.conns[x].meeting = .Some(target)
     }
-    let path = c.route(target) ?? return false
+    let path = c.route(target, goal) ?? return false
     c.open_circuit(goal, path)
     true
-}
-
-/// A relay chosen by bandwidth, other than those in `not`. A silent one only if there is no other.
-fn Client.pick(mut c: Client, not: Vec<[u8; 20]>) -> Option<Relay> {
-    let avoid = not.clone()
-    for x in c.silent { avoid.push(x.0) }
-    let found = c.draw(avoid)
-    if found.is_some() { found } else { c.draw(not) }
-}
-
-fn Client.draw(mut c: Client, not: Vec<[u8; 20]>) -> Option<Relay> {
-    let total = 0u64
-    for r in c.relays { if !not.contains(r.rsa) { total += r.weight } }
-    if total == 0 { return .None }
-    let at = be64(c.random.next(), 0) % total
-    for r in c.relays {
-        if not.contains(r.rsa) { continue }
-        if at < r.weight { return .Some(r) }
-        at -= r.weight
-    }
-    .None
-}
-
-/// Entry, middle, target. A relay will not extend back to where the circuit came from, so a target
-/// that is also the entry gets a second middle.
-fn Client.route(mut c: Client, target: Relay) -> Option<Vec<Relay>> {
-    let .Some(entry) = c.relays.find({ r => r.ed == c.config.entry }) else { return .None }
-    let first = c.pick([entry.rsa, target.rsa])?
-    if target.rsa != entry.rsa { return .Some([entry, first, target]) }
-    let second = c.pick([entry.rsa, first.rsa])?
-    .Some([entry, first, second, target])
 }
 
 // Streams.
@@ -786,9 +757,7 @@ fn Client.document(mut c: Client, i: u64, job: Job, body: [u8]) fails { Bad } {
             c.load_relays(i)
         }
         .Relays => {
-            if c.loading is .Some(d) { for relay in read_microdescriptors(body, d.listed)? {
-                if d.listed.find({ l => l.relay.rsa == relay.rsa }) is .Some(l) { c.known.insert(digest_name(l.digest), relay) }
-            } }
+            for (digest, micro) in read_microdescriptors(body)? { c.known.insert(digest_name(digest), micro.clone()) }
         }
         .Descriptor(conn) => {
             c.destroy(i)
@@ -827,8 +796,14 @@ fn Client.load_relays(mut c: Client, i: u64, batch: u64 = BATCH) {
 fn Client.use_directory(mut c: Client, i: u64) fails { Bad } {
     let .Some(d) = std.mem.take(mut c.loading) else { return }
     let relays: Vec<Relay> = []
+    let families: Vec<Family> = []
+    let (lists, ids) = (d.params.lookup("use-family-lists") != .Some(0), d.params.lookup("use-family-ids") != .Some(0))
     for l in d.listed {
-        if c.known.lookup(digest_name(l.digest)) is .Some(k) { relays.push(Relay { ed: k.ed, ntor: k.ntor, ..l.relay }) }
+        let .Some(k) = c.known.lookup(digest_name(l.digest)) else { continue }
+        let family = Family { listed: if lists { k.family.listed.clone() } else { [] }, ids: if ids { k.family.ids.clone() } else { [] } }
+        let place = 0u64
+        if !family.listed.is_empty() || !family.ids.is_empty() { families.push(move family); place = families.len() }
+        relays.push(Relay { ed: k.ed, ntor: k.ntor, family: place, ..l.relay })
     }
     // Relays without a weight hold descriptors, but no path uses them.
     if relays.filter({ r => r.weight > 0 }).len() < 4 { c.directory_later(i); return }
@@ -843,6 +818,7 @@ fn Client.use_directory(mut c: Client, i: u64) fails { Bad } {
     }
     let first = c.consensus.is_none()
     c.relays = move relays
+    c.families = move families
     c.consensus = .Some(d)
     c.destroy(i)
     if first { c.events.push(.Ready) }
@@ -882,9 +858,9 @@ fn Client.attempt(mut c: Client, id: u64) {
     }
     let .Some(found) = places else { c.give_up(id, "the onion address is not a valid key"); return }
     c.conns[x].places = found
-    let meeting = c.pick([entry.rsa])
+    let meeting = c.pick([entry], .End)
     c.conns[x].meeting = meeting
-    if meeting is .Some(relay) { if c.route(relay) is .Some(path) { c.open_circuit(.Meeting(id), path) } }
+    if meeting is .Some(relay) { if c.route(relay, .Meeting(id)) is .Some(path) { c.open_circuit(.Meeting(id), path) } }
     c.find_descriptor(id, "no relay holds the onion descriptor")
 }
 
@@ -908,9 +884,9 @@ fn Client.find_descriptor(mut c: Client, id: u64, why: str) {
     if c.conns[x].places.is_empty() { c.retry(id, why); return }
     let place = c.conns[x].places[0]
     let _ = try c.conns[x].places.remove(0)
-    match c.route(place) {
+    match c.route(place, .Descriptor(id)) {
         .Some(path) => c.open_circuit(.Descriptor(id), path)
-        .None => c.give_up(id, "there are too few relays for a circuit")
+        .None => c.find_descriptor(id, "no path leads to the relays with the onion descriptor")
     }
 }
 
@@ -929,9 +905,9 @@ fn Client.introduce_next(mut c: Client, id: u64) {
     let intro = c.conns[x].intros[at]
     let _ = try c.conns[x].intros.remove(at)
     c.conns[x].tried.push(intro)
-    match c.route(intro.relay) {
+    match c.route(intro.relay, .Introduction(id)) {
         .Some(path) => c.open_circuit(.Introduction(id), path)
-        .None => c.give_up(id, "there are too few relays for a circuit")
+        .None => c.introduce_next(id)
     }
 }
 
