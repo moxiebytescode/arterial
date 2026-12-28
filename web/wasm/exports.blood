@@ -231,7 +231,8 @@ extern service Provider {
     fn public_key(seed: [u8], mut key: [u8]) -> bool = "host_pq_public";
     fn sign(seed: [u8], message: [u8], coins: [u8], mut signature: [u8]) -> bool = "host_pq_sign";
     fn verifies(key: [u8], message: [u8], signature: [u8]) -> bool = "host_pq_verify";
-    fn encap(secret: [u8], coins: [u8], mut ciphertext: [u8], mut shared: [u8]) -> bool = "host_pq_encap";
+    fn kem_public(secret: [u8], mut key: [u8]) -> bool = "host_pq_kem_public";
+    fn encap(key: [u8], coins: [u8], mut ciphertext: [u8], mut shared: [u8]) -> bool = "host_pq_encap";
     fn decap(secret: [u8], ciphertext: [u8], mut shared: [u8]) -> bool = "host_pq_decap";
 }
 
@@ -245,10 +246,14 @@ layer arterial.mailbox.Quantum.Browser: arterial.mailbox.Quantum needs { Provide
         if Provider.sign(seed, message, coins, mut signature) { .Some(signature) } else { .None }
     }
     fn verifies(key: [u8], message: [u8], signature: [u8]) -> bool { Provider.verifies(key, message, signature) }
-    fn encap(secret: [u8], coins: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    fn kem_key(secret: [u8]) -> Option<Vec<u8>> {
+        let key = Vec.filled<u8>(1184, 0)
+        if Provider.kem_public(secret, mut key) { .Some(key) } else { .None }
+    }
+    fn encap(key: [u8], coins: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
         let ciphertext = Vec.filled<u8>(1088, 0)
         let shared = Vec.filled<u8>(32, 0)
-        if Provider.encap(secret, coins, mut ciphertext, mut shared) { .Some((ciphertext, shared)) } else { .None }
+        if Provider.encap(key, coins, mut ciphertext, mut shared) { .Some((ciphertext, shared)) } else { .None }
     }
     fn decap(secret: [u8], ciphertext: [u8]) -> Option<Vec<u8>> {
         let shared = Vec.filled<u8>(32, 0)
@@ -271,26 +276,31 @@ priv struct Held { space: str, member: arterial.mailbox.Membership }
 priv struct Facts {
     place: str
     slot: u32, rev: u64, rooms: bool, owner: bool
+    /// Names what this tab knows of a community that has had an admin. Empty before, when `rev` does.
+    mark: str
+    /// Whether this member can invite people and manage rooms, and whose invites they can share.
+    manages: bool, invites: Vec<u32>
     workspace: str, community: str
     /// This member's invite to the core. Empty for a volunteer.
     invite: str
     names: Vec<str>
-    /// Whether the creator can still add someone.
+    /// Whether there is a place left.
     space: bool
 }
 
 /// Field 24 gets the facts, 25 the signing seed, 26 the key of an earlier pair, 27 the verification keys one
 /// after the other, 28 what other members hear about the community, and 29 its signed transport record.
-priv fn show(place: str, m: arterial.mailbox.Membership) -> bool needs { Portal } {
+priv fn show(place: str, m: arterial.mailbox.Membership) -> bool needs { Host, Portal } {
     let .Some(roster) = m.roster() else { return false }
-    let .Some(ticket) = (try arterial.mailbox.Ticket.read(m.ticket)).ok() else { return false }
-    let invite = ticket.invite(if m.is_onion() { .TorOnly } else { .Standard })
+    let .Ok(invite) = try m.invite_to_core() else { return false }
+    let invites = provide { arterial.port.Store.Browser(place) } { (try m.invites()).ok() ?? return false }
     let text = if invite is .Some(i) { i.to_text() } else { "" }
     let names = [p.name.clone() for p in roster.members]
     let most: u64 = if m.rooms.is_some() { arterial.MAX_MEMBERS } else { 2 }
     Portal.emit(24, std.json.encode(Facts {
         place: place.clone()
         slot: m.slot, rev: m.revision(), rooms: m.rooms.is_some(), owner: m.slot == 1
+        mark: if m.has_ledger() { m.mark() } else { "" }, manages: m.manages(), invites
         workspace: std.enc.hex_str(roster.workspace.raw), community: roster.name.clone(), invite: text
         space: names.len() < most, names
     }))
@@ -356,7 +366,7 @@ pub fn app_add(action: [u8], first: [u8], second: [u8], network: [u8]) -> u64 ne
 
 /// Fields 24 to 29 get what `show` says about an open community.
 @export("app_facts")
-pub fn app_facts(member: u64) -> bool needs { Portal } {
+pub fn app_facts(member: u64) -> bool needs { Host, Portal } {
     if show(place(member), held(member)) { return true }
     refuse(arterial.mailbox.Unfit.Record.words())
     false
@@ -424,7 +434,8 @@ priv fn install(tab: u64, m: arterial.mailbox.Membership) -> bool needs { Host }
     }
     let t = std.hot.box_take<Tab>(tab)
     let .Some(c) = std.mem.replace(mut t.shell.client, .None) else { std.hot.box_put<Tab>(tab, move t); return false }
-    let ok = c.me.id == r.board.members[own-1].id && r.board.members.all({ p => p.is_certified_by(c.invite.workspace) })
+    // `Membership` has checked every card.
+    let ok = c.me.id == r.board.members[own-1].id && m.roster() is .Some(roster) && roster.workspace == c.invite.workspace
     if ok {
         let initial = c.board.is_none()
         provide { arterial.port.Store.Browser(t.space.clone()) } {
@@ -433,6 +444,9 @@ priv fn install(tab: u64, m: arterial.mailbox.Membership) -> bool needs { Host }
         t.pairs = .Some(keys)
         if initial && c.items.len() == 0 { t.shell.peer = .Some(r.board.rooms[0].id); t.shell.app = .Chat; t.shell.desk.chat = true }
         if t.shell.peer is .Some(peer) && c.destination(peer).is_none() { t.shell.peer = .None }
+        t.shell.admins = m.admins()
+        t.shell.lost = [l.words() for l in m.lost]
+        t.shell.gone = ""
     }
     t.shell.client = .Some(c)
     t.paint()
@@ -450,6 +464,8 @@ pub fn app_install_rooms(member: u64, tab: u64) -> bool needs { Host } {
 priv const REFUSED: u32 = 0
 priv const DONE: u32 = 1
 priv const BROKEN: u32 = 2
+/// The other tab knows less than this one. Tell it.
+priv const BEHIND: u32 = 3
 
 /// Puts a checked change into the core, the mailbox and the saved profile together. `tab` is 0 for a volunteer.
 priv fn settle(member: u64, tab: u64, post: u64, change: arterial.mailbox.Change) -> u32 needs { Host, Portal } {
@@ -476,16 +492,28 @@ priv fn settle(member: u64, tab: u64, post: u64, change: arterial.mailbox.Change
     DONE
 }
 
-/// Another member announced the community's signed state.
+/// Another tab announced what it knows of the community.
 @export("app_follow")
 pub fn app_follow(member: u64, tab: u64, post: u64, packet: [u8], network: [u8]) -> u32 needs { Host, Portal, Provider } {
     let m = held(member)
-    provide { arterial.mailbox.Quantum.Browser } {
-        try { settle(member, tab, post, m.follow(packet, network)?) } catch { arterial.mailbox.Unwelcome { why } => { refuse(why.words()); REFUSED } }
+    provide { arterial.port.Entropy.Browser, arterial.mailbox.Quantum.Browser } {
+        try { settle(member, tab, post, m.follow(packet, network)?) } catch {
+            arterial.mailbox.Unwelcome { why: .Behind } => BEHIND
+            arterial.mailbox.Unwelcome { why } => {
+                if why is .Gone && tab != 0 {
+                    let t = std.hot.box_take<Tab>(tab)
+                    t.shell.gone = why.words()
+                    t.paint()
+                    std.hot.box_put<Tab>(tab, move t)
+                }
+                refuse(why.words())
+                REFUSED
+            }
+        }
     }
 }
 
-/// The creator adds a member.
+/// The creator or an admin adds a member.
 @export("app_add_member")
 pub fn app_add_member(member: u64, tab: u64, post: u64, name: [u8], network: [u8]) -> u32 needs { Host, Portal, Provider } {
     let m = held(member)
@@ -497,11 +525,13 @@ pub fn app_add_member(member: u64, tab: u64, post: u64, name: [u8], network: [u8
     }
 }
 
-/// The creator makes a room when `room` is empty, or changes who is in it.
+/// The creator or an admin makes a room when `room` is empty, or changes who is in it. `mask` has a bit for each
+/// member of the list that they saw, and `mark` says which list that was.
 @export("app_change_room")
-pub fn app_change_room(member: u64, tab: u64, post: u64, room: [u8], title: [u8], mask: u32, network: [u8]) -> u32
+pub fn app_change_room(member: u64, tab: u64, post: u64, room: [u8], title: [u8], mask: u32, mark: [u8], network: [u8]) -> u32
     needs { Host, Portal, Provider } {
     let m = held(member)
+    if mask != 0 && m.mark() != std.text.from_utf8_lossy(mark) { refuse(arterial.mailbox.Unfit.Changed.words()); return REFUSED }
     provide { arterial.port.Entropy.Browser, arterial.mailbox.Quantum.Browser } {
         try { settle(member, tab, post, m.edit_room(std.text.from_utf8_lossy(room), std.text.from_utf8_lossy(title), mask, network)?) } catch {
             arterial.mailbox.Unwelcome { why } => { refuse(why.words()); REFUSED }
@@ -509,7 +539,34 @@ pub fn app_change_room(member: u64, tab: u64, post: u64, room: [u8], title: [u8]
     }
 }
 
-/// Field 0 gets the invite of member `slot` as the creator shares it now.
+/// The creator makes member `who` an admin, or takes it back.
+@export("app_appoint")
+pub fn app_appoint(member: u64, tab: u64, post: u64, who: [u8], on: bool, network: [u8]) -> u32 needs { Host, Portal, Provider } {
+    let m = held(member)
+    let .Some(id) = (try arterial.Id.from_hex(std.text.from_utf8_lossy(who))).ok() else { return REFUSED }
+    provide { arterial.port.Store.Browser(place(member)), arterial.port.Entropy.Browser, arterial.mailbox.Quantum.Browser } {
+        try { settle(member, tab, post, m.appoint(id, on, network)?) } catch {
+            arterial.mailbox.Unwelcome { why } => { refuse(why.words()); REFUSED }
+            arterial.port.Unavailable { .. } => BROKEN
+        }
+    }
+}
+
+/// Field 24 gets what the creator reads before that.
+@export("app_appoint_words")
+pub fn app_appoint_words(member: u64, who: [u8], on: bool) -> bool needs { Portal } {
+    let m = held(member)
+    let .Some(roster) = m.roster() else { return false }
+    let .Some(p) = roster.members.find({ p => p.id.hex() == std.text.from_utf8_lossy(who) }) else { return false }
+    Portal.emit(24, std.json.encode(arterial.web.appoint_words(p.name, on, !m.has_ledger())))
+    true
+}
+
+/// The author has read about changes that did not count.
+@export("app_read_lost")
+pub fn app_read_lost(member: u64, tab: u64, post: u64) -> u32 needs { Host, Portal } { settle(member, tab, post, held(member).read_lost()) }
+
+/// Field 0 gets the invite of member `slot` as this member shares it now.
 @export("app_invitation")
 pub fn app_invitation(member: u64, slot: u32) -> bool needs { Host, Portal } {
     let m = held(member)

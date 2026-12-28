@@ -6,7 +6,7 @@
 #define KEM(name) PQCP_MLKEM_NATIVE_MLKEM768_##name
 _Static_assert(MLDSA_PUBLICKEYBYTES(65) == 1952 && MLDSA_BYTES(65) == 3309 &&
                MLDSA_SEEDBYTES == 32 && MLDSA_RNDBYTES == 32 &&
-               MLKEM_CIPHERTEXTBYTES(768) == 1088 && MLKEM_BYTES == 32 &&
+               MLKEM_CIPHERTEXTBYTES(768) == 1088 && MLKEM_PUBLICKEYBYTES(768) == 1184 && MLKEM_BYTES == 32 &&
                MLKEM_SYMBYTES == 32, "update Blood ABI");
 
 static void erase(volatile uint8_t *p, size_t n) {
@@ -37,12 +37,16 @@ int native_verify(IN(pk), IN(msg), IN(sig)) {
     return DSA(verify)(sig, msg, msg_len, NULL, 0, pk);
 }
 
-int native_encap(IN(seed), IN(rnd), OUT(ct), OUT(shared)) {
-    uint8_t pk[MLKEM_PUBLICKEYBYTES(768)], sk[MLKEM_SECRETKEYBYTES(768)];
+int native_kem_public(IN(seed), OUT(pk)) {
+    uint8_t sk[MLKEM_SECRETKEYBYTES(768)];
     int rc = KEM(keypair_derand)(pk, sk, seed);
-    if (!rc) rc = KEM(enc_derand)(ct, shared, pk, rnd);
     erase(sk, sizeof sk);
     return rc;
+}
+
+// Fails for a public key that is not reduced (FIPS 203, section 7.2).
+int native_encap(IN(pk), IN(rnd), OUT(ct), OUT(shared)) {
+    return KEM(enc_derand)(ct, shared, pk, rnd);
 }
 
 int native_decap(IN(seed), IN(ct), OUT(shared)) {

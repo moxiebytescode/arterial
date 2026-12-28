@@ -498,6 +498,7 @@ const env = {
   host_pq_public: (s, sn, k, kn) => quantum("pq_public",[[s,sn]],[[k,kn]]),
   host_pq_sign: (s, sn, m, mn, c, cn, o, on) => quantum("pq_sign",[[s,sn],[m,mn],[c,cn]],[[o,on]]),
   host_pq_verify: (k, kn, m, mn, s, sn) => quantum("pq_verify",[[k,kn],[m,mn],[s,sn]]),
+  host_pq_kem_public: (s, sn, k, kn) => quantum("pq_kem_public",[[s,sn]],[[k,kn]]),
   host_pq_encap: (s, sn, c, cn, t, tn, o, on) => quantum("pq_encap",[[s,sn],[c,cn]],[[t,tn],[o,on]]),
   host_pq_decap: (s, sn, t, tn, o, on) => quantum("pq_decap",[[s,sn],[t,tn]],[[o,on]]),
   host_signed: (at, signer, frame, n, sign, sn) => Number(homes.get(at).signed(signer, view(frame, n), view(sign, sn))),
