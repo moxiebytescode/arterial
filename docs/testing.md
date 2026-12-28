@@ -328,26 +328,24 @@ The last check in the table uses a stand-in for Tor and the other tabs' connecti
 
 ## How the checks stay fast
 
-Run `./check` to exercise both local browsers when installed. Set
-`BLOOD_NO_VERDICT_CACHE=1 ./check` to force Blood to execute previously passing tests too.
-The local check builds one plain page, checks its policy and uses it in both browsers.
-Rejected networks stop before the Wasm builds. Standalone browser checks build their own page.
+Run `./check` to execute all Blood tests, Chrome and Firefox (when installed).
+It sets `BLOOD_NO_VERDICT_CACHE=1` so Blood recomputes every verdict. Compiled
+artifacts can still be reused. The build policy check builds one plain page
+for both browsers. Rejected networks stop before the Wasm builds. Standalone
+browser checks build their own page.
 
-For repeated local checks on Linux with Bash and GNU tools, use `./check --incremental`.
-The first invocation runs the suite. A matching pass prints a reuse notice and runs **zero tests**.
-This is useful after editing documentation. It cannot establish that a flaky test still passes.
-Plain `./check` invalidates the saved result. CI and releases always bypass this local shortcut.
+The mount test signals the wrapper immediately after writing the marker.
+It requires exit status 130 and checks the mount and encrypted files. A
+15-second watchdog fails the test if the wrapper hangs.
 
-The key includes the checkout (including untracked files, except Markdown, Git metadata,
-build outputs, data and the toolchain directory), executable metadata for Blood, Clang,
-the Wasm linker, browsers and mount tools, PATH, LD_LIBRARY_PATH, the Blood timeout and
-any EARLIER page. Only a pass with matching inputs before and after the run is saved.
-Use the full command after changing the host, browser preferences, libraries, external
-symlink targets or programs behind wrappers. Run one check per checkout at a time.
-
-`e2e/recheck_tests.blood` explores 24 pairs of runs. A miniature checkout exercises
-the actual shell runner after success, failure and an edit during the run. A broken copy
-ignores changes and must disagree with the model. The model covers those pairs only.
+The queue and two-tab models in `web/homes_tests.blood` and `web/peers_tests.blood`
+use `web/branch_tests.blood` to keep the previous path through each deterministic
+fixture. Each new branch starts from a copy of the live machine at the fork.
+The verifier observes the machine after each step. No snapshot survives the test.
+The queue check also compares five paths against newly opened tabs, changing
+which of four senders crosses the limit. The one-MiB packets still cross the real
+framing and transport code. Disabling the limit, leaving duplicate connections
+open, dropping both connections and missing dead lines must all cause drift.
 
 The community and onion address checks save snapshots by the entire action history
 within each test. Every new edge still runs against the implementation. The community
@@ -360,30 +358,30 @@ The existing nine community mixups and three address faults still have to be cau
   fails the run.
 - **`web/check peers` runs its parts at the same time.** Each part has its own directory and its own Chrome profiles.
 
-### Local measurements
+### Measuring test execution
 
-On this eight-core Linux machine, the following single runs compared `da6bcc4` with
-the updated checkout. Each had a pinned compiler and the two downloaded PQ archives.
-The first pair used separate new build directories. The second pair reused compiled
-artifacts. Both ran `BLOOD_NO_VERDICT_CACHE=1 .toolchain/blood-0.0.24/blood test --release --skip-tag tape --slowest 12`
-(use 14 for the second pair). Other checks ran on the same machine during parts of
-the measurements, so these times are approximate.
+After `./setup`, run this twice to separate the first build from execution with
+compiled artifacts present. Compare the same invocation on both revisions and
+check the executed count. The real browser runs in `./check` are separate.
 
-| Work | Before | After |
-| --- | ---: | ---: |
-| Optimized tests, first build | 62.34 s | 53.30 s |
-| Optimized tests, repeat build, all verdicts recomputed | 51.16 s | 31.43 s |
-| Peak RSS reported by GNU time for the repeat | 1,148,960 KiB | 1,455,956 KiB |
-| `web/check-build` with compiled artifacts | 12.03 s | 2.37 s |
+```sh
+export BLOOD_NO_VERDICT_CACHE=1
+blood=.toolchain/blood-0.0.24/blood
+time "$blood" test --release --skip-tag tape --slowest 14
+time "$blood" test --tag tape
+```
 
-The optimized pass grew from 372 to 374 tests. The tape test also passed separately
-with verdict reuse disabled. Keeping replay snapshots trades memory for time.
-The first `./check --incremental` took 264.84 s including the browsers and reused the
-tape verdict. An immediate repeat took 41 ms and executed no tests. This measures
-lookup cost only. The original full run timed out on Firefox direct links with
-default address masking. The passing run used disposable Firefox profiles with
-`media.peerconnection.ice.obfuscate_host_addresses` disabled. Those browser runs
-cannot establish an end-to-end speedup.
+On the eight-core Linux machine, a repeat build with all verdicts recomputed
+took 51.16 seconds for the 372 optimized tests at `da6bcc4` and 21.50 seconds
+for 374 after the changes. GNU time reported 1,148,960 and 1,149,532 KiB peak RSS.
+The separate interpreter test took 1.41 seconds after the changes. These are
+single observations with different background load. The two-tab queue and
+connection tests still use the original packet sizes and state spaces.
+
+The full local `./check` took 238.36 seconds and passed in Chrome and Firefox.
+Firefox used disposable profiles with `media.peerconnection.ice.obfuscate_host_addresses`
+disabled. The original run with default address masking timed out on local pairing,
+so there is no comparable full-suite baseline. Public Tor was outside this run.
 
 ### GitHub
 
