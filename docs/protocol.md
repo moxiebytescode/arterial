@@ -4,10 +4,10 @@ This page describes what Arterial does today. Here, **the node** is a mailbox. [
 
 ## Identity and membership
 
-The creator's browser makes a workspace signing key and a random 32-byte seed for each member. The member's Ed25519 signing key and X25519 encryption key both come from that seed. Each member also has ML-KEM-768 and ML-DSA-65 keys.
+The creator’s browser makes a workspace signing key. The inviter’s browser makes a random 32-byte seed for each member. The member's Ed25519 signing key and X25519 encryption key both come from that seed. Each member also has ML-KEM-768 and ML-DSA-65 keys.
 
 - **Member id.** The id is the first 16 bytes of SHA-256 over the two public keys. Changing a key changes the id.
-- **Card.** A card holds the id, the name, and the two public keys. The workspace key signs it. The creator keeps that key in their encrypted profile to add members later.
+- **Card.** A card holds the id, the name, and the two public keys. The workspace key signs it until the first [admin appointment](decisions.md#admins). After that, the signed membership record vouches for new cards. The creator keeps that key in their encrypted profile to add members later.
 - **Roster.** The mailbox reads a roster of the cards. It holds public keys only.
 
 ## How an invite binds to membership
@@ -20,10 +20,10 @@ Joining is a request signed with the member's key. The node accepts it only when
 
 1. The recipient chooses to be listed. Nobody is listed by default.
 2. The sender's client asks its own mailbox for the Directory and receives signed cards.
-3. The client checks each card against the workspace public key from its own invite, and discards any card that fails.
+3. The client checks each card against the installed board or the workspace public key from its own invite, and discards any card that fails both checks.
 4. The sender encrypts to the X25519 key in the card.
 
-The node cannot swap a key, because it cannot sign a card. This works only because the creator makes every identity. **It does not solve key discovery between people who have never met.**
+The node cannot swap a key, because it cannot sign a card. Members trust whoever made their invite. **It does not solve key discovery between people who have never met.**
 
 A delivered message carries its sender's card, so a recipient can read and answer someone who is not listed.
 
