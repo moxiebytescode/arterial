@@ -6,7 +6,7 @@ Milestone 1 does not settle these. Each one needs an explicit design decision.
 | --- | --- | --- |
 | Production end-to-end protocol | `Sealer.Experimental`, behind the `port.Sealer` service | Adopt an established, reviewed protocol and implementation, such as MLS or the Signal protocol. Both keep state for each conversation, so expect `Sealer` to change shape. |
 | Identity and key recovery | One seed for each profile. Clearing the profile loses it. A profile that opens with a passkey or security key can have a backup key. | Device keys, several devices for one person, backup of the data, and recovery |
-| Key discovery | The community’s creator signs every card | How strangers verify each other's keys |
+| Key discovery | The creator or an admin vouches for each card | How strangers verify each other's keys |
 | Gateway and mailbox migration | Every member’s tab, and optional volunteers | How a member moves without a new identity. The member id does not depend on the node, so it can stay. |
 | Mailbox quotas and expiry | 256 messages and 16 attachments wait for each recipient. Nothing expires. | Expiry periods, limits for each sender, and how long to keep delivery records |
 | Mobile transports | None | Background delivery and Tor on phones |
@@ -27,3 +27,28 @@ An invite fixes the policy to `Standard` or `TorOnly`. `Policy.route` is the onl
 ## Encryption policy
 
 Everything the desktop encrypts end to end uses post-quantum keys, with no classical mode. Tor is an outer layer and stays classical until Tor itself changes. The older native node demo and onion fixture had no post-quantum keys and were removed on 27 December 2026.
+
+## Admins
+
+Only the creator can give or take back the role, in a charter signed with the ML-DSA key each member already pins.
+An admin uses their own ML-DSA key to invite people, make rooms and change private rooms they belong to.
+The inviter makes and keeps the guest’s keys. They could read the guest’s messages and write in their name.
+Removing the role cannot take those keys back.
+
+The creator incorporates the changes they hear into the next charter. A later charter must extend the earlier one.
+We assume one writer for the creator’s profile. Each admin’s signed changes form a chain from the point named in
+the charter. Keep the longer chain if one extends the other. At a fork keep the smaller hash at the first difference.
+Apply changes after those the author saw, breaking ties by the admin’s place in the member list. An invite needs
+the same member list, and a private room edit needs the same room history and people. So two simultaneous invites
+can claim one place, but only one counts. The other author sees a saved notice to invite again. A guest who already
+used that invite sees a warning when their place is gone.
+
+When a role ends, only changes already in the creator’s charter stay. The author hears about any others on
+reconnecting. A new appointment starts a fresh chain at a random value. No date or counter can revive an old change.
+Only steps signed by current admins travel with the charter, up to 16 steps and 98,304 bytes per admin.
+The record limit is 1,200,000 bytes.
+
+The first appointment switches the community permanently to `arterial-admins-1`. Before then the old format stays
+unchanged. Ask everyone to reload first. An earlier page refuses the new invite or saved profile, but an already
+open page silently ignores the new record. A volunteer can follow it with the new page. Earlier two-person
+communities without rooms cannot appoint admins.

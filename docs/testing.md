@@ -77,6 +77,12 @@ blood=.toolchain/blood-0.0.24/blood
   model has 10 states and 80 steps, and says which members and rooms each revision shows. Broken cases: an unsigned update is
   followed, an older one takes a newer one back, and an update is not saved. The step that also puts an update into the core and
   the mailbox (`settle` in `web/wasm/exports.blood`) has no Blood test. The browser checks run it.
+- **Admins** in `replay/admins_tests.blood`. A creator, two admins and a member hear each other in any order.
+  Each admin makes at most one change. One role can end and start again, and old copies can arrive late. The model
+  explores 11,440 states and 287,757 transitions. The implementation replays these for invites and private room
+  changes with a stand-in signature provider. Broken copies accept a member’s signature, forget a role ended,
+  keep whichever change arrived first or hide a lost change. Separate examples cover a third admin, forks, limits,
+  guests, volunteers and the move from older records. The proof assumes one writer for the creator.
 - **Several communities** in `replay/communities_tests.blood`. One member's profile gets a second community. Both have a member
   with the same name and the same rooms. The member adds, switches, reads, hears each community in front and behind, gets a packet of
   the other one, locks and unlocks, and can be cut off before or after saving. The model has 262 states and 2,229 steps for each kind of
@@ -182,6 +188,11 @@ version of the page writes either.
 `./check` ends with `web/check peers`, which drives the desktop in separate Chrome profiles. `web/check firefox` runs the
 same checks in Firefox, apart from passkeys, because only Chrome can simulate a security key, and the 360-pixel page. `web/check tor` drives a Tor
 community in Chrome. [Verification](baseline.md#verification) lists what each one covers.
+
+The admins part of both runs checks appointments in Directory, an invite and a private room while the creator
+is away, the creator’s return, competing invites from two admins and a change that missed removal. With
+`EARLIER` set to the previous bundle it checks an old invite, a queued message through reload and the earlier
+page refusing the new record and invite. The old live page has no warning for unknown updates.
 
 Firefox takes commands on a WebSocket, and Chrome on a pipe. `e2e/firefox` joins the two, so both browsers run the same test
 code. `FIREFOX` names the program if `firefox` is not on the path. Firefox hides local addresses behind `.local` names, so the

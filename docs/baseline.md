@@ -8,7 +8,7 @@ Run `./web/bundle` from the project root. Open `build/arterial.html` in recent d
 
 1. Select **Create**. Enter a community name such as The Lab and your display name, for example Ada. Choose a password of at least 12 characters or select **Generate password**. Save the generated value before continuing. Each click uses 32 fresh random bytes. The clipboard may retain copied text. On a compatible HTTPS hostname or localhost you can also choose **Use a passkey or security key**. See [local storage](#local-storage) for requirements.
 2. Select **Create community**. You can start alone. Every member’s tab keeps a [mailbox](#every-tab-helps) in its encrypted profile. Locking or closing the tab stops it from helping. The question mark in the system bar opens the desktop guide. Each app’s question mark opens its own guide. Close Help with Escape.
-3. Choose **+ Invite** in Chat or Directory, enter a guest display name such as Grace and select **Create private invite**. This immediately adds a permanent membership. Arterial does no name lookup and sends no notification. Select **Copy invite** and share the entire text privately. Anyone with it can join as Grace. The creator provisions each identity and knows each guest’s keys.
+3. Choose **+ Invite** in Chat or Directory, enter a guest display name such as Grace and select **Create private invite**. This adds a member. If another invite takes the same place, the page tells you to invite again. Arterial does no name lookup and sends no notification. Select **Copy invite** and share the entire text privately. Anyone with it can join as Grace. The inviter makes and keeps that guest’s keys.
    - To try both sides locally, keep the creator tab unlocked and choose **Open guest tab** after copying. Paste the invite, check the community and name, and choose a separate password or key. Select **Join community**. On later visits use **Unlock** at the same address in the same browser profile.
    - For a different guest use **Invite someone else**. For the same guest use **Invite → View existing invites**. At capacity **Invites** opens the saved invites directly. Each of the seven guests has a separate invite.
 4. From the desktop, open **Chat** and choose **#general**. Send a room message or choose a person under **Direct messages**. Directory listings are optional. Try closing Grace’s tab and sending a small attachment from Ada. Keep Ada open. In a new tab choose **Unlock** and enter Grace’s password. If several profiles match, choose by display name and community. Open the room, save the encrypted attachment and compare its digest via **Files → Open encrypted → File details**. Tabs in one browser profile at the same origin use BroadcastChannel. Sharing a static HTML address by itself gives another device no connection to the mailbox.
@@ -54,7 +54,7 @@ layout, pointer placement or browser focus.
 ## Rooms in the standalone peer build
 
 Each new default community starts with **#general**, **#development** and
-**#random**. In Chat the creator can choose **+ New** to add a community
+**#random**. In Chat the creator or an admin can choose **+ New** to add a community
 room or check **Private room** and select members. Select **Members** in a
 private room to change that list. The creator always belongs. A room needs
 at least two members to send. The demo allows eight people in total, 24
@@ -70,7 +70,12 @@ one clock second, scaled to the busiest second in view. Only counts for
 the current second and 59 previous seconds stay in memory. The session
 total survives a clock jump. Neither measure indicates read receipts.
 
-New invitations use `arterial-rooms-1`. Previous two-member post-quantum
+In **Directory → Admins**, the creator can choose **Make admin** or **Remove admin**. Everyone can see
+who the admins are. An admin can invite people and manage private rooms they belong to. Ask everyone to reload
+the latest page before making the first admin. Older open pages can silently fall behind until reloaded.
+[How changes are settled](decisions.md#admins) explains which invitations and room changes count.
+
+Standard invitations use `arterial-rooms-1` until the first appointment, then `arterial-admins-1`. Previous two-member post-quantum
 communities keep their conversations and invitation rules. Create a new
 community for rooms.
 
@@ -78,9 +83,9 @@ community for rooms.
 
 The encrypted creator profile holds the workspace signing authority,
 membership tickets and disposable member credentials. Treat this person
-as trusted with all keys. Distribute each full ticket privately and
+as trusted with the keys of everyone they invited. Distribute each full ticket privately and
 authenticate it out of band. A ticket pins the creator’s ML-DSA key and
-a certified identity. The creator signs a versioned record containing
+an identity vouched for by a certificate or the signed membership record. The creator signs a versioned record containing
 the volunteer roster, ordered verification keys, KEM ciphertexts and
 room history. Members and volunteers exchange this record on updates
 and version mismatches. A peer verifies the pinned signature and checks
@@ -155,7 +160,7 @@ Blood call. The mailbox checks the pinned key and Blood verifies that
 its slot matches the caller. Public listings, app builds, classical
 membership certificates and mailbox replies have no such signature upgrade. This experiment has no
 independent identity verification, ratchet, forward secrecy or audit.
-A creator can impersonate any guest. Use synthetic data only.
+An inviter can impersonate their guest. Use synthetic data only.
 
 Run `./check` for the independent hosting, signer and password models,
 including deliberate guest hosting, downgrade and truncation faults.
