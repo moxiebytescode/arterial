@@ -20,7 +20,12 @@ window.checkPQ = async () => {
   const {sharedKey,ciphertext} = await c.encapsulateBits(kem,exchange.publicKey);
   const [decoded] = pq("pq_decap",secret,new Uint8Array(ciphertext),32);
   if (!same(decoded,sharedKey)) throw Error("Wasm decapsulation mismatch");
-  const [ct,shared] = pq("pq_encap",secret,random(32),1088,32);
+  const [open] = pq("pq_kem_public",secret,1184);
+  if (!same(open,await c.exportKey("raw-public",exchange.publicKey))) throw Error("encapsulation key mismatch");
+  const [ct,shared] = pq("pq_encap",open,random(32),1088,32);
   if (!same(shared,await c.decapsulateBits(kem,exchange.privateKey,ct))) throw Error("reference decapsulation mismatch");
+  let refused = false;
+  try { pq("pq_encap",open.fill(255),random(32),1088,32); } catch { refused = true; }
+  if (!refused) throw Error("an encapsulation key out of range was accepted");
   return true;
 };

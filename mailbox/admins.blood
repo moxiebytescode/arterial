@@ -1,0 +1,495 @@
+/// Communities with admins. The creator signs a `Charter`: the whole community and who its admins are. An admin
+/// signs `Step`s on top of it. Every tab holds one charter and, for each admin in it, one chain of steps, and
+/// works out the community from these alone. The creator's own tab puts the steps it hears into a new charter.
+/// docs/decisions.md has the rules.
+namespace arterial.mailbox
+
+/// Copies from before admins refuse this prefix.
+priv const ADMINS: str = "arterial-admins-1"
+/// What one admin can add to a charter. Everyone stores and passes on this much at most for each admin.
+pub const MAX_STEPS: u64 = 16
+priv const MAX_STEP_BYTES: u64 = 98304
+/// A charter and full chains from seven admins, in base64.
+priv const MAX_LEDGER: u64 = 1_200_000
+
+@derive(Eq, bind.Pack)
+priv struct Signed { body: Vec<u8>, signature: Vec<u8> }
+
+/// `last` is the last step of this admin that the charter has dealt with. For a new admin it is random, so nothing
+/// signed before that moment can follow it.
+@derive(Copy, Eq, bind.Pack)
+priv struct Admin { slot: u32, last: arterial.Key }
+
+/// Who is in the community, with everything that one member needs to write to another.
+@derive(Eq, bind.Pack)
+priv struct Town {
+    board: arterial.Board
+    /// For each member an ML-DSA-65 key, an ML-KEM-768 key, and a ciphertext for each member before them.
+    keys: Vec<Vec<u8>>
+    kems: Vec<Vec<u8>>
+    boxes: Vec<Vec<Vec<u8>>>
+}
+
+@derive(Eq, bind.Pack)
+priv struct Charter { rev: u64, workspace: arterial.Key, name: str, tor: Vec<u8>, town: Town, admins: Vec<Admin> }
+
+/// Members go by their ids and never by slot: another change may have given a slot to someone else.
+@derive(Eq, bind.Pack)
+priv enum Edit {
+    /// `on` is the member list that the ciphertexts are for.
+    Invite { on: arterial.Key, card: arterial.Entry, key: Vec<u8>, kem: Vec<u8>, row: Vec<Vec<u8>> }
+    /// A community room if `who` is empty.
+    Room { id: arterial.Id, name: str, who: Vec<arterial.Id> }
+    /// `on` is the room as the author saw it, with `at` epochs.
+    Members { room: arterial.Id, on: arterial.Key, at: u64, who: Vec<arterial.Id> }
+}
+
+/// `after` is the author's step before this one, or `Admin.last`. `seen` are the other admins' last steps that the
+/// author knew. They only put steps in order, and give no right to anything.
+@derive(Eq, bind.Pack)
+priv struct Step { by: u32, after: arterial.Key, seen: Vec<arterial.Key>, edit: Edit }
+
+@derive(Eq)
+priv struct Made { step: Step, name: arterial.Key, signed: Signed }
+
+@derive(Eq)
+struct Ledger {
+    charter: Charter
+    signed: Signed
+    /// The chains, in the order of the admins' slots.
+    steps: Vec<Made>
+}
+
+/// What every member hears.
+@derive(bind.Pack)
+priv struct Told { charter: Signed, steps: Vec<Signed> }
+
+/// A change of this member that did not count.
+@derive(Eq, bind.Pack)
+pub struct Lost { priv edit: Edit, priv ended: bool }
+
+/// A saved record or an invite.
+@derive(bind.Pack)
+priv struct Record { private: Private, lost: Vec<Lost>, told: Told }
+
+/// What the author of a lost change reads.
+pub fn Lost.words(l: Lost) -> str {
+    let (what, again) = match l.edit {
+        .Invite { card, .. } => ("Your invite for ${card.name} doesn’t work.", "Invite ${card.name} again and send the new invite.")
+        .Room { name, .. } => ("Your room “$name” wasn’t kept.", "Make it again if it’s still needed.")
+        .Members { .. } => ("Your change to who is in a private room wasn’t kept.", "Look at the room’s members and change them again.")
+    }
+    if l.ended { "$what You’re no longer an admin, and it hadn’t reached the creator." }
+    else { "$what Another change came first. $again" }
+}
+
+priv fn print(bytes: [u8]) -> arterial.Key { arterial.Key { raw: std.crypto.sha256(bytes) } }
+
+/// The signature is part of the name, or one step could have two spellings.
+priv fn Signed.print(s: Signed) -> arterial.Key { print(arterial.pack(s)) }
+
+priv fn charter_bytes(body: [u8]) -> Vec<u8> { let out = std.bytes.of_str("$ADMINS/charter/"); out.push_bytes(body); out }
+priv fn step_bytes(body: [u8]) -> Vec<u8> { let out = std.bytes.of_str("$ADMINS/step/"); out.push_bytes(body); out }
+
+priv fn signed(seed: [u8], move body: Vec<u8>, message: [u8]) -> Signed needs { Quantum, arterial.port.Entropy } fails { Unwelcome } {
+    let signature = Quantum.sign(seed, message, arterial.port.Entropy.key().raw) ?? fail Unwelcome { why: .Record }
+    Signed { body, signature }
+}
+
+// One change.
+
+priv fn Town.members_print(t: Town) -> arterial.Key { print(arterial.pack([m.id for m in t.board.members])) }
+
+priv fn Town.mask(t: Town, who: Vec<arterial.Id>) -> Option<u32> {
+    let mask: u32 = 0
+    for id in who {
+        let i = t.board.members.find_index({ m => m.id == id })?
+        mask = mask | (1u32 << i.to_u32())
+    }
+    .Some(mask)
+}
+
+priv fn Town.ids(t: Town, mask: u32) -> Vec<arterial.Id> {
+    let out: Vec<arterial.Id> = []
+    for i in 0..t.board.members.len() { if mask & (1u32 << i.to_u32()) != 0 { out.push(t.board.members[i].id) } }
+    out
+}
+
+/// A room, and the people behind the bits of its latest epoch.
+priv fn Town.room_print(t: Town, r: arterial.Room) -> arterial.Key {
+    let bytes = arterial.pack(r)
+    bytes.push_bytes(arterial.pack(t.ids(r.epochs[r.epochs.len() - 1])))
+    print(bytes)
+}
+
+/// The town after an edit by member `by`, or `.None` if the edit does not fit it.
+priv fn Town.after(t: Town, by: u32, edit: Edit) -> Option<Town> {
+    let next = t.clone()
+    let own = 1u32 << (by - 1)
+    match edit {
+        .Invite { on, card, key, kem, row } => {
+            let n = t.board.members.len()
+            if on != t.members_print() || n >= arterial.MAX_MEMBERS || !card.is_sound() || !card.cert.is_empty() ||
+                card.name.is_empty() || card.name != card.name.trim() || card.name.len() > 128 || key.len() != 1952 || kem.len() != 1184 ||
+                row.len() != n || !row.all({ c => c.len() == 1088 }) || t.keys.contains(key) ||
+                t.board.members.any({ m => m.id == card.id || m.name == card.name }) { return .None }
+            next.board.members.push(card.clone())
+            next.keys.push(key.clone())
+            next.kems.push(kem.clone())
+            next.boxes.push(row.clone())
+            let everyone = next.board.all()
+            for room in mut next.board.rooms { if !room.private_room { room.epochs.push(everyone) } }
+        }
+        .Room { id, name, who } => {
+            let mask = t.mask(who)?
+            if name != name.trim() || (!who.is_empty() && mask & own == 0) { return .None }
+            next.board.rooms.push(arterial.Room { id, name: name.clone(), private_room: !who.is_empty(), epochs: [if who.is_empty() { t.board.all() } else { mask }] })
+        }
+        .Members { room, on, at, who } => {
+            let i = t.board.rooms.find_index({ r => r.id == room })?
+            let r = t.board.rooms[i]
+            let mask = t.mask(who)?
+            // Only somebody who is in a private room changes who is in it.
+            if !r.private_room || at != r.epochs.len() || on != t.room_print(r) || r.epochs[at - 1] & own == 0 || r.epochs[at - 1] == mask { return .None }
+            next.board.rooms[i].epochs.push(mask)
+        }
+    }
+    if next.board.valid() { .Some(next) } else { .None }
+}
+
+/// Whether the community is as `edit` wanted. Charters only add, so this stays true once one has it.
+priv fn Town.has(t: Town, edit: Edit) -> bool {
+    match edit {
+        .Invite { card, .. } => t.board.members.any({ m => m.id == card.id })
+        .Room { id, .. } => t.board.rooms.any({ r => r.id == id })
+        .Members { room, at, who, .. } => {
+            let .Some(r) = t.board.rooms.find({ r => r.id == room }) else { return false }
+            let .Some(mask) = t.mask(who) else { return false }
+            r.epochs.len() > at && r.epochs[at] == mask
+        }
+    }
+}
+
+// Charters and chains.
+
+priv fn Charter.is_valid(c: Charter) -> bool {
+    let n = c.town.board.members.len()
+    if c.rev < 1 || c.rev > MAX_REV || !c.town.board.valid() || c.town.keys.len() != n || c.town.kems.len() != n || c.town.boxes.len() != n { return false }
+    for i in 0..n {
+        let key = c.town.keys[i]
+        if key.len() != 1952 || c.town.keys.count({ k => k == key }) != 1 || c.town.kems[i].len() != 1184 || c.town.boxes[i].len() < i ||
+            !c.town.board.members[i].is_sound() || c.town.board.members.count({ m => m.id == c.town.board.members[i].id }) != 1 { return false }
+    }
+    c.admins.all({ a => a.slot > 1 && a.slot.to_u64() <= n && c.admins.count({ b => b.slot == a.slot }) == 1 })
+}
+
+/// A later charter adds to an earlier one and rewrites nothing in it.
+priv fn Charter.extends(c: Charter, old: Charter) -> bool {
+    let n = old.town.keys.len()
+    c.workspace == old.workspace && c.name == old.name && c.tor == old.tor && c.town.board.extends_board(old.town.board) &&
+        c.town.keys[..n] == old.town.keys.view_of() && c.town.kems[..n] == old.town.kems.view_of() && c.town.boxes[..n] == old.town.boxes.view_of()
+}
+
+/// The steps of one admin that follow `a.last`, as far as they fit. Whatever was dealt with, came from an earlier
+/// time as admin or belongs to another chain is not among them.
+priv fn chain(steps: Vec<Made>, a: Admin) -> Vec<Made> {
+    let out: Vec<Made> = []
+    let last = a.last
+    let bytes: u64 = 0
+    while out.len() < MAX_STEPS && steps.find({ m => m.step.by == a.slot && m.step.after == last }) is .Some(next) {
+        bytes += next.signed.body.len() + next.signed.signature.len()
+        if bytes > MAX_STEP_BYTES { break }
+        last = next.name
+        out.push(next)
+    }
+    out
+}
+
+/// Which of two chains counts. An honest admin has only one, and then this is the longer. Two that part come from
+/// an admin who signed twice in one place, or returned from an old copy: every tab picks the same one.
+priv fn longer(a: Vec<Made>, b: Vec<Made>) -> Vec<Made> {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i].name != b[i].name { return if std.enc.hex_str(a[i].name.raw) < std.enc.hex_str(b[i].name.raw) { a.clone() } else { b.clone() } }
+    }
+    if a.len() > b.len() { a.clone() } else { b.clone() }
+}
+
+priv fn Ledger.told(l: Ledger) -> Told { Told { charter: l.signed.clone(), steps: [m.signed.clone() for m in l.steps] } }
+
+/// The charter with every step that fits, in one order for all: a step comes after those its author had seen, and
+/// between two that are free the admin who joined first goes first.
+fn Ledger.town(l: Ledger) -> Town {
+    let town = l.charter.town.clone()
+    let left = l.steps.clone()
+    while left.find_index({ m => !left.any({ o => o.name == m.step.after || m.step.seen.contains(o.name) }) }) is .Some(i) {
+        let next = left.remove(i) ?? break
+        if town.after(next.step.by, next.step.edit) is .Some(t) { town = t }
+    }
+    town
+}
+
+/// Both ledgers together. The order of joining never matters. `.None` if they are not of one community.
+priv fn Ledger.join(l: Ledger, other: Ledger) -> Option<Ledger> {
+    if l.charter.rev == other.charter.rev && l.signed != other.signed { return .None }
+    let (top, below) = if l.charter.rev >= other.charter.rev { (l.clone(), other.clone()) } else { (other.clone(), l.clone()) }
+    if !top.charter.extends(below.charter) { return .None }
+    let steps: Vec<Made> = []
+    for a in top.charter.admins { steps.append_move(longer(chain(l.steps, a), chain(other.steps, a))) }
+    .Some(Ledger { charter: top.charter.clone(), signed: top.signed.clone(), steps })
+}
+
+/// Checks a charter and its steps. `pinned` is the creator's key, if this member knows it already. A step of
+/// anyone else than the charter's admins, or one that follows nothing, is dropped here and goes no further.
+priv fn Told.check(t: Told, pinned: Option<Vec<u8>>) -> Ledger needs { Quantum } fails { Unwelcome } {
+    let charter: Charter = try { arterial.unpack<Charter>(t.charter.body)? } catch { std.Malformed { .. } => fail Unwelcome { why: .Update } }
+    if !charter.is_valid() || (pinned is .Some(key) && key != charter.town.keys[0]) ||
+        !Quantum.verifies(charter.town.keys[0], charter_bytes(t.charter.body), t.charter.signature) { fail Unwelcome { why: .Update } }
+    charter.admins.sort_by { a, b => a.slot.cmp(b.slot) }
+    let all: Vec<Made> = []
+    if t.steps.len() <= MAX_STEPS * arterial.MAX_MEMBERS {
+        for s in t.steps {
+            let .Ok(step) = try arterial.unpack<Step>(s.body) else { continue }
+            all.push(Made { step, name: s.print(), signed: s.clone() })
+        }
+    }
+    let steps: Vec<Made> = []
+    for a in charter.admins {
+        for m in chain(all, a) {
+            if !Quantum.verifies(charter.town.keys[a.slot.to_u64() - 1], step_bytes(m.signed.body), m.signed.signature) { break }
+            // A key that nobody can encapsulate to would stop every later invite.
+            if m.step.edit is .Invite { kem, .. } && Quantum.encap(kem, m.name.raw).is_none() { break }
+            steps.push(m.clone())
+        }
+    }
+    Ledger { charter, signed: t.charter.clone(), steps }
+}
+
+// A member's side.
+
+/// This member's half of a ledger's community, or `.Gone` if the ledger has given their place away.
+priv fn seat(private: Private, ledger: Ledger, move lost: Vec<Lost>, before: Option<Vec<u8>>, network: [u8]) -> Membership needs { Quantum } fails { Unwelcome } {
+    let town = ledger.town()
+    let tor = ledger.charter.tor.clone()
+    let onion = match arterial.plan(tor, before, network) {
+        .OtherNetwork => fail Unwelcome { why: .OtherNetwork }
+        .Refused => fail Unwelcome { why: .Update }
+        .Standard => false
+        .Tor => true
+    }
+    if onion && private.slot == 0 { fail Unwelcome { why: .TorVolunteer } }
+    let slot = private.slot.to_u64()
+    let seed: Vec<u8> = []
+    let pairs: Vec<u8> = []
+    if slot > 0 {
+        let identity = arterial.Identity.from_seed(private.identity()?)
+        if slot > town.board.members.len() || town.board.members[slot - 1].id != identity.id { fail Unwelcome { why: .Gone } }
+        seed = unbase64(private.seed)?
+        if Quantum.public_key(seed) != .Some(town.keys[slot - 1].clone()) || private.shared.len() + 1 < slot { fail Unwelcome { why: .Update } }
+        for i in 0..town.keys.len() {
+            let shared = if i + 1 == slot { Vec.filled<u8>(32, 0) } else if i + 1 < slot { unbase64(private.shared[i])? }
+                else { Quantum.decap(unbase64(private.secret)?, town.boxes[i][slot - 1]) ?? fail Unwelcome { why: .Update } }
+            if shared.len() != 32 { fail Unwelcome { why: .Update } }
+            pairs.append_move(shared)
+        }
+    }
+    Membership {
+        slot: private.slot, ticket: "", keys: town.keys.clone(), seed, pair: [], private: private.clone(), lost
+        rooms: .Some(Rooms { rev: ledger.charter.rev, board: town.board.clone(), tor, pairs, ledger: .Some(ledger.clone()) })
+    }
+}
+
+priv fn read_ledger(text: str, network: [u8]) -> Membership needs { Quantum } fails { Unwelcome } {
+    let record: Record = try { arterial.unpack<Record>(unbase64(text)?)? } catch { _ => fail Unwelcome { why: .Record } }
+    if record.private.slot.to_u64() > arterial.MAX_MEMBERS { fail Unwelcome { why: .Record } }
+    seat(record.private, record.told.check(.None)?, record.lost.clone(), .None, network)?
+}
+
+fn Ledger.token(l: Ledger, private: Private, lost: Vec<Lost>) -> str {
+    "$ADMINS.${std.enc.base64_str(arterial.pack(Record { private: private.clone(), lost: lost.clone(), told: l.told() }), .Standard)}"
+}
+
+/// "arterial-admins-1", a point and the bytes. A copy from before admins cannot read this and changes nothing.
+fn Ledger.packet(l: Ledger) -> Vec<u8> {
+    let out = std.bytes.of_str("$ADMINS.")
+    out.push_bytes(arterial.pack(l.told()))
+    out
+}
+
+priv fn is_ledger(packet: [u8]) -> bool { packet.len > ADMINS.len() + 1 && packet[..ADMINS.len() + 1] == std.bytes.of_str("$ADMINS.").view_of() }
+
+fn Membership.ledger(m: Membership) -> Option<Ledger> { if m.rooms is .Some(r) { r.ledger.clone() } else { .None } }
+
+/// Whether this community has had an admin. Copies of the page from before that refuse it.
+pub fn Membership.has_ledger(m: Membership) -> bool { m.ledger().is_some() }
+
+/// Every admin's id. Empty in a community that never had one.
+pub fn Membership.admins(m: Membership) -> Vec<arterial.Id> {
+    let .Some(l) = m.ledger() else { return [] }
+    [l.charter.town.board.members[a.slot.to_u64() - 1].id for a in l.charter.admins]
+}
+
+/// Whether this member can invite people and manage rooms.
+pub fn Membership.manages(m: Membership) -> bool {
+    if m.slot == 1 { return true }
+    let .Some(l) = m.ledger() else { return false }
+    l.charter.admins.any({ a => a.slot == m.slot })
+}
+
+/// Names exactly what this member knows of the community. Two tabs with one name show the same.
+pub fn Membership.mark(m: Membership) -> str {
+    let .Some(l) = m.ledger() else { return "${m.revision()}" }
+    std.enc.hex_str(print(l.packet()).raw)[..32].clone()
+}
+
+/// The membership with another ledger. Changes of this member that counted before and do not now are kept in
+/// `lost` until they were read. One that counts again after all leaves it.
+priv fn Membership.turn(m: Membership, ledger: Ledger, network: [u8]) -> Change needs { Quantum, arterial.port.Entropy } fails { Unwelcome } {
+    let l = ledger.clone()
+    // Only the creator's tab can make steps part of the charter.
+    if m.slot == 1 && !l.steps.is_empty() { l = charter_of(l, l.town(), [Admin { slot: a.slot, last: last_of(l, a) } for a in l.charter.admins], m.seed)? }
+    let tor: Option<Vec<u8>> = if m.rooms is .Some(r) { .Some(r.tor.clone()) } else { .None }
+    let town = l.town()
+    let ended = !l.charter.admins.any({ a => a.slot == m.slot })
+    let lost = m.lost.filter({ x => !town.has(x.edit) })
+    if m.ledger() is .Some(old) {
+        let was = old.town()
+        for made in old.steps {
+            if made.step.by == m.slot && was.has(made.step.edit) && !town.has(made.step.edit) { lost.push(Lost { edit: made.step.edit.slim(), ended }) }
+        }
+    }
+    m.changed(seat(m.private, l, lost, tor, network)?, .None)
+}
+
+/// Enough of an edit to name it and to see whether it counts.
+priv fn Edit.slim(e: Edit) -> Edit {
+    match e { .Invite { on, card, .. } => .Invite { on, card: card.clone(), key: [], kem: [], row: [] }, _ => e.clone() }
+}
+
+priv fn last_of(l: Ledger, a: Admin) -> arterial.Key {
+    let own = l.steps.filter({ m => m.step.by == a.slot })
+    if own.is_empty() { a.last } else { own[own.len() - 1].name }
+}
+
+/// The creator's next charter.
+priv fn charter_of(l: Ledger, town: Town, admins: Vec<Admin>, seed: [u8]) -> Ledger needs { Quantum, arterial.port.Entropy } fails { Unwelcome } {
+    let charter = Charter { rev: l.charter.rev + 1, town: town.clone(), admins: admins.clone(), ..l.charter.clone() }
+    let body = arterial.pack(charter)
+    Ledger { charter, signed: signed(seed, body.clone(), charter_bytes(body))?, steps: [] }
+}
+
+/// Takes in what another tab knows. `.Behind` if this one knows more.
+fn Membership.hear(m: Membership, packet: [u8], network: [u8]) -> Change needs { Quantum, arterial.port.Entropy } fails { Unwelcome } {
+    let .Some(r) = m.rooms else { fail Unwelcome { why: .Update } }
+    let told: Told = try { arterial.unpack<Told>(packet[ADMINS.len() + 1..])? } catch { std.Malformed { .. } => fail Unwelcome { why: .Update } }
+    let theirs = told.check(.Some(m.keys[0].clone()))?
+    let both = theirs.clone()
+    if r.ledger is .Some(mine) {
+        both = mine.join(theirs) ?? fail Unwelcome { why: .Update }
+        if both == mine { fail Unwelcome { why: if theirs == mine { .Update } else { .Behind } } }
+    } else {
+        // The first charter goes on from the creator's last update.
+        let old = m.roster() ?? fail Unwelcome { why: .Update }
+        let c = theirs.charter
+        if c.rev <= r.rev || c.workspace != old.workspace || c.name != old.name || c.tor != r.tor || !c.town.board.extends_board(r.board) ||
+            c.town.keys[..m.keys.len()] != m.keys.view_of() { fail Unwelcome { why: .Update } }
+        for i in 0..r.boxes.len() { if c.town.boxes[i] != unbase64_all(r.boxes[i])? { fail Unwelcome { why: .Update } } }
+    }
+    m.turn(both, network)?
+}
+
+priv fn unbase64_all(texts: Vec<str>) -> Vec<Vec<u8>> fails { Unwelcome } {
+    let out: Vec<Vec<u8>> = []
+    for t in texts { out.push(unbase64(t)?) }
+    out
+}
+
+/// Signs one edit: as the next charter for the creator, or as an admin's step.
+priv fn Membership.make(m: Membership, edit: Edit, refused: Unfit, network: [u8]) -> Change needs { Quantum, arterial.port.Entropy } fails { Unwelcome } {
+    let .Some(l) = m.ledger() else { fail Unwelcome { why: refused } }
+    if !m.manages() { fail Unwelcome { why: .Manage } }
+    let town = l.town().after(m.slot, edit) ?? fail Unwelcome { why: refused }
+    if m.slot == 1 { return m.turn(charter_of(l, town, l.charter.admins, m.seed)?, network)? }
+    let after = l.charter.admins.find({ a => a.slot == m.slot }) ?? fail Unwelcome { why: .Manage }
+    let seen: Vec<arterial.Key> = []
+    for a in l.charter.admins { if a.slot != m.slot && last_of(l, a) != a.last { seen.push(last_of(l, a)) } }
+    let step = Step { by: m.slot, after: last_of(l, after), seen, edit: edit.clone() }
+    let body = arterial.pack(step)
+    let paper = signed(m.seed, body.clone(), step_bytes(body))?
+    let next = l.clone()
+    next.steps.push(Made { step, name: paper.print(), signed: paper })
+    next.steps.sort_by { a, b => a.step.by.cmp(b.step.by) }
+    if chain(next.steps, after).len() != next.steps.count({ s => s.step.by == m.slot }) { fail Unwelcome { why: .Full } }
+    m.turn(next, network)?
+}
+
+/// The first charter, from the creator's own record and the invites the creator made.
+priv fn Membership.first_charter(m: Membership) -> Ledger needs { arterial.port.Store, Quantum } fails { Unwelcome, arterial.port.Unavailable } {
+    let .Some(r) = m.rooms else { fail Unwelcome { why: .Appoint } }
+    let roster = m.roster() ?? fail Unwelcome { why: .Record }
+    let kems: Vec<Vec<u8>> = []
+    let boxes: Vec<Vec<Vec<u8>>> = []
+    let secrets: Vec<str> = [m.private.secret.clone()]
+    for i in 1..m.keys.len() {
+        let theirs = m.invited(i + 1)?
+        secrets.push(theirs.secret.clone())
+    }
+    for i in 0..m.keys.len() {
+        kems.push(Quantum.kem_key(unbase64(secrets[i])?) ?? fail Unwelcome { why: .Record })
+        boxes.push(unbase64_all(r.boxes[i])?)
+    }
+    let town = Town { board: r.board.clone(), keys: m.keys.clone(), kems, boxes }
+    Ledger { charter: Charter { rev: r.rev, workspace: roster.workspace, name: roster.name, tor: r.tor.clone(), town, admins: [] }, signed: Signed { body: [], signature: [] }, steps: [] }
+}
+
+/// Makes the member an admin, or takes it back. Only the creator can. The first admin moves the community to a
+/// form that earlier copies of the page refuse.
+pub fn Membership.appoint(m: Membership, who: arterial.Id, on: bool, network: [u8]) -> Change
+    needs { Quantum, arterial.port.Entropy, arterial.port.Store } fails { Unwelcome, arterial.port.Unavailable } {
+    if m.slot != 1 || m.rooms.is_none() { fail Unwelcome { why: .Appoint } }
+    let l = m.ledger() ?? m.first_charter()?
+    let slot = (l.charter.town.board.members.find_index({ p => p.id == who }) ?? fail Unwelcome { why: .Appoint }).to_u32() + 1
+    if slot == 1 || l.charter.admins.any({ a => a.slot == slot }) == on { fail Unwelcome { why: .Appoint } }
+    let admins = l.charter.admins.filter({ a => a.slot != slot })
+    if on { admins.push(Admin { slot, last: arterial.port.Entropy.key() }) }
+    m.turn(charter_of(l, l.charter.town, admins, m.seed)?, network)?
+}
+
+/// Adds a member in a community with admins. Whoever invites makes the new member's keys.
+fn Membership.admit(m: Membership, l: Ledger, name: str, network: [u8]) -> Change needs { Quantum, arterial.port.Entropy } fails { Unwelcome } {
+    let town = l.town()
+    let identity = arterial.port.Entropy.key()
+    let seed = arterial.port.Entropy.key()
+    let secret = kem_seed()
+    let row: Vec<Vec<u8>> = []
+    let shared: Vec<str> = []
+    for kem in town.kems {
+        let (sealed, common) = Quantum.encap(kem, arterial.port.Entropy.key().raw) ?? fail Unwelcome { why: .Record }
+        row.push(sealed)
+        shared.push(to_base64(common))
+    }
+    let key = Quantum.public_key(seed.raw) ?? fail Unwelcome { why: .Record }
+    let kem = Quantum.kem_key(secret) ?? fail Unwelcome { why: .Record }
+    let change = m.make(.Invite { on: town.members_print(), card: arterial.Identity.from_seed(identity).card(name.trim()), key, kem, row }, .Name, network)?
+    let guest = Private { slot: town.keys.len().to_u32() + 1, ticket: to_base64(identity.raw), seed: to_base64(seed.raw), secret: to_base64(secret), shared }
+    change.entries.push(("invited/${guest.slot}", .Some(arterial.pack(guest))))
+    change
+}
+
+/// The same as `edit_room`, in a community with admins.
+fn Membership.manage_room(m: Membership, l: Ledger, room: Option<arterial.Id>, title: str, mask: u32, network: [u8]) -> Change
+    needs { Quantum, arterial.port.Entropy } fails { Unwelcome } {
+    let town = l.town()
+    if mask > town.board.all() { fail Unwelcome { why: .Room } }
+    let who = town.ids(mask)
+    let .Some(id) = room else { return m.make(.Room { id: arterial.port.Entropy.key().to_id(), name: title.trim(), who }, .Room, network)? }
+    let r = town.board.rooms.find({ r => r.id == id }) ?? fail Unwelcome { why: .Room }
+    if m.manages() && r.epochs[r.epochs.len() - 1] == mask { return Change { member: m.clone(), entries: [] } }
+    m.make(.Members { room: id, on: town.room_print(r), at: r.epochs.len(), who }, .Room, network)?
+}
+
+/// The author has read about the lost changes.
+pub fn Membership.read_lost(m: Membership) -> Change {
+    let next = m.clone()
+    next.lost = []
+    m.changed(next, .None)
+}

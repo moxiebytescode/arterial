@@ -1,0 +1,717 @@
+/// Admins, against a model that knows nothing of signatures, slots or records. Ada made the community. Grace and
+/// Dee are admins, and Max is a member. Grace and Dee each make one change to the same thing: the member list, or
+/// who is in one private room. A change counts only on top of what its author saw. Ada takes Grace's role back and
+/// may give it again. Any tab hears any other one, in any order, and what Grace sent once can arrive again later.
+namespace arterial.replay
+
+const PEOPLE: [str; 4] = ["Ada", "Grace", "Dee", "Max"]
+
+/// Which changes counted, in their order.
+@derive(Copy, Eq, Hash, Show)
+enum Line { Start, G, D, GD, DG }
+
+fn Line.plus(l: Line, dee: bool) -> Line {
+    match l { .Start => if dee { .D } else { .G }, .G => .GD, .D => .DG, _ => l }
+}
+fn Line.has(l: Line, dee: bool) -> bool { if dee { l != .Start && l != .G } else { l != .Start && l != .D } }
+
+/// What one tab knows: the creator's last word, and the changes beyond it.
+@derive(Copy, Eq, Hash, Show)
+struct Known {
+    rev: u8
+    /// 0 while Grace is an admin, 1 after the role was taken back, 2 when she has it again.
+    term: u8 = 0
+    line: Line = .Start
+    /// Changes that the creator has dealt with, and those that wait for it.
+    dealt: [bool; 2] = [false; 2]
+    waits: [bool; 2] = [false; 2]
+}
+
+@derive(Copy, Eq, Hash, Show)
+struct Reign {
+    tabs: [Known; 4]
+    /// What each tab shows.
+    shown: [Line; 4] = [.Start; 4]
+    /// What each author saw, once they made their change, and Grace's term then.
+    on: [Option<Line>; 2] = [.None; 2]
+    term: u8 = 0
+    /// What Grace's tab knew right after her change. Anyone may still have it.
+    copy: Option<Known> = .None
+    /// Whether each author has been told that their change does not count.
+    told: [bool; 2] = [false; 2]
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum ReignAct {
+    Change(bool)
+    /// Max tries what admins can do in his own tab.
+    MaxTries
+    /// A step that Max signed, or a charter of his own that calls him an admin, reaches this tab.
+    Forged { to: u64, charter: bool }
+    /// Ada takes Grace's role back, or gives it again.
+    Turn
+    Hear { to: u64, from: u64 }
+    Copy(u64)
+}
+
+@derive(Copy, Eq, Show)
+enum RuleSlip { Nothing, AnyTerm, FirstHeard, Silent }
+
+@derive(Copy)
+struct Rules {
+    slip: RuleSlip = .Nothing
+    /// How many of the four take part, how often Ada changes Grace's role, and whether anyone tries to cheat.
+    tabs: u64 = 4
+    turns: u8 = 2
+    cheats: bool = true
+}
+
+fn Rules.view(m: Rules, s: Reign, k: Known) -> Line {
+    let _ = m
+    let line = k.line
+    // Grace joined first. Dee's change goes first only if Grace had seen it.
+    let dee_first = s.on[0] is .Some(seen) && seen.has(true)
+    for dee in [dee_first, !dee_first] {
+        let i: u64 = if dee { 1 } else { 0 }
+        if k.waits[i] && s.on[i] == .Some(line) { line = line.plus(dee) }
+    }
+    line
+}
+
+/// `k` without what can never count from here on.
+fn Rules.tidy(m: Rules, s: Reign, k: Known) -> Known {
+    let next = k
+    if k.dealt[0] || (k.term != s.term && !(m.slip is .AnyTerm)) { next.waits[0] = false }
+    if k.dealt[1] { next.waits[1] = false }
+    next
+}
+
+fn Rules.hear(m: Rules, s: Reign, to: u64, heard: Known) -> Reign {
+    let next = s
+    let mine = s.tabs[to]
+    if m.slip is .FirstHeard && to != 0 && (mine.waits[0] || mine.waits[1]) && heard.rev == mine.rev { return s }
+    let k = if heard.rev > mine.rev { heard } else { mine }
+    for i in 0..2u64 { k.waits[i] = mine.waits[i] || heard.waits[i] }
+    k = m.tidy(s, k)
+    if to == 0 && (k.waits[0] || k.waits[1]) {
+        let line = m.view(s, k)
+        k.rev += 1
+        k.line = line
+        for i in 0..2u64 { k.dealt[i] = k.dealt[i] || k.waits[i]; k.waits[i] = false }
+    }
+    next.tabs[to] = k
+    if to == 1 || to == 2 {
+        let i = to - 1
+        let was = m.view(s, mine).has(to == 2)
+        let is = m.view(s, k).has(to == 2)
+        if was && !is && !(m.slip is .Silent) { next.told[i] = true }
+        if is { next.told[i] = false }
+    }
+    next
+}
+
+impl verify.Named<ReignAct> for Rules { fn action_name(_m: Self, a: ReignAct) -> str { "$a" } }
+impl verify.Model<Reign, ReignAct> for Rules {
+    fn init(_m: Self, mut out: Vec<Reign>) { out.push(Reign { tabs: [Known { rev: 0 }; 4] }) }
+    fn actions(m: Self, s: Reign, mut out: Vec<ReignAct>) {
+        if s.on[0].is_none() && s.tabs[1].term != 1 { out.push(.Change(false)) }
+        if s.on[1].is_none() { out.push(.Change(true)) }
+        if s.tabs[0].term < m.turns { out.push(.Turn) }
+        if m.cheats { out.push(.MaxTries) }
+        for to in 0..m.tabs {
+            for from in 0..m.tabs { if to != from { out.push(.Hear { to, from }) } }
+            if !m.cheats { continue }
+            if s.copy.is_some() { out.push(.Copy(to)) }
+            for charter in [false, true] { out.push(.Forged { to, charter }) }
+        }
+    }
+    fn check(m: Self, s: Reign, mut broken: Vec<verify.FailureId>) {
+        // Once everyone has heard everyone, whoever spoke first, all show the same.
+        let ends: Vec<Reign> = []
+        for back in [false, true] {
+            let end = s
+            for _ in 0..3u64 { for a in 0..m.tabs { for b in 0..m.tabs {
+                let (to, from) = if back { (m.tabs - 1 - a, m.tabs - 1 - b) } else { (a, b) }
+                if to != from { end = m.hear(end, to, end.tabs[from]) }
+            } } }
+            ends.push(end)
+        }
+        let last = m.view(ends[0], ends[0].tabs[0])
+        if ends.any({ e => !e.tabs[..m.tabs].all({ k => m.view(e, k) == last }) }) { broken.push(verify.FailureId.invariant("everyone_agrees", .Custom("broken"))) }
+        for dee in [false, true] {
+            let i: u64 = if dee { 1 } else { 0 }
+            if s.on[i].is_some() && ends.any({ e => m.view(e, e.tabs[0]).has(dee) == e.told[i] }) { broken.push(verify.FailureId.invariant("no_silent_loss", .Custom("broken"))) }
+        }
+        // Without the creator's word from before the end, nothing from an earlier term counts.
+        if s.tabs.any({ k => s.on[0].is_some() && k.term != s.term && !k.dealt[0] && m.view(s, k).has(false) }) { broken.push(verify.FailureId.invariant("role_ends", .Custom("broken"))) }
+    }
+    fn step(m: Self, s: Reign, a: ReignAct) -> Option<Reign> {
+        let next = s
+        match a {
+            .MaxTries | .Forged { .. } => {}
+            .Hear { to, from } => return .Some(m.shows(m.hear(s, to, s.tabs[from])))
+            .Copy(to) => if s.copy is .Some(k) { return .Some(m.shows(m.hear(s, to, k))) }
+            .Turn => { next.tabs[0].rev += 1; next.tabs[0].term += 1 }
+            .Change(dee) => {
+                let i: u64 = if dee { 1 } else { 0 }
+                next.on[i] = .Some(m.view(s, s.tabs[i + 1]))
+                next.tabs[i + 1].waits[i] = true
+                if !dee { next.term = s.tabs[1].term; next.copy = .Some(next.tabs[1]) }
+            }
+        }
+        .Some(m.shows(next))
+    }
+}
+
+fn Rules.shows(m: Rules, s: Reign) -> Reign {
+    let next = s
+    for i in 0..4u64 { next.shown[i] = m.view(s, s.tabs[i]) }
+    next
+}
+
+// The same record as mailbox/admins.blood writes, read here on its own, so that a test can sign what no page would.
+
+@derive(bind.Pack) struct RawSigned { body: Vec<u8>, signature: Vec<u8> }
+@derive(bind.Pack) struct RawTold { charter: RawSigned, steps: Vec<RawSigned> }
+@derive(Copy, bind.Pack) struct RawAdmin { slot: u32, last: arterial.Key }
+@derive(bind.Pack) struct RawTown { board: arterial.Board, keys: Vec<Vec<u8>>, kems: Vec<Vec<u8>>, boxes: Vec<Vec<Vec<u8>>> }
+@derive(bind.Pack) struct RawCharter { rev: u64, workspace: arterial.Key, name: str, tor: Vec<u8>, town: RawTown, admins: Vec<RawAdmin> }
+@derive(bind.Pack) enum RawEdit {
+    Invite { on: arterial.Key, card: arterial.Entry, key: Vec<u8>, kem: Vec<u8>, row: Vec<Vec<u8>> }
+    Room { id: arterial.Id, name: str, who: Vec<arterial.Id> }
+    Members { room: arterial.Id, on: arterial.Key, at: u64, who: Vec<arterial.Id> }
+}
+@derive(bind.Pack) struct RawStep { by: u32, after: arterial.Key, seen: Vec<arterial.Key>, edit: RawEdit }
+
+const MAGIC: str = "arterial-admins-1"
+
+fn raw(packet: [u8]) -> RawTold fails { std.Malformed } { arterial.unpack<RawTold>(packet[MAGIC.len() + 1..])? }
+fn RawTold.charter_of(t: RawTold) -> RawCharter fails { std.Malformed } { arterial.unpack<RawCharter>(t.charter.body)? }
+fn RawTold.packet(t: RawTold) -> Vec<u8> { joined(std.bytes.of_str("$MAGIC."), arterial.pack(t)) }
+fn paper(public: [u8], kind: str, body: Vec<u8>) -> RawSigned {
+    RawSigned { body: body.clone(), signature: mix("sign", joined(public, joined(std.bytes.of_str("$MAGIC/$kind/"), body)), 3309) }
+}
+
+/// Everyone's tab, with the real rules. A tab is a number: its place in `kept`. What the real code makes of one
+/// state and one deed is worked out once and looked up afterwards. Every state is read from its saved record.
+struct Court {
+    kept: Vec<Stay> = []
+    done: Map<(u64, u64), Option<u64>> = Map.new()
+    start: [u64; 4] = [0; 4]
+    tabs: [u64; 4] = [0; 4]
+    invites: bool
+    room: str = ""
+    rev: u64 = 0
+    /// Grace's term and the changes dealt with, for each charter so far. A tab's charter says which one it has.
+    past: Vec<(u8, [bool; 2])> = []
+    /// The names of the two changes, and what the model also remembers about them.
+    names: [arterial.Key; 2] = [arterial.Key { raw: [0; 32] }; 2]
+    on: [Option<Line>; 2] = [.None; 2]
+    term: u8 = 0
+    copy: Option<u64> = .None
+    slip: CourtSlip
+}
+
+/// One saved state of one tab, and what its packet says.
+struct Stay { hash: str, disk: Disk, m: arterial.mailbox.Membership, packet: Vec<u8>, says: Says }
+struct Says { rev: u64, line: Line, shown: Line, grace: bool, lasts: Vec<arterial.Key>, steps: Vec<arterial.Key> }
+
+@derive(Copy, Eq, Show)
+enum CourtSlip { Nothing, AnySignature, ForgetsTheEnd, FirstHeard, Silent }
+
+enum Deed { Follow { packet: Vec<u8>, strict: bool }, Change(u64), Appoint { who: u64, on: bool }, Read }
+
+fn deed(m: arterial.mailbox.Membership, d: Deed, invites: bool, room: str) -> arterial.mailbox.Change
+    needs { arterial.port.Entropy, arterial.mailbox.Quantum, arterial.port.Store } fails { arterial.mailbox.Unwelcome, arterial.port.Unavailable } {
+    match d {
+        .Follow { packet, .. } => m.follow(packet, "")?
+        // Grace invites Xia or takes Max out of the room. Dee invites Yan or leaves the room.
+        .Change(who) => if invites { m.invite(match who { 1 => "Xia", 2 => "Yan", _ => "Zoe" }, "")? }
+            else { m.edit_room(room, "", match who { 1 => 7, 2 => 11, _ => 9 }, "")? }
+        .Appoint { who: place, on } => m.appoint((m.roster() ?? fail arterial.mailbox.Unwelcome { why: .Record }).members[place].id, on, "")?
+        .Read => m.read_lost()
+    }
+}
+
+/// Does `d` in one tab and saves what comes of it. `name` is a number for the deed. False if it was refused.
+fn Court.at(mut c: Court, who: u64, name: u64, d: Deed) -> bool {
+    let from = c.tabs[who]
+    if !c.done.contains((from, name)) {
+        let files = std.hot.box_new<Disk>(c.kept[from].disk.clone())
+        let count = std.hot.box_new<u64>(1000 * (c.done.len() + 1))
+        let strict = !(d is .Follow { strict: false, .. })
+        let ok = provide { Draws(count), Toy(strict), DiskStore(files, .Nothing) } {
+            try { arterial.mailbox.save_entries(deed(c.kept[from].m, d, c.invites, c.room)?.entries)?; true } catch {
+                arterial.mailbox.Unwelcome { .. } => false
+                arterial.port.Unavailable { .. } => false
+            }
+        }
+        let _ = std.hot.box_into_inner<u64>(count)
+        let disk = std.hot.box_into_inner<Disk>(files)
+        c.done.insert((from, name), if ok { .Some(c.keep(disk)) } else { .None })
+    }
+    let .Some(.Some(next)) = c.done.lookup((from, name)) else { return false }
+    c.tabs[who] = next
+    if who == 0 { c.note() }
+    true
+}
+
+/// The number of a saved state.
+fn Court.keep(mut c: Court, move disk: Disk) -> u64 {
+    let ticket = disk.files.lookup("ticket") ?? []
+    let hash = digest(ticket)
+    if c.kept.find_index({ k => k.hash == hash }) is .Some(i) { return i }
+    let read = provide { Toy(!(c.slip is .AnySignature)) } { (try arterial.mailbox.Membership.read(ticket, false, "")).ok() }
+    let .Some(m) = read else { assert false; return 0 }
+    let packet = m.packet()
+    let says = c.read(packet, m)
+    c.kept.push(Stay { hash, disk, m, packet, says })
+    c.kept.len() - 1
+}
+
+fn Court.read(c: Court, packet: [u8], m: arterial.mailbox.Membership) -> Says {
+    let out = Says { rev: 0, line: .Start, shown: if m.rooms is .Some(r) { c.line(r.board) } else { .Start }, grace: false, lasts: [], steps: [] }
+    let .Ok(t) = try raw(packet) else { return out }
+    let .Ok(k) = try t.charter_of() else { return out }
+    out.rev = k.rev
+    out.line = c.line(k.town.board)
+    out.grace = k.admins.any({ a => a.slot == 2 })
+    out.lasts = [a.last for a in k.admins]
+    out.steps = [name_of(s) for s in t.steps]
+    out
+}
+
+fn Court.line(c: Court, board: arterial.Board) -> Line {
+    let line: Line = .Start
+    if c.invites { for p in board.members[4..] { line = line.plus(p.name == "Yan") } }
+    else { for mask in board.rooms[3].epochs[1..] { line = line.plus(mask == 11) } }
+    line
+}
+
+fn name_of(s: RawSigned) -> arterial.Key { arterial.Key { raw: std.crypto.sha256(arterial.pack(s)) } }
+
+/// Remembers Ada's newest charter.
+fn Court.note(mut c: Court) {
+    let says = c.kept[c.tabs[0]].says
+    if says.rev - c.rev != c.past.len() { return }
+    let (term, dealt) = if c.past.is_empty() { (0u8, [false; 2]) } else { c.past[c.past.len() - 1] }
+    if says.grace != (term != 1) { term += 1 }
+    for i in 0..2u64 { if says.lasts.contains(c.names[i]) { dealt[i] = true } }
+    c.past.push((term, dealt))
+}
+
+/// A community of four with one private room, and two admins since then.
+fn court(invites: bool, slip: CourtSlip = .Nothing) -> Court fails { arterial.mailbox.Unwelcome, arterial.port.Unavailable, std.NotFound } {
+    let disks: Vec<Disk> = [Disk.empty(), Disk.empty(), Disk.empty(), Disk.empty()]
+    let files = std.hot.box_new<Disk>(Disk.empty())
+    let count = std.hot.box_new<u64>(0)
+    let ada = provide { Draws(count), Toy(true), DiskStore(files, .Nothing) } {
+        let change = arterial.mailbox.found("Lab", "Ada", "")?
+        arterial.mailbox.save_entries(change.entries)?
+        for name in PEOPLE[1..] { change = change.member.invite(name, "")?; arterial.mailbox.save_entries(change.entries)? }
+        change = change.member.edit_room("", "design", 15, "")?
+        arterial.mailbox.save_entries(change.entries)?
+        let .Some(roster) = change.member.roster() else { fail std.NotFound {} }
+        for i in [1u64, 2] { change = change.member.appoint(roster.members[i].id, true, "")?; arterial.mailbox.save_entries(change.entries)? }
+        for i in 1..4u64 { disks[i].files.insert("ticket", change.member.invitation(i + 1)?) }
+        change.member
+    }
+    let _ = std.hot.box_into_inner<u64>(count)
+    disks[0] = std.hot.box_into_inner<Disk>(files)
+    let .Some(r) = ada.rooms else { fail std.NotFound {} }
+    let c = Court { invites, slip, room: r.board.rooms[3].id.hex(), rev: r.rev }
+    for i in 0..4u64 { c.start[i] = c.keep(disks[i].clone()) }
+    c.reset()
+    c
+}
+
+/// Tab `to` gets the packet of state `from`.
+fn Court.hear(mut c: Court, to: u64, from: u64, old: bool) {
+    let mine = c.kept[c.tabs[to]].says
+    if c.slip is .FirstHeard && to != 0 && !mine.steps.is_empty() && c.kept[from].says.rev == mine.rev { return }
+    // Reads the packet as if it had never heard that the role ended.
+    if c.slip is .ForgetsTheEnd && old { c.tabs[to] = c.start[to] }
+    let heard = c.at(to, 100 + from, .Follow { packet: c.kept[from].packet.clone(), strict: true })
+    if heard && c.slip is .Silent { let _ = c.at(to, 1, .Read) }
+}
+
+/// What Max signs with his own key: a room as an admin's next step, or a charter in which he is an admin.
+fn Court.forge(c: Court, to: u64, charter: bool) -> Vec<u8> fails { std.Malformed } {
+    let t = raw(c.kept[c.tabs[to]].packet)?
+    let k = t.charter_of()?
+    let by_max = k.town.keys[3].clone()
+    let last = arterial.Key { raw: [7; 32] }
+    if charter {
+        k.rev += 1
+        k.admins.push(RawAdmin { slot: 4, last })
+        t.charter = paper(by_max, "charter", arterial.pack(k))
+        t.steps = []
+    }
+    for (by, after) in [(4u32, last), (2, k.admins[0].last)] {
+        let edit = RawEdit.Room { id: arterial.Id { raw: [9; 16] }, name: "forged", who: [] }
+        t.steps.push(paper(by_max, "step", arterial.pack(RawStep { by, after, seen: [], edit })))
+    }
+    t.packet()
+}
+
+/// What a state's packet says, in the model's words.
+fn Court.known(c: Court, state: u64) -> Known {
+    let says = c.kept[state].says
+    if says.rev - c.rev >= c.past.len() { return Known { rev: 254 } }
+    let (term, dealt) = c.past[says.rev - c.rev]
+    let out = Known { rev: (says.rev - c.rev).to_u8(), term, line: says.line, dealt }
+    for step in says.steps {
+        let at = c.names.find_index({ n => n == step })
+        if at is .Some(i) { out.waits[i] = true } else { return Known { rev: 253 } }
+    }
+    out
+}
+
+impl verify.Sut<Reign, ReignAct> for Court {
+    fn reset(mut c: Self) {
+        c.tabs = c.start
+        c.copy = .None
+        c.past = []
+        c.names = [arterial.Key { raw: [0; 32] }; 2]
+        c.on = [.None; 2]
+        c.term = 0
+        c.note()
+    }
+    fn apply(mut c: Self, a: ReignAct) fails { verify.Refused } {
+        match a {
+            .Change(dee) => {
+                let i: u64 = if dee { 1 } else { 0 }
+                c.on[i] = .Some(c.kept[c.tabs[i + 1]].says.shown)
+                if !c.at(i + 1, 2, .Change(i + 1)) { fail verify.Refused {} }
+                // Steps are in the order of their authors' slots, and each author has one.
+                let steps = c.kept[c.tabs[i + 1]].says.steps
+                c.names[i] = if dee { steps[steps.len() - 1] } else { steps[0] }
+                if !dee { c.copy = .Some(c.tabs[1]); c.term = c.known(c.tabs[1]).term }
+            }
+            .MaxTries => { let _ = c.at(3, 3, .Change(3)) }
+            .Forged { to, charter } => {
+                let name: u64 = if charter { 5 } else { 4 }
+                // Built only the first time.
+                let packet: Vec<u8> = if c.done.contains((c.tabs[to], name)) { [] } else { (try c.forge(to, charter)).ok() ?? [] }
+                let _ = c.at(to, name, .Follow { packet, strict: !(c.slip is .AnySignature) })
+            }
+            .Turn => {
+                let on = !c.kept[c.tabs[0]].says.grace
+                if !c.at(0, 6, .Appoint { who: 1, on }) { fail verify.Refused {} }
+            }
+            .Hear { to, from } => c.hear(to, c.tabs[from], false)
+            .Copy(to) => if c.copy is .Some(state) { c.hear(to, state, true) }
+        }
+    }
+    fn observe(c: Self) -> Reign {
+        let s = Reign { tabs: [Known { rev: 0 }; 4], on: c.on, term: c.term, copy: if c.copy is .Some(state) { .Some(c.known(state)) } else { .None },
+            told: [c.kept[c.tabs[1]].m.lost.len() == 1, c.kept[c.tabs[2]].m.lost.len() == 1] }
+        for i in 0..4u64 { s.tabs[i] = c.known(c.tabs[i]); s.shown[i] = c.kept[c.tabs[i]].says.shown }
+        s
+    }
+}
+
+test "admins and the creator agree in every order, and nobody loses a change unseen" {
+    let spec = verify.spec<Rules, Reign, ReignAct>(Rules {})
+    let found = spec.try_explore(.{ name: "admins" })
+    found.verdict.assert_proved()
+    assert (found.space.states_len(), found.space.generated_edges()) == (11440, 287757)
+}
+
+test "the real code does what the model says about invites" { court_conforms(true)? }
+test "the real code does what the model says about private rooms" { court_conforms(false)? }
+
+fn court_conforms(invites: bool) needs { std.test.Asserts } fails { arterial.mailbox.Unwelcome, arterial.port.Unavailable, std.NotFound } {
+    let spec = verify.spec<Rules, Reign, ReignAct>(Rules {})
+    let c = court(invites)?
+    spec.try_conform(spec.explore(.{ name: "admins" }), mut c, .{ name: "admins" }).assert_proved()
+}
+
+test "broken copies of the real code are caught" {
+    let spec = verify.spec<Rules, Reign, ReignAct>(Rules { tabs: 3 })
+    let space = spec.explore(.{ name: "admins" })
+    for (slip, what) in [
+        (CourtSlip.AnySignature, "a plain member's change is accepted"), (.ForgetsTheEnd, "a former admin's change is accepted")
+        (.FirstHeard, "two members end up with different states"), (.Silent, "a change is lost and its author hears nothing")
+    ] {
+        for invites in [true, false] {
+            let c = court(invites, slip)?
+            verify.breaks(what, spec.try_conform(space, mut c, .{ name: "admins" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+        }
+    }
+}
+
+// What the model leaves out: names, limits, keys, and communities from before.
+
+enum Play { Hear(Vec<u8>), Invite(str), Room { room: str, title: str, mask: u32 }, Appoint { who: u64, on: bool } }
+
+/// Tabs by name, each with its own saved entries.
+struct Cast { disks: Map<str, Disk> = Map.new(), draws: u64 = 0, network: str = "" }
+
+fn Cast.tab(c: Cast, who: str) -> arterial.mailbox.Membership fails { arterial.mailbox.Unwelcome } {
+    let saved = if c.disks.lookup(who) is .Some(d) { d.files.lookup("ticket") ?? [] } else { [] }
+    provide { Toy(true) } { arterial.mailbox.Membership.read(saved, false, c.network)? }
+}
+
+/// Fails with the words that the person would read.
+fn Cast.play(mut c: Cast, who: str, what: Play) -> str {
+    let files = std.hot.box_new<Disk>(c.disks.lookup(who) ?? Disk.empty())
+    let count = std.hot.box_new<u64>(c.draws)
+    let said = provide { Draws(count), Toy(true), DiskStore(files, .Nothing) } {
+        try {
+            let m = c.tab(who)?
+            let change = match what {
+                .Hear(packet) => m.follow(packet, c.network)?
+                .Invite(name) => m.invite(name, c.network)?
+                .Room { room, title, mask } => m.edit_room(room, title, mask, c.network)?
+                .Appoint { who: place, on } => m.appoint((m.roster() ?? fail arterial.mailbox.Unwelcome { why: .Record }).members[place].id, on, c.network)?
+            }
+            arterial.mailbox.save_entries(change.entries)?
+            "ok"
+        } catch { arterial.mailbox.Unwelcome { why } => "$why", arterial.port.Unavailable { .. } => "unavailable" }
+    }
+    c.draws = std.hot.box_into_inner<u64>(count)
+    c.disks.insert(who.clone(), std.hot.box_into_inner<Disk>(files))
+    said
+}
+
+/// Hands an invite that `from` made for `slot` to a new tab.
+fn Cast.join(mut c: Cast, from: str, slot: u64, name: str) fails { arterial.mailbox.Unwelcome, arterial.port.Unavailable } {
+    let files = std.hot.box_new<Disk>(c.disks.lookup(from) ?? Disk.empty())
+    let invite = provide { Toy(true), DiskStore(files, .Nothing) } { c.tab(from)?.invitation(slot)? }
+    let _ = std.hot.box_into_inner<Disk>(files)
+    let disk = Disk.empty()
+    disk.files.insert("ticket", invite)
+    c.disks.insert(name.clone(), disk)
+}
+
+fn Cast.hear(mut c: Cast, to: str, from: str) -> str {
+    let .Ok(m) = try c.tab(from) else { return "unreadable" }
+    c.play(to, .Hear(m.packet()))
+}
+
+/// Everyone hears everyone until nothing is new.
+fn Cast.meet(mut c: Cast, names: Vec<str>) {
+    for _ in 0..3u64 { for a in names { for b in names { if a != b { let _ = c.hear(a, b) } } } }
+}
+
+fn Cast.board(c: Cast, who: str) -> arterial.Board fails { arterial.mailbox.Unwelcome, std.NotFound } {
+    let .Some(r) = c.tab(who)?.rooms else { fail std.NotFound {} }
+    r.board
+}
+fn Cast.members(c: Cast, who: str) -> str fails { arterial.mailbox.Unwelcome, std.NotFound } { std.text.join([m.name.clone() for m in c.board(who)?.members], " ") }
+fn Cast.rooms(c: Cast, who: str) -> str fails { arterial.mailbox.Unwelcome, std.NotFound } { std.text.join([r.name.clone() for r in c.board(who)?.rooms], " ") }
+fn Cast.lost(c: Cast, who: str) -> Vec<str> fails { arterial.mailbox.Unwelcome } { [l.words() for l in c.tab(who)?.lost] }
+
+/// The key that `a` and `b` share, as each of them finds it.
+fn Cast.share(c: Cast, a: str, b: str) -> bool fails { arterial.mailbox.Unwelcome, std.NotFound } {
+    let (x, y) = (c.tab(a)?, c.tab(b)?)
+    let .Some(p) = x.rooms else { return false }
+    let .Some(q) = y.rooms else { return false }
+    let (i, j) = (x.slot.to_u64() - 1, y.slot.to_u64() - 1)
+    p.pairs[j * 32..j * 32 + 32] == q.pairs[i * 32..i * 32 + 32] && p.pairs[j * 32..j * 32 + 32].any({ b => b != 0 })
+}
+
+/// Ada, Grace, Dee and Max before there is an admin.
+fn cast(network: str = "") -> Cast fails { arterial.mailbox.Unwelcome, arterial.port.Unavailable } {
+    let c = Cast { network: network.clone() }
+    let files = std.hot.box_new<Disk>(Disk.empty())
+    let count = std.hot.box_new<u64>(0)
+    provide { Draws(count), Toy(true), DiskStore(files, .Nothing) } { arterial.mailbox.save_entries(arterial.mailbox.found("Lab", "Ada", network)?.entries)? }
+    c.draws = std.hot.box_into_inner<u64>(count)
+    c.disks.insert("Ada", std.hot.box_into_inner<Disk>(files))
+    for (i, name) in [(2u64, "Grace"), (3, "Dee"), (4, "Max")] {
+        assert c.play("Ada", .Invite(name.clone())) == "ok"
+        c.join("Ada", i, name)?
+    }
+    c.meet(["Ada", "Grace", "Dee", "Max"])
+    c
+}
+
+fn cast_with_admins(network: str = "") -> Cast fails { arterial.mailbox.Unwelcome, arterial.port.Unavailable } {
+    let c = cast(network)?
+    for who in [1u64, 2] { assert c.play("Ada", .Appoint { who, on: true }) == "ok" }
+    c.meet(["Ada", "Grace", "Dee", "Max"])
+    c
+}
+
+test "a community from before follows its creator to the first admin, and nobody goes back" {
+    for network in ["", NETWORK] {
+        let c = cast(network)?
+        let before = c.tab("Max")?
+        assert !before.has_ledger() && before.mark() == "4"
+        c.disks.insert("Old", c.disks.lookup("Max") ?? Disk.empty())
+        let old = c.tab("Ada")?.packet()
+        if network.is_empty() {
+            let host = Disk.empty()
+            host.files.insert("ticket", (c.disks.lookup("Ada") ?? Disk.empty()).files.lookup("host") ?? [])
+            c.disks.insert("Host", host)
+        }
+        // Only the creator can, and only in this order: before the first admin nobody else can do anything.
+        for who in ["Grace", "Max"] {
+            assert c.play(who, .Appoint { who: 1, on: true }) == "Unfit.Appoint"
+            assert c.play(who, .Invite("Zoe")) == "Unfit.Manage"
+            assert c.play(who, .Room { room: "", title: "x", mask: 0 }) == "Unfit.Room"
+        }
+        for (who, on) in [(0u64, true), (1, false)] { assert c.play("Ada", .Appoint { who, on }) == "Unfit.Appoint" }
+        assert c.play("Ada", .Appoint { who: 1, on: true }) == "ok"
+        for who in ["Grace", "Max"] {
+            assert c.hear(who, "Ada") == "ok"
+            assert c.tab(who)?.packet() == c.tab("Ada")?.packet()
+            assert c.play(who, .Hear(old.clone())) == "Unfit.Behind"
+        }
+        assert c.tab("Grace")?.manages() && !c.tab("Max")?.manages() && c.tab("Max")?.admins() == c.tab("Grace")?.admins()
+        // Shared keys and names stay as they were, also for the core.
+        for (a, b) in [("Ada", "Grace"), ("Ada", "Max"), ("Grace", "Max"), ("Dee", "Max")] { assert c.share(a, b)? }
+        assert c.tab("Max")?.invite_to_core()? == before.invite_to_core()?
+        assert c.tab("Max")?.is_onion() == !network.is_empty()
+        // Someone who still knows only the old state is told, and learns who can do what.
+        assert c.hear("Ada", "Old") == "Unfit.Behind"
+        assert c.hear("Old", "Max") == "ok"
+        if network.is_empty() {
+            assert c.hear("Host", "Ada") == "ok"
+            assert c.play("Grace", .Invite("Xia")) == "ok"
+            assert c.hear("Host", "Grace") == "ok"
+            assert c.members("Host")? == "Ada Grace Dee Max Xia" && c.tab("Host")?.slot == 0 && !c.tab("Host")?.manages()
+        }
+        // It does not return to the old form after the last admin.
+        assert c.play("Ada", .Appoint { who: 1, on: false }) == "ok"
+        assert c.tab("Ada")?.has_ledger() && c.tab("Ada")?.admins().is_empty()
+    }
+}
+
+test "a community of two has no admins" {
+    let s = told()?
+    let c = Cast {}
+    let disk = Disk.empty()
+    disk.files.insert("ticket", s.value("pair.ticket"))
+    c.disks.insert("Ada", disk)
+    assert c.play("Ada", .Appoint { who: 1, on: true }) == "Unfit.Appoint"
+    assert c.play("Ada", .Hear(cast_with_admins()?.tab("Ada")?.packet())) == "Unfit.Update"
+}
+
+test "a guest of an admin can write to everyone, while the creator is away and after" {
+    let c = cast_with_admins()?
+    assert c.play("Grace", .Invite("Xia")) == "ok"
+    c.join("Grace", 5, "Xia")?
+    assert c.play("Dee", .Invite("Grace")) == "Unfit.Name"
+    for who in ["Dee", "Max"] { assert c.hear(who, "Xia") == "ok" }
+    // The next one gets a key for each pair too, although Dee never held Xia's.
+    assert c.play("Dee", .Invite("Yan")) == "ok"
+    c.join("Dee", 6, "Yan")?
+    let all: Vec<str> = ["Ada", "Grace", "Dee", "Max", "Xia", "Yan"]
+    c.meet(all[1..].to_vec())
+    c.meet(all)
+    for a in all {
+        assert c.members(a)? == "Ada Grace Dee Max Xia Yan"
+        for b in all { if a != b { assert c.share(a, b)? } }
+    }
+    // Each can share only the invites they made. The creator's invites from before still work.
+    for (who, want) in [("Ada", "2 3 4"), ("Grace", "5"), ("Dee", "6"), ("Max", "")] {
+        let files = std.hot.box_new<Disk>(c.disks.lookup(who) ?? Disk.empty())
+        let got = provide { Toy(true), DiskStore(files, .Nothing) } { c.tab(who)?.invites()? }
+        let _ = std.hot.box_into_inner<Disk>(files)
+        assert std.text.join(["$i" for i in got], " ") == want
+    }
+    c.join("Ada", 4, "Max again")?
+    assert c.tab("Max again")?.packet() == c.tab("Max")?.packet()
+}
+
+test "a place that went to someone else never opens a room meant for the first" {
+    let c = cast_with_admins()?
+    assert c.play("Dee", .Invite("Yan")) == "ok"
+    c.join("Dee", 5, "Yan")?
+    // Ada, Dee and Yan, by the places that Dee sees.
+    assert c.play("Dee", .Room { room: "", title: "secret", mask: 21 }) == "ok"
+    assert c.play("Dee", .Room { room: "", title: "plans", mask: 0 }) == "ok"
+    assert c.play("Grace", .Invite("Xia")) == "ok"
+    c.meet(["Grace", "Dee", "Max"])
+    for who in ["Grace", "Dee", "Max"] {
+        assert c.members(who)? == "Ada Grace Dee Max Xia"
+        assert c.rooms(who)? == "general development random plans"
+    }
+    assert c.hear("Yan", "Dee") == "Unfit.Gone"
+    assert c.members("Yan")? == "Ada Grace Dee Max Yan"
+    // Dee reads about both, and can do them again.
+    let lost = c.lost("Dee")?
+    assert lost.len() == 2 && lost[0].contains("Yan") && lost[1].contains("secret") && c.lost("Grace")?.is_empty()
+    assert c.play("Dee", .Invite("Yan")) == "ok"
+    assert c.play("Dee", .Room { room: "", title: "secret", mask: 37 }) == "ok"
+    c.meet(["Ada", "Grace", "Dee", "Max"])
+    assert c.members("Ada")? == "Ada Grace Dee Max Xia Yan" && c.rooms("Max")? == "general development random plans secret"
+    assert c.lost("Dee")?.len() == 2
+}
+
+test "an admin manages only the private rooms they are in, and one room keeps one name" {
+    let c = cast_with_admins()?
+    // Ada, Dee and Max.
+    assert c.play("Ada", .Room { room: "", title: "design", mask: 13 }) == "ok"
+    c.meet(["Ada", "Grace", "Dee", "Max"])
+    let room = c.board("Ada")?.rooms[3].id.hex()
+    assert c.play("Grace", .Room { room: room.clone(), title: "", mask: 15 }) == "Unfit.Room"
+    for (title, mask) in [("mine", 5u32), ("no creator", 6), ("design", 0), (" ", 0), ("nobody", 33)] {
+        assert c.play("Grace", .Room { room: "", title: title.clone(), mask }) == "Unfit.Room"
+    }
+    assert c.play("Dee", .Room { room: room.clone(), title: "", mask: 13 }) == "ok"
+    assert c.play("Dee", .Room { room, title: "", mask: 7 }) == "ok"
+    for who in ["Grace", "Dee"] { assert c.play(who, .Room { room: "", title: "plans", mask: 0 }) == "ok" }
+    c.meet(["Ada", "Grace", "Dee", "Max"])
+    for who in ["Ada", "Grace", "Dee", "Max"] {
+        assert c.rooms(who)? == "general development random design plans" && c.board(who)?.rooms[3].epochs == [13, 7]
+    }
+    assert c.lost("Grace")?.is_empty() && c.lost("Dee")?.len() == 1
+}
+
+test "one admin can add only so much until the creator is back" {
+    let c = cast_with_admins()?
+    for i in 0..arterial.mailbox.MAX_STEPS { assert c.play("Grace", .Room { room: "", title: "room $i", mask: 0 }) == "ok" }
+    assert c.play("Grace", .Room { room: "", title: "too many", mask: 0 }) == "Unfit.Full"
+    // A page without that rule signs one more. Nobody takes it in or passes it on.
+    let t = raw(c.tab("Grace")?.packet())?
+    let public = t.charter_of()?.town.keys[1].clone()
+    let edit = RawEdit.Room { id: arterial.Id { raw: [9; 16] }, name: "too many", who: [] }
+    t.steps.push(paper(public, "step", arterial.pack(RawStep { by: 2, after: name_of(t.steps[t.steps.len() - 1]), seen: [], edit })))
+    assert c.play("Max", .Hear(t.packet())) == "ok"
+    assert c.tab("Max")?.packet() == c.tab("Grace")?.packet()
+    // The creator's tab takes them in and makes room for more.
+    assert c.hear("Ada", "Max") == "ok"
+    assert c.hear("Grace", "Ada") == "ok"
+    assert c.play("Grace", .Room { room: "", title: "after", mask: 0 }) == "ok"
+    assert c.lost("Grace")?.is_empty()
+}
+
+test "an admin who returns from an old copy and changes something else splits nobody" {
+    let c = cast_with_admins()?
+    c.disks.insert("Copy", c.disks.lookup("Grace") ?? Disk.empty())
+    for title in ["one", "two"] { assert c.play("Grace", .Room { room: "", title: title.clone(), mask: 0 }) == "ok" }
+    assert c.play("Copy", .Room { room: "", title: "other", mask: 0 }) == "ok"
+    for (first, second) in [("Grace", "Copy"), ("Copy", "Grace")] {
+        let d = Cast { disks: c.disks.clone(), draws: c.draws }
+        let _ = d.hear("Max", first)
+        let _ = d.hear("Dee", second)
+        d.meet(["Grace", "Copy", "Dee", "Max"])
+        let kept = d.rooms("Max")?
+        assert kept == "general development random one two" || kept == "general development random other"
+        for who in ["Grace", "Copy", "Dee"] { assert d.tab(who)?.packet() == d.tab("Max")?.packet() }
+        assert d.lost("Grace")?.len() + d.lost("Copy")?.len() == (if kept.ends_with("other") { 2u64 } else { 1 })
+    }
+}
+
+test "someone whose invite did not count is told so, and their old tab changes nothing" {
+    let c = cast_with_admins()?
+    assert c.play("Grace", .Invite("Xia")) == "ok"
+    c.join("Grace", 5, "Xia")?
+    // Ada ends the role before she hears of it.
+    assert c.play("Ada", .Appoint { who: 1, on: false }) == "ok"
+    assert c.hear("Grace", "Ada") == "ok"
+    let lost = c.lost("Grace")?
+    assert lost.len() == 1 && lost[0].contains("Xia") && lost[0].contains("no longer an admin")
+    assert c.play("Grace", .Invite("Xia")) == "Unfit.Manage"
+    assert c.hear("Xia", "Ada") == "Unfit.Gone"
+    let before = c.tab("Ada")?.packet()
+    assert c.hear("Ada", "Xia") == "Unfit.Behind"
+    // Not even when Grace is an admin again.
+    assert c.play("Ada", .Appoint { who: 1, on: true }) == "ok"
+    assert c.hear("Ada", "Xia") == "Unfit.Behind"
+    assert c.members("Ada")? == "Ada Grace Dee Max" && before != c.tab("Ada")?.packet()
+}
