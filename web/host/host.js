@@ -469,7 +469,7 @@ document.addEventListener("click", event => {
   const button = event.target.closest("[data-help]");
   if (!button || !wasm || stopped) return;
   const inside = guide.contains(button);
-  call("app_help", utf8.encode(button.dataset.help));
+  call("app_help", utf8.encode(button.dataset.help), torKind());
   $("guideBody").innerHTML = text.decode(outputs[15]);
   if (!guide.open) guide.showModal();
   const topic = guide.querySelector("[aria-current]");

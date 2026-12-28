@@ -160,7 +160,7 @@ function showConnections(home) {
   $("links").open = false;
   $("role").textContent = title + (auth.owner ? " · Mailbox running in this tab" : member ? " · Member" : " · Volunteer");
   $("connectNote").textContent = tor
-    ? "This community only uses the private Tor network. Members can join from any device that can open this page. Every open tab helps deliver. If nobody else is here, messages wait."
+    ? "This community only uses Tor. Members can join from any device that can open this page. Every open tab helps deliver. If nobody else is here, messages wait."
     : member && !auth.rooms ? "This is an earlier two-person community. Create a new community to use rooms."
     : "Tabs at the same address in one browser profile connect automatically. Every member’s open tab helps deliver messages.";
   $("inviteSelect").replaceChildren();
@@ -482,7 +482,7 @@ function networkStart() {
   const tor = !!torNetwork && choice === 2;
   if (tor) torOpen(networkStart);
   else torEnd();
-  const answer = call("app_network",Number(!!torNetwork),choice,Number(!!torLine?.up && !torLine.paused));
+  const answer = call("app_network",torKind(),choice,Number(!!torLine?.up && !torLine.paused));
   $("snowNote").hidden = !tor;
   $("snowNote").textContent = decoded(15);
   $("create").disabled = $("accept").disabled = answer === 1;
@@ -743,7 +743,7 @@ async function boot() {
   $("switchMethod").hidden = !available;
   $("keySupport").hidden = available;
   $("routes").hidden = !torNetwork;
-  $("torNote").textContent = torNetwork ? "Private Tor network available" : "Tor not included in this copy";
+  $("torNote").textContent = ["Tor not included in this copy","Uses a private Tor test network","Uses the public Tor network"][torKind()];
   $("gate").dataset.preferKey = keys && !passwords && available ? "yes" : "no";
   call("app_landing", Number(location.hash === "#join"), Number(known));
   $("status").textContent = known ? "Profile locked" : "";

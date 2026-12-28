@@ -1,5 +1,7 @@
 // The Tor network this copy of the page was built for, or nothing.
 const torNetwork = $("network") ? text.decode(asBytes($("network").textContent)) : "";
+// 0 none, 1 a private one, 2 the public one. Asked when needed: Blood starts after this line.
+const torKind = () => torNetwork ? call("app_tor",utf8.encode(torNetwork)) : 0;
 const PORT = 80;
 
 // The tab has one Tor client. The first page starts it before a profile exists, and every community of the profile
