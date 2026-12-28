@@ -1,0 +1,440 @@
+/// Invites, community records and room updates against what the page's JavaScript did before these rules moved
+/// to Blood. The values were recorded from web/static/rooms.js and crypto.js at commit 9c81a33, with the core
+/// built from that commit. Both sides use the same stand-ins for randomness and the post-quantum provider,
+/// so the same steps must give the same bytes. `web/check` uses the real provider.
+namespace arterial.replay
+
+const NETWORK: str = "synthetic network\n"
+
+/// Repeatable bytes for one purpose. FNV-1a picks the start and xorshift32 the rest.
+priv fn mix(label: str, data: [u8], n: u64) -> Vec<u8> {
+    let h: u32 = 2_166_136_261
+    for part in [std.bytes.of_str(label), std.slice.to_vec(data)] { for b in part { h = (h ^ b.to_u32()).wrapping_mul(16_777_619) } }
+    let x = h | 1
+    let out: Vec<u8> = []
+    for _ in 0..n {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 17)
+        x = x ^ (x << 5)
+        out.push(((x >> 8) & 255).to_u8())
+    }
+    out
+}
+
+priv fn unbase64(text: str) -> Vec<u8> {
+    let .Some(bytes) = (try std.enc.base64_decode_vec(text, .Standard)).ok() else { assert false; return b"" }
+    bytes
+}
+
+priv fn joined(a: [u8], b: [u8]) -> Vec<u8> { let out = std.slice.to_vec(a); out.push_bytes(b); out }
+
+priv layer Draws(count: u64): arterial.port.Entropy {
+    fn key() -> arterial.Key {
+        let n = std.hot.with_box_mut<u64, u64>(count, { mut c => c += 1; c })
+        let key = arterial.Key { raw: [0; 32] }
+        let bytes = mix("draw $n", [], 32)
+        for i in 0..32u64 { key.raw[i] = bytes[i] }
+        key
+    }
+}
+
+/// Has the sizes and the matching halves of the real provider, and none of its strength.
+priv layer Toy: arterial.mailbox.Quantum {
+    fn public_key(seed: [u8]) -> Option<Vec<u8>> { if seed.len != 32 { .None } else { .Some(mix("public", seed, 1952)) } }
+    fn sign(seed: [u8], message: [u8], coins: [u8]) -> Option<Vec<u8>> {
+        if seed.len != 32 || coins.len != 32 { return .None }
+        .Some(mix("sign", joined(mix("public", seed, 1952), message), 3309))
+    }
+    fn verifies(key: [u8], message: [u8], signature: [u8]) -> bool { key.len == 1952 && signature == mix("sign", joined(key, message), 3309).view_of() }
+    fn encap(secret: [u8], coins: [u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+        if secret.len != 64 || coins.len != 32 { return .None }
+        let sealed = mix("kem", secret, 32)
+        for i in 0..32u64 { sealed[i] = sealed[i] ^ coins[i] }
+        sealed.append_move(mix("pad", coins, 1056))
+        .Some((sealed, mix("shared", coins, 32)))
+    }
+    fn decap(secret: [u8], ciphertext: [u8]) -> Option<Vec<u8>> {
+        if secret.len != 64 || ciphertext.len != 1088 { return .None }
+        let coins = mix("kem", secret, 32)
+        for i in 0..32u64 { coins[i] = coins[i] ^ ciphertext[i] }
+        .Some(mix("shared", coins, 32))
+    }
+}
+
+/// The creator's saved entries, and every value made on the way.
+struct Story { disk: Disk = Disk.empty(), made: Map<str, Vec<u8>> = Map.new() }
+
+fn Story.value(s: Story, name: str) -> Vec<u8> {
+    let .Some(bytes) = s.made.lookup(name) else { assert false; return b"" }
+    bytes
+}
+
+fn Story.take(mut s: Story, name: str, change: arterial.mailbox.Change) {
+    for (key, value) in change.entries {
+        if value is .Some(bytes) { s.disk.files.insert(key.clone(), bytes.clone()) } else { let _ = s.disk.files.remove(key) }
+    }
+    if s.disk.files.lookup("ticket") is .Some(t) { s.made.insert("$name.ticket", t) }
+    if s.disk.files.lookup("host") is .Some(t) { s.made.insert("$name.host", t) }
+    s.made.insert("$name.packet", change.member.packet())
+}
+
+/// Two guests join, one open and one private room are made, and the private one changes hands.
+fn Story.tell(mut s: Story, p: str, network: str) fails { arterial.mailbox.Unwelcome, arterial.port.Unavailable, std.NotFound } {
+    let count = std.hot.box_new<u64>(0)
+    let m = provide { Draws(count), Toy } {
+        let first = arterial.mailbox.found("Lab", "Ada", network)?
+        s.disk = Disk.empty()
+        s.take("$p.start", first)
+        for name in ["ticket", "authority", "public"] { s.made.insert("$p$name", s.disk.files.get(name)?) }
+        let m = first.member
+        for name in ["Grace", "Dee"] {
+            let disk = std.hot.box_new<Disk>(s.disk.clone())
+            let change = provide { DiskStore(disk, .Nothing) } { m.invite(name, network)? }
+            let _ = std.hot.box_into_inner<Disk>(disk)
+            s.take("$p$name", change)
+            s.made.insert("$p$name.invite", s.disk.files.get("invite/${change.member.keys.len()}")?)
+            m = change.member
+        }
+        let open = m.edit_room("", "later", 0, network)?
+        s.take("${p}open", open)
+        let private = open.member.edit_room("", "design", 3, network)?
+        s.take("${p}private", private)
+        let .Some(r) = private.member.rooms else { fail std.NotFound {} }
+        let moved = private.member.edit_room(r.board.rooms[r.board.rooms.len() - 1].id.hex(), "", 5, network)?
+        s.take("${p}moved", moved)
+        moved.member
+    }
+    let _ = std.hot.box_into_inner<u64>(count)
+    if m.rooms is .Some(r) { s.made.insert("${p}pairs", r.pairs.clone()) }
+    let dee = provide { Toy } { arterial.mailbox.Membership.read(s.value("${p}Dee.invite"), false, network)? }
+    if dee.rooms is .Some(r) { s.made.insert("${p}Dee.pairs", r.pairs.clone()) }
+}
+
+/// An earlier community of two. No page starts one now, but its creator can still invite the guest.
+fn Story.pair(mut s: Story) fails { arterial.mailbox.Unwelcome, arterial.port.Unavailable, std.NotFound } {
+    let count = std.hot.box_new<u64>(0)
+    provide { Draws(count), Toy } {
+        let secret = arterial.port.Entropy.key()
+        let ticket = arterial.mailbox.solo("Old lab", "Ada", secret, arterial.port.Entropy.key())
+        let seed = std.enc.base64_str(arterial.port.Entropy.key().raw, .Standard)
+        let key = std.enc.base64_str(mix("public", unbase64(seed), 1952), .Standard)
+        let record = "{\"ticket\":\"${ticket.text()}\",\"keys\":[\"$key\"],\"slot\":1,\"seed\":\"$seed\"}"
+        let alone = std.bytes.of_str("arterial-pair-2.${std.enc.base64_str(record, .Standard)}")
+        s.made.insert("pair.solo", alone.clone())
+        let disk = Disk.empty()
+        disk.files.insert("authority", secret.raw.to_vec())
+        disk.files.insert("ticket", alone.clone())
+        s.disk = disk.clone()
+        let at = std.hot.box_new<Disk>(disk)
+        let change = provide { DiskStore(at, .Nothing) } { arterial.mailbox.Membership.read(alone, true, "")?.invite("Grace", "")? }
+        let _ = std.hot.box_into_inner<Disk>(at)
+        s.take("pair", change)
+        assert !s.disk.files.contains("authority")
+        s.made.insert("pair.guest", s.disk.files.get("guest")?)
+        s.made.insert("pair.key", change.member.pair.clone())
+        let guest = arterial.mailbox.Membership.read(s.value("pair.guest"), false, "")?
+        assert guest.pair == change.member.pair
+    }
+    let _ = std.hot.box_into_inner<u64>(count)
+}
+
+priv fn told() -> Story fails { arterial.mailbox.Unwelcome, arterial.port.Unavailable, std.NotFound } {
+    let s = Story {}
+    s.tell("", "")?
+    s.tell("tor.", NETWORK)?
+    s.pair()?
+    s
+}
+
+priv fn digest(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes))[..16].clone() }
+
+test "Blood makes the same invites, records and updates as the page did, byte for byte" {
+    let s = told()?
+    for (name, hash) in MADE { assert (name.clone(), digest(s.value(name))) == (name.clone(), hash.clone()) }
+}
+
+priv fn swap(text: str, old: str, new: str) -> str {
+    let parts = text.splitn(old, 2)
+    assert parts.len() == 2
+    "${parts[0]}$new${parts[1]}"
+}
+
+priv fn field(v: std.json.Value, key: str) -> str {
+    let .Some(found) = v.get_view(key) else { assert false; return "" }
+    found.as_str() ?? ""
+}
+
+/// Changes the body of an update, and signs it again as the creator if `sign` has the creator's seed.
+priv fn edit_update(update: std.json.Value, old: str, new: str, sign: Option<Vec<u8>>) -> str {
+    let body = swap(field(update, "body"), old, new)
+    let signature = field(update, "signature")
+    if sign is .Some(seed) {
+        signature = std.enc.base64_str(mix("sign", joined(mix("public", seed, 1952), "arterial-rooms-1/policy/$body"), 3309), .Standard)
+    }
+    "{\"body\":${std.json.encode(body)},\"signature\":\"$signature\"}"
+}
+
+priv fn untoken(token: [u8]) -> (str, str) {
+    let parts = std.text.from_utf8_lossy(token).splitn(".", 2)
+    (parts[0].clone(), std.text.from_utf8_lossy(unbase64(parts[1])))
+}
+
+/// `where` is the token itself, its record, or the signed body with a new signature (`body`) or the old one (`raw`).
+priv fn edit(token: Vec<u8>, where: str, old: str, new: str, seed: Vec<u8>) -> Vec<u8> fails { std.json.Bad } {
+    if where.is_empty() { return token.clone() }
+    if where == "token" { return std.bytes.of_str(swap(std.text.from_utf8_lossy(token), old, new)) }
+    let (prefix, record) = untoken(token)
+    if where == "record" { record = swap(record, old, new) } else {
+        let parts = record.splitn(",\"update\":", 2)
+        let update = std.json.Value.parse(parts[1][..parts[1].len() - 1])?
+        record = "${parts[0]},\"update\":${edit_update(update, old, new, if where == "body" { .Some(seed.clone()) } else { .None })}}"
+    }
+    std.bytes.of_str("$prefix.${std.enc.base64_str(record, .Standard)}")
+}
+
+priv fn verdict(why: arterial.mailbox.Unfit) -> str {
+    match why { .OtherNetwork => "other network", .TorVolunteer => "no volunteers", _ => "refused" }
+}
+
+/// Every row of READ whose answer from Blood differs from what the page answered. `rule` stands in for a broken copy.
+priv fn differs(s: Story, rule: (str, str) -> str) -> Vec<str> fails { std.json.Bad, std.NotFound, std.Malformed } {
+    let out: Vec<str> = []
+    for (base, where, old, new, network, alone, hash, want) in READ {
+        let p = if base.starts_with("tor.") { "tor." } else { "" }
+        let (_, creator) = untoken(s.value("${p}ticket"))
+        let seed = unbase64(field(std.json.Value.parse(creator)?, "seed"))
+        let names = base.split(">")
+        let got = "ok"
+        if names.len() == 2 {
+            let packet = s.value(names[1])
+            if where == "packet" { packet = std.bytes.of_str(swap(std.text.from_utf8_lossy(packet), old, new)) }
+            else if !where.is_empty() {
+                packet = std.bytes.of_str(edit_update(std.json.Value.parse_bytes(packet)?, old, new, if where == "body" { .Some(seed) } else { .None }))
+            }
+            assert (base.clone(), digest(packet)) == (base.clone(), hash.clone())
+            got = provide { Toy } { try {
+                let held = arterial.mailbox.Membership.read(s.value(names[0]), false, network)?
+                let next = held.follow(packet, network)?
+                assert next.member.revision() > held.revision()
+                "ok"
+            } catch { arterial.mailbox.Unwelcome { why } => verdict(why) } }
+        } else {
+            let value = edit(s.value(base), where, old, new, seed)?
+            assert (base.clone(), digest(value)) == (base.clone(), hash.clone())
+            got = provide { Toy } { try { let _ = arterial.mailbox.Membership.read(value, alone, network)?; "ok" } catch {
+                arterial.mailbox.Unwelcome { why } => verdict(why)
+            } }
+        }
+        if rule(where, got) != want { out.push("$base $where $old -> $new: $got, not $want") }
+    }
+    out
+}
+
+test "Blood reads and refuses the same records and updates as the page did" {
+    let s = told()?
+    assert differs(s, { _, got => got.clone() })? == []
+    assert READ.len() == 88
+    // Copies with one rule gone must differ.
+    assert differs(s, { where, got => if where == "raw" { "ok" } else { got.clone() } })?.len() == 2
+    assert differs(s, { _, got => if got == "no volunteers" { "ok" } else { got.clone() } })?.len() == 1
+}
+
+/// Enters with `how` on a profile that holds `held` except `lost`, and says what came of it.
+priv fn entered(s: Story, held: Vec<(str, str)>, how: arterial.mailbox.Arrival, network: str, lost: str) -> str fails { arterial.port.Unavailable } {
+    let disk = Disk.empty()
+    for (key, name) in held { if key != lost { disk.files.insert(key.clone(), s.value(name)) } }
+    let files = std.hot.box_new<Disk>(disk)
+    let count = std.hot.box_new<u64>(0)
+    provide { Draws(count), Toy, DiskStore(files, .Nothing) } {
+        try {
+            let e = arterial.mailbox.enter(how, network)?
+            let label = e.entries.find({ entry => entry.0 == "profile-label" })
+            let text = if label is .Some((_, .Some(bytes))) { std.text.from_utf8_lossy(bytes) } else { "back" }
+            "${e.member.slot} $text"
+        } catch { arterial.mailbox.Unwelcome { why } => "$why", arterial.port.Unavailable { .. } => "unavailable" }
+    }
+}
+
+/// The page refused a role that a button does not offer, and a creator's profile without its authority.
+priv fn doors(s: Story, lost: str = "") -> Vec<(str, str)> fails { arterial.port.Unavailable } {
+    let mine: Vec<(str, str)> = [("ticket", "ticket"), ("authority", "authority"), ("host", "Grace.host")]
+    [
+        ("1 Ada · Lab", entered(s, [], .Create { title: "Lab", owner: "Ada", onion: false }, "", lost)?)
+        ("2 Grace · Lab", entered(s, [], .Join(s.value("Grace.invite")), "", lost)?)
+        ("0 Mailbox · Lab", entered(s, [], .Volunteer(s.value("Grace.host")), "", lost)?)
+        ("Unfit.Role", entered(s, [], .Join(s.value("Grace.host")), "", lost)?)
+        ("Unfit.Role", entered(s, [], .Volunteer(s.value("Grace.invite")), "", lost)?)
+        ("Unfit.Creator", entered(s, [], .Join(s.value("Grace.ticket")), "", lost)?)
+        ("1 back", entered(s, mine, .Return, "", lost)?)
+        ("2 back", entered(s, [("ticket", "Grace.invite")], .Return, "", lost)?)
+        ("0 back", entered(s, [("ticket", "Grace.host")], .Return, "", lost)?)
+        ("Unfit.Creator", entered(s, [("ticket", "Grace.ticket")], .Return, "", lost)?)
+        ("Unfit.Creator", entered(s, [("ticket", "Grace.invite"), ("authority", "authority")], .Return, "", lost)?)
+        ("2 Grace · Lab", entered(s, [], .Join(s.value("tor.Grace.invite")), NETWORK, lost)?)
+        ("Unfit.OtherNetwork", entered(s, [], .Join(s.value("tor.Grace.invite")), "another network", lost)?)
+        ("1 back", entered(s, [("ticket", "pair.ticket"), ("guest", "pair.guest")], .Return, "", lost)?)
+        ("2 back", entered(s, [("ticket", "pair.guest")], .Return, "", lost)?)
+    ]
+}
+
+test "each button opens only its own role, and a creator's profile needs its authority" {
+    let s = told()?
+    for (want, got) in doors(s)? { assert got == want }
+    // Copies that do not look at the creator's authority.
+    assert doors(s, "authority")?.filter({ door => door.0 != door.1 }).len() == 2
+}
+
+test "an invite shows its community and member before a profile exists, and the creator's record shows nothing" {
+    let s = told()?
+    for (name, network, want) in [
+        ("Grace.invite", "", "Lab Grace false false"), ("Grace.host", "", "Lab  true false")
+        ("tor.Grace.invite", NETWORK, "Lab Grace false true"), ("tor.Grace.invite", "", "refused")
+        ("Grace.ticket", "", "refused"), ("ticket", "", "refused"), ("pair.guest", "", "Old lab Grace false false")
+    ] {
+        let got = provide { Toy } { try {
+            let p = arterial.mailbox.preview(s.value(name), network)?
+            "${p.community} ${p.name} ${p.volunteer} ${p.onion}"
+        } catch { arterial.mailbox.Unwelcome { .. } => "refused" } }
+        assert (name.clone(), got) == (name.clone(), want.clone())
+    }
+}
+
+/// SHA-256, cut to 16 digits, of each value that the page made.
+const MADE: [(str, str); 43] = [
+    ("ticket", "806ac61815d6134d"),
+    ("authority", "17259a45e036dd70"),
+    ("public", "75a0d37060c3d623"),
+    ("Grace.invite", "dafdf123f205ebfb"),
+    ("Grace.ticket", "b391dd808d351f84"),
+    ("Grace.host", "a27d05ad16f8889d"),
+    ("Grace.packet", "67cac4d8814f7697"),
+    ("Dee.invite", "4ce9c63f19432e05"),
+    ("Dee.ticket", "1a3dbe1ba093be56"),
+    ("Dee.host", "c428b03d9bf82c20"),
+    ("Dee.packet", "e201c149f3b3448f"),
+    ("open.ticket", "40ef6c51dae9aff0"),
+    ("open.packet", "f8c2ff000eb64564"),
+    ("private.ticket", "3bcbb72e77effdf4"),
+    ("private.packet", "cdc3c7e77cb4b56d"),
+    ("moved.ticket", "e7d6c42b54451bf0"),
+    ("moved.packet", "57c5f60aa5ea9362"),
+    ("pairs", "2ec3148172ab6cc2"),
+    ("Dee.pairs", "fac22ccb1d1a26cf"),
+    ("tor.ticket", "a9ba66943ea3a344"),
+    ("tor.authority", "17259a45e036dd70"),
+    ("tor.public", "75a0d37060c3d623"),
+    ("tor.Grace.invite", "6a7d7ce41b678fc3"),
+    ("tor.Grace.ticket", "d68edcedf6526581"),
+    ("tor.Grace.host", "30d4b87830b3cfe3"),
+    ("tor.Grace.packet", "11c0c1598e739205"),
+    ("tor.Dee.invite", "5eedc96cba7c89a9"),
+    ("tor.Dee.ticket", "ce8900dfe74957f9"),
+    ("tor.Dee.host", "360eee176f879e11"),
+    ("tor.Dee.packet", "2c47b087704c785c"),
+    ("tor.open.ticket", "466dcb41d17356f3"),
+    ("tor.open.packet", "52ed855dbee49de8"),
+    ("tor.private.ticket", "78b75c7a229abc73"),
+    ("tor.private.packet", "0805adc0c5a415e2"),
+    ("tor.moved.ticket", "5032b4a8e5ab08b8"),
+    ("tor.moved.packet", "f28435bf6b41f5f9"),
+    ("tor.pairs", "1c153c0db841075f"),
+    ("tor.Dee.pairs", "24147ebde481ab25"),
+    ("pair.solo", "509c2eb25b1599ad"),
+    ("pair.ticket", "31978cfe6ce09165"),
+    ("pair.guest", "e28dc19a8028e21c"),
+    ("pair.host", "8dd76303fd1034c1"),
+    ("pair.key", "719f54b6b03e5f25"),
+]
+
+/// What was read, which part was changed, the text and what replaced it, the network, whether the profile may be
+/// alone, the digest of the changed value, and the answer.
+const READ: [(str, str, str, str, str, bool, str, str); 88] = [
+    ("ticket", "", "", "", "", true, "806ac61815d6134d", "ok"),
+    ("ticket", "", "", "", "", false, "806ac61815d6134d", "ok"),
+    ("Grace.ticket", "", "", "", "", false, "b391dd808d351f84", "ok"),
+    ("Grace.invite", "", "", "", "", false, "dafdf123f205ebfb", "ok"),
+    ("Dee.invite", "", "", "", "", false, "4ce9c63f19432e05", "ok"),
+    ("Dee.host", "", "", "", "", false, "c428b03d9bf82c20", "ok"),
+    ("moved.ticket", "", "", "", "", false, "e7d6c42b54451bf0", "ok"),
+    ("Grace.invite", "token", "arterial-rooms-1.", "arterial-rooms-2.", "", false, "d12fb286aa0c2bc3", "refused"),
+    ("Grace.invite", "token", "arterial-rooms-1.", "arterial-tor-1.", "", false, "5cd659193fb30ada", "refused"),
+    ("Grace.invite", "token", "arterial-rooms-1.", "arterial-rooms-1. \n", "", false, "148a60c96f3df756", "ok"),
+    ("Grace.invite", "token", "arterial-rooms-1.", "arterial-rooms-1.!", "", false, "a4aa5bbe8499a227", "refused"),
+    ("Grace.invite", "token", "arterial-rooms-1.", "arterial-rooms-1..", "", false, "3d4728260ae3386a", "refused"),
+    ("Dee.invite", "record", "\"slot\":3", "\"slot\":2", "", false, "50204403ae01cf5e", "refused"),
+    ("Dee.invite", "record", "\"slot\":3", "\"slot\":4", "", false, "727a7f274f94a20b", "refused"),
+    ("Dee.invite", "record", "\"slot\":3", "\"slot\":-1", "", false, "916f2b6208faf4cc", "refused"),
+    ("Dee.invite", "record", "\"slot\":3", "\"slot\":\"3\"", "", false, "db0483276afc86d3", "refused"),
+    ("Dee.invite", "record", "\"slot\":3", "\"slot\":2.5", "", false, "ece9bbd88099f036", "refused"),
+    ("Dee.invite", "record", "\"slot\":3", "\"slot\":0", "", false, "a131b828a81305cb", "ok"),
+    ("Dee.invite", "record", "\"slot\":3", "\"slot\":3,\"later\":true", "", false, "dbd7dffd21add34b", "ok"),
+    ("Dee.invite", "record", "\"slot\":3,", "", "", false, "d49b632b6cf3dd64", "refused"),
+    ("Dee.invite", "record", "\"seed\":\"", "\"seed\":\"AAAA", "", false, "00e224ae99ba523a", "refused"),
+    ("Dee.invite", "record", "\"seed\":\"", "\"seed\":\" ", "", false, "52d69bb27eaa9996", "ok"),
+    ("Dee.invite", "record", "\"secret\":\"", "\"secret\":\"AAAA", "", false, "9803c54c3275fe70", "ok"),
+    ("Dee.invite", "record", "\"shared\":[\"", "\"shared\":[\"AAAA", "", false, "5379439f1894c683", "refused"),
+    ("Dee.invite", "record", "\"shared\":[\"", "\"shared\":[\"AAAA\",\"", "", false, "0f9e2887d1f1fa20", "refused"),
+    ("Dee.invite", "record", "\"ticket\":\"", "\"ticket\":\"x", "", false, "87608a0658bf0745", "refused"),
+    ("Dee.invite", "record", "\"signature\":\"", "\"signature\":\"AAAA", "", false, "8ebadf25acb7879f", "refused"),
+    ("Dee.invite", "record", "\"signature\":\"", "\"signature\":\" ", "", false, "5c601c150131d169", "ok"),
+    ("Dee.invite", "record", "\"signature\":\"", "\"signature\":\"!", "", false, "74f2c4d0602a44d4", "refused"),
+    ("Dee.invite", "raw", "\"rev\":3", "\"rev\":4", "", false, "cc13fc2b54b892e7", "refused"),
+    ("Dee.invite", "body", "\"rev\":3", "\"rev\":4", "", false, "3358595afe4623ad", "ok"),
+    ("Dee.invite", "body", "\"rev\":3", "\"rev\":0", "", false, "4d83952b06859ec1", "refused"),
+    ("Dee.invite", "body", "\"rev\":3", "\"rev\":-3", "", false, "af9349fdddd77886", "refused"),
+    ("Dee.invite", "body", "\"rev\":3", "\"rev\":3.5", "", false, "652c53eec298e4b8", "refused"),
+    ("Dee.invite", "body", "\"rev\":3", "\"rev\":\"3\"", "", false, "cb6a89af3cbdcc74", "refused"),
+    ("Dee.invite", "body", "\"rev\":3", "\"rev\":9007199254740991", "", false, "779291a3b7874373", "ok"),
+    ("Dee.invite", "body", "\"rev\":3", "\"rev\":9007199254740992", "", false, "ad9063f155b0ad90", "refused"),
+    ("Dee.invite", "body", "\"host\":\"", "\"host\":\"x", "", false, "0e428eca1d682c04", "refused"),
+    ("Dee.invite", "body", "\"board\":\"", "\"board\":\"AAAA", "", false, "0fcb50ca3e18c329", "refused"),
+    ("Dee.invite", "body", "\"board\":\"", "\"board\":\" ", "", false, "80f226c8c43dbbe8", "ok"),
+    ("Dee.invite", "body", "\"keys\":[\"", "\"keys\":[\"AAAA\",\"", "", false, "3da8091c55e30682", "refused"),
+    ("Dee.invite", "body", "\"keys\":[\"", "\"keys\":[\" ", "", false, "f0da98fcdcd00f4d", "refused"),
+    ("Dee.invite", "body", "\"boxes\":[[],", "\"boxes\":[", "", false, "46b0b23225c7a33a", "refused"),
+    ("Dee.invite", "body", "\"boxes\":[[],", "\"boxes\":[[],[],", "", false, "a1d3e9334f74fe13", "refused"),
+    ("Dee.invite", "body", "\"boxes\":[[],", "\"boxes\":[[\"AAAA\"],", "", false, "47cd8f167bf02dbf", "ok"),
+    ("Grace.invite", "body", "\"boxes\":[[],[\"", "\"boxes\":[[],[\"AAAA", "", false, "210229225a2b4d3d", "ok"),
+    ("Grace.ticket", "body", "\"boxes\":[[],[\"", "\"boxes\":[[],[\"AAAA", "", false, "8e868b0addf97d26", "refused"),
+    ("Dee.invite", "body", "\"rev\":3", "\"rev\":3,\"tor\":\"\"", "", false, "6353a4268e7cb077", "refused"),
+    ("Dee.invite", "body", "\"rev\":3", "\"rev\":3,\"tor\":\"AAAA\"", "", false, "75c9c8acaefd9918", "refused"),
+    ("Dee.invite", "body", "\"rev\":3", "\"rev\":3,\"later\":[1]", "", false, "b4f9a6794b09f450", "ok"),
+    ("tor.Grace.invite", "", "", "", "synthetic network\n", false, "6a7d7ce41b678fc3", "ok"),
+    ("tor.Grace.invite", "", "", "", "", false, "6a7d7ce41b678fc3", "other network"),
+    ("tor.Grace.invite", "", "", "", "other network\n", false, "6a7d7ce41b678fc3", "other network"),
+    ("tor.Grace.host", "", "", "", "synthetic network\n", false, "30d4b87830b3cfe3", "no volunteers"),
+    ("tor.Grace.host", "", "", "", "", false, "30d4b87830b3cfe3", "other network"),
+    ("Grace.invite", "", "", "", "synthetic network\n", false, "dafdf123f205ebfb", "ok"),
+    ("tor.Grace.invite", "token", "arterial-tor-1.", "arterial-rooms-1.", "synthetic network\n", false, "3fdde0c89f5ea061", "refused"),
+    ("tor.Grace.invite", "body", "\"tor\":\"", "\"tor\":\"AAAA", "synthetic network\n", false, "ded7f2486655cf2b", "refused"),
+    ("pair.solo", "", "", "", "", true, "509c2eb25b1599ad", "ok"),
+    ("pair.solo", "", "", "", "", false, "509c2eb25b1599ad", "refused"),
+    ("pair.ticket", "", "", "", "", false, "31978cfe6ce09165", "ok"),
+    ("pair.ticket", "", "", "", "", true, "31978cfe6ce09165", "refused"),
+    ("pair.guest", "", "", "", "", false, "e28dc19a8028e21c", "ok"),
+    ("pair.host", "", "", "", "", false, "8dd76303fd1034c1", "ok"),
+    ("pair.guest", "token", "arterial-pair-2.", "arterial-pair-1.", "", false, "f1ee2f53e5bf8e06", "refused"),
+    ("pair.guest", "record", "\"slot\":2", "\"slot\":1", "", false, "abb2f90d383f1054", "refused"),
+    ("pair.guest", "record", "\"slot\":2", "\"slot\":3", "", false, "73f646a9f9575c02", "refused"),
+    ("pair.guest", "record", "\"keys\":[\"", "\"keys\":[\"AAAA", "", false, "b6a2b64c7f2c25fe", "refused"),
+    ("pair.guest", "record", "\"keys\":[\"", "\"keys\":[\" ", "", false, "12821e05be145c2c", "refused"),
+    ("pair.guest", "record", "\"seed\":\"", "\"seed\":\"AAAA", "", false, "efdd809327f43096", "refused"),
+    ("pair.guest", "record", "\"ciphertext\":\"", "\"ciphertext\":\"AAAA", "", false, "51803425a912cda5", "refused"),
+    ("pair.guest", "record", "\"secret\":\"", "\"secret\":\"AAAA", "", false, "12b56e96f98ad259", "refused"),
+    ("pair.ticket", "record", "\"shared\":\"", "\"shared\":\"AAAA", "", false, "8cfe52e4abd2fb51", "refused"),
+    ("pair.ticket", "record", "\"ticket\":\"", "\"ticket\":\"x", "", false, "39f27087cdd73a89", "ok"),
+    ("Grace.invite>Dee.packet", "", "", "", "", false, "e201c149f3b3448f", "ok"),
+    ("Grace.invite>private.packet", "", "", "", "", false, "cdc3c7e77cb4b56d", "ok"),
+    ("Grace.invite>moved.packet", "", "", "", "", false, "57c5f60aa5ea9362", "ok"),
+    ("Dee.invite>Grace.packet", "", "", "", "", false, "67cac4d8814f7697", "refused"),
+    ("Dee.invite>Dee.packet", "", "", "", "", false, "e201c149f3b3448f", "refused"),
+    ("Dee.host>moved.packet", "", "", "", "", false, "57c5f60aa5ea9362", "ok"),
+    ("Dee.invite>tor.moved.packet", "", "", "", "", false, "f28435bf6b41f5f9", "refused"),
+    ("moved.ticket>Dee.packet", "body", "\"rev\":3", "\"rev\":9", "", false, "9392382cb54bbc8f", "refused"),
+    ("Dee.invite>Grace.packet", "body", "\"rev\":2", "\"rev\":9", "", false, "1c5a5b61e9464b3b", "refused"),
+    ("Dee.invite>open.packet", "body", "\"rev\":4", "\"rev\":9", "", false, "3b37d9dcc08e2bcf", "ok"),
+    ("Dee.invite>open.packet", "raw", "\"rev\":4", "\"rev\":9", "", false, "41767641d9d94f00", "refused"),
+    ("Dee.invite>open.packet", "packet", "{", "[", "", false, "4222cc445cb631f2", "refused"),
+    ("Dee.invite>open.packet", "body", "\"rev\":4", "\"rev\":4,\"tor\":\"\"", "", false, "1a387cf8cacb87ae", "refused"),
+    ("tor.Dee.invite>tor.moved.packet", "", "", "", "synthetic network\n", false, "f28435bf6b41f5f9", "ok"),
+]
