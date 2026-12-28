@@ -24,6 +24,8 @@ pub struct Tunnel {
     /// The round trip in eighths and its spread in quarters of a millisecond, as RFC 6298 counts them.
     trip: u64 = 0
     spread: u64 = 0
+    /// When this volunteer got its first bytes. Answers to older copies say nothing about its speed. 0: none yet.
+    linked: u64 = 0
     /// When something new was last acknowledged.
     heard: u64 = 0
     conv: u64
@@ -47,10 +49,11 @@ priv fn word(mut b: std.bytes.Bytes, n: u64) {
     for i in 0..4u64 { b.push_byte(((n >> (8 * i)) & 255).to_u8()) }
 }
 
-/// A volunteer's data channel and its link to the bridge lose nothing while they last, and pace the bytes themselves.
-/// Only a change of volunteer loses bytes, and `replace_link` sends those again at once. So a repeat before the
-/// answer could be there only fills a slow line, and nothing here guesses at congestion. The reference peers do
-/// not either.
+/// A volunteer's data channel and its link to the bridge keep every byte in order and pace them themselves, so a repeat
+/// before the answer could be there only fills a slow line. Bytes get lost when the volunteer changes, and
+/// `replace_link` sends those again at once. A crowded bridge also drops whole packets. An answer to a later packet shows
+/// that. There is no congestion control, as in the reference peers. The way to smooth the round trip is that of RFC 6298.
+/// The first wait, the least one and the 100 ms are this client's.
 priv fn Tunnel.patience(t: Tunnel) -> u64 {
     if t.trip == 0 { 3000 } else { std.num.min(60_000, std.num.max(500, t.trip / 8 + std.num.max(100, t.spread))) }
 }
@@ -77,6 +80,10 @@ pub fn Tunnel.replace_link(mut t: Tunnel) {
     t.tx = std.bytes.Bytes.new()
     t.tx.push_bytes([0x12u8, 0x93, 0x60, 0x5d, 0x27, 0x81, 0x75, 0xf5])
     t.tx.push_bytes(t.id)
+    t.trip = 0
+    t.spread = 0
+    t.heard = 0
+    t.linked = 0
     for piece in mut t.flight { piece.due = 0; piece.wait = 0 }
 }
 
@@ -129,6 +136,7 @@ pub fn Tunnel.output(mut t: Tunnel, link_bytes: [u8], timestamp_ms: u64) -> Vec<
         t.send_sn += 1
     }
     if at > 0 { t.queued = std.slice.to_vec(t.queued[at..]) }
+    if t.linked == 0 { t.linked = now }
     let patience = t.patience()
     for i in 0..t.flight.len() {
         let wait = t.flight[i].wait
@@ -144,7 +152,7 @@ pub fn Tunnel.output(mut t: Tunnel, link_bytes: [u8], timestamp_ms: u64) -> Vec<
     std.mem.replace(mut t.tx, std.bytes.Bytes.new()).into_vec()
 }
 
-pub fn Tunnel.receive(mut t: Tunnel, bytes: [u8], now: u64 = 0) -> Vec<u8> fails { Bad } {
+pub fn Tunnel.receive(mut t: Tunnel, bytes: [u8], now: u64) -> Vec<u8> fails { Bad } {
     if t.broken { fail Bad { why: "Snowflake tunnel closed" } }
     t.broken = true
     if bytes.len > 65536 { fail Bad { why: "oversized Snowflake input" } }
@@ -195,7 +203,14 @@ priv fn Tunnel.segments(mut t: Tunnel, chunk: [u8], now: u64) fails { Bad } {
         t.remote = little(h[6..8])
         // An answer carries the time of the copy it answers, so a repeat does not confuse the clock.
         let taken = (now % MOD + MOD - little(h[8..12])) % MOD
-        if h[4] == 82 && taken < 60_000 && t.flight.any({ p => p.sn % MOD == sn }) { t.measure(taken) }
+        if h[4] == 82 && taken < 60_000 && t.linked > 0 && now >= t.linked + taken && t.flight.any({ p => p.sn % MOD == sn }) {
+            t.measure(taken)
+            // Everything leaves in order, so what left before this copy and is still missing was dropped.
+            for p in mut t.flight {
+                if p.sn % MOD == sn { break }
+                if p.wait > 0 && p.due - p.wait + taken <= now { p.due = 0; p.wait = 0 }
+            }
+        }
         let before = t.flight.len()
         t.flight.retain({ p => p.sn >= una && !(h[4] == 82 && p.sn % MOD == sn) })
         if t.flight.len() < before { t.heard = now }
@@ -259,12 +274,12 @@ test "Snowflake accepts split chunks and padding, acknowledges repeats without d
     let data = std.rand.stream_bytes(42, 3000)
     let wire = sender.output(data, 23)?
     let got: Vec<u8> = []
-    assert receiver.receive([2u8, 1, 2])?.is_empty()
-    for i in 0..wire.len() { got.push_bytes(receiver.receive(wire[i..i + 1])?) }
+    assert receiver.receive([2u8, 1, 2], 0)?.is_empty()
+    for i in 0..wire.len() { got.push_bytes(receiver.receive(wire[i..i + 1], 0)?) }
     assert got == data
     let ack = receiver.output([], 30)?
     assert ack.len() == 75
-    assert receiver.receive(wire)?.is_empty()
+    assert receiver.receive(wire, 0)?.is_empty()
     let repeat = receiver.output([], 40)?
     assert repeat.len() == ack.len()
     for i in 0..3u64 {
@@ -280,12 +295,12 @@ test "Snowflake refuses malformed lengths and data after failure" {
     let _ = sender.output([], 0)?
     let gap = sender.output(b"payload", 0)?
     let receiver = Tunnel.open([0u8; 12])
-    assert receiver.receive(gap)?.is_empty()
-    assert (try receiver.receive([255u8, 255, 255])).is_err()
-    assert (try receiver.receive([])).is_err()
+    assert receiver.receive(gap, 0)?.is_empty()
+    assert (try receiver.receive([255u8, 255, 255], 0)).is_err()
+    assert (try receiver.receive([], 0)).is_err()
     assert (try receiver.output([], 0)).is_err()
     let other = Tunnel.open([0u8; 12])
-    assert (try other.receive([255u8, 255, 255])).is_err()
+    assert (try other.receive([255u8, 255, 255], 0)).is_err()
 }
 
 test "a Snowflake link that refused oversized input takes nothing more" {
@@ -296,8 +311,8 @@ test "a Snowflake link that refused oversized input takes nothing more" {
     sender.flight.clear()
     sender.send_sn = 0
     let good = sender.output(b"payload", 0)?
-    assert (try receiver.receive(Vec.filled<u8>(65_537, 0))).is_err()
-    assert (try receiver.receive(good)).is_err()
+    assert (try receiver.receive(Vec.filled<u8>(65_537, 0), 0)).is_err()
+    assert (try receiver.receive(good, 0)).is_err()
 }
 
 test "a Snowflake connection never falls back to sending bare Tor bytes" {

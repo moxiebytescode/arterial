@@ -6,15 +6,16 @@ namespace tor
 @derive(Copy, Eq, Hash, Show)
 enum PathOdd { Nothing, SameNet, BothListed, OneListed, SharedId, ListsOff, IdsOff, Slow, Brief, MiddleOnly, Exit, BadExit }
 
-/// What the end of the path is for. The client chooses the last two ends itself.
+/// What the end of the path is for. The client chooses the ends of `Point` and `Meeting` itself. `Own` is a descriptor
+/// that the entry itself holds, and then there are two relays in between.
 @derive(Copy, Eq, Hash, Show)
-enum PathEnd { Descriptor, Upload, Introduction, Answer, Point, Meeting }
+enum PathEnd { Descriptor, Upload, Introduction, Answer, Point, Meeting, Own }
 
 /// Relay 0 is the entry, 2 is the end unless the client chooses it, and 3 is only there if `spare`.
 @derive(Copy, Eq, Hash, Show)
 struct PathCase { odd: PathOdd, one: u64, two: u64, spare: bool, end: PathEnd }
 
-/// Every middle and end that ever stood in a path, as 4 * middle + end.
+/// Every middle and end that ever stood in a path, as 4 * middle + end, or 16 + 4 * middle + second middle.
 @derive(Eq, Hash, Show)
 struct PathSeen { asked: Option<PathCase>, paths: Vec<u64> }
 
@@ -34,6 +35,13 @@ fn PathCase.best(p: PathCase, from: Vec<u64>, lasts: bool) -> Vec<u64> {
 
 fn PathCase.allowed(p: PathCase) -> Vec<u64> {
     let there: Vec<u64> = if p.spare { [1, 2, 3] } else { [1, 2] }
+    if p.end is .Own {
+        let pairs: Vec<u64> = []
+        let near = there.filter({ n => !p.related(0, n) })
+        for first in p.best(near, false) { for second in p.best(near.filter({ n => n != first && !p.related(first, n) }), false) { pairs.push(16 + 4 * first + second) } }
+        pairs.sort()
+        return pairs
+    }
     let to_point = !(p.end is .Descriptor | .Upload)
     let ends: Vec<u64> = [2]
     if p.end is .Point | .Meeting { ends = p.best(there.filter({ n => !p.related(0, n) && !p.is(.MiddleOnly, n) }), true) }
@@ -48,7 +56,7 @@ fn PathCase.allowed(p: PathCase) -> Vec<u64> {
 
 fn path_cases() -> Vec<PathCase> {
     let out: Vec<PathCase> = []
-    for end in [PathEnd.Descriptor, .Upload, .Introduction, .Answer, .Point, .Meeting] {
+    for end in [PathEnd.Descriptor, .Upload, .Introduction, .Answer, .Point, .Meeting, .Own] {
         for spare in [true, false] {
             out.push(PathCase { odd: .Nothing, one: 0, two: 1, spare, end })
             for odd in [PathOdd.SameNet, .BothListed, .OneListed, .SharedId, .ListsOff, .IdsOff] {
@@ -132,7 +140,7 @@ impl verify.Sut<PathSeen, PathCase> for PathTrial {
         if t.seen.asked.is_some() { fail verify.Refused {} }
         let c = (try t.client(p)).ok() ?? fail verify.Refused {}
         let goal: Goal = match p.end {
-            .Descriptor => Goal.Descriptor(1), .Upload => .Upload(0, 1), .Introduction => .Introduction(1)
+            .Descriptor | .Own => Goal.Descriptor(1), .Upload => .Upload(0, 1), .Introduction => .Introduction(1)
             .Answer => .Answer(1), .Point => .Point(0, 1), .Meeting => .Meeting(1)
         }
         let paths: Vec<u64> = []
@@ -143,7 +151,14 @@ impl verify.Sut<PathSeen, PathCase> for PathTrial {
                 let .Some(own) = c.pick([entry], .End) else { continue }
                 end = own
             }
+            if p.end is .Own { end = c.relays[0] }
             let .Some(path) = c.route(end, goal) else { continue }
+            if p.end is .Own {
+                if path.len() != 4 || path[0].ed != [1; 32] || path[3].ed != [1; 32] { fail verify.Refused {} }
+                let pair = 16 + 4 * (path[1].ed[0].to_u64() - 1) + path[2].ed[0].to_u64() - 1
+                if !paths.contains(pair) { paths.push(pair) }
+                continue
+            }
             if path.len() != 3 || path[0].ed != [1; 32] { fail verify.Refused {} }
             let found = 4 * (path[1].ed[0].to_u64() - 1) + path[2].ed[0].to_u64() - 1
             if !paths.contains(found) { paths.push(found) }
@@ -157,7 +172,7 @@ impl verify.Sut<PathSeen, PathCase> for PathTrial {
 test "every path keeps the rules for families, networks, flags and positions" {
     let spec = verify.spec<PathRules, PathSeen, PathCase>(PathRules {})
     let space = spec.explore(.{ name: "paths", deadlock: false })
-    assert space.states_len() == 1 + path_cases().len() && path_cases().len() == 348
+    assert space.states_len() == 1 + path_cases().len() && path_cases().len() == 406
     let t = PathTrial { slip: .Nothing, seen: PathSeen { asked: .None, paths: [] } }
     spec.try_conform(space, mut t, .{ name: "paths" }).assert_proved()
     for (slip, why) in [(PathSlip.Families, "two relays of one family in a path"), (.Nets, "two relays of one network in a path"),

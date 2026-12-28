@@ -43,6 +43,7 @@ const SILENT_MS: u64 = 300_000
 /// How long a directory circuit may be silent.
 const DIRECTORY_MS: u64 = 60_000
 const DIRECTORY_RETRY_MS: u64 = 3_000
+const DIRECTORY_RETRY_MOST: u64 = 60_000
 /// Data cells that one stream may have on its way.
 const WINDOW: u64 = 500
 const MAX_DOCUMENT: u64 = 16 * 1024 * 1024
@@ -142,7 +143,11 @@ pub struct Client {
     priv start_deadline_ms: u64
     priv start_most_ms: u64
     /// When to ask again after the entry relay had no usable directory yet.
+    /// When to ask for a relay list again, and how long the last pause before a repeat was.
     priv directory_ms: u64
+    priv directory_wait: u64 = 0
+    /// There is no volunteer now, so a silent relay is not to blame.
+    priv adrift: bool = false
     priv tls: Tls
     priv tx: std.bytes.Bytes
     priv cells: Vec<u8>
@@ -262,12 +267,12 @@ pub fn Client.tick(mut c: Client, now_ms: u64) fails { Bad } {
             }
             due = c.link is .Open
         }
-        .Some(d) => due = now_ms / 1000 > d.valid_after + d.interval * 3 / 2
+        .Some(_) => due = true
     }
     if due && now_ms >= c.directory_ms && !c.circuits.any({ x => x.goal is .Directory }) { c.load_directory() }
     c.silent.retain({ x => now_ms < x.1 })
     for i in 0..c.circuits.len() {
-        if c.circuits[i].dead { continue }
+        if c.circuits[i].dead || c.adrift { continue }
         if c.circuits[i].goal is .Directory { if now_ms > c.circuits[i].since_ms + DIRECTORY_MS { c.directory_later(i) } }
         else if now_ms > c.circuits[i].since_ms + HOP_MS && c.circuits[i].is_waiting() {
             let at = c.circuits[i].hops.len()
@@ -753,10 +758,28 @@ fn unpacked(answer: [u8]) -> Vec<u8> fails { Bad } {
 /// How a request names a microdescriptor.
 fn digest_name(digest: [u8; 32]) -> str { std.enc.base64_str(digest, .StandardNoPad) }
 
+/// When to replace a relay list. Like standard Tor (dir-spec, "Downloading network-status documents") at a time of
+/// its own, so that not all ask at once: from three quarters of an interval after the list is no longer fresh. Standard
+/// Tor uses 7/8 of the time that is left then. This client uses half, because a volunteer can be slow or leave.
+fn refresh_ms(d: Consensus, now_ms: u64, draw: u64) -> u64 {
+    let from = std.num.max(now_ms, d.valid_after * 1000 + d.interval * 1750)
+    let until = std.num.max(from, d.valid_until * 1000)
+    from + draw % ((until - from) / 2 + 1)
+}
+
+/// The next pause before the same request: random, and up to three times the last one, as dir-spec says ("Retrying failed
+/// downloads"), but never more than ten times the least. A list is large, and an unchanged one comes again and again.
+fn next_pause(least: u64, last: u64, draw: u64) -> u64 {
+    let most = std.num.min(least * 10, std.num.max(least, last) * 3)
+    least + draw % (most - least + 1)
+}
+
 /// The entry relay is busy, or the network is still forming. A forged directory fails instead.
 fn Client.directory_later(mut c: Client, i: u64) {
     c.loading = .None
-    c.directory_ms = c.now_ms + DIRECTORY_RETRY_MS
+    let least = if c.consensus is .Some(d) { std.num.min(DIRECTORY_RETRY_MOST, std.num.max(DIRECTORY_RETRY_MS, d.interval * 1000 / 60)) } else { DIRECTORY_RETRY_MS }
+    c.directory_wait = next_pause(least, c.directory_wait, be64(c.random.next(), 0))
+    c.directory_ms = c.now_ms + c.directory_wait
     c.destroy(i)
 }
 
@@ -844,6 +867,8 @@ fn Client.use_directory(mut c: Client, i: u64) fails { Bad } {
     let first = c.consensus.is_none()
     c.relays = move relays
     c.families = move families
+    c.directory_ms = refresh_ms(d, c.now_ms, be64(c.random.next(), 0))
+    c.directory_wait = 0
     c.consensus = .Some(d)
     c.destroy(i)
     if first { c.events.push(.Ready) }
@@ -950,7 +975,10 @@ test "a relay without a directory yet is asked again, and a forged directory end
     c.stream_cell(0, RelayCell { hop: 0, command: 3, stream, data: [], digest: [0; 20] })?
     c.tick(1000)?
     assert c.circuits.is_empty()
-    c.tick(DIRECTORY_RETRY_MS)?
+    // Three to nine seconds later.
+    c.tick(DIRECTORY_RETRY_MS - 1)?
+    assert c.circuits.is_empty()
+    c.tick(DIRECTORY_RETRY_MS * 3)?
     assert c.circuits.len() == 1
     c.circuits[0].hops.push(Hop.relay(hop))
     c.get(0, .Consensus, "/")
@@ -1003,5 +1031,11 @@ pub fn Client.replace_volunteer(mut c: Client) -> bool {
     let .Some(t) = std.mem.take(mut c.tunnel) else { return false }
     t.replace_link()
     c.tunnel = .Some(move t)
+    // The relays had no chance to answer in between.
+    if c.adrift { for x in mut c.circuits { x.since_ms = std.num.max(x.since_ms, c.now_ms) } }
+    c.adrift = false
     true
 }
+
+/// The volunteer is gone and another one is being looked for.
+pub fn Client.lose_volunteer(mut c: Client) { c.adrift = true }

@@ -1,0 +1,127 @@
+/// When the client asks for a new relay list, and what it does while there is no volunteer. A list of public size is
+/// most of a megabyte, so a client that asks too often harms the network and the person.
+namespace tor
+
+/// A client with a list that is valid from second 0, fresh for `interval` and valid for three.
+fn refresh_client(interval: u64, now_s: u64, seed: u8) -> Client {
+    let config = Config { authorities: [[1; 20]], entry: [0; 32], entry_addr: [127, 0, 0, 1], entry_port: 1, bridge: .Some([3; 20]) }
+    let c = Client.start(config, [seed; 32], now_s * 1000)
+    let d = Consensus { valid_after: 0, interval, valid_until: 3 * interval, current: .None, previous: .None, params: Map.new(), listed: [] }
+    c.directory_ms = refresh_ms(d, now_s * 1000, be64(c.random.next(), 0))
+    c.consensus = .Some(d)
+    c.tls.stage = .Open
+    c.link = .Open
+    c
+}
+
+/// The seconds at which the client asks, until the list ends, if the bridge never has a newer one.
+fn refresh_times(interval: u64, now_s: u64, seed: u8, hasty: bool) -> Vec<u64> fails { Bad } {
+    let c = refresh_client(interval, now_s, seed)
+    let out: Vec<u64> = []
+    for s in now_s..3 * interval {
+        c.tick(s * 1000)?
+        if !c.circuits.any({ x => x.goal is .Directory && !x.dead }) { continue }
+        out.push(s)
+        c.directory_later(0)
+        // What the client did before.
+        if hasty { c.directory_ms = c.now_ms + 3000 }
+    }
+    out
+}
+
+test "a new relay list is asked for at a time of its own, and an old one comes seldom" {
+    let early = 0u64
+    let late = 0u64
+    for seed in 1..=60u8 {
+        let times = refresh_times(3600, 60, seed, false)?
+        // dir-spec: from 2:45, for a list from 1:00 that is fresh until 2:00. Here until half of the 75 minutes left.
+        assert times[0] >= 6300 && times[0] <= 6300 + 2250 + 1
+        if times[0] < 6300 + 560 { early += 1 }
+        if times[0] > 6300 + 1690 { late += 1 }
+        // A minute or more apart, and further apart as it goes on.
+        for i in 1..times.len() { assert times[i] - times[i - 1] >= 60 && times[i] - times[i - 1] <= 602 }
+        assert times.len() >= 3 && times.len() < 40
+    }
+    // A quarter of 60 each, within four standard deviations.
+    assert early >= 2 && early <= 28 && late >= 2 && late <= 28
+    // Someone who arrives with a list that is nearly over does not ask at once either, except by chance.
+    assert refresh_times(3600, 9000, 1, false)?[0] > 9000
+    // The network of the checks has a list for 90 seconds.
+    assert refresh_times(30, 1, 1, false)?[0] >= 52
+    // A client that asks every three seconds is noticed.
+    assert refresh_times(3600, 60, 1, true)?.len() > 500
+}
+
+/// One circuit waits for its first relay. `waited` counts seconds with this volunteer and `before` those with the last one.
+@derive(Copy, Eq, Hash, Show)
+struct GapState { gone: bool, waited: u64, before: u64, blamed: bool }
+
+@derive(Copy, Eq, Show)
+enum GapAct { Leaves, Comes, TwoSeconds }
+
+@derive(Copy)
+struct GapRules {}
+
+impl verify.Named<GapAct> for GapRules { fn action_name(_m: Self, a: GapAct) -> str { "$a" } }
+impl verify.Model<GapState, GapAct> for GapRules {
+    fn init(_m: Self, mut out: Vec<GapState>) { out.push(GapState { gone: false, waited: 0, before: 0, blamed: false }) }
+    fn actions(_m: Self, s: GapState, mut out: Vec<GapAct>) { if !s.blamed { for a in [GapAct.Leaves, .Comes, .TwoSeconds] { out.push(a) } } }
+    fn step(_m: Self, s: GapState, a: GapAct) -> Option<GapState> {
+        if s.blamed { return .None }
+        let n = s
+        match a {
+            .Leaves => n.gone = true
+            .Comes => { if s.gone { n.before = s.waited; n.waited = 0 }; n.gone = false }
+            .TwoSeconds => if !s.gone { n.waited += 2; n.blamed = n.waited > 5 }
+        }
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq)
+enum GapSlip { Nothing, ClockRuns, NoNewStart }
+
+struct GapTrial { c: Client, now: u64, slip: GapSlip, seen: GapState }
+
+fn GapTrial.new(slip: GapSlip) -> GapTrial {
+    let c = refresh_client(80_000, 1, 1)
+    let relay = Relay { rsa: [7; 20], ed: [7; 32], ntor: std.crypto.x25519_public([7; 32]), addr: [10, 1, 0, 1], port: 9001, hsdir: true, weight: 1 }
+    c.open_circuit(.Descriptor(1), [relay, relay])
+    GapTrial { c, now: 1000, slip, seen: GapState { gone: false, waited: 0, before: 0, blamed: false } }
+}
+
+impl verify.Sut<GapState, GapAct> for GapTrial {
+    fn reset(mut t: Self) { t = GapTrial.new(t.slip) }
+    fn apply(mut t: Self, a: GapAct) fails { verify.Refused } {
+        if t.seen.blamed { fail verify.Refused {} }
+        match a {
+            .Leaves => { t.seen.gone = true; t.c.lose_volunteer() }
+            .Comes => {
+                if t.seen.gone { t.seen.before = t.seen.waited; t.seen.waited = 0 }
+                t.seen.gone = false
+                let since = t.c.circuits[0].since_ms
+                assert t.c.replace_volunteer()
+                if t.slip is .NoNewStart { t.c.circuits[0].since_ms = since }
+            }
+            .TwoSeconds => {
+                if !t.seen.gone { t.seen.waited += 2 }
+                if t.slip is .ClockRuns { t.c.adrift = false }
+                t.now += 2000
+                let _ = try t.c.tick(t.now)
+                t.seen.blamed = !t.c.silent.is_empty()
+            }
+        }
+    }
+    fn observe(t: Self) -> GapState { t.seen }
+}
+
+test "a relay is not blamed for the time without a volunteer" {
+    let spec = verify.spec<GapRules, GapState, GapAct>(GapRules {})
+    let space = spec.explore(.{ name: "volunteer gap", deadlock: false })
+    let t = GapTrial.new(.Nothing)
+    spec.try_conform(space, mut t, .{ name: "volunteer gap" }).assert_proved()
+    for (slip, why) in [(GapSlip.ClockRuns, "the time without a volunteer counts"), (.NoNewStart, "the time before the change still counts")] {
+        t.slip = slip
+        verify.breaks(why, spec.try_conform(space, mut t, .{ name: "volunteer gap" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

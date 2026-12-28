@@ -1,14 +1,18 @@
-/// When unanswered Snowflake data is sent again. RFC 6298 says how long to wait, and the wait doubles each time.
+/// When unanswered Snowflake data is sent again. RFC 6298 says how a wait follows the round trips. The first wait of 3 s,
+/// the least of 500 ms and the 100 ms for the clock are this client's own, and the wait doubles each time.
 namespace tor
 
 /// Round trips measured so far, in milliseconds, and the first two waits of the latest piece.
 @derive(Copy, Eq, Hash, Show)
-priv struct Waits { trips: [u64; 3], count: u8, first: u64, second: u64 }
+priv struct Waits { trips: [u64; 3], count: u8, first: u64, second: u64, swaps: u8 }
+
+/// Not an answer but another volunteer, over whom the answer to an old copy arrives late.
+priv const SWAP: u64 = 0
 
 @derive(Copy)
 priv struct Clock {}
 
-/// From the text of the RFC, over all measurements at once and in fractions of 4096, so nothing is rounded before the end.
+/// The RFC's smoothing, over all measurements at once and in fractions of 4096, so nothing is rounded before the end.
 priv fn rfc_wait(trips: [u64; 3], count: u8) -> u64 {
     if count == 0 { return 3000 }
     let smooth = trips[0] * 4096
@@ -22,11 +26,12 @@ priv fn rfc_wait(trips: [u64; 3], count: u8) -> u64 {
     std.num.min(60_000, std.num.max(500, wait))
 }
 
-impl verify.Named<u64> for Clock { fn action_name(_m: Self, a: u64) -> str { "answer after $a ms" } }
+impl verify.Named<u64> for Clock { fn action_name(_m: Self, a: u64) -> str { if a == SWAP { "new volunteer" } else { "answer after $a ms" } } }
 impl verify.Model<Waits, u64> for Clock {
-    fn init(_m: Self, mut out: Vec<Waits>) { out.push(Waits { trips: [0; 3], count: 0, first: 0, second: 0 }) }
-    fn actions(_m: Self, s: Waits, mut out: Vec<u64>) { if s.count < 3 { for ms in [64u64, 512, 2048] { out.push(ms) } } }
+    fn init(_m: Self, mut out: Vec<Waits>) { out.push(Waits { trips: [0; 3], count: 0, first: 0, second: 0, swaps: 0 }) }
+    fn actions(_m: Self, s: Waits, mut out: Vec<u64>) { if s.count < 3 { for ms in [64u64, 512, 2048] { out.push(ms) } }; if s.swaps == 0 { out.push(SWAP) } }
     fn step(_m: Self, s: Waits, ms: u64) -> Option<Waits> {
+        if ms == SWAP { return if s.swaps > 0 { .None } else { .Some(Waits { trips: [0; 3], count: 0, first: 0, second: 0, swaps: 1 }) } }
         if s.count == 3 { return .None }
         let n = s
         n.first = rfc_wait(s.trips, s.count)
@@ -38,7 +43,7 @@ impl verify.Model<Waits, u64> for Clock {
 }
 
 @derive(Copy, Eq)
-priv enum ClockSlip { Nothing, Fixed, NoClock, NoDoubling }
+priv enum ClockSlip { Nothing, Fixed, NoClock, NoDoubling, OldAnswers }
 
 priv struct Sender { t: Tunnel, now: u64, sn: u8, seen: Waits, slip: ClockSlip }
 
@@ -62,15 +67,28 @@ impl verify.Sut<Waits, u64> for Sender {
         s.t = Tunnel.open([0u8; 12])
         s.t.next_ping = 1_000_000_000
         s.t.limit = 1000
+        s.t.linked = 7
         s.now = 7
         s.sn = 0
         assert s.sends([])
         // The first piece only opens the stream. Its answer is not measured here: it names no time.
         s.now = 100_000
         s.answer(0)
-        s.seen = Waits { trips: [0; 3], count: 0, first: 0, second: 0 }
+        s.seen = Waits { trips: [0; 3], count: 0, first: 0, second: 0, swaps: 0 }
     }
     fn apply(mut s: Self, ms: u64) fails { verify.Refused } {
+        if ms == SWAP {
+            if s.seen.swaps > 0 { fail verify.Refused {} }
+            assert s.sends(b"x")
+            let sent = s.now
+            s.t.replace_link()
+            s.now += 9000
+            assert s.sends([])
+            if s.slip is .OldAnswers { s.t.linked = 1 }
+            s.answer(sent)
+            s.seen = Waits { trips: [0; 3], count: 0, first: 0, second: 0, swaps: 1 }
+            return
+        }
         if s.seen.count == 3 { fail verify.Refused {} }
         assert s.sends(b"x")
         let waits = [0u64; 2]
@@ -99,9 +117,10 @@ impl verify.Sut<Waits, u64> for Sender {
 test "data is repeated only after the time an answer needs, and then ever later" {
     let spec = verify.spec<Clock, Waits, u64>(Clock {})
     let space = spec.explore(.{ name: "waits", deadlock: false })
-    let s = Sender { t: Tunnel.open([0u8; 12]), now: 0, sn: 0, seen: Waits { trips: [0; 3], count: 0, first: 0, second: 0 }, slip: .Nothing }
+    let s = Sender { t: Tunnel.open([0u8; 12]), now: 0, sn: 0, seen: Waits { trips: [0; 3], count: 0, first: 0, second: 0, swaps: 0 }, slip: .Nothing }
     spec.try_conform(space, mut s, .{ name: "waits" }).assert_proved()
-    for (slip, why) in [(ClockSlip.Fixed, "always half a second"), (.NoClock, "the answer's time is not used"), (.NoDoubling, "a silent line is asked as often as before")] {
+    for (slip, why) in [(ClockSlip.Fixed, "always half a second"), (.NoClock, "the answer's time is not used"), (.NoDoubling, "a silent line is asked as often as before"),
+        (.OldAnswers, "the time without a volunteer counts as a round trip")] {
         s.slip = slip
         verify.breaks(why, spec.try_conform(space, mut s, .{ name: "waits" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
     }
@@ -176,4 +195,69 @@ test "a slow line carries hardly anything twice" {
     // The check can see waste: a fixed half second fills such a line with copies.
     let old = try upload(100, 300, true)
     assert if old is .Ok(r) { r.0 > 6_000_000 } else { false }
+}
+
+/// Six packets leave together. `lost` says which the bridge drops. The rest are answered in order.
+@derive(Copy, Eq, Hash, Show)
+priv struct Drops { lost: Option<u8>, again: u8 }
+
+@derive(Copy)
+priv struct Crowded {}
+
+impl verify.Named<u8> for Crowded { fn action_name(_m: Self, a: u8) -> str { "drops $a" } }
+impl verify.Model<Drops, u8> for Crowded {
+    fn init(_m: Self, mut out: Vec<Drops>) { out.push(Drops { lost: .None, again: 0 }) }
+    fn actions(_m: Self, s: Drops, mut out: Vec<u8>) { if s.lost.is_none() { for n in 0..64u8 { out.push(n) } } }
+    /// Sent again at once: whatever is missing below the last one that arrived. 
+    fn step(_m: Self, s: Drops, a: u8) -> Option<Drops> {
+        if s.lost.is_some() || a >= 64 { return .None }
+        let above = 0u8
+        for i in 0..6u8 { if a & (1 << i) == 0 { above = (1u8 << i) - 1 } }
+        .Some(Drops { lost: .Some(a), again: a & above })
+    }
+}
+
+priv struct Dropper { waits: bool, eager: bool, seen: Drops }
+
+impl verify.Sut<Drops, u8> for Dropper {
+    fn reset(mut d: Self) { d.seen = Drops { lost: .None, again: 0 } }
+    fn apply(mut d: Self, a: u8) fails { verify.Refused } {
+        if d.seen.lost.is_some() || a >= 64 { fail verify.Refused {} }
+        let t = Tunnel.open([0u8; 12])
+        t.next_ping = 1_000_000_000
+        t.limit = 100_000
+        assert (try t.output([], 1)).is_ok()
+        t.flight.clear()
+        assert (try t.output(Vec.filled<u8>(6 * (MTU - 32), 7), 100)).is_ok()
+        assert t.flight.len() == 6
+        // The bridge names the first it misses in each answer, as KCP does.
+        let first = 6u8
+        for i in 0..6u8 { let n = 5 - i; if a & (1 << n) != 0 { first = n } }
+        for n in 0..6u8 {
+            if a & (1 << n) != 0 { continue }
+            let ack = segment(n + 1, [])
+            ack[5] = 82
+            ack[9] = 100
+            ack[17] = std.num.min(first, n + 1) + 1
+            assert (try t.receive(ack, 180)).is_ok()
+        }
+        if d.waits { for p in mut t.flight { p.due = 10_000; p.wait = 9_900 } }
+        if d.eager { for p in mut t.flight { p.due = 0; p.wait = 0 } }
+        assert (try t.output([], 181)).is_ok()
+        d.seen = Drops { lost: .Some(a), again: 0 }
+        for p in t.flight { if p.due - p.wait == 181 { d.seen.again |= 1u8 << (p.sn - 1).to_u8() } }
+    }
+    fn observe(d: Self) -> Drops { d.seen }
+}
+
+test "a packet that the bridge dropped is sent again as soon as an answer to a later one shows it" {
+    let spec = verify.spec<Crowded, Drops, u8>(Crowded {})
+    let space = spec.explore(.{ name: "dropped", deadlock: false })
+    let d = Dropper { waits: false, eager: false, seen: Drops { lost: .None, again: 0 } }
+    spec.try_conform(space, mut d, .{ name: "dropped" }).assert_proved()
+    d.waits = true
+    verify.breaks("a dropped packet waits for the clock", spec.try_conform(space, mut d, .{ name: "dropped" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    d.waits = false
+    d.eager = true
+    verify.breaks("packets that may still arrive are sent again", spec.try_conform(space, mut d, .{ name: "dropped" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
 }
