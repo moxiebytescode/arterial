@@ -48,17 +48,16 @@ Run `./web/check tor` for a Tor community on a private test network. [Tor commun
 | `tor/` | An experimental Tor client that runs in the tab, and its private test network. |
 | `e2e/` | The Chrome tests |
 
-Three Blood modules decide how messages travel between tabs. Each has its own model, and the page carries out what they say.
+Four Blood modules decide how messages travel between tabs. Each has its own model, and the page carries out what they say.
 
 | Module | What it promises | Decides | Page code | Model |
 | --- | --- | --- | --- | --- |
 | Delivery | Every request gets one result, and the page never learns who helped | `mailbox/delivery.blood` | `web/static/portal.js` | `replay/helpers_tests.blood` |
-| Community link | The signed community record picks one way, Tor or this computer, and packets use no other. A request with no way out is held until the route is next reported, for at most a minute. Then it leaves or is reported as not sent | `web/link.blood` | `web/static/link.js`, `web/static/exchange.js` | `web/link_tests.blood` |
+| Community link | The signed community record picks one way, Tor or this computer, and packets use no other. A request with no way out is held until the route is next reported, for at most a minute. Then it leaves or is reported as not sent | `web/link.blood` | `web/static/link.js` | `web/link_tests.blood` |
+| Members' tabs | Two tabs that are both online keep exactly one connection. Only members of the community get in, and none of them can use up a tab's memory | `web/peers.blood` | `web/static/peers.js` | `web/peers_tests.blood` and [others](docs/tor-hosting.md) |
 | Tor carrier | Bytes arrive complete and in order, or the connection ends. One attempt runs at a time | `web/reconnect.blood` | `web/static/carrier.js`, `web/static/tor.js` | `web/reconnect_tests.blood` |
 
 The core in `core/client.blood` keeps each message until it is delivered and asks again after a failure. The link itself never resends.
-
-One retry rule is still in the page. When a connection to the Tor exchange ends, `web/static/exchange.js` joins again after 2 to 4 seconds, without longer pauses and without a time limit on the exchange's welcome. No model covers this.
 
 [docs/protocol.md](docs/protocol.md) explains how an invite binds to membership, how a sender gets the recipient's key, and what the node can see. [docs/decisions.md](docs/decisions.md) lists the open decisions. [docs/tor.md](docs/tor.md) covers the Tor client and its limits.
 

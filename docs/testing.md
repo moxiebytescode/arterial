@@ -65,8 +65,9 @@ blood=.toolchain/blood-0.0.24/blood
   with no way out is held until the next route report, for at most a minute. If that report says both
   connections work, the request leaves. Otherwise it ends as not sent, and the core asks again. Broken
   cases: a Tor community uses another way, a lost route goes unseen, nobody watches the clock, and a
-  packet that stayed counts as sent. The model does not cover how the page joins the exchange again.
-  `web/static/exchange.js` does that after 2 to 4 seconds every time, with no time limit on the welcome.
+  packet that stayed counts as sent. News that a packet moves, or that nobody is left to answer, is
+  covered too, and a link that ignores either is caught.
+- **Connections between members' tabs**, see [below](#members-tabs-over-tor).
 - **Tor connection attempts** in `web/reconnect_tests.blood`. Openings, failures and late reports
   from an earlier attempt, in half seconds. Broken cases: old reports count, a carrier is closed
   twice, nobody watches the clock, and every connection counts as a good one. The model covers the
@@ -172,7 +173,33 @@ The rules on their own are in `tor/host_tests.blood`. The periods, descriptors, 
 Each copy must fail for its own reason, such as a relay that refuses an old revision. GitHub does not run these.
 
 Not checked on a real network: a silent relay, a member's proof, a descriptor published again after an hour, and a
-point replaced after 18 hours. Not checked at all: hosting for hours, in a browser, or on the public network.
+point replaced after 18 hours. Not checked at all: hosting for hours, or on the public network.
+
+## Members' tabs over Tor
+
+`web/peers.blood` decides how members' tabs connect. It is a pure value, so its tests run several tabs against each other
+in one program, with a stand-in for Tor that can lose, delay and close connections.
+
+| Test | What must hold | Broken cases |
+| --- | --- | --- |
+| `web/peers_tests.blood` | Two tabs that stay end up with one connection, whoever calls first, leaves or returns, and can use it | The second connection stays. Each side closes the other's. A dead connection goes unseen |
+| `web/seats_tests.blood` | Two browsers for each member, few callers that prove nothing, and hosting after every new connection to Tor | One browser. The newest pushes the others out. A silent one stays. Hosted only once |
+| `web/cargo_tests.blood` | A request that lost its connection goes out again, or its end is told. Large data keeps to its budget. A member's pile is bounded. Questions in turn reach everyone, a rare one too | Not sent again. A loss untold. The first member takes the whole budget. A frozen one keeps it. No budget. A pause ignored. Always the same tab asked. One circle for all questions |
+| `web/greeting_tests.blood` | No answer before everything is proved | An answer before the check. Another member's card. A card or signature that nobody checks |
+| `web/frames_tests.blood` | Small packets pass large ones, and packets arrive whole | One queue. A dropped packet joined to the next. A repeated number. Damage unseen |
+| `web/storm_tests.blood` | The same promises under random events | The second connection stays |
+| `tor/admission_tests.blood`, `tor/pause_tests.blood` | The host shows who calls, and holds back a sender | A pause forgotten |
+
+`tor/check-crowd` puts the real Tor client and these connections on a private network, without a browser. It takes about two
+minutes. `TOR` and `TOR_GENCERT` name the standard programs, and `TESTNET_BASE` moves the ports.
+
+| Part | What must hold |
+| --- | --- |
+| `guests` | A newcomer who is not on the others' rosters yet connects with all. A stranger gets no byte. A member who calls without end does not keep another out. Two browsers of one member connect, and a third gets no place |
+| `load` | A tab that stops working holds a bounded pile from a member who keeps sending, and another member still gets through. Everything arrives later. A file reaches the others past a frozen tab |
+| `eight`, `slow` | Eight members have 28 connections, and a message is not held up by a file, also when the sender has 1 Mbit/s. They print the [measured numbers](tor-hosting.md#measured) |
+
+`web/check tor` runs the page. Its second part mutes one tab, so that others can reach it only at the address it hosts.
 
 ### Recorded behavior
 
@@ -221,7 +248,7 @@ link of whichever community is on screen, and for one that checks signatures wit
 profile starts in the earlier page, and that page opens it once more after the second community was added. Its Tor
 communities use a stand-in for the network.
 
-The last check in the table uses a stand-in for Tor and the exchange. The page code, the link and the core are the real ones.
+The last check in the table uses a stand-in for Tor and the other tabs' connections. The page code, the link and the core are the real ones.
 
 ## How the checks stay fast
 
