@@ -363,7 +363,7 @@ function openProfile(ats) {
     chip.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#icon-tor-wait"/></svg>';
     $("status").after(chip);
     $("pair").remove();
-    $("deviceNote").textContent = "This invite works on other devices too. Open this same address there and choose Join. At most two at the same time.";
+    $("deviceNote").textContent = "This invite works on up to three devices at once. Open this same address on each and choose Join.";
   }
   document.addEventListener("pointerdown", event => {
     if (!event.target.closest("#links,#inviteSomeone,#guide")) $("links").open = false;
