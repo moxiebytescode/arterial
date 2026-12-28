@@ -1,0 +1,482 @@
+/// Several communities in one profile. Ada made Lab. Someone else made Club and invited her. In both she is
+/// called Ada, the other member is called Grace, and the rooms have the same names. The model says what she must
+/// see. It runs against the real rules for places, kinds, windows, mailboxes and seals, with the page's part
+/// written out here.
+namespace arterial.replay
+
+const TITLES: [str; 2] = ["Lab", "Club"]
+
+@derive(Copy, Eq, Hash, Show)
+enum Fate {
+    Lives
+    /// The tab dies before the profile is saved, or right after.
+    Before
+    After
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum HomeAct {
+    Unlock
+    Lock
+    AddClub(Fate)
+    /// Lab once more, by an invite of its own.
+    AddLab
+    /// A community of the other kind.
+    AddOther
+    Show(u64)
+    /// Opens #general of the community on screen.
+    Read
+    /// Grace writes in this community.
+    Hear(u64)
+    /// A packet of the other community arrives in this one.
+    Stray(u64)
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum Said { Quiet, Done, WrongKind, Twice, Ignored }
+
+/// `got` counts what is saved, `unread` what the list shows. `direct` and `tor` are the ways out that are open.
+@derive(Copy, Eq, Hash, Show)
+struct Homes {
+    open: bool, club: bool, front: u64, reading: [bool; 2], got: [u64; 2], unread: [u64; 2]
+    direct: bool, tor: bool, strange: bool, said: Said
+}
+
+@derive(Copy)
+struct Together { tor: bool }
+
+impl verify.Named<HomeAct> for Together { fn action_name(_m: Self, a: HomeAct) -> str { "$a" } }
+
+fn Together.closed(m: Together, s: Homes) -> Homes {
+    let _ = m
+    Homes { open: false, front: 0, reading: [false; 2], unread: [0; 2], direct: false, tor: false, ..s }
+}
+
+impl verify.Model<Homes, HomeAct> for Together {
+    fn init(_m: Self, mut out: Vec<Homes>) {
+        out.push(Homes { open: false, club: false, front: 0, reading: [false; 2], got: [0; 2], unread: [0; 2], direct: false, tor: false, strange: false, said: .Quiet })
+    }
+    fn actions(_m: Self, s: Homes, mut out: Vec<HomeAct>) {
+        if !s.open { out.push(.Unlock); return }
+        for a in [HomeAct.Lock, .AddLab, .AddOther, .Read, .Show(0)] { out.push(a) }
+        if s.got[0] == 0 { out.push(.Hear(0)) }
+        if !s.club { for fate in [Fate.Lives, .Before, .After] { out.push(.AddClub(fate)) }; return }
+        out.push(.Show(1))
+        if s.got[1] == 0 { out.push(.Hear(1)) }
+        out.push(.Stray(0))
+        out.push(.Stray(1))
+    }
+    fn check(_m: Self, s: Homes, mut broken: Vec<verify.FailureId>) {
+        if s.direct && s.tor { broken.push(verify.FailureId.invariant("a direct way is open beside Tor", .Custom("broken"))) }
+        if s.strange { broken.push(verify.FailureId.invariant("one community shows what belongs to another", .Custom("broken"))) }
+    }
+    fn step(m: Self, s: Homes, a: HomeAct) -> Option<Homes> {
+        let n = Homes { said: .Done, ..s }
+        match a {
+            .Unlock => { n.open = true; n.direct = !m.tor; n.tor = m.tor }
+            .Lock => n = m.closed(n)
+            .AddClub(fate) => match fate {
+                .Before => n = m.closed(n)
+                .After => { n.club = true; n = m.closed(n) }
+                .Lives => { n.club = true; n.front = 1 }
+            }
+            .AddLab => n.said = .Twice
+            .AddOther => n.said = .WrongKind
+            .Show(c) => { n.front = c; if n.reading[c] { n.unread[c] = 0 } }
+            .Read => { n.reading[s.front] = true; n.unread[s.front] = 0 }
+            .Hear(c) => { n.got[c] += 1; if !(s.front == c && s.reading[c]) { n.unread[c] += 1 } }
+            .Stray(_) => n.said = .Ignored
+        }
+        .Some(n)
+    }
+}
+
+/// What a test breaks in the page's part.
+@derive(Copy, Eq, Show)
+enum Mixup { Nothing, OnePlace, OneKey, OneRoster, OneConnection, AnyKind, AnyTwice, SeenBehind, TwoWrites, ForgetsClub }
+
+/// One member's open tab of one community.
+struct Side { space: str, m: arterial.mailbox.Membership, shell: arterial.web.Shell, post: arterial.mailbox.Delivery, flying: Vec<Packet> = [] }
+
+fn Side.open(files: u64, space: str, e: arterial.mailbox.Entered) -> Side fails { arterial.port.Unavailable, std.Malformed, std.NotFound } {
+    let .Some(r) = e.member.rooms else { fail std.NotFound {} }
+    let text = if e.invite is .Some(i) { i.to_text() } else { "" }
+    let shell = provide { DiskStore(files, .Nothing), arterial.port.Store.Part(space) } {
+        let shell = arterial.web.Shell.start(text, e.member.is_onion())?
+        shell.await_connection()
+        if std.mem.replace(mut shell.client, .None) is .Some(c) { c.install_board(r.board)?; shell.client = .Some(c) }
+        shell
+    }
+    let .Some(post) = arterial.mailbox.Delivery.open(e.roster.clone(), .Some(r.board.clone()), e.member.slot) else { fail std.NotFound {} }
+    Side { space: space.clone(), m: e.member.clone(), shell, post }
+}
+
+/// The key that this member shares with each other one, as `install` in web/wasm/exports.blood finds them.
+fn shared(m: arterial.mailbox.Membership) -> Vec<(arterial.Key, arterial.Key)> {
+    let out: Vec<(arterial.Key, arterial.Key)> = []
+    let .Some(r) = m.rooms else { return out }
+    for i in 0..r.board.members.len() {
+        if i + 1 == m.slot.to_u64() { continue }
+        if (try arterial.unpack<arterial.Key>(r.pairs.view_of()[i * 32..i * 32 + 32])).ok() is .Some(key) { out.push((r.board.members[i].box, key)) }
+    }
+    out
+}
+
+/// The invites and Grace's profile in each community. They are made once.
+struct Outside { mine: Disk, invites: Vec<Vec<u8>>, again: Vec<u8>, other: Vec<u8>, graces: Vec<Disk>, network: str }
+
+fn invited(disk: u64, how: arterial.mailbox.Addition, name: str, network: str, tor: bool) -> Vec<u8>
+    needs { arterial.mailbox.Quantum, arterial.port.Entropy, arterial.port.Store } fails { arterial.mailbox.Unwelcome, arterial.port.Unavailable, std.NotFound } {
+    let .Create { title, owner } = how else { fail std.NotFound {} }
+    let e = arterial.mailbox.enter(.Create { title: title.clone(), owner: owner.clone(), onion: tor }, network)?
+    arterial.mailbox.save_entries(e.entries)?
+    let next = e.member.invite(name, network)?
+    arterial.mailbox.save_entries(next.entries)?
+    next.member.invitation(2)?
+}
+
+fn outside(tor: bool) -> Outside fails { arterial.mailbox.Unwelcome, arterial.port.Unavailable, std.NotFound } {
+    let count = std.hot.box_new<u64>(0)
+    let ada = std.hot.box_new<Disk>(Disk.empty())
+    let club = std.hot.box_new<Disk>(Disk.empty())
+    let other = std.hot.box_new<Disk>(Disk.empty())
+    let grace = std.hot.box_new<Disk>(Disk.empty())
+    provide { Draws(count), Toy(true) } {
+        let to_grace = provide { DiskStore(ada, .Nothing) } { invited(ada, .Create { title: "Lab", owner: "Ada" }, "Grace", NETWORK, tor)? }
+        let to_ada = provide { DiskStore(club, .Nothing) } { invited(club, .Create { title: "Club", owner: "Grace" }, "Ada", NETWORK, tor)? }
+        let wrong = provide { DiskStore(other, .Nothing) } { invited(other, .Create { title: "Other", owner: "Grace" }, "Ada", NETWORK, !tor)? }
+        provide { DiskStore(grace, .Nothing) } { arterial.mailbox.save_entries(arterial.mailbox.enter(.Join(to_grace.clone()), NETWORK)?.entries)? }
+        let _ = std.hot.box_into_inner<Disk>(other)
+        Outside { mine: std.hot.box_into_inner<Disk>(ada), invites: [[], to_ada], again: to_grace, other: wrong
+            graces: [std.hot.box_into_inner<Disk>(grace), std.hot.box_into_inner<Disk>(club)], network: NETWORK }
+    }
+}
+
+/// Ada's browser, and Grace's in each community. `saved` is what a reload finds.
+struct Browser {
+    out: Outside, tor: bool, slip: Mixup, saved: Disk, disk: Disk, sides: Vec<Side>, window: arterial.web.Window
+    grace: Vec<Side>, theirs: Vec<Disk>, now_ms: u64, drawn: u64, said: Said, history: str, reached: Map<str, Browser>
+}
+
+fn Browser.new(out: Outside, tor: bool, slip: Mixup) -> Browser fails { arterial.mailbox.Unwelcome, arterial.port.Unavailable, std.Malformed, std.NotFound } {
+    let b = Browser { saved: out.mine.clone(), disk: Disk.empty(), sides: [], window: arterial.web.Window {}, grace: [], theirs: [], now_ms: START_MS, drawn: 0
+        said: .Quiet, history: "", reached: Map.new(), out: out.clone(), tor, slip }
+    for i in 0..2u64 {
+        let files = std.hot.box_new<Disk>(b.out.graces[i].clone())
+        let count = std.hot.box_new<u64>(900)
+        let e = provide { Draws(count), Toy(true), DiskStore(files, .Nothing) } { arterial.mailbox.enter(.Return, b.out.network)? }
+        let side = Side.open(files, "", e)?
+        // She has been here before. Only what she writes matters.
+        if std.mem.replace(mut side.shell.client, .None) is .Some(c) { c.joined = true; side.shell.client = .Some(c) }
+        b.grace.push(side)
+        b.theirs.push(std.hot.box_into_inner<Disk>(files))
+        let _ = std.hot.box_into_inner<u64>(count)
+    }
+    b
+}
+
+/// One event in one tab. Everything it sends is collected.
+fn step_side(mut side: Side, mut disk: Disk, pairs: Vec<(arterial.Key, arterial.Key)>, now: u64, mut drawn: u64, move event: arterial.web.Event) {
+    let files = std.hot.box_new<Disk>(std.mem.replace(mut disk, Disk.empty()))
+    let sent = std.hot.box_new<Vec<Packet>>([])
+    let count = std.hot.box_new<u64>(drawn)
+    provide {
+        DiskStore(files, .Nothing), arterial.port.Store.Part(side.space), SetClock(now), CountingEntropy(count)
+        CapturingTransport(sent, .Nothing), arterial.port.Sealer.Workspace(.None, .Some(pairs.clone()))
+    } { assert (try side.shell.handle(event)).is_ok() }
+    disk = std.hot.box_into_inner<Disk>(files)
+    drawn = std.hot.box_into_inner<u64>(count)
+    side.flying.append_move(std.hot.box_into_inner<Vec<Packet>>(sent))
+}
+
+fn tell_side(mut side: Side, mut disk: Disk, pairs: Vec<(arterial.Key, arterial.Key)>, now: u64, mut drawn: u64, tag: u64, news: Vec<arterial.mailbox.News>) {
+    let answer: Option<arterial.Answer> = .None
+    let files = std.hot.box_new<Disk>(std.mem.replace(mut disk, Disk.empty()))
+    let sent = std.hot.box_new<Vec<Packet>>([])
+    let count = std.hot.box_new<u64>(drawn)
+    if std.mem.replace(mut side.shell.client, .None) is .Some(c) {
+        provide {
+            DiskStore(files, .Nothing), arterial.port.Store.Part(side.space), SetClock(now), CountingEntropy(count)
+            CapturingTransport(sent, .Nothing), arterial.port.Sealer.Workspace(.None, .Some(pairs.clone()))
+        } { answer = (try arterial.mailbox.tell(mut c, news)).ok() ?? .None }
+        side.shell.client = .Some(c)
+    }
+    disk = std.hot.box_into_inner<Disk>(files)
+    drawn = std.hot.box_into_inner<u64>(count)
+    side.flying.append_move(std.hot.box_into_inner<Vec<Packet>>(sent))
+    if answer is .Some(a) { step_side(mut side, mut disk, pairs, now, mut drawn, .Reply { tag, bytes: arterial.pack(a) }) }
+}
+
+fn serve_side(side: Side, mut disk: Disk, now: u64, packet: [u8]) -> Option<Vec<u8>> {
+    let files = std.hot.box_new<Disk>(std.mem.replace(mut disk, Disk.empty()))
+    let said = provide { DiskStore(files, .Nothing), arterial.port.Store.Part("${side.space}mailbox/"), SetClock(now), Marks } { side.post.serve(packet) }
+    disk = std.hot.box_into_inner<Disk>(files)
+    said
+}
+
+/// Carries what `by` sends to its own mailbox and to `other`, until nothing is left to ask.
+fn carry_side(mut by: Side, mut disk: Disk, pairs: Vec<(arterial.Key, arterial.Key)>, mut other: Side, mut theirs: Disk, now: u64, mut drawn: u64) {
+    let left: u64 = 100
+    while by.flying.len() > 0 {
+        assert left > 0
+        left -= 1
+        let sent = by.flying.remove(0) ?? return
+        let packet = wrap(by.m.slot, sent.frame)
+        for turn in 0..3u64 {
+            let said = if turn == 1 { serve_side(other, mut theirs, now, packet) } else { Option<Vec<u8>>.None }
+            if turn == 1 && said.is_none() { continue }
+            let files = std.hot.box_new<Disk>(std.mem.replace(mut disk, Disk.empty()))
+            let news = provide { DiskStore(files, .Nothing), arterial.port.Store.Part("${by.space}mailbox/"), SetClock(now), Marks } {
+                match turn { 0 => by.post.ask(sent.tag, packet), 1 => by.post.hear(sent.tag, said ?? []), _ => by.post.end(sent.tag) }
+            }
+            disk = std.hot.box_into_inner<Disk>(files)
+            tell_side(mut by, mut disk, pairs, now, mut drawn, sent.tag, news)
+        }
+    }
+}
+
+fn general(m: arterial.mailbox.Membership) -> str { if m.rooms is .Some(r) { r.board.rooms[0].id.hex() } else { "" } }
+
+fn Browser.save(mut b: Browser) { b.saved = b.disk.clone() }
+
+fn Browser.close(mut b: Browser) {
+    b.sides = []
+    b.window = arterial.web.Window {}
+    b.disk = Disk.empty()
+}
+
+/// The keys that Ada's tab of community `i` seals with.
+fn Browser.pairs(b: Browser, i: u64) -> Vec<(arterial.Key, arterial.Key)> { shared(b.sides[if b.slip is .OneKey { 0 } else { i }].m) }
+
+/// Opens the core, the mailbox and the place in the list, as the page does after `enter` or `add`.
+fn Browser.start(mut b: Browser, home: arterial.mailbox.Home) {
+    let id = b.sides.len()
+    let files = std.hot.box_new<Disk>(b.disk.clone())
+    let .Some(side) = (try Side.open(files, home.space, home.entered)).ok() else { assert false; return }
+    b.disk = std.hot.box_into_inner<Disk>(files)
+    if b.slip is .OneRoster && id > 0 && b.sides[0].m.roster() is .Some(roster) && b.sides[0].m.rooms is .Some(r) {
+        if arterial.mailbox.Delivery.open(roster, .Some(r.board.clone()), b.sides[0].m.slot) is .Some(post) { side.post = post }
+    }
+    b.sides.push(side)
+    b.window.open(arterial.web.Seat { id, key: std.enc.hex_str(home.entered.roster.workspace.raw), name: home.entered.roster.name.clone(), me: "Ada" })
+    b.save()
+    // The other member is here, so the community answers.
+    b.settle(id)
+}
+
+fn Browser.look(mut b: Browser) {
+    for i in 0..b.sides.len() {
+        b.sides[i].shell.shown = b.slip is .SeenBehind || b.window.front == i
+        b.sides[i].shell.mark_seen()
+        b.window.note(i, b.sides[i].shell.waiting())
+    }
+}
+
+/// Ada's tab does what is due, twice, so that it also shows what the first round brought.
+fn Browser.settle(mut b: Browser, i: u64) {
+    if i >= b.sides.len() || i >= b.grace.len() { return }
+    b.look()
+    let pairs = b.pairs(i)
+    for _ in 0..2u64 {
+        b.now_ms += 20_000
+        step_side(mut b.sides[i], mut b.disk, pairs, b.now_ms, mut b.drawn, .Tick)
+        carry_side(mut b.sides[i], mut b.disk, pairs, mut b.grace[i], mut b.theirs[i], b.now_ms, mut b.drawn)
+    }
+    b.look()
+    b.save()
+}
+
+fn Browser.unlock(mut b: Browser) {
+    b.disk = b.saved.clone()
+    let files = std.hot.box_new<Disk>(b.disk.clone())
+    let count = std.hot.box_new<u64>(500)
+    let homes = provide { Draws(count), Toy(true), DiskStore(files, .Nothing) } { (try arterial.mailbox.come_back(b.out.network)).ok() ?? [] }
+    let _ = std.hot.box_into_inner<Disk>(files)
+    let _ = std.hot.box_into_inner<u64>(count)
+    for home in homes {
+        if b.slip is .ForgetsClub && b.sides.len() > 0 { break }
+        b.start(home)
+    }
+}
+
+/// Adds the community of `invite`. `skips` stands for a copy without one of the rules.
+fn Browser.add(mut b: Browser, invite: Vec<u8>, fate: Fate, skips: bool) -> Said {
+    let files = std.hot.box_new<Disk>(b.disk.clone())
+    let count = std.hot.box_new<u64>(700)
+    let said: Said = .Done
+    let home = provide { Draws(count), Toy(true), DiskStore(files, .Nothing) } {
+        try {
+            if skips || b.slip is .OnePlace {
+                let entered = arterial.mailbox.enter(.Join(invite.clone()), b.out.network)?
+                let space = if b.slip is .OnePlace { "" } else { "community/${std.enc.hex_str(entered.roster.workspace.raw)}/" }
+                provide { arterial.port.Store.Part(space) } { arterial.mailbox.save_entries(entered.entries)? }
+                Option.Some(arterial.mailbox.Home { space, entered })
+            } else { Option.Some(arterial.mailbox.add(.Join(invite.clone()), b.out.network)?) }
+        } catch {
+            arterial.mailbox.Unwelcome { why } => {
+                said = match why { .TorBeside | .StandardBeside => .WrongKind, .Here => .Twice, _ => .Ignored }
+                Option<arterial.mailbox.Home>.None
+            }
+            arterial.port.Unavailable { .. } => .None
+        }
+    }
+    let after = std.hot.box_into_inner<Disk>(files)
+    let _ = std.hot.box_into_inner<u64>(count)
+    let .Some(h) = home else { return said }
+    if fate is .Before {
+        if b.slip is .TwoWrites {
+            let key = "${h.space}ticket"
+            if after.files.lookup(key) is .Some(bytes) { b.saved.files.insert(key, bytes) }
+        }
+        b.close()
+        return .Done
+    }
+    b.disk = after
+    b.save()
+    if fate is .After { b.close(); return .Done }
+    b.start(h)
+    let _ = b.window.show(b.sides.len() - 1)
+    b.look()
+    .Done
+}
+
+fn Browser.carry_out(mut b: Browser, a: HomeAct) {
+    b.said = .Done
+    match a {
+        .Unlock => b.unlock()
+        .Lock => b.close()
+        .AddClub(fate) => b.said = b.add(b.out.invites[1], fate, false)
+        .AddLab => b.said = b.add(b.out.again, .Lives, b.slip is .AnyTwice)
+        .AddOther => b.said = b.add(b.out.other, .Lives, b.slip is .AnyKind)
+        .Show(c) => { let _ = b.window.show(c); b.look() }
+        .Read => {
+            let i = b.window.front
+            if i >= b.sides.len() { return }
+            step_side(mut b.sides[i], mut b.disk, b.pairs(i), b.now_ms, mut b.drawn, .Act { name: "talk", arg: general(b.sides[i].m) })
+            b.look()
+            b.save()
+        }
+        .Hear(c) => {
+            b.write(c)
+            let to = if b.slip is .OneConnection { 1 - c } else { c }
+            if to < b.sides.len() { carry_side(mut b.grace[c], mut b.theirs[c], shared(b.grace[c].m), mut b.sides[to], mut b.disk, b.now_ms, mut b.drawn) }
+            else { b.grace[c].flying.clear() }
+            b.settle(c)
+        }
+        .Stray(c) => {
+            if c >= b.sides.len() { return }
+            let from = b.grace[1 - c].clone()
+            let .Some(client) = from.shell.client else { return }
+            let packet = wrap(from.m.slot, arterial.Call { workspace: client.invite.workspace, from_id: client.me.id, at_ms: b.now_ms, op: .List }.sign(client.me))
+            if serve_side(b.sides[c], mut b.disk, b.now_ms, packet).is_none() { b.said = .Ignored }
+        }
+    }
+}
+
+/// Grace writes to #general of community `c`.
+fn Browser.write(mut b: Browser, c: u64) {
+    let pairs = shared(b.grace[c].m)
+    for event in [arterial.web.Event.Act { name: "talk", arg: general(b.grace[c].m) }, .Compose { text: "Hello from ${TITLES[c]}", file: .None }, .Tick] {
+        b.now_ms += 6_000
+        step_side(mut b.grace[c], mut b.theirs[c], pairs, b.now_ms, mut b.drawn, event.clone())
+    }
+}
+
+/// What a reload would find: the communities and what each holds.
+fn Browser.found(b: Browser) -> Vec<(str, Vec<arterial.Item>)> {
+    let files = std.hot.box_new<Disk>(b.saved.clone())
+    let count = std.hot.box_new<u64>(500)
+    let out: Vec<(str, Vec<arterial.Item>)> = []
+    provide { Draws(count), Toy(true), DiskStore(files, .Nothing) } {
+        for home in (try arterial.mailbox.come_back(b.out.network)).ok() ?? [] {
+            let items: Vec<arterial.Item> = []
+            provide { arterial.port.Store.Part(home.space) } {
+                if (try arterial.Client.open(arterial.Routes { tor: b.tor })).ok() is .Some(.Some(c)) { items = c.items.clone() }
+            }
+            out.push((home.entered.roster.name.clone(), items))
+        }
+    }
+    let _ = std.hot.box_into_inner<Disk>(files)
+    let _ = std.hot.box_into_inner<u64>(count)
+    out
+}
+
+impl verify.Sut<Homes, HomeAct> for Browser {
+    fn reset(mut b: Self) {
+        let slip = b.slip
+        let reached = std.mem.replace(mut b.reached, Map.new())
+        if reached.lookup("") is .Some(first) { b = first } else { let _ = reached.insert("", b.clone()) }
+        b.slip = slip
+        b.history = ""
+        b.reached = reached
+    }
+    fn apply(mut b: Self, a: HomeAct) fails { verify.Refused } {
+        // Every step is checked from the beginning, so the tabs after each history are remembered.
+        let history = "${b.history} $a"
+        let reached = std.mem.replace(mut b.reached, Map.new())
+        if reached.lookup(history) is .Some(then) { b = then } else {
+            b.carry_out(a)
+            b.history = history.clone()
+            reached.insert(history, b.clone())
+        }
+        b.reached = reached
+    }
+    fn observe(b: Self) -> Homes {
+        let found = b.found()
+        let s = Homes { open: b.sides.len() > 0, club: found.len() > 1, front: b.window.front, reading: [false; 2], got: [0; 2], unread: [0; 2]
+            direct: false, tor: false, strange: found.len() > 2 || b.sides.len() > 2, said: b.said }
+        for i in 0..std.num.min(found.len(), 2) {
+            let (name, items) = found[i]
+            if name != TITLES[i] { s.strange = true }
+            for item in items { if item.state is .Received && item.text == "Hello from ${TITLES[i]}" { s.got[i] += 1 } else { s.strange = true } }
+        }
+        for i in 0..std.num.min(b.sides.len(), 2) {
+            let side = b.sides[i]
+            s.unread[i] = b.window.seats[i].unread
+            s.reading[i] = side.shell.peer.is_some()
+            if b.window.seats[i].name != TITLES[i] { s.strange = true }
+            for item in if side.shell.client is .Some(c) { c.items.clone() } else { [] } { if item.text != "Hello from ${TITLES[i]}" { s.strange = true } }
+        }
+        for side in b.sides {
+            let record = if side.m.rooms is .Some(r) { r.tor.clone() } else { [] }
+            if arterial.web.Link.open(record, b.out.network) is .Some(link) { match link.way() { .Local => s.direct = true, .Tor => s.tor = true } }
+        }
+        s
+    }
+}
+
+/// The copies that must be caught, each with what it breaks.
+fn mixups() -> Vec<(Mixup, str)> {
+    [
+        (.OnePlace, "both communities use the same entries"), (.OneKey, "one community seals with the keys of the other")
+        (.OneRoster, "one mailbox has the roster of the other"), (.OneConnection, "a packet goes to the other community")
+        (.AnyKind, "Tor and Standard share a window"), (.AnyTwice, "one community is added twice")
+        (.SeenBehind, "messages count as read in a community that is not on screen")
+        (.TwoWrites, "a crash leaves half a community"), (.ForgetsClub, "a reload opens only the first community")
+    ]
+}
+
+fn apart(tor: bool) needs { std.test.Asserts } fails { arterial.mailbox.Unwelcome, arterial.port.Unavailable, std.Malformed, std.NotFound } {
+    let spec = verify.spec<Together, Homes, HomeAct>(Together { tor })
+    let space = spec.explore(.{ name: "communities", deadlock: true })
+    let b = Browser.new(outside(tor)?, tor, .Nothing)?
+    spec.try_conform(space, mut b, .{ name: "communities" }).assert_proved()
+}
+
+fn caught(tor: bool) needs { std.test.Asserts } fails { arterial.mailbox.Unwelcome, arterial.port.Unavailable, std.Malformed, std.NotFound } {
+    let spec = verify.spec<Together, Homes, HomeAct>(Together { tor })
+    let space = spec.explore(.{ name: "communities", deadlock: true })
+    let out = outside(tor)?
+    for (slip, what) in mixups() {
+        let broken = Browser.new(out, tor, slip)?
+        verify.breaks(what, spec.try_conform(space, mut broken, .{ name: "communities" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "two Standard communities in one window stay apart" { apart(false)? }
+
+test "two Tor communities in one window stay apart, and none beside them connects directly" { apart(true)? }
+
+test "a window that mixes two Standard communities is caught" { caught(false)? }
+
+test "a window that mixes two Tor communities, or Tor and Standard, is caught" { caught(true)? }
