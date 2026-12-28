@@ -140,7 +140,17 @@ blood=.toolchain/blood-0.0.24/blood
   a foreign conversation and inputs after closure. A 4 MB replay compares each batch with a separate
   record of the bytes that can pass the first gap. The sender model in
   `tor/snow_sender_tests.blood` checks credit, retries and acknowledgments across handoff.
-  `web/snow_tests.blood` checks deadlines and stale volunteer data.
+  `tor/patience_tests.blood` checks when data is repeated, against RFC 6298 computed in another way. Broken
+  cases: always half a second, a clock that measures nothing, and waits that do not grow. It also counts the
+  bytes on slow simulated lines.
+  `web/snow_tests.blood` checks which addresses leave in an offer, deadlines, the pace of tries, what the broker
+  is told about the router, and stale volunteer data. Broken cases: no address, home addresses, the address
+  behind the router, a volunteer that cannot be reached changes nothing, and the broker is asked too often.
+- **The network of a build** in `web/network_tests.blood`. 2,048 network files and builds: an ordinary build takes
+  only a file on this computer, one with the word `public` only a public file, and a check, release or CI
+  run never one. Broken cases: a build that needs no word, one that ignores who runs it, and one that
+  looks only at the entry. `web/check-build` shows the same with the real `web/bundle`, and catches a copy
+  that always says the word.
   `web/link_tests.blood` catches a switch to a direct route. The startup regression in
   `tor/client.blood` also checks that rolling the clock back after timeout
   cannot revive the link. These checks cover neither anonymity nor public Tor.
