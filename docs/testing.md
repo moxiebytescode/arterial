@@ -41,6 +41,11 @@ blood=.toolchain/blood-0.0.24/blood
 ### Exhaustive checks
 
 - **Files** in `web/files_tests.blood`. The one-part model tracks consent, the return address, the hash list, a failed write, retry and reload. A separate check tries all 16 combinations of owner and reader access at publication and at download. It drives the real file request, authorization, sealing, storage and decoding code. Broken copies send without a request, send to a helper as well, keep a damaged part or count a failed write. The three-member browser check observes the third tab’s incoming traffic, profile writes and part store. It also forces a storage failure and retries. The preparation model in `web/web_tests.blood` changes conversations, folders, windows, communities and access before finishing. It catches copies that use the current view, change the selection, lose progress or expose a fingerprint. The browser holds the second part while the sender opens another chat and community, then checks the original offer and the new draft.
+- **Files on several devices** in `web/shelves_tests.blood`. The owner and the reader have two devices each, and a helper
+  is connected. The owner’s devices come and go while three devices ask for one file. Requests and answers cross the real
+  connections in `web/peers.blood` and use the real authorization, sealing and storage code. Broken copies ask only the
+  owner’s first device, ask everyone, fill the reader’s other device, or keep the file from the owner’s own. The `devices` part of
+  the Standard checks and the `mesh` part of the Tor check close the first device and finish from the second, in Tor with a file half way.
 - Run `web/check tor tabs` for the transfer and reload checks in Chrome and Firefox on the private Tor network.
 - Run `web/check files` separately to transfer 256 MiB between Chrome profiles, reject one byte more, lock and reload partway through, send chat and compare the saved plaintext byte for byte. It reports elapsed times, renderer peak resident memory and the browser’s storage estimate.
   In one run with other checks active, import took 131.1 seconds and the transfer including reload took 131.8 seconds. A chat message arrived in 207 ms. The highest renderer readings before export were 230,884 KiB for the owner and 233,276 KiB for the reader. These are process high-water marks sampled before reload and at completion, excluding browser services and the export. The plaintext matched the input. During the separate 4 MiB Tor check, chat arrived in 291 ms in Chrome and 168 ms in Firefox. These are single observations, not latency bounds.
@@ -227,7 +232,7 @@ minutes. `TOR` and `TOR_GENCERT` name the standard programs, and `TESTNET_BASE` 
 | `many` | All 276 connections, chat and a file to 23 devices, then all connections after replacing one device |
 | `eight`, `slow` | Eight members have 28 connections, and a message is not held up by a file, also when the sender has 1 Mbit/s. They print the [measured numbers](tor-hosting.md#measured) |
 
-`web/check tor` runs the page. In `mesh`, two members each open two devices. With the creator away each sends a post and all four see each post once. Its
+`web/check tor` runs the page. In `mesh`, two members each open two devices. With the creator away each sends a post and all four see each post once. The first device of one member then sends a 4 MB file. The second downloads it, the first closes during the reader’s download, and the second gives the rest. Its
 `two` part has one member in two communities in one tab. A copy of the page that gives everything to the first community
 must deliver nothing in the second. In `admins`, the creator locks their tab and an admin invites a guest.
 After the admin locks their tab too, the guest and another member exchange messages. The guest model in

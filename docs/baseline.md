@@ -22,6 +22,8 @@ A member or admin can join with the same invite on up to three devices at once. 
 Connect each to the same community and wait for the notice on each. In Standard, pair each with
 the same helper. From then on they show new messages, including your own. Each keeps its earlier
 history, drafts and read marks to itself. Reconnect each within a week to catch up.
+A file you sent can be downloaded on your other devices while one that has it is online.
+In Standard, pair your devices with each other for that. A helper does not pass file data on.
 [Helpers can tell which device is active.](decisions.md#several-devices)
 
 ### Every tab helps

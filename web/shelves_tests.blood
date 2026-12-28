@@ -1,0 +1,164 @@
+/// One file, its owner's two devices, its reader's two devices and a helper. The file was added on the owner's first
+/// device. Every tab holds the entry. Requests and answers cross real `Peers`.
+namespace arterial.web
+
+@derive(Copy, Eq, Hash, Show)
+enum Held { Nothing, Wanted, Listed, Saved }
+
+/// `on`: which of the owner's devices are connected. `astray`: something went to a tab that had no part in it.
+@derive(Copy, Eq, Hash, Show)
+struct Shelves { on: [bool; 2], held: [Held; 4], astray: bool }
+
+/// Devices 0 and 1 are the owner's, 2 and 3 the reader's. Tab 4 is the helper.
+@derive(Copy, Eq, Show)
+enum Fetching { Toggle(u64), Take(u64), Ask(u64) }
+
+@derive(Copy)
+struct Lending {}
+impl verify.Named<Fetching> for Lending { fn action_name(_m: Self, a: Fetching) -> str { "$a" } }
+impl verify.Model<Shelves, Fetching> for Lending {
+    fn init(_m: Self, mut out: Vec<Shelves>) { out.push(Shelves { on: [true, true], held: [.Saved, .Nothing, .Nothing, .Nothing], astray: false }) }
+    fn actions(m: Self, s: Shelves, mut out: Vec<Fetching>) {
+        for a in [Fetching.Toggle(0), .Toggle(1), .Take(1), .Take(2), .Take(3), .Ask(1), .Ask(2), .Ask(3)] { if m.step(s, a).is_some() { out.push(a) } }
+    }
+    fn step(_m: Self, s: Shelves, a: Fetching) -> Option<Shelves> {
+        let n = s
+        match a {
+            .Toggle(i) => n.on[i] = !s.on[i]
+            .Take(i) => {
+                if s.held[i] != .Nothing || (i == 1 && !s.on[1]) { return .None }
+                n.held[i] = .Wanted
+            }
+            // Any connected device of the owner that has the whole file will do. Without one, nothing changes.
+            .Ask(i) => {
+                if s.held[i] is .Nothing | .Saved || (i == 1 && !s.on[1]) { return .None }
+                let lent = (i != 0 && s.on[0] && s.held[0] is .Saved) || (i != 1 && s.on[1] && s.held[1] is .Saved)
+                if lent { n.held[i] = if s.held[i] is .Wanted { .Listed } else { .Saved } }
+            }
+        }
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum Misplaced { None, FirstDevice, Everyone, FillsAll, OnlyOthers }
+
+struct Desks { on: [bool; 2], towns: Vec<Town>, clients: Vec<arterial.Client>, start: Vec<Explorer>, shelves: Vec<Explorer>, disks: Vec<Vec<u8>>, astray: bool, slip: Misplaced }
+
+fn Desks.new() -> Option<Desks> {
+    let who: Vec<u8> = [1, 1, 2, 2, 3]
+    // Number i has the owner's first device if bit 0 is set, and the second if bit 1 is.
+    let towns: Vec<Town> = []
+    for on in 0..4u64 {
+        let w = Town.new(who, [1, 2, 3])
+        for i in 0..2u64 { if on >> i & 1 == 0 { w.off(i) } }
+        for _ in 0..8u64 { w.pass(2000); w.nudge(); w.route(false, 9) }
+        let here = w.tabs.count({ t => t.p.ready })
+        if !w.tabs.all({ t => !t.p.ready || t.p.count() + 1 == here }) { return .None }
+        for t in mut w.tabs { t.orders = [] }
+        towns.push(move w)
+    }
+    let original = sample_copy("sample", b"abc")
+    original.owner = person(1).id
+    original.hashes = []
+    original.done = 0
+    let _ = original.append(b"abc")
+    let _ = original.finish()
+    let clients: Vec<arterial.Client> = []
+    let shelves: Vec<Explorer> = []
+    for n in who {
+        let c = town_client(n)?
+        c.items.push(arterial.Item { key: arterial.ItemKey { from_id: person(1).id, id: original.place }, peer: person(2).id, order: 1, at_ms: 1,
+            text: "", file: .Some(original.file.clone()), state: .Sent })
+        clients.push(move c)
+        shelves.push(Explorer {})
+    }
+    shelves[0].copies = [original.clone()]
+    let disk = original.store(0, b"abc")?
+    .Some(Desks { on: [true, true], towns, clients, start: shelves.clone(), shelves, disks: [disk, [], [], [], []], astray: false, slip: .None })
+}
+
+fn Desks.ask(mut d: Desks, i: u64) needs { arterial.port.Clock, arterial.port.Sealer, arterial.port.Entropy } {
+    if d.slip is .OnlyOthers && i == 1 { return }
+    let which = (if d.on[0] { 1u64 } else { 0 }) + if d.on[1] { 2 } else { 0 }
+    let w = d.towns[which].clone()
+    let .Some(call) = d.shelves[i].copies[0].ask(d.clients[i], person(9).id) else { return }
+    let owner = person(1).id
+    let to: To = match d.slip {
+        .FirstDevice => .One(if w.tabs[i].p.seats.find({ s => s.member == owner }) is .Some(s) { s.id } else { 0 })
+        .Everyone => .Everyone
+        _ => .Member(owner)
+    }
+    let request = note(1, false, 1)
+    request.bytes = arterial.pack(call)
+    let _ = w.post(i, to, false, request)
+    w.flow()
+    for t in 0..5u64 {
+        for (seat, _, packet) in w.mail(t) {
+            if t > 1 { d.astray = true }
+            let .Ok(heard) = try arterial.unpack<arterial.Call>(packet.bytes) else { assert false; return }
+            let said = d.shelves[t].answer(d.clients[t], heard, [])
+            if said is .Some(.Read(_, _)) { said = d.shelves[t].answer(d.clients[t], heard, d.disks[t]) }
+            let .Some(.Send(_, sealed)) = said else { continue }
+            let _ = w.post(t, .One(seat), true, Packet { id: packet.id.clone(), reply: true, rev: "1", bytes: sealed })
+        }
+    }
+    w.flow()
+    for t in 0..5u64 {
+        let heard = w.mail(t)
+        if t != i && !heard.is_empty() { d.astray = true }
+        if t != i || heard.is_empty() { continue }
+        // Two devices may both answer. The page takes the first.
+        let .Some(plain) = d.shelves[i].copies[0].open_answer(d.clients[i], call, heard[0].2.bytes) else { assert false; return }
+        if d.shelves[i].copies[0].hashes.is_empty() { assert d.shelves[i].copies[0].accept_hashes(plain); continue }
+        let .Some(bytes) = d.shelves[i].copies[0].store(0, plain) else { assert false; return }
+        d.disks[i] = bytes
+        d.shelves[i].copies[0].written(true)
+    }
+}
+
+impl verify.Sut<Shelves, Fetching> for Desks {
+    fn reset(mut d: Self) {
+        d.on = [true, true]
+        d.astray = false
+        d.shelves = d.start.clone()
+    }
+    fn apply(mut d: Self, a: Fetching) fails { verify.Refused } {
+        let h = std.hot.box_new<u64>(0)
+        provide { arterial.port.Clock.At(1), arterial.port.Entropy.Counting(h), arterial.port.Sealer.Experimental(secret("kem")) } {
+            match a {
+                .Toggle(i) => d.on[i] = !d.on[i]
+                .Take(i) => {
+                    let item = d.clients[i].items[0]
+                    let file = item.file ?? fail verify.Refused {}
+                    for j in 2..4u64 {
+                        if j == i || (d.slip is .FillsAll && i > 1) { d.shelves[j].choose(item, file, false) }
+                    }
+                    if i == 1 { d.shelves[1].choose(item, file, false) }
+                }
+                .Ask(i) => d.ask(i)
+            }
+        }
+        let _ = std.hot.box_into_inner<u64>(h)
+    }
+    fn observe(d: Self) -> Shelves {
+        let s = Shelves { on: d.on, held: [.Nothing; 4], astray: d.astray || !d.shelves[4].copies.is_empty() }
+        for i in 0..4u64 {
+            if d.shelves[i].copies.is_empty() { continue }
+            let f = d.shelves[i].copies[0]
+            s.held[i] = if f.whole() { Held.Saved } else if f.hashes.is_empty() { Held.Wanted } else { Held.Listed }
+        }
+        s
+    }
+}
+
+test "any connected device of the owner that has a file gives it, and each device asks for itself" {
+    let spec = verify.spec<Lending, Shelves, Fetching>(Lending {})
+    let space = spec.explore(.{ name: "files on several devices", deadlock: false })
+    let .Some(d) = Desks.new() else { assert false; return }
+    spec.try_conform(space, mut d, .{ name: "files on several devices" }).assert_proved()
+    for slip in [Misplaced.FirstDevice, .Everyone, .FillsAll, .OnlyOthers] {
+        d.slip = slip
+        verify.breaks("$slip", spec.try_conform(space, mut d, .{ name: "files on several devices" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

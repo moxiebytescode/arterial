@@ -52,6 +52,12 @@ The signed upload counts as the writer’s confirmation. The devices make the sa
 private invite. Only the entry travels this way, without file data. The original recipients still get their
 own uploads. A new device can collect entries still waiting, but cannot retrieve earlier history.
 
+File data stays on the device it was added on. A request goes to every connected device of the owner, and any that
+has the whole file answers. So if two have it, both send each part and the reader keeps the first. The owner’s
+other devices see the entry in Chat and can download it too. Every device asks and stores for itself, and a choice to
+accept or decline stays on that device. A Shared folder lives on the device that shared the file. The page says so.
+Only that device sends its entry to people who join later, so nobody gets two.
+
 ## Admins
 
 Only the creator can give or take back the role, in a charter signed with the ML-DSA key each member already pins.
