@@ -1,0 +1,139 @@
+/// The promise, without the frames' own types: a large packet of three pieces and a small one of two share
+/// one connection. Their pieces mix freely, each packet arrives whole, and a large one that was given up is
+/// forgotten. After one damaged frame nothing more is accepted.
+namespace arterial.web
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Came { Nothing, Small, Large, Dropped, Bad }
+@derive(Copy, Eq, Hash, Show)
+priv struct Lanes { large: u8, small: u8, came: Came }
+@derive(Copy, Eq, Show)
+priv enum Put { Large, Small, Drop, Damaged }
+
+@derive(Copy)
+priv struct TwoLanes {}
+
+impl verify.Named<Put> for TwoLanes { fn action_name(_m: Self, a: Put) -> str { "$a" } }
+
+impl verify.Model<Lanes, Put> for TwoLanes {
+    fn init(_m: Self, mut out: Vec<Lanes>) { out.push(Lanes { large: 0, small: 0, came: .Nothing }) }
+    fn actions(_m: Self, s: Lanes, mut out: Vec<Put>) {
+        if s.came is .Bad { return }
+        out.push(.Large); out.push(.Small); out.push(.Damaged)
+        if s.large > 0 { out.push(.Drop) }
+    }
+    fn step(_m: Self, s: Lanes, a: Put) -> Option<Lanes> {
+        if s.came is .Bad { return .None }
+        let n = s
+        n.came = .Nothing
+        match a {
+            .Large => { n.large = (s.large + 1) % 3; if s.large == 2 { n.came = .Large } }
+            .Small => { n.small = (s.small + 1) % 2; if s.small == 1 { n.came = .Small } }
+            .Drop => { if s.large == 0 { return .None }; n.large = 0; n.came = .Dropped }
+            .Damaged => n.came = .Bad
+        }
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum FrameSlip { Nothing, OneLane, DropUnsaid, CountRepeats, DamageUnseen }
+
+/// The real `Sealing` and `Opening`, each frame arriving in two parts.
+priv struct Sealed { s: Sealing, o: Opening, seen: Lanes, slip: FrameSlip }
+
+priv const TEST_ID: str = "0b5c6d8e-0000-4000-8000-000000000001"
+
+priv fn Sealed.start(slip: FrameSlip) -> Sealed {
+    Sealed { s: Sealing { key: [9; 32], count: 0 }, o: Opening.new([9; 32]), seen: Lanes { large: 0, small: 0, came: .Nothing }, slip }
+}
+
+priv fn many(byte: u8, n: u64) -> Vec<u8> {
+    let out = Vec.with_capacity(n)
+    for _ in 0..n { out.push(byte) }
+    out
+}
+
+/// The packet that travels in one lane.
+priv fn sample(large: bool) -> Packet {
+    Packet { id: TEST_ID, reply: large, rev: 258, bytes: many(if large { 7 } else { 8 }, if large { 40_000 } else { 20_000 }) }
+}
+
+priv fn Sealed.piece(mut t: Sealed, large: bool, at: u8) -> Vec<u8> {
+    let whole = sample(large).whole()
+    let from = at.to_u64() * PIECE
+    let last = from + PIECE >= whole.len()
+    let end = if last { whole.len() } else { from + PIECE }
+    t.s.frame(if large || t.slip is .OneLane { if last { .LargeEnd } else { .Large } } else { if last { .SmallEnd } else { .Small } }, whole[from..end])
+}
+
+impl verify.Sut<Lanes, Put> for Sealed {
+    fn reset(mut t: Self) { t = Sealed.start(t.slip) }
+    fn apply(mut t: Self, a: Put) fails { verify.Refused } {
+        if t.seen.came is .Bad || (a is .Drop && t.seen.large == 0) { fail verify.Refused {} }
+        let frame = match a {
+            .Large => t.piece(true, t.seen.large)
+            .Small => t.piece(false, t.seen.small)
+            .Drop => if t.slip is .DropUnsaid { t.s.frame(.Idle, "") } else { t.s.frame(.DropLarge, "") }
+            .Damaged => {
+                let f = t.s.frame(.Idle, "hello")
+                if !(t.slip is .DamageUnseen) { f[f.len() - 1] ^= 1 }
+                f
+            }
+        }
+        if t.slip is .CountRepeats { t.s.count = 0 }
+        t.o.feed(frame[..frame.len() / 2])
+        assert t.o.next() is .Nothing
+        t.o.feed(frame[frame.len() / 2..])
+        t.seen.came = match t.o.next() {
+            .Packet { large, packet } => {
+                if packet != sample(large) { .Bad } else { if large { .Large } else { .Small } }
+            }
+            .Bad(_) => .Bad
+            .Dropped => .Dropped
+            .Piece(id) => { assert id == .Some(TEST_ID); .Nothing }
+            .Nothing | .Idle(_) => .Nothing
+        }
+        match a {
+            .Large => t.seen.large = (t.seen.large + 1) % 3
+            .Small => t.seen.small = (t.seen.small + 1) % 2
+            .Drop => t.seen.large = 0
+            .Damaged => {}
+        }
+        if !(t.seen.came is .Bad) { assert t.o.next() is .Nothing }
+    }
+    fn observe(t: Self) -> Lanes { t.seen }
+}
+
+test "pieces of a small and a large packet mix, and each packet arrives whole or not at all" {
+    let spec = verify.spec<TwoLanes, Lanes, Put>(TwoLanes {})
+    let space = spec.explore(.{ name: "frames", deadlock: false })
+    let t = Sealed.start(.Nothing)
+    spec.try_conform(space, mut t, .{ name: "frames" }).assert_proved()
+    for (what, slip) in [("both sizes share one queue", FrameSlip.OneLane), ("a packet given up is joined to the next", .DropUnsaid),
+        ("two frames have the same number", .CountRepeats), ("a damaged frame passes", .DamageUnseen)] {
+        t = Sealed.start(slip)
+        verify.breaks(what, spec.try_conform(space, mut t, .{ name: "frames" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "a frame of a wrong size, an unknown kind or too much of one packet ends the connection" {
+    for size in [[0u8, 16], [64, 18]] {
+        let o = Opening.new([9; 32])
+        o.feed(size)
+        assert o.next() is .Bad(_)
+    }
+    // A small packet has room for 128 KiB and no more.
+    for (n, fits) in [(SMALL_MOST, true), (SMALL_MOST + 1, false)] {
+        let s = Sealing { key: [9; 32], count: 0 }
+        let o = Opening.new([9; 32])
+        o.feed(s.small(Packet { id: TEST_ID, reply: false, rev: 0, bytes: many(1, n) }.whole()))
+        let last: Heard = .Nothing
+        loop { last = o.next(); if !(last is .Piece(_)) { break } }
+        assert last is .Packet { .. } == fits
+        assert last is .Bad(_) != fits
+    }
+    for whole in [many(65, 44), many(200, 50), many(65, 50)] {
+        assert Packet.read(whole) is .None
+    }
+}

@@ -16,7 +16,7 @@ priv struct Road { small: Parcel, large: Parcel, chat: bool, bulk: bool, light: 
 
 /// `true` is the large request.
 @derive(Copy, Eq, Show)
-priv enum Turn { Ask(bool), Leaves(bool), Stuck(bool), Route(bool, bool), Step }
+priv enum Turn { Ask(bool), Leaves(bool), Stuck(bool), Moves(bool), Gone(bool), Route(bool, bool), Step }
 
 @derive(Copy)
 priv struct Roads { tor: bool }
@@ -47,7 +47,7 @@ priv fn Parcel.stop(p: Parcel) -> Parcel {
 impl verify.Model<Road, Turn> for Roads {
     fn init(m: Self, mut out: Vec<Road>) { out.push(m.first()) }
     fn actions(m: Self, _s: Road, mut out: Vec<Turn>) {
-        for big in [false, true] { out.push(.Ask(big)); out.push(.Leaves(big)); out.push(.Stuck(big)) }
+        for big in [false, true] { out.push(.Ask(big)); out.push(.Leaves(big)); out.push(.Stuck(big)); out.push(.Moves(big)); out.push(.Gone(big)) }
         if m.tor { for a in [false, true] { for b in [false, true] { out.push(.Route(a, b)) } } }
         out.push(.Step)
     }
@@ -66,6 +66,15 @@ impl verify.Model<Road, Turn> for Roads {
                 if !(p.stand is .Leaving) { return .None }
                 let after = if a is .Stuck(_) { p.stop() } else {
                     Parcel { stand: .Away, left: match (m.tor, big) { (false, false) => 1, (false, true) => 12, (true, false) => 1, (true, true) => 8 } }
+                }
+                if big { n.large = after } else { n.small = after }
+            }
+            // While a packet or its answer moves, its wait starts again. When nobody is left, it ends.
+            .Moves(big) | .Gone(big) => {
+                let p = if big { s.large } else { s.small }
+                if !(p.stand is .Leaving | .Away) { return .None }
+                let after = if a is .Gone(_) { p.stop() } else {
+                    Parcel { stand: p.stand, left: match (m.tor, p.stand, big) { (false, .Leaving, _) => 24, (true, .Leaving, _) => 4, (false, _, false) => 1, (false, _, true) => 12, (true, _, false) => 1, (true, _, true) => 8 } }
                 }
                 if big { n.large = after } else { n.small = after }
             }
@@ -93,7 +102,7 @@ impl verify.Model<Road, Turn> for Roads {
 }
 
 @derive(Copy, Eq)
-priv enum LinkSlip { Nothing, RecordLost, LossUnseen, ClockStands, SaysItLeft }
+priv enum LinkSlip { Nothing, RecordLost, LossUnseen, ClockStands, SaysItLeft, MoveUnseen, EndUnseen }
 
 /// The real `Link`. What happened to each request comes from its orders.
 priv struct Carried { l: Link, tor: bool, now: u64, seen: Road, until: [u64; 2], slip: LinkSlip }
@@ -150,6 +159,18 @@ impl verify.Sut<Road, Turn> for Carried {
                 }
                 t.pass(.Sent { id, left })
             }
+            .Moves(big) => {
+                if !(t.stand(big) is .Leaving | .Away) { fail verify.Refused {} }
+                let id: u64 = if big { 1 } else { 0 }
+                if t.stand(big) is .Leaving { t.until[id] = t.now + 60_000 } else {
+                    t.until[id] = t.now + match (t.tor, big) { (false, false) => 2_500, (false, true) => 30_000, (true, false) => 15_000, (true, true) => 120_000 }
+                }
+                if !(t.slip is .MoveUnseen) { t.pass(.Moving(id)) }
+            }
+            .Gone(big) => {
+                if !(t.stand(big) is .Leaving | .Away) { fail verify.Refused {} }
+                if !(t.slip is .EndUnseen) { t.pass(.Gone(if big { 1 } else { 0 })) }
+            }
             .Route(chat, bulk) => {
                 t.seen.chat = chat
                 t.seen.bulk = bulk
@@ -185,6 +206,8 @@ test "a request goes its community's one way, and its wait ends once and on time
             ("a Tor community uses another way", LinkSlip.RecordLost, true, verify.FailureKind.ConformReset),
             ("a lost route goes unseen", .LossUnseen, true, .ConformDrift),
             ("nobody watches the clock", .ClockStands, false, .ConformDrift),
+            ("a packet that moves is given up", .MoveUnseen, true, .ConformDrift),
+            ("a reader who left is waited for", .EndUnseen, true, .ConformDrift),
             ("a packet that stayed counts as sent", .SaysItLeft, false, .ConformDrift)] {
             if only_tor && !tor { continue }
             t = Carried.start(tor, slip)

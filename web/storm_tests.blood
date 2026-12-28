@@ -1,0 +1,88 @@
+/// Several real tabs in any weather, for what the small models leave out: more than two people, two browsers of
+/// one, lines that break at any moment and requests of any size at once. Afterwards the weather clears.
+namespace arterial.web
+
+/// One seed. Tabs 3 and 4 are two browsers of one member.
+fn weather(seed: u64) needs { std.test.Asserts } {
+    let rng = std.rand.seeded(seed)
+    let who: Vec<u8> = [1, 2, 3, 4, 4]
+    let w = Town.new(who, [1, 2, 3, 4])
+    let sent = 0u64
+    let asked: Vec<(u64, str)> = []
+    for _ in 0..250u64 {
+        w.pass(rng.below(3_000))
+        let t = rng.below(5)
+        match rng.below(16) {
+            0 => w.restart(t)
+            1 | 2 => if w.wires.len() > 0 { let i = rng.below(w.wires.len()); let e = rng.below(2); if w.wires[i].line[1] > 0 && w.wires[i].open[e] { w.close(i, e) } }
+            3 | 4 | 5 => {
+                sent += 1
+                let packet = note(sent, false, if rng.below(4) == 0 { 300_000 } else { rng.below(20_000) })
+                if w.post(t, if rng.below(2) == 0 { .Everyone } else { .Turn }, false, packet) { asked.push((t, packet.id)) }
+            }
+            6 => w.tell(t, .Tick)
+            7 | 8 | 9 => w.dial_in(rng.below(1_000))
+            _ => if w.wires.len() > 0 { let i = rng.below(w.wires.len()); w.arrive_and_report(i, rng.below(2)) }
+        }
+        if rng.below(3) == 0 { w.work() }
+        w.sweep()
+    }
+    // It clears: what is dialed connects, what is sent arrives, and clocks run.
+    for n in 0..60u64 {
+        w.pass(if n % 5 == 0 { DEAD_MS } else { 1_000 })
+        for t in 0..5u64 { w.tell(t, .Tick) }
+        for _ in 0..8u64 { w.dial_in(n) }
+        for _ in 0..12u64 { for i in 0..w.wires.len() { w.arrive_and_report(i, 0); w.arrive_and_report(i, 1) }; w.work() }
+        w.sweep()
+    }
+    // One whole line between any two tabs, and no other line that is up.
+    for a in 0..5u64 {
+        let up = 0u64
+        for l in w.tabs[a].p.lines { if l.stage is .Up { up += 1 } }
+        assert (seed, a, up, w.tabs[a].p.seats.len()) == (seed, a, 4, 4)
+        assert w.tabs[a].p.cargo.is_empty()
+    }
+    // Every request that was taken ended, unless Tor itself went away.
+    for (t, id) in asked { assert !w.tabs[t].p.cargo.any({ c => c.id == id }) }
+}
+
+/// Some dial connects. An address leads to one of the tabs that host it.
+fn Town.dial_in(mut w: Town, pick: u64) {
+    let open: Vec<u64> = []
+    for i in 0..w.wires.len() { if w.wires[i].open[0] && w.wires[i].line[1] == 0 { open.push(i) } }
+    if open.is_empty() { return }
+    let i = open[pick % open.len()]
+    let homes: Vec<u64> = []
+    for t in 0..w.tabs.len() { if person(w.tabs[t].who).id == w.wires[i].to { homes.push(t) } }
+    let t = homes[w.last % homes.len()]
+    if t == w.wires[i].ends[0] { w.close(i, 0); return }
+    w.connect(i, t)
+}
+
+fn Town.arrive_and_report(mut w: Town, i: u64, e: u64) {
+    if w.wires[i].flight[e].is_empty() || !w.wires[i].whole() { return }
+    let (t, line, from, back) = (w.wires[i].ends[e], w.wires[i].line[e], w.wires[i].ends[1 - e], w.wires[i].line[1 - e])
+    // Nothing more comes from a paused line.
+    if w.tabs[t].p.lines.any({ l => l.id == line && l.paused }) { return }
+    w.arrive(i, e)
+    w.tell(from, .Pending { line: back, bytes: 0 })
+}
+
+/// Every page answers what it was given.
+fn Town.work(mut w: Town) {
+    for t in 0..w.tabs.len() {
+        for (seat, ticket, packet) in w.mail(t) {
+            if ticket == 0 { continue }
+            if !packet.reply { let _ = w.post(t, .One(seat), false, Packet { id: packet.id.clone(), reply: true, rev: 0, bytes: many(2, packet.rev * 997 % 200_000) }) }
+            w.tell(t, .Served(ticket))
+        }
+        let orders = std.mem.take(mut w.tabs[t].orders)
+        for o in orders { if o is .Gone(id) { let more = w.tabs[t].p.forget(id, w.now); w.carry(t, more) } }
+    }
+}
+/// Dead wires are forgotten once both ends know.
+fn Town.sweep(mut w: Town) { w.wires.retain({ x => x.open[0] || (x.line[1] > 0 && x.open[1]) }) }
+
+test "after any weather every two tabs have one line and every request has ended" {
+    for seed in 0..12u64 { weather(seed) }
+}

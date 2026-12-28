@@ -1,0 +1,360 @@
+/// Tabs in a town: real `Peers`, and a network that does what a check tells it to. Bytes wait in a wire until
+/// they are moved. A wire that one end closed is dead, and the other end learns that only from its own clock.
+namespace arterial.web
+
+struct Tab { p: Peers, who: u8, orders: Vec<PeerOrder>, hosted: u64 }
+/// `ends` are the two tabs, the dialer first. `line` is what each calls this wire.
+struct Wire { ends: [u64; 2], line: [u64; 2], to: arterial.Id, open: [bool; 2], flight: [Vec<u8>; 2] }
+struct Town { tabs: Vec<Tab>, wires: Vec<Wire>, now: u64, last: u64 }
+
+const NORTH_SECRET: arterial.Key = arterial.Key { raw: [5; 32] }
+fn town_card(n: u8) -> arterial.Entry { card_of(n, 90) }
+
+/// One tab for each of `who`. `roster` says whom they all know.
+fn Town.new(who: Vec<u8>, roster: Vec<u8>) -> Town {
+    let cards: Vec<arterial.Entry> = []
+    for n in roster { cards.push(town_card(n)) }
+    let tabs: Vec<Tab> = []
+    for n in who {
+        let known = cards.clone()
+        if !roster.contains(n) { known.push(town_card(n)) }
+        if Peers.open(arterial.Key { raw: [n; 32] }, workspace_key(90), arterial.tor_record(b"north", NORTH_SECRET), known) is .Some(p) {
+            tabs.push(Tab { p, who: n, orders: [], hosted: 0 })
+        }
+    }
+    let w = Town { tabs, wires: [], now: 1_000_000, last: 0 }
+    for t in 0..w.tabs.len() { w.tell(t, .Tor(true)) }
+    w
+}
+
+fn Town.dice(mut w: Town) -> [u8; 32] { w.last += 1; std.crypto.sha256("town ${w.last}") }
+
+fn Town.tell(mut w: Town, t: u64, move input: PeerInput) {
+    let dice = w.dice()
+    let orders = w.tabs[t].p.step(input, w.now, dice)
+    w.carry(t, orders)
+}
+
+/// Does what a tab ordered. What the page or Tor would do with the rest is kept for the check.
+fn Town.carry(mut w: Town, t: u64, orders: Vec<PeerOrder>) {
+    for o in orders {
+        match o {
+            .Dial { member, .. } => {
+                w.last += 1
+                let line = w.last
+                w.wires.push(Wire { ends: [t, t], line: [line, 0], to: member, open: [true, true], flight: [[], []] })
+                w.tell(t, .Dialed { member, line })
+            }
+            .Write { line, bytes } => if w.end_of(t, line) is .Some((i, e)) {
+                if w.wires[i].open[1 - e] { w.wires[i].flight[1 - e].push_bytes(bytes) }
+            }
+            .Hang { line, .. } => if w.end_of(t, line) is .Some((i, e)) { w.wires[i].open[e] = false }
+            .Host { .. } => w.tabs[t].hosted += 1
+            _ => w.tabs[t].orders.push(o.clone())
+        }
+    }
+}
+
+fn Town.end_of(w: Town, t: u64, line: u64) -> Option<(u64, u64)> {
+    for i in 0..w.wires.len() { for e in 0..2u64 { if w.wires[i].ends[e] == t && w.wires[i].line[e] == line { return .Some((i, e)) } } }
+    .None
+}
+
+fn Wire.whole(w: Wire) -> bool { w.open[0] && w.open[1] && w.line[1] > 0 }
+
+/// The wire that tab `t` is dialing on, or dialed last.
+fn Town.dialed(w: Town, t: u64, to: u8) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..w.wires.len() { if w.wires[i].ends[0] == t && w.wires[i].to == person(to).id && w.wires[i].open[0] { found = .Some(i) } }
+    found
+}
+
+/// The dial on wire `i` reaches tab `t`, and the hello leaves.
+fn Town.connect(mut w: Town, i: u64, t: u64) {
+    w.last += 1
+    w.wires[i].ends[1] = t
+    w.wires[i].line[1] = w.last
+    let (from, line) = (w.wires[i].ends[0], w.wires[i].line[0])
+    let caller = person(w.tabs[from].who).sign
+    w.tell(t, .Incoming { line: w.wires[i].line[1], caller })
+    w.tell(from, .Opened(line))
+}
+
+/// Everything in flight to one end arrives.
+fn Town.arrive(mut w: Town, i: u64, e: u64) {
+    let bytes = std.mem.take(mut w.wires[i].flight[e])
+    if bytes.is_empty() || !w.wires[i].open[e] { return }
+    w.tell(w.wires[i].ends[e], .Bytes { line: w.wires[i].line[e], bytes })
+}
+
+fn Town.close(mut w: Town, i: u64, e: u64) {
+    w.wires[i].open[e] = false
+    w.tell(w.wires[i].ends[e], .Closed(w.wires[i].line[e]))
+}
+
+/// Moves everything until nothing is on its way.
+fn Town.flow(mut w: Town) {
+    for _ in 0..10_000u64 {
+        let moved = false
+        for i in 0..w.wires.len() {
+            for e in 0..2u64 {
+                if w.wires[i].flight[e].len() > 0 { moved = true; w.arrive(i, e) }
+                // All of it arrived there.
+                if moved && w.wires[i].whole() { w.tell(w.wires[i].ends[1 - e], .Pending { line: w.wires[i].line[1 - e], bytes: 0 }) }
+            }
+        }
+        if !moved { return }
+    }
+    assert false
+}
+
+/// Time passes. Lines on whole wires are not silent, whatever their tabs did. Every rest is over.
+fn Town.pass(mut w: Town, ms: u64) {
+    w.now += ms
+    for i in 0..w.wires.len() {
+        if !w.wires[i].whole() { continue }
+        for e in 0..2u64 {
+            for l in mut w.tabs[w.wires[i].ends[e]].p.lines {
+                if l.id == w.wires[i].line[e] { l.heard_ms = w.now; l.since_ms = w.now; l.moved_ms = w.now }
+            }
+        }
+    }
+    for t in mut w.tabs { for c in mut t.p.contacts { c.next_ms = 0 } }
+}
+
+/// Lets every tab dial whom it wants to.
+fn Town.nudge(mut w: Town) { for t in 0..w.tabs.len() { w.tell(t, .Served(0)) } }
+
+fn Town.restart(mut w: Town, t: u64) {
+    for i in 0..w.wires.len() { for e in 0..2u64 { if w.wires[i].ends[e] == t && w.wires[i].line[e] > 0 { w.wires[i].open[e] = false } } }
+    w.tell(t, .Tor(false))
+    w.tell(t, .Tor(true))
+}
+
+// Two tabs.
+
+/// Two people's tabs. Each dials the other whenever it has no line at all, so there are two directions, named
+/// by who dials. This is one direction, as its dialer sees it. `Lost` and `Stale`: the other end is gone and
+/// the dialer does not know. `Stale(true)`: that was the other tab's present run.
+@derive(Copy, Eq, Hash, Show)
+enum Mine { No, Calling, Helloed, Up, Lost, Stale(bool) }
+/// The same direction at the tab that was dialed.
+@derive(Copy, Eq, Hash, Show)
+enum Theirs { No, Greeted, Up }
+/// What the dialed tab still has from an earlier dial that is dead.
+@derive(Copy, Eq, Hash, Show)
+enum Old { No, Greeted, Up(bool) }
+
+@derive(Copy, Eq, Hash, Show)
+struct Two { mine: [Mine; 2], theirs: [Theirs; 2], old: [Old; 2], calm: bool }
+
+/// `Break(d, s)`: the line that `d` dialed breaks, and only `s` hears of it. At most one dead line of each
+/// direction and one old run is left over at a time. The storm below has no such limit.
+@derive(Copy, Eq, Show)
+enum Beat { Calm, Stay, Connect(u64), Welcome(u64), Ready(u64), Notice(u64), Break(u64, u64), Restart(u64) }
+
+@derive(Copy, Eq)
+enum PairRule { Arterial, KeepBoth, EachDropsTheirs, DeadUnseen }
+
+@derive(Copy)
+struct TwoTabs { rule: PairRule }
+
+/// The tab that was dialed closes direction `d`, or loses it.
+fn Two.lose_theirs(mut n: Two, d: u64) {
+    n.theirs[d] = .No
+    n.mine[d] = match n.mine[d] { .Helloed => .Lost, .Up => .Stale(true), _ => n.mine[d] }
+}
+/// It closes the proved line of that direction, which may be a dead one.
+fn Two.drop_theirs(mut n: Two, d: u64) { if n.theirs[d] is .Up { n.lose_theirs(d) } else { n.old[d] = .No } }
+fn Two.has_theirs(n: Two, d: u64) -> bool { n.theirs[d] is .Up || n.old[d] is .Up(true) }
+fn Two.has_mine(n: Two, d: u64) -> bool { n.mine[d] is .Up | .Stale(true) }
+
+impl verify.Named<Beat> for TwoTabs { fn action_name(_m: Self, a: Beat) -> str { "$a" } }
+impl verify.Model<Two, Beat> for TwoTabs {
+    fn init(_m: Self, mut out: Vec<Two>) { out.push(Two { mine: [.Calling, .Calling], theirs: [.No, .No], old: [.No, .No], calm: false }) }
+    fn actions(m: Self, x: Two, mut out: Vec<Beat>) {
+        let all: Vec<Beat> = [.Calm, .Stay]
+        for i in 0..2u64 { for a in [Beat.Connect(i), .Welcome(i), .Ready(i), .Notice(i), .Break(i, 0), .Break(i, 1), .Restart(i)] { all.push(a) } }
+        for a in all { if m.step(x, a).is_some() { out.push(a) } }
+    }
+    fn step(m: Self, x: Two, a: Beat) -> Option<Two> {
+        let n = x
+        match a {
+            .Calm => { if x.calm { return .None }; n.calm = true }
+            .Stay => { if !x.calm { return .None } }
+            .Connect(d) => {
+                if !(x.mine[d] is .Calling) { return .None }
+                n.mine[d] = .Helloed
+                n.theirs[d] = .Greeted
+            }
+            .Welcome(d) => {
+                if !(x.mine[d] is .Helloed) { return .None }
+                n.mine[d] = .Up
+                let drops = match m.rule { .KeepBoth => false, .EachDropsTheirs => true, _ => d == 0 }
+                if drops && n.has_theirs(1 - d) { n.drop_theirs(1 - d) }
+            }
+            .Ready(d) => {
+                if !(x.mine[d] is .Up) || !(x.theirs[d] is .Greeted) { return .None }
+                n.theirs[d] = .Up
+                if n.old[d] is .Up(true) { n.old[d] = .No }
+                let drops = match m.rule { .KeepBoth => false, .EachDropsTheirs => true, _ => d == 1 }
+                if drops && n.has_mine(1 - d) { n.drop_theirs(d) }
+            }
+            .Notice(s) => {
+                if m.rule is .DeadUnseen { return .None }
+                if x.mine[s] is .Lost | .Stale(_) { n.mine[s] = .No }
+                n.old[1 - s] = .No
+                if n == x { return .None }
+            }
+            .Break(d, s) => {
+                if x.calm || !(x.mine[d] is .Helloed | .Up) || x.theirs[d] is .No { return .None }
+                if s != d { n.lose_theirs(d) } else {
+                    if !(x.old[d] is .No) { return .None }
+                    n.old[d] = if x.theirs[d] is .Up { .Up(true) } else { .Greeted }
+                    n.mine[d] = .No
+                    n.theirs[d] = .No
+                }
+            }
+            .Restart(s) => {
+                let o = 1 - s
+                if x.calm || !(x.old[s] is .No) || x.mine[o] is .Stale(false) { return .None }
+                n.old[s] = match x.theirs[s] { .No => .No, .Greeted => .Greeted, .Up => .Up(false) }
+                n.theirs[s] = .No
+                n.mine[s] = .No
+                n.mine[o] = match x.mine[o] { .Helloed => .Lost, .Up | .Stale(_) => .Stale(false), _ => x.mine[o] }
+                n.theirs[o] = .No
+                n.old[o] = .No
+            }
+        }
+        for s in 0..2u64 {
+            if n.mine[s] is .No && !(n.theirs[1 - s] is .Up) && !(n.old[1 - s] is .Up(_)) { n.mine[s] = .Calling }
+        }
+        .Some(n)
+    }
+}
+
+@derive(Copy)
+enum One { Line }
+impl verify.Temporal<Two, Beat, One, u8> for TwoTabs {
+    fn law(_m: Self, a: Beat) -> Option<u8> {
+        match a { .Calm => .Some(0), .Connect(i) => .Some(1 + i.to_u8()), .Welcome(i) => .Some(3 + i.to_u8()), .Ready(i) => .Some(5 + i.to_u8()), .Notice(i) => .Some(7 + i.to_u8()), _ => .None }
+    }
+    fn law_bit(_m: Self, law: u8) -> u8 { law }
+    fn properties(_m: Self, mut props: Vec<verify.Property<One>>, mut fair: Vec<verify.Fairness<u8>>) {
+        props.push(.EventuallyAlways { pred: .Line })
+        for law in 0..9u8 { fair.push(.Weak { law }) }
+    }
+    fn holds(_m: Self, _g: One, x: Two) -> bool {
+        let whole = 0u64
+        for d in 0..2u64 {
+            if !(x.old[d] is .No) { return false }
+            if x.mine[d] is .Up && x.theirs[d] is .Up { whole += 1 } else if !(x.mine[d] is .No && x.theirs[d] is .No) { return false }
+        }
+        x.calm && whole == 1
+    }
+}
+
+/// The real `Peers` at both ends. A slip gives both tabs the same idea of who is lower, or stops their clocks.
+struct TwoReal { w: Town, calm: bool, rule: PairRule }
+
+fn pair_of_people() -> Vec<u8> { if person(1).id.raw[0] < person(2).id.raw[0] { [1, 2] } else { [2, 1] } }
+
+fn TwoReal.start(rule: PairRule) -> TwoReal {
+    let who = pair_of_people()
+    let t = TwoReal { w: Town.new(who, who), calm: false, rule }
+    let same: Option<u8> = match rule { .KeepBoth => .Some(255), .EachDropsTheirs => .Some(0), _ => .None }
+    if same is .Some(b) { for x in mut t.w.tabs { x.p.card.id = arterial.Id { raw: [b; 16] } } }
+    t
+}
+
+fn TwoReal.wire(t: TwoReal, d: u64) -> Option<u64> { t.w.dialed(d, t.w.tabs[1 - d].who) }
+
+/// The tab's lines that the other member dialed, on a wire that is whole or not.
+fn TwoReal.inbound(t: TwoReal, s: u64, whole: bool) -> Vec<PeerStage> {
+    let out: Vec<PeerStage> = []
+    for l in t.w.tabs[s].p.lines {
+        if !l.dialed && t.w.end_of(s, l.id) is .Some((i, _)) && t.w.wires[i].whole() == whole { out.push(l.stage) }
+    }
+    out
+}
+
+impl verify.Sut<Two, Beat> for TwoReal {
+    fn reset(mut t: Self) { t = TwoReal.start(t.rule) }
+    fn apply(mut t: Self, a: Beat) fails { verify.Refused } {
+        t.w.pass(1)
+        match a {
+            .Calm => { if t.calm { fail verify.Refused {} }; t.calm = true }
+            .Stay => { if !t.calm { fail verify.Refused {} } }
+            .Connect(d) => {
+                let .Some(i) = t.wire(d) else { fail verify.Refused {} }
+                if t.w.wires[i].line[1] > 0 { fail verify.Refused {} }
+                t.w.connect(i, 1 - d)
+                t.w.arrive(i, 1)
+            }
+            .Welcome(d) => {
+                let .Some(i) = t.wire(d) else { fail verify.Refused {} }
+                if t.w.wires[i].flight[0].is_empty() { fail verify.Refused {} }
+                t.w.arrive(i, 0)
+            }
+            .Ready(d) => {
+                let .Some(i) = t.wire(d) else { fail verify.Refused {} }
+                if t.w.wires[i].flight[1].is_empty() { fail verify.Refused {} }
+                t.w.arrive(i, 1)
+            }
+            .Notice(s) => {
+                t.w.pass(DEAD_MS)
+                if !(t.rule is .DeadUnseen) { t.w.tell(s, .Tick) }
+            }
+            .Break(d, s) => {
+                let .Some(i) = t.wire(d) else { fail verify.Refused {} }
+                if t.calm { fail verify.Refused {} }
+                t.w.close(i, if s == d { 0 } else { 1 })
+            }
+            .Restart(s) => { if t.calm { fail verify.Refused {} }; t.w.restart(s) }
+        }
+        t.w.pass(1)
+        t.w.nudge()
+        // A dead wire loses what was in it.
+        for x in mut t.w.wires { if !x.whole() { x.flight = [[], []] } }
+    }
+    fn observe(t: Self) -> Two {
+        let x = Two { mine: [.No, .No], theirs: [.No, .No], old: [.No, .No], calm: t.calm }
+        for d in 0..2u64 {
+            let far = t.w.tabs[1 - d].p.run
+            for l in t.w.tabs[d].p.lines {
+                if !l.dialed || l.member != person(t.w.tabs[1 - d].who).id { continue }
+                let whole = t.w.end_of(d, l.id) is .Some((i, _)) && t.w.wires[i].whole()
+                let present = t.w.tabs[d].p.seats.any({ s => s.id == l.seat && s.run == far })
+                x.mine[d] = match l.stage { .Calling => .Calling, .Helloed => if whole { .Helloed } else { .Lost }, .Up => if whole { .Up } else { .Stale(present) }, _ => .No }
+            }
+            for stage in t.inbound(1 - d, true) { x.theirs[d] = if stage is .Up { .Up } else { .Greeted } }
+            let now_run = t.w.tabs[d].p.run
+            let same = t.w.tabs[1 - d].p.seats.any({ s => s.run == now_run && t.w.tabs[1 - d].p.lines.any({ l => l.seat == s.id && !l.dialed && !(t.w.end_of(1 - d, l.id) is .Some((i, _)) && t.w.wires[i].whole()) }) })
+            for stage in t.inbound(1 - d, false) { x.old[d] = if stage is .Up { .Up(same) } else { .Greeted } }
+        }
+        x
+    }
+}
+
+fn two_tabs(rule: PairRule) -> verify.Proof<Beat> needs { std.test.Asserts } {
+    let spec = verify.spec<TwoTabs, Two, Beat>(TwoTabs { rule })
+    spec.try_liveness(spec.explore(.{ name: "two tabs", deadlock: true }), .{ name: "two tabs" })
+}
+
+test "two tabs that stay end with exactly one line, whoever dialed first and whoever broke off" {
+    two_tabs(.Arterial).assert_proved()
+    for (what, rule) in [("a second line stays", PairRule.KeepBoth), ("each end closes the other's line", .EachDropsTheirs), ("a dead line is never noticed", .DeadUnseen)] {
+        verify.breaks(what, two_tabs(rule), .{ kind: .Some(.Liveness) }).assert_caught()
+    }
+}
+
+test "the real tabs dial, prove, close and notice exactly as the model of two tabs says" {
+    let spec = verify.spec<TwoTabs, Two, Beat>(TwoTabs { rule: .Arterial })
+    let space = spec.explore(.{ name: "two tabs", deadlock: true })
+    let t = TwoReal.start(.Arterial)
+    spec.try_conform(space, mut t, .{ name: "two tabs" }).assert_proved()
+    for (what, rule) in [("a second line stays", PairRule.KeepBoth), ("each end closes the other's line", .EachDropsTheirs), ("a dead line is never noticed", .DeadUnseen)] {
+        t = TwoReal.start(rule)
+        verify.breaks(what, spec.try_conform(space, mut t, .{ name: "two tabs" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

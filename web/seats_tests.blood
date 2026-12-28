@@ -1,0 +1,210 @@
+/// Who may sit where: up to three browsers of one member meet one tab, and strangers knock.
+namespace arterial.web
+
+/// `here`: that browser has a line. `silent`: lines of runs that ended without a word. `pushed`: somebody who was
+/// there lost their seat to another.
+@derive(Copy, Eq, Hash, Show)
+struct Row { here: [bool; 3], silent: u8, calm: bool, pushed: bool }
+/// After `Calm` the third browser is gone and the other two stay.
+@derive(Copy, Eq, Show)
+enum Sit { Calm, Stay, Come(u64), Restart(u64), Leave(u64), Wait }
+@derive(Copy, Eq)
+enum SeatRule { Arterial, OneSeat, NewestOut, SilentStays }
+@derive(Copy)
+struct Rows { rule: SeatRule }
+
+fn Row.taken(x: Row) -> u8 {
+    let n = x.silent
+    for h in x.here { if h { n += 1 } }
+    n
+}
+
+impl verify.Named<Sit> for Rows { fn action_name(_m: Self, a: Sit) -> str { "$a" } }
+impl verify.Model<Row, Sit> for Rows {
+    fn init(_m: Self, mut out: Vec<Row>) { out.push(Row { here: [false, false, false], silent: 0, calm: false, pushed: false }) }
+    fn actions(m: Self, x: Row, mut out: Vec<Sit>) {
+        let all: Vec<Sit> = [.Calm, .Stay, .Wait]
+        for i in 0..3u64 { all.push(.Come(i)); all.push(.Restart(i)); all.push(.Leave(i)) }
+        for a in all { if m.step(x, a).is_some() { out.push(a) } }
+    }
+    fn step(m: Self, x: Row, a: Sit) -> Option<Row> {
+        let n = x
+        match a {
+            .Calm => { if x.calm || x.here[2] { return .None }; n.calm = true }
+            .Stay => { if !x.calm { return .None } }
+            // It comes, or is turned away and tries again later.
+            .Come(i) => {
+                if x.here[i] || (x.calm && i == 2) { return .None }
+                let seats: u8 = if m.rule is .OneSeat { 1 } else { 2 }
+                if x.taken() < seats { n.here[i] = true }
+                else if x.silent > 0 && !(m.rule is .SilentStays) { n.silent -= 1; n.here[i] = true }
+                else if m.rule is .OneSeat | .NewestOut {
+                    for j in 0..3u64 { if x.here[j] { n.here[j] = false; n.pushed = true; break } }
+                    n.here[i] = true
+                }
+            }
+            .Restart(i) => { if x.calm || !x.here[i] || x.silent > 0 { return .None }; n.here[i] = false; n.silent += 1 }
+            .Leave(i) => { if x.calm || !x.here[i] { return .None }; n.here[i] = false }
+            .Wait => { if x.silent == 0 || m.rule is .SilentStays { return .None }; n.silent = 0 }
+        }
+        .Some(n)
+    }
+}
+
+@derive(Copy)
+enum BothSit { Both }
+impl verify.Temporal<Row, Sit, BothSit, u8> for Rows {
+    fn law(_m: Self, a: Sit) -> Option<u8> { match a { .Calm => .Some(0), .Come(i) => .Some(1 + i.to_u8()), .Wait => .Some(4), _ => .None } }
+    fn law_bit(_m: Self, law: u8) -> u8 { law }
+    fn properties(_m: Self, mut props: Vec<verify.Property<BothSit>>, mut fair: Vec<verify.Fairness<u8>>) {
+        props.push(.EventuallyAlways { pred: .Both })
+        for law in 0..5u8 { fair.push(.Weak { law }) }
+    }
+    fn holds(_m: Self, _p: BothSit, x: Row) -> bool { !x.pushed && (!x.calm || (x.here[0] && x.here[1])) }
+}
+
+/// Tab 0 is the one they come to. Each browser is a real tab too.
+struct RealRow { w: Town, calm: bool, slip: SeatRule }
+fn RealRow.start(slip: SeatRule) -> RealRow { RealRow { w: Town.new([1, 2, 2, 2], [1, 2]), calm: false, slip } }
+
+/// The whole wire from browser `i` to tab 0.
+fn RealRow.wire(t: RealRow, i: u64) -> Option<u64> { t.w.wires.find_index({ x => x.ends[0] == i + 1 && x.ends[1] == 0 && x.whole() }) }
+
+impl verify.Sut<Row, Sit> for RealRow {
+    fn reset(mut t: Self) { t = RealRow.start(t.slip) }
+    fn apply(mut t: Self, a: Sit) fails { verify.Refused } {
+        // Longer than a tab may be silent, but nobody looks at the clock yet.
+        t.w.pass(SILENT_AFTER_MS)
+        t.w.nudge()
+        match a {
+            .Calm => { if t.calm { fail verify.Refused {} }; t.calm = true }
+            .Stay => { if !t.calm { fail verify.Refused {} } }
+            .Come(i) => {
+                let .Some(d) = t.w.dialed(i + 1, 1) else { fail verify.Refused {} }
+                if t.w.wires[d].line[1] > 0 { fail verify.Refused {} }
+                if t.slip is .SilentStays { for l in mut t.w.tabs[0].p.lines { l.heard_ms = t.w.now } }
+                t.w.connect(d, 0)
+                t.w.flow()
+                // Turned away: the browser hears that its call ended.
+                if !t.w.wires[d].open[1] { t.w.close(d, 0) }
+            }
+            .Restart(i) => {
+                if t.wire(i) is .None { fail verify.Refused {} }
+                t.w.restart(i + 1)
+            }
+            .Leave(i) => {
+                let .Some(d) = t.wire(i) else { fail verify.Refused {} }
+                t.w.close(d, 0)
+                t.w.close(d, 1)
+                t.w.pass(GRACE_MS)
+                // Only the grace of this one may end here.
+                for l in mut t.w.tabs[0].p.lines { l.heard_ms = t.w.now }
+                t.w.tell(0, .Tick)
+                for l in mut t.w.tabs[0].p.lines { l.heard_ms = 0 }
+            }
+            .Wait => {
+                t.w.pass(DEAD_MS)
+                if !(t.slip is .SilentStays) { t.w.tell(0, .Tick) }
+                t.w.pass(GRACE_MS)
+                t.w.tell(0, .Tick)
+            }
+        }
+        // A browser whose line the tab closed hears it.
+        for i in 0..t.w.wires.len() { if t.w.wires[i].ends[1] == 0 && t.w.wires[i].line[1] > 0 && !t.w.wires[i].open[1] && t.w.wires[i].open[0] { t.w.close(i, 0) } }
+    }
+    fn observe(t: Self) -> Row {
+        let x = Row { here: [false, false, false], silent: 0, calm: t.calm, pushed: false }
+        for i in 0..3u64 { x.here[i] = t.wire(i) is .Some(_) }
+        for l in t.w.tabs[0].p.lines { if !l.dialed && !(t.w.end_of(0, l.id) is .Some((i, _)) && t.w.wires[i].whole()) { x.silent += 1 } }
+        x
+    }
+}
+
+test "two browsers of one member that stay both sit, a silent one makes room, and a live one is never pushed out" {
+    for (what, rule) in [("", SeatRule.Arterial), ("one seat for each member", .OneSeat), ("the newest pushes out a live one", .NewestOut), ("a silent run keeps its seat", .SilentStays)] {
+        let spec = verify.spec<Rows, Row, Sit>(Rows { rule })
+        let proof = spec.try_liveness(spec.explore(.{ name: "seats", deadlock: true }), .{ name: "seats" })
+        if rule is .Arterial { proof.assert_proved() } else { verify.breaks(what, proof, .{ kind: .Some(.Liveness) }).assert_caught() }
+    }
+}
+
+test "the real tab seats browsers as the model says" {
+    let spec = verify.spec<Rows, Row, Sit>(Rows { rule: .Arterial })
+    let space = spec.explore(.{ name: "seats", deadlock: true })
+    let t = RealRow.start(.Arterial)
+    spec.try_conform(space, mut t, .{ name: "seats" }).assert_proved()
+    t = RealRow.start(.SilentStays)
+    verify.breaks("a silent run keeps its seat", spec.try_conform(space, mut t, .{ name: "seats" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+/// Each Tor client starts without an address, so each one must be told to host it.
+@derive(Copy, Eq, Hash, Show)
+struct Address { up: bool, hosted: bool }
+@derive(Copy, Eq, Show)
+enum Change { Up, Down, Work }
+@derive(Copy)
+struct Addresses {}
+impl verify.Named<Change> for Addresses { fn action_name(_m: Self, a: Change) -> str { "$a" } }
+impl verify.Model<Address, Change> for Addresses {
+    fn init(_m: Self, mut out: Vec<Address>) { out.push(Address { up: false, hosted: false }) }
+    fn actions(_m: Self, _x: Address, mut out: Vec<Change>) { for a in [Change.Up, .Down, .Work] { out.push(a) } }
+    fn step(_m: Self, x: Address, a: Change) -> Option<Address> {
+        .Some(match a { .Up => Address { up: true, hosted: true }, .Down => Address { up: false, hosted: false }, .Work => x })
+    }
+}
+/// With `once`, only the first client is told.
+struct RealAddress { w: Town, up: bool, hosted: bool, ups: u64, once: bool }
+fn RealAddress.start(once: bool) -> RealAddress {
+    let w = Town.new([1], [1, 2])
+    w.tell(0, .Tor(false))
+    RealAddress { w, up: false, hosted: false, ups: 0, once }
+}
+impl verify.Sut<Address, Change> for RealAddress {
+    fn reset(mut t: Self) { t = RealAddress.start(t.once) }
+    fn apply(mut t: Self, a: Change) fails { verify.Refused } {
+        let before = t.w.tabs[0].hosted
+        match a {
+            .Up => {
+                t.up = true
+                t.w.tell(0, .Tor(true))
+                t.hosted = t.w.tabs[0].hosted == before + 1 && (!t.once || t.ups == 0)
+                t.ups += 1
+            }
+            .Down => { t.up = false; t.hosted = false; t.w.tell(0, .Tor(false)) }
+            .Work => { t.w.pass(IDLE_MS); t.w.tell(0, .Tick) }
+        }
+        if !(a is .Up) { assert t.w.tabs[0].hosted == before }
+    }
+    fn observe(t: Self) -> Address { Address { up: t.up, hosted: t.hosted } }
+}
+
+test "every new Tor link hosts the address again, with a new run" {
+    let spec = verify.spec<Addresses, Address, Change>(Addresses {})
+    let space = spec.explore(.{ name: "hosting", deadlock: true })
+    let t = RealAddress.start(false)
+    spec.try_conform(space, mut t, .{ name: "hosting" }).assert_proved()
+    t = RealAddress.start(true)
+    verify.breaks("hosted only once", spec.try_conform(space, mut t, .{ name: "hosting" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+
+    let w = Town.new([1], [1, 2])
+    let first = w.tabs[0].p.run
+    let dice = w.dice()
+    let o = w.tabs[0].p.step(.Tor(true), w.now, dice)
+    assert w.tabs[0].p.run != first
+    if o[0] is .Host { seed, factor, callers } {
+        assert seed == person(1).sign_secret && factor == arterial.onion_factor(arterial.tor_record(b"north", NORTH_SECRET), person(1).sign)
+        assert callers.contains(person(1).sign) && callers.contains(person(2).sign) && callers.len() == 2
+    } else { assert false }
+}
+
+fn Town.call_in(mut w: Town, line: u64, who: u8) { w.tell(0, .Incoming { line, caller: person(who).sign }) }
+
+test "each caller has two unproved lines, and everybody unknown has two together" {
+    let w = Town.new([1], [1, 2, 3])
+    // Member 2 calls without end, and so do ten unknown people.
+    for n in 0..20u64 { w.call_in(1000 + n, 2); w.call_in(1100 + n, (100 + n % 10).to_u8()) }
+    w.call_in(2000, 3)
+    let inbound: Vec<u64> = []
+    for l in w.tabs[0].p.lines { if !l.dialed { inbound.push(l.id) } }
+    assert inbound == [1018, 1118, 1019, 1119, 2000]
+}
