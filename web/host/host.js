@@ -271,9 +271,45 @@ titlebar.addEventListener("dblclick", event => {
 
 const drafts = new Map();
 
+// Focuses the first of `places` that can take it. Each is an element or a selector.
+function land(...places) {
+  for (const place of places) {
+    const el = place && typeof place === "string" ? document.querySelector(place) : place;
+    if (!el) continue;
+    el.focus({preventScroll:true});
+    if (document.activeElement === el) return;
+  }
+}
+
+// A selector for the control that takes the place of `el` when its pane is painted again.
+function spotOf(el) {
+  if (el?.id) return "#" + CSS.escape(el.id);
+  const {act:action, arg} = el?.dataset ?? {};
+  return action ? "[data-act=" + CSS.escape(action) + "]" + (arg === undefined ? "" : "[data-arg=" + JSON.stringify(arg) + "]") : "";
+}
+
+// Without this, a dialog gives the focus back to a control that was painted over or hidden meanwhile, and the
+// keyboard starts again at the top of the page. In the capture phase, before anything acts on the press.
+let opener = "";
+document.addEventListener("click", event => {
+  const pressed = event.target.closest("button, summary");
+  if (!pressed || pressed.closest("dialog")) return;
+  opener = spotOf(pressed);
+  if (!pressed.closest("#me .menu")) return;
+  closeMenu();
+  land("#me > summary");
+  opener = "#me > summary";
+}, true);
+document.addEventListener("close", () => {
+  const now = document.activeElement;
+  // A control inside the closed dialog may keep the focus until the next frame.
+  if (now === document.body || !now.checkVisibility()) land(opener,"#titlebar","#home");
+}, true);
+
 function paint(pane, html) {
   const el = $(PANES[pane]);
-  const focused = el.contains(document.activeElement) ? document.activeElement.id : "";
+  const active = el.contains(document.activeElement) ? document.activeElement : null;
+  const focused = active && spotOf(active);
   // Keep the control under the pointer and let an in-flight beat finish
   // when several replies arrive together or the chart rolls over.
   if (el.id === "dock" && el.firstElementChild?.matches(".pulse")) {
@@ -300,7 +336,8 @@ function paint(pane, html) {
   const directory = el.querySelector(".explorer")?.dataset.dir;
   const editing = el.querySelector("#file-value");
   const editMode = el.querySelector(".file-editor")?.dataset.mode;
-  const caret = focused === "file-search" ? document.activeElement.selectionStart : null;
+  const chosen = spotOf(el.querySelector("[data-selected=true] .entry"));
+  const caret = focused === "#file-search" ? document.activeElement.selectionStart : null;
   keepDrafts(el);
   const thread = el.id === "thread";
   const peer = thread && el.querySelector("ol")?.dataset.peer;
@@ -326,7 +363,9 @@ function paint(pane, html) {
     if (editing && $("file-value") && editMode === el.querySelector(".file-editor")?.dataset.mode) $("file-value").value = editing.value;
   }
   if (el === titlebar || el.id === "dock") wireExplorer();
-  if (focused) $(focused)?.focus({preventScroll:true});
+  // What had the focus may be gone: a file was accepted, or its details closed.
+  if (active) land(active,focused,editMode ? "[data-act=files-edit][data-arg=" + editMode + "]" : "",chosen,
+    el.id === "account" ? "#me > summary" : "",el.id === "dock" ? ".crumbs button:last-child" : "",el.id === "thread" ? el : "","#titlebar");
   if (caret !== null) $("file-search")?.setSelectionRange(caret, caret);
   if (thread && (atEnd || peer !== el.querySelector("ol")?.dataset.peer)) el.scrollTop = el.scrollHeight;
 }
@@ -336,6 +375,17 @@ function keepDrafts(el) {
   if (form) drafts.set(form.dataset.peer, $("text").value);
   for (const box of el.querySelectorAll("[data-draft]")) drafts.set("poll/" + box.dataset.draft, box.value);
 }
+
+// A phone’s keyboard shortens the conversation. The newest message stays in view if it was there.
+// A scroll that comes with a new height is the browser’s, not the person’s.
+let atNewest = true, height = 0;
+$("thread").addEventListener("scroll", ({target:el}) => {
+  if (el.clientHeight === height) atNewest = el.scrollHeight - el.scrollTop - height < 80;
+});
+new ResizeObserver(([{target:el}]) => {
+  height = el.clientHeight;
+  if (atNewest) el.scrollTop = el.scrollHeight;
+}).observe($("thread"));
 
 // Puts a community on screen. Every pane is emptied first, because `paint` carries things over from what it
 // replaces.
@@ -565,7 +615,6 @@ function sendPoll() {
 
 document.addEventListener("click", (event) => {
   const id = event.target.closest("button")?.id;
-  if (event.target.closest("#me .menu button")) closeMenu();
   if (id === "import-file" || id === "first-import") return $("local-file").click();
   if (id === "ask") return sendPoll();
   if (id === "restore-file") return $("open-export").click();
@@ -586,6 +635,7 @@ document.addEventListener("click", (event) => {
     $("file-value")?.select?.();
   }
   if (action === "files-select" && arg) document.querySelector(".inspector .primary")?.focus({preventScroll:true});
+  if (action === "files-open") land(".inspector .primary");
   if (action === "files-dir") document.querySelector(".crumbs button:last-child")?.focus();
   if (action === "answers") $("asking").querySelector(".answer:last-of-type")?.focus();
   if (action === "poll-open") $("question")?.focus();
@@ -681,7 +731,7 @@ document.addEventListener("submit", async (event) => {
 // keeps one for each member.
 function launch(at, invite, onion, network, pair) {
   const tab = call("app_open", at, switcher, utf8.encode(invite), Number(onion), utf8.encode(network), pair);
-  if (!tab) return stop("Cannot open profile", onion ? "Invalid Tor invite or changed or missing network pin. No connection was made." : "Invalid saved workspace.");
+  if (!tab) return stop("Cannot open profile", onion ? "Invalid Tor invite or changed or missing network pin. No connection was made." : "This saved community could not be read.");
   return tab;
 }
 

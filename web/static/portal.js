@@ -259,7 +259,9 @@ function manageInvites() {
       showInvite(slot);
       openInvites(true);
     } catch (error) {
-      if (!stopped) $("inviteError").textContent = error.message;
+      if (stopped) return;
+      $("inviteError").textContent = error.message;
+      land("#guest");
     } finally { $("makeInvite").disabled = $("closeInvite").disabled = $("existingInvite").disabled = false; }
   };
   $("copyGuest").onclick = async () => {
@@ -339,8 +341,6 @@ function manageCommunities() {
   $("addSave").onclick = add;
   $("closeAdding").onclick = () => dialog.close();
   dialog.oncancel = event => { if (busy) event.preventDefault(); };
-  // A menu entry that opened this is hidden again, and cannot take the focus back.
-  dialog.onclose = () => { if (!$("communities").contains(document.activeElement)) $("me")?.querySelector("summary").focus(); };
 }
 
 // Opens every community of the profile. The first one is on screen.
@@ -390,6 +390,7 @@ function openProfile(ats) {
   if (stopped) return;
   showHome(first);
   if (first.member && vault.used) manageKeys(vault);
+  land("#nav-chat","#connection","#links summary");
 }
 
 function importListings() {
@@ -495,7 +496,7 @@ function networkStart() {
 }
 
 async function enter(action, selectedId = null) {
-  const gate = $("gate");
+  const gate = $("gate"), pressed = document.activeElement;
   if (gate.inert) return;
   clearChoices();
   $("resume").hidden = action !== "resume";
@@ -510,6 +511,12 @@ async function enter(action, selectedId = null) {
     gate.inert = false;
     gate.removeAttribute("aria-busy");
     if ($("choices") && !$("choices").hidden) $("matches").firstChild.focus();
+    else if (gate.isConnected) {
+      // On to what is still missing, or else the password.
+      const unset = {radio:() => !gate.querySelector("[name=route]:checked"),checkbox:box => !box.checked};
+      const missing = [...gate.querySelectorAll("input,textarea")].find(box => box.checkVisibility() && (unset[box.type] ?? (() => !box.value))(box));
+      land(missing,"#pass",pressed);
+    }
   }
 }
 
@@ -750,6 +757,8 @@ async function boot() {
   if (location.hash === "#join") history.replaceState(null, "", location.href.split("#")[0]);
   $("gate").inert = false;
   for (const id of ["create","accept","resume","volunteer"]) $(id).onclick = () => enter(id);
+  // Someone who returns, or follows a guest link, has one thing to fill in.
+  if ($("new").hidden) land("#ticket","#pass","#resume");
   document.body.dataset.ready = "yes";
 }
 boot().catch(crash);

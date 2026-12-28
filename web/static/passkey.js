@@ -150,6 +150,5 @@ function manageKeys(open) {
   });
   $("closeKeys").onclick = () => dialog.close();
   dialog.oncancel = event => { if (busy) event.preventDefault(); };
-  dialog.onclose = () => $("me")?.querySelector("summary").focus();
   document.body.dataset.keys = "yes";
 }

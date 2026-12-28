@@ -186,7 +186,7 @@ Corners are square everywhere. Draw icons for Arterial in its 64-unit SVG view b
 
 **System bar and window.** The bar holds the community name, then icon buttons for connection, Tor, connections, lock, help and the member menu. Invitations live in Chat and Directory. The connection and Tor icons change shape with their state, and every icon button carries its state in its accessible name and tooltip. The member menu at the right edge shows the name and leads to the Directory listing, Settings, **Add a community**, profile help and, for a profile that opens with a passkey or security key, **Unlock keys**. The title bar puts minimize, resize and close after the app name. Hide resize on small screens. Close turns red on hover.
 
-**Buttons and fields.** A stamp brightens on hover. A secondary action has a 1px border and fills with a warm gray on hover. Keyboard focus uses a 2px accent outline offset by 2px, flush against textareas. Profile access sets Create, Join and Unlock as tabs and underlines the pressed choice in red. Put labels above fields and errors beside the affected task.
+**Buttons and fields.** A stamp brightens on hover. A secondary action has a 1px border and fills with a warm gray on hover. Keyboard focus uses a 2px accent outline offset by 2px, flush against textareas. Profile access sets Create, Join and Unlock as tabs and underlines the pressed choice in red. Put labels above fields and errors beside the affected task. A refused form moves the focus to the first field still empty. When a control disappears, the focus goes to what replaced it or to what opened the dialog.
 
 **Community access.** A fresh browser starts on Create. Saved profiles start on Unlock, and a guest tab opens Join once. Show the community and member name after a valid paste. Keep the password and key choices beside the same field label. Invite opens a separate dialog so the private invite stays apart from volunteer tickets.
 
@@ -196,7 +196,7 @@ Corners are square everywhere. Draw icons for Arterial in its 64-unit SVG view b
 
 **Chat and Directory.** Mark the selected conversation with a red rule on its left. Keep the thread header visible while messages scroll. Limit each message to the smaller of 75% and 560px on wider screens, or 88% on narrow screens. In Directory, pair the profile visibility explanation with its button inside one outlined group. Separate members with rules. Show part of a key beside a name only where two people share that name.
 
-**Files.** Show the current folder path above the file list. On narrow screens, place locations in one row and let the selected file fill the window. When opened from Chat, keep the destination and Cancel visible above the toolbar.
+**Files.** Show the current folder path above the file list. On narrow screens, place locations in one row, mark the current one underneath, and let the selected file fill the window. When opened from Chat, keep the destination and Cancel visible above the toolbar.
 
 **Polls.** The form replaces the composer in the open room and gives the half-written message back afterwards. In the thread a poll is one card. Each answer is a button with its count, its voters and a bar behind the words. An outline marks the member's own choice.
 
