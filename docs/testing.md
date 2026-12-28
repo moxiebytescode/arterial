@@ -296,8 +296,11 @@ code. `FIREFOX` names the program if `firefox` is not on the path. Firefox hides
 direct links need multicast DNS (UDP port 5353) on this computer. A firewall that drops it makes that part fail.
 
 `e2e/rules.blood`, part of `web/check peers`, checks three rules that live in the page's JavaScript, where
-no Blood test sees them. It runs the real page, then copies with one rule taken out. The run fails unless
-every copy is caught.
+no Blood test sees them. Three independent profiles run the original and permissive pages
+(`signatures`), both early-reply copies (`durability`), and both held-file cases (`revision`).
+Every copy must be caught. Each held write still gets the full 1.5-second observation window.
+The community checks split the live switching and reload sequence (`switching`) from the
+broken routing and transport separation cases (`isolation`).
 
 | Rule | How it is checked | Copies that must be caught |
 | --- | --- | --- |
@@ -319,7 +322,7 @@ copies above drop the rule too, since a changed script no longer matches the has
 The passkeys part of `web/check peers` uses Chrome's simulated keys. It also runs a copy of the page that keeps the profile
 key when a key is removed. There the removed key must get in again, so the new profile key is what keeps it out.
 
-The communities part of `web/check peers` runs two communities in one tab. It must fail for a copy that sends frames over the
+The community checks in `web/check peers` run two communities in one tab. They must fail for a copy that sends frames over the
 link of whichever community is on screen, and for one that checks signatures with that community's keys. With `EARLIER`, the
 profile starts in the earlier page, and that page opens it once more after the second community was added. Its Tor
 communities use a stand-in for the network.
@@ -356,7 +359,10 @@ The existing nine community mixups and three address faults still have to be cau
   as before. Only Blood's interpreter can hand a test a `std.Tape`,
   so such a test carries the tag `tape` and runs in a second pass. The optimized pass refuses an untagged one, which
   fails the run.
-- **`web/check peers` runs its parts at the same time.** Each part has its own directory and its own Chrome profiles.
+- **Local runs use the same scenario list as CI.** Each part has its own directory and profiles.
+  The launcher runs up to seven Chrome or two Firefox scenarios at once. A single browser command
+  checks a control and clicks it, or focuses a field and inserts text in Firefox. Chrome retains
+  its native input command. The driver retries only when the page confirms it took no action.
 
 ### Measuring test execution
 
@@ -392,11 +398,11 @@ can restore them, and version tags start from scratch.
 The build job runs the policy checks and packages the plain page with the three
 browser drivers. Each browser job verifies the archive digest before extracting
 it and runs its scenarios in a separate encrypted mount. Each line of
-`.github/browser-plan` starts a job. The scenarios on a line share a loopback
-server, with at most two Firefox scenarios at a time. More jobs can reduce
+`.github/browser-plan` starts a job. Jobs that need the localhost origin start one
+loopback server for their scenarios. More jobs can reduce
 elapsed time at the cost of more runner minutes and possible queueing.
 
-`e2e/pipeline_tests.blood` checks all 22 browser and scenario combinations
+`e2e/pipeline_tests.blood` checks all 28 browser and scenario combinations
 against the plan. Every supported pair occurs exactly once. Only Chrome runs
 the passkey check. Copies missing or repeating the direct connection scenario
 must fail. GitHub runs the generated matrix with fail-fast disabled. The
