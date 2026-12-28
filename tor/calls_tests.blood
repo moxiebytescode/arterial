@@ -1,6 +1,8 @@
-/// A host and its callers on a small network inside the test. The clients are real. The relays are not: they
-/// follow tor-spec and rend-spec on their own, with their own half of every key exchange, and they can lose
-/// an acknowledgment, refuse, fall silent or die. Time passes only when a test says so.
+/// A host and its callers on a small network inside the test. The clients are real. The relays are not: their
+/// half of the key exchange and what they do with each command are written here from tor-spec and rend-spec.
+/// Encryption, digests and parsing come from the client's own modules, which `tor/check-host` compares with
+/// standard Tor. Relays can lose an acknowledgment, refuse, fall silent or die. Time passes only when a test
+/// says so.
 namespace tor
 
 const CALLS_RUN: u64 = 86_400
@@ -12,11 +14,12 @@ fn calls_key(label: str, n: u64) -> [u8; 32] { sha3(["calls test", label, int8(n
 
 /// What a relay does with an introduction for a point it holds.
 @derive(Copy, Eq, Hash, Show)
-enum CallsFate { Works, LosesAck, Refuses, Unlisted }
+enum CallsFate { Works, LosesAck, Refuses, Silent, Unlisted }
 
 struct CallsPage { blinded: [u8; 32], revision: u64, document: Vec<u8> }
 
-struct CallsRelay { relay: Relay, secret: [u8; 32], alive: bool, fate: CallsFate, pages: Vec<CallsPage> }
+/// A relay that is not `alive` closes everything. A `mute` one takes every cell and lets nothing out again.
+struct CallsRelay { relay: Relay, secret: [u8; 32], alive: bool, mute: bool, fate: CallsFate, pages: Vec<CallsPage> }
 
 @derive(Copy, Eq)
 enum CallsRole { Path, Point([u8; 32]), Meeting([u8; 20]), Joined(u64) }
@@ -57,7 +60,7 @@ fn calls_town(count: u64) -> CallsTown {
             rsa: array20(calls_key("relay rsa", n)[0..20]), ed: std.crypto.ed25519_public(calls_key("relay ed", n)), ntor: std.crypto.x25519_public(secret)
             addr: [10, 0, 0, (n + 1).to_u8()], port: 9001, hsdir: true, weight: 1000
         }
-        relays.push(CallsRelay { relay, secret, alive: true, fate: .Works, pages: [] })
+        relays.push(CallsRelay { relay, secret, alive: true, mute: false, fate: .Works, pages: [] })
     }
     CallsTown { now: (CALLS_LIST + 60) * 1000, relays, ends: [], circuits: [], next: 1, wire: [], asked: [], unheard: [] }
 }
@@ -159,6 +162,7 @@ fn CallsTown.say(mut t: CallsTown, i: u64, hop: u64, command: u8, stream: u64, d
 
 /// Wraps `body` in the layers of the first `count` relays.
 fn CallsTown.pass_back(mut t: CallsTown, i: u64, count: u64, move body: Vec<u8>) fails { Bad } {
+    if t.circuits[i].at.any({ n => t.relays[n].mute }) { return }
     for k in 0..count { t.circuits[i].hops[count - 1 - k].out.apply(mut body.items.slice_mut(0, CELL_BODY)) }
     let (end, id) = (t.circuits[i].end, t.circuits[i].id)
     t.deliver(end, id, 3, body)?
@@ -172,6 +176,7 @@ fn CallsTown.last_says(mut t: CallsTown, i: u64, command: u8, stream: u64, data:
 fn CallsTown.cut(mut t: CallsTown, uid: u64, tell: bool) fails { Bad } {
     let i = t.circuits.find_index({ x => x.uid == uid }) ?? return
     let gone = t.circuits.try_remove(i) ?? return
+    if gone.at.any({ n => t.relays[n].mute }) { return }
     if gone.role is .Joined(other) { t.cut(other, true)? }
     if tell { t.deliver(gone.end, gone.id, 4, [0u8])? }
 }
@@ -236,6 +241,7 @@ fn CallsTown.find(t: CallsTown, end: u64, id: u32) -> Option<u64> { t.circuits.f
 /// A relay cell from the client. The relay whose digest fits acts on it. If none fits, it is for the other client.
 fn CallsTown.forward(mut t: CallsTown, i: u64, move body: Vec<u8>) fails { Bad } {
     for k in 0..t.circuits[i].hops.len() {
+        if t.relays[t.circuits[i].at[k]].mute { return }
         t.circuits[i].hops[k].back.apply(mut body.items.slice_mut(0, CELL_BODY))
         if body[1] != 0 || body[2] != 0 { continue }
         let plain = body.clone()
@@ -261,6 +267,7 @@ fn CallsTown.obey(mut t: CallsTown, i: u64, hop: u64, command: u8, stream: u64, 
             t.asked.push((end, named.ed))
             let n = t.relay_at(data[0..data.len - 88]) ?? { t.cut(uid, true)?; return }
             if !t.relays[n].alive { t.cut(uid, true)?; return }
+            if t.relays[n].mute { return }
             let (next, answer) = t.relays[n].shake(data[data.len - 84..], calls_key("fresh", t.next))?
             t.next += 1
             t.say(i, hop, 15, 0, answer)?
@@ -285,6 +292,7 @@ fn CallsTown.obey(mut t: CallsTown, i: u64, hop: u64, command: u8, stream: u64, 
         34 => {
             let key = array32(data[23..55])
             let fate = t.relays[here].fate
+            if fate is .Silent { return }
             let found = t.circuits.find_index({ x => x.role == .Point(key) && x.at[x.at.len() - 1] == here })
             if fate is .Refuses || found.is_none() { t.say(i, hop, 40, 0, [0u8, 1, 0])?; return }
             t.last_says(found ?? 0, 35, 0, data)?
@@ -371,12 +379,17 @@ fn CallsTown.settle(mut t: CallsTown) fails { Bad } {
 fn CallsTown.wait(mut t: CallsTown, seconds: u64) fails { Bad } {
     t.settle()?
     for _ in 0..seconds {
-        t.now += 1000
-        for e in 0..t.ends.len() {
-            t.ends[e].c.tick(t.now)?
-            t.ends[e].heard.append_move(t.ends[e].c.take_events())
-        }
+        t.tick()?
         t.settle()?
+    }
+}
+
+/// One second passes for every client.
+fn CallsTown.tick(mut t: CallsTown) fails { Bad } {
+    t.now += 1000
+    for e in 0..t.ends.len() {
+        t.ends[e].c.tick(t.now)?
+        t.ends[e].heard.append_move(t.ends[e].c.take_events())
     }
 }
 
@@ -631,11 +644,11 @@ fn calls_reach(mut t: CallsTown, kind: CallsKind, stage: CallsStage) -> (u64, u3
     (who, id ?? fail Bad { why: "no such circuit" }, held)
 }
 
-/// A real introduction for the point of client `h`, as its relay passes it on.
-fn calls_introduction(t: CallsTown, h: u64) -> Vec<u8> fails { Bad } {
+/// A real introduction for the first point of client `h`, as its relay passes it on. Call number `n` wants to meet at `meeting`.
+fn calls_introduction(t: CallsTown, h: u64, n: u64, meeting: Relay) -> Vec<u8> fails { Bad } {
     let keys = t.ends[h].c.service[0].points[0].keys
     let intro = Intro { relay: t.ends[h].c.service[0].points[0].relay, auth: keys.auth, enc: keys.enc }
-    introduce(intro, calls_key("one time", 9), t.ends[h].c.service[0].subs[0], [9; 20], t.relays[3].relay, calls_pass(1))?
+    introduce(intro, calls_key("one time", n), t.ends[h].c.service[0].subs[0], [n.to_u8(); 20], meeting, calls_pass(1))?
 }
 
 fn CallsDesk.ask(d: CallsDesk, a: CallsCase) -> CallsOutcome fails { Bad } {
@@ -656,7 +669,7 @@ fn CallsDesk.ask(d: CallsDesk, a: CallsCase) -> CallsOutcome fails { Bad } {
         2 => [120]
         3 => [6]
         4 | 5 | 39 => []
-        35 if a.kind is .Point => calls_introduction(t, who)?
+        35 if a.kind is .Point => calls_introduction(t, who, 9, t.relays[3].relay)?
         37 if !t.unheard.is_empty() => t.unheard.clone()
         38 => [0]
         40 => [0, 0, 0]
@@ -688,7 +701,7 @@ fn CallsTown.far_says(mut t: CallsTown, i: u64, command: u8, stream: u64, data: 
     // The deaf caller never put its layer on.
     if t.ends[end].c.circuits[k].hops.len() == t.ends[end].c.circuits[k].path.len() {
         let conn = t.ends[end].c.conns[0]
-        t.ends[end].c.circuits[k].hops.push(met(conn.tried, conn.secret, t.unheard)?)
+        t.ends[end].c.circuits[k].hops.push(meet_any(conn.tried, conn.secret, t.unheard)?)
     }
     let _ = t.ends[end].c.relay_send(k, command, stream, data)
     t.collect()?
@@ -736,7 +749,7 @@ struct CallsTry { points: [CallsFate; 3], port: u16, member: bool }
 struct CallsEnding { tried: Option<CallsTry>, answered: bool, connected: bool, told: bool, strangers: bool }
 
 const CALLS_BEFORE: CallsEnding = CallsEnding { tried: .None, answered: false, connected: false, told: false, strangers: false }
-const CALLS_FATES: [CallsFate; 4] = [.Works, .LosesAck, .Refuses, .Unlisted]
+const CALLS_FATES: [CallsFate; 5] = [.Works, .LosesAck, .Refuses, .Silent, .Unlisted]
 
 @derive(Copy)
 struct CallsAttempt {}
@@ -761,7 +774,7 @@ impl verify.Model<CallsEnding, CallsTry> for CallsAttempt {
 }
 
 @derive(Copy, Eq)
-enum CallsFault { Nothing, UnlistedUsed, NewKeys, OnlyLastPoint, AnyPort }
+enum CallsFault { Nothing, UnlistedUsed, NewKeys, OnlyLastPoint, AnyPort, WaitsForever }
 
 /// A service that stands still with three points, and a caller who has no relay list yet.
 struct CallsPhone { t: CallsTown, fault: CallsFault, seen: CallsEnding }
@@ -782,12 +795,20 @@ fn CallsPhone.dial(p: CallsPhone, a: CallsTry) -> CallsEnding fails { Bad } {
     t.asked = []
     let conn = t.ends[1].c.connect(calls_onion(), a.port, t.now, 1, if a.member { calls_pass(1) } else { .None })
     let tried = 0u64
-    while t.step()? {
-        for x in mut t.ends[1].c.conns {
-            if p.fault is .NewKeys && x.tried.len() > tried && tried > 0 { x.secret = calls_key("another", x.tried.len()) }
-            tried = x.tried.len()
-            if p.fault is .OnlyLastPoint && tried > 1 { x.tried = [x.tried[tried - 1]]; tried = 1 }
+    // Time matters only to a caller who waits for a silent point.
+    let seconds = if a.points.any({ f => f is .Silent }) { 17u64 } else { 0 }
+    loop {
+        while t.step()? {
+            for x in mut t.ends[1].c.conns {
+                if p.fault is .NewKeys && x.tried.len() > tried && tried > 0 { x.secret = calls_key("another", x.tried.len()) }
+                tried = x.tried.len()
+                if p.fault is .OnlyLastPoint && tried > 1 { x.tried = [x.tried[tried - 1]]; tried = 1 }
+            }
         }
+        if seconds == 0 || t.ends[1].heard.contains(.Connected(conn)) { break }
+        seconds -= 1
+        if p.fault is .WaitsForever { for x in mut t.ends[1].c.circuits { x.since_ms = t.now + 1000 } }
+        t.tick()?
     }
     CallsEnding {
         tried: .Some(a), answered: t.asked.any({ x => x.0 == 0 }), connected: t.ends[1].heard.contains(.Connected(conn))
@@ -804,14 +825,14 @@ impl verify.Sut<CallsEnding, CallsTry> for CallsPhone {
 test "a member gets through if any listed point passes the call on, and nobody else gets anything" {
     let spec = verify.spec<CallsAttempt, CallsEnding, CallsTry>(CallsAttempt {})
     let space = spec.explore(.{ name: "attempt", deadlock: false })
-    assert space.states_len() == 1 + 64 * 4
+    assert space.states_len() == 1 + 125 * 4
     let t = calls_town(8)
     let _ = t.host([calls_member(1)])?
     let _ = t.enter()
     let p = CallsPhone { t, fault: .Nothing, seen: CALLS_BEFORE }
     spec.try_conform(space, mut p, .{ name: "attempt" }).assert_proved()
     for (what, fault) in [("a point that the relay list does not have is used", CallsFault.UnlistedUsed), ("every introduction has a new key", .NewKeys),
-        ("only the last tried point is checked", .OnlyLastPoint), ("a wrong port opens", .AnyPort)] {
+        ("only the last tried point is checked", .OnlyLastPoint), ("a wrong port opens", .AnyPort), ("a silent point is waited for", .WaitsForever)] {
         p.fault = fault
         verify.breaks(what, spec.try_conform(space, mut p, .{ name: "attempt" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
     }
@@ -874,6 +895,52 @@ test "two of eight relays die, callers still get through, and lost points are re
     assert t.ends[e].heard.contains(.Connected(again))
 }
 
+test "two of eight relays fall silent without closing anything, and callers still get through" (seed: u64) {
+    let dice = std.rand.seeded(seed)
+    let t = calls_town(8)
+    let _ = t.host([calls_member(1)])?
+    let e = t.enter()
+    t.list(e, CALLS_LIST, [])?
+    // One introduction circuit stays whole. The host cannot tell when the others go silent, and without any no call arrives.
+    let whole = t.circuits.filter({ x => x.role is .Point(_) })[dice.below(3)].at
+    let rest: Vec<u64> = []
+    for n in 1..8u64 { if !whole.contains(n) { rest.push(n) } }
+    let one = dice.below(rest.len())
+    for k in [one, (one + 1 + dice.below(rest.len() - 1)) % rest.len()] { t.relays[rest[k]].mute = true }
+    let conn = t.call(e, 1, CALLS_PORT, MAX_TRIES)?
+    t.wait(60)?
+    assert t.ends[e].heard.contains(.Connected(conn))
+}
+
+test "a new relay list that never arrives is asked for again after a minute" {
+    let t = calls_town(8)
+    let e = t.enter()
+    t.list(e, CALLS_LIST, [])?
+    // Half an hour after the next list is due. The relays here never answer such a request.
+    t.now = (CALLS_LIST + 5401) * 1000
+    t.ends[e].c.directory_ms = 0
+    t.wait(2)?
+    let first = t.ends[e].c.circuits[0].id
+    t.wait(60)?
+    assert t.ends[e].c.circuits.len() == 1 && t.ends[e].c.circuits[0].id == first
+    t.wait(4)?
+    assert t.ends[e].c.circuits.len() == 1 && t.ends[e].c.circuits[0].id != first
+}
+
+test "when the roster changes, a removed member loses their own places and a new one gets some" {
+    let t = calls_town(8)
+    let h = t.host([calls_member(1)])?
+    t.ends[h].c.callers([calls_member(2)])
+    for (member, places) in [(1u64, 2u64), (2, 3)] {
+        let e = t.enter()
+        t.list(e, CALLS_LIST, [])?
+        t.ends[e].deaf = true
+        for _ in 0..5u64 { let _ = t.call(e, member, CALLS_PORT, 1)? }
+        let mine = t.ends[h].c.service[0].calls.filter({ x => x.told.caller == .Some(calls_member(member)) })
+        assert mine.len() == places
+    }
+}
+
 test "a point whose relay leaves the list is given up, and callers follow" {
     let t = calls_town(8)
     let h = t.host([calls_member(1)])?
@@ -915,8 +982,8 @@ test "after the period changes, callers with the new relay list and with the las
     assert t.ends[e].heard.contains(.Connected(conn))
 }
 
-/// The seconds in which each of `count` callers built circuits, which it does when an attempt begins. The first `slow` seconds of calls get no answer at all, and
-/// every later one is refused at once.
+/// The seconds in which each of `count` callers built circuits, which it does when an attempt begins. The first
+/// `slow` seconds of calls get no answer at all, and every later one is refused at once.
 fn calls_attempts(count: u64, slow: u64) -> Vec<Vec<u64>> fails { Bad } {
     let t = calls_town(8)
     let h = t.host([calls_member(1)])?
@@ -948,15 +1015,12 @@ test "nobody can call the service to its own bridge" {
     let t = calls_town(8)
     let h = t.host([calls_member(1)])?
     let bridge = t.relays[0].relay
-    let keys = t.ends[h].c.service[0].points[0].keys
-    let intro = Intro { relay: t.ends[h].c.service[0].points[0].relay, auth: keys.auth, enc: keys.enc }
-    let i = t.circuits.find_index({ x => x.role == .Point(keys.auth) }) ?? 99
+    let auth = t.ends[h].c.service[0].points[0].keys.auth
+    let i = t.circuits.find_index({ x => x.role == .Point(auth) }) ?? 99
     t.ends[h].c.config.bridge = .Some(bridge.rsa)
-    let probe = introduce(intro, calls_key("one time", 1), t.ends[h].c.service[0].subs[0], [1; 20], bridge, calls_pass(1))?
-    t.last_says(i, 35, 0, probe)?
+    t.last_says(i, 35, 0, calls_introduction(t, h, 1, bridge)?)?
     // Only a bridge keeps the client from answering here: the same call to a listed relay is answered.
     assert t.of_calls(h) == 0
-    let call = introduce(intro, calls_key("one time", 2), t.ends[h].c.service[0].subs[0], [2; 20], t.relays[3].relay, calls_pass(1))?
-    t.last_says(i, 35, 0, call)?
+    t.last_says(i, 35, 0, calls_introduction(t, h, 2, t.relays[3].relay)?)?
     assert t.of_calls(h) == 1
 }

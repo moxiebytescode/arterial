@@ -48,7 +48,7 @@ The network takes about a minute to agree on its first relay list. It uses ports
 - **Native client.** It loads the directory, gets a page from an onion service, and moves 3 MB down and 1.5 MB up at the same time without damage. It gives a reason when an address is not served.
 - **Refusals.** It refuses an entry relay with the wrong key, and a relay list that one of three authorities signed.
 - **A network that is not ready.** The client keeps asking for up to a minute when the entry relay is busy or lists too few relays. A forged list still ends the connection at once.
-- **Lost relays.** Two of the eight relays are killed while a client keeps connecting. The client builds new paths. Every connection must be answered. One that meets a dead relay can take 15 seconds longer.
+- **Lost relays.** Two of the eight relays are killed while a client keeps connecting. The client builds new paths. Every connection must be answered. One that meets a dead relay can take 15 seconds longer, or more if it meets several.
 - **One local file in Chrome.** The whole client is one HTML file opened from disk. It reaches the onion service. The forwarder's record of the traffic contains no onion address, request, or answer. The page contacts nothing else.
 - **Failures in Chrome.** Without the forwarder, the page stops. When the forwarder changes one bit, the page notices and stops.
 - **Hostile input.** Unit tests feed random and damaged bytes to every parser. The client must refuse them without crashing.
@@ -63,7 +63,9 @@ The same client can host one onion address on the circuits it already has. `Clie
 - A caller can prove a member key inside the sealed part of the introduction, where relays cannot see it. If only listed keys may call, a call without a proved key gets no answer. A key that is proved but not listed shares two places with all others like it, and the event names that key. The program must decide whether to talk to it. Each member has three places for unfinished calls, so nobody can fill another member's.
 - It meets callers only at relays from its own directory, and never at its own bridge.
 
-The calling side changed too. It uses only introduction points that its own directory lists. It keeps one key for each attempt, so a call still connects if the relay passed it on and the acknowledgment got lost. It starts up to eight attempts within 45 seconds, with growing pauses, instead of three.
+A caller uses only introduction points that its own directory lists. It keeps one key for each attempt, so a call still connects if the relay passed it on and the acknowledgment got lost. It starts up to eight attempts within 45 seconds, with growing pauses. A relay that takes a request and stays silent is given up after five seconds, and new paths avoid it for five minutes. A later attempt tries other introduction points first.
+
+A host cannot tell when a relay on a finished introduction circuit goes silent without closing it. Callers use the other two points, and the circuit is replaced after 18 to 24 hours.
 
 `tor/check-host` checks this on private networks against the standard Tor program:
 
