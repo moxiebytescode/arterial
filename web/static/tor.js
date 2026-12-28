@@ -112,7 +112,7 @@ function torClient(config, carrier, changed, heard, paused) {
       opened: () => step(1,n),
       // The relay speaks only after the client does.
       bytes: data => { if (!handle || !invoke("tor_receive",handle,data,now())) lost(); },
-      pause: () => { if (usable()) paused(true); },
+      pause: () => { if (handle && !gone) invoke("tor_adrift",handle); if (usable()) paused(true); },
       resume: () => {
         if (!handle || !invoke("tor_replace",handle)) return lost();
         if (usable()) paused(false);
