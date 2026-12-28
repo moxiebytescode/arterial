@@ -40,8 +40,10 @@ blood=.toolchain/blood-0.0.24/blood
 
 ### Exhaustive checks
 
-- **Files** in `web/files_tests.blood`. The model tracks consent, the reader of a reply and which parts survive reload. It drives the real file request, authorization, sealing, storage and decoding code. Broken copies request without consent, seal for a helper or keep a damaged part. The three-member browser check observes the third tab’s incoming traffic, profile writes and part store. It also forces a storage failure and retries.
+- **Files** in `web/files_tests.blood`. The one-part model tracks consent, the return address, the hash list, a failed write, retry and reload. A separate check tries all 16 combinations of owner and reader access at publication and at download. It drives the real file request, authorization, sealing, storage and decoding code. Broken copies send without a request, send to a helper as well, keep a damaged part or count a failed write. The three-member browser check observes the third tab’s incoming traffic, profile writes and part store. It also forces a storage failure and retries.
+- Run `web/check tor firetabs` for the Firefox transfer and reload checks on the private Tor network.
 - Run `web/check files` separately to transfer 256 MiB between Chrome profiles, reject one byte more, lock and reload partway through, send chat and compare the saved plaintext byte for byte. It reports elapsed times, renderer peak resident memory and the browser’s storage estimate.
+  In one run with other checks active, import took 131.1 seconds and the transfer including reload took 131.8 seconds. A chat message arrived in 207 ms. The highest renderer readings before export were 230,884 KiB for the owner and 233,276 KiB for the reader. These are process high-water marks sampled before reload and at completion, excluding browser services and the export. The plaintext matched the input. During the separate 4 MiB Tor check, chat arrived in 291 ms in Chrome and 168 ms in Firefox. These are single observations, not latency bounds.
 
 - **Delivery after recovery** in `replay/progress_tests.blood`. Before recovery,
   losses, restarts and route changes may repeat. Recovery eventually happens,
@@ -251,7 +253,7 @@ every copy is caught.
 | --- | --- | --- |
 | An answer waits until what it reports is saved | One tab's IndexedDB transaction is kept open. No answer may leave until it commits | One answers other tabs early. One answers its own core early |
 | A request needs its post-quantum signature | A real request is sent again with one bit of the ML-DSA signature changed, at the start, middle and end. Only the unchanged one may get an answer | One accepts every signature |
-| A held packet carries the community's revision from when it leaves | A file is held while the creator adds a room. It must leave with the new revision and arrive | One reads the revision when the file is queued |
+| A held packet carries the community's revision from when it leaves | The check puts a file entry on the held lane while the creator adds a room. It must leave with the new revision and arrive | One reads the revision when the file is queued |
 
 `web/check peers` also plants an inline script and an `onerror` handler in the finished page. Neither may run, because the
 page's policy names one script by its hash. In a copy without that rule both run, so the rule is what stops them. The edited
@@ -294,7 +296,7 @@ On GitHub two more things apply. A release uses neither and runs everything from
 - Simultaneous traffic in more than two Tor communities in one tab over a real network.
 - In Firefox: passkeys, the list of communities on a 360-pixel page, and the `interop` check.
 - macOS and Linux arm64. The launcher pins their compilers, but nobody has run them.
-- A single 100 MB file, sustained load for hours, many members, and slow or lossy real networks.
+- Sustained load for hours, many members, and slow or lossy real networks.
 - A real hardware security key. All key checks use simulated ones.
 - Failing disks, and a power loss while IndexedDB writes. A write that the browser refuses is covered.
 - The screens for a removed member and for a workspace with no route, in Chrome.

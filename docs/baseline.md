@@ -53,6 +53,8 @@ layout, pointer placement or browser focus.
 7. Select a file in **My Files** and choose **Add to Shared**. Members can open **Shared**, choose your folder and select **Download**. Your tab must be open and unlocked for any transfer. Locking pauses it. After unlocking, reconnect to continue.
 8. **Save an unencrypted copy** asks before writing a copy anyone can read. **Save encrypted** downloads a .arterial file. Use **Open encrypted** with the same unlocked profile to import it as a new local copy.
 
+Browser storage is shared with other data at the same origin. The browser sets the quota and can change it. In the headless checks, `navigator.storage.estimate()` reported about 10 GiB in Chrome and 1.17 GiB in Firefox. Neither is guaranteed. Allow room for the encrypted parts, the profile and temporary writes. A failed part write says “Could not save this file. Free some browser storage and try again.” Choose **Try again** to continue from the last saved part.
+
 ## Rooms in the standalone peer build
 
 Each new default community starts with **#general**, **#development** and
