@@ -158,7 +158,7 @@ The browser check watches fetch destinations, STUN settings, data channels and r
 
 Two Chrome profiles, a private network and synthetic data. One warm-up followed by five messages took a median 1,002 ms with Snowflake and 996 ms with the test forwarder. This measures typing through display, including mailbox polling. The two runs used the same browser driver, network and page with the carrier and network settings changed for the forwarder. Five samples cannot establish a speed difference.
 
-One Chrome run created a community and connected in 1.66 s. A 4 MB file including volunteer loss took 25.84 s (155 kB/s). Tor Wasm memory after delivery was 2,304 KiB. The tab exchanged 216,449 data-channel bytes during ten idle seconds. In Firefox those figures were 4.29 s, 17.84 s (224 kB/s), 2,688 KiB and 236,968 bytes. These are individual samples. Memory is allocated linear memory, not total browser usage. Idle traffic includes directory refresh and peer polling. These measurements used a 20-second voting interval.
+One Chrome run created a community and connected in 1.44 s. A 4 MB file including volunteer loss took 15.34 s (261 kB/s). Tor Wasm memory after delivery was 2,176 KiB. The tab exchanged 221,101 data-channel bytes during ten idle seconds. In Firefox those figures were 1.00 s, 18.40 s (217 kB/s), 2,496 KiB and 235,230 bytes. These are individual samples. Memory is allocated linear memory, not total browser usage. Idle traffic includes directory refresh and peer polling.
 
 ## Connection lifetime and recovery
 
