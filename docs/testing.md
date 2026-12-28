@@ -180,7 +180,7 @@ version of the page writes either.
 ## Real browsers
 
 `./check` ends with `web/check peers`, which drives the desktop in separate Chrome profiles. `web/check firefox` runs the
-same checks in Firefox, apart from passkeys, because only Chrome can simulate a security key. `web/check tor` drives a Tor
+same checks in Firefox, apart from passkeys, because only Chrome can simulate a security key, and the 360-pixel page. `web/check tor` drives a Tor
 community in Chrome. [Verification](baseline.md#verification) lists what each one covers.
 
 Firefox takes commands on a WebSocket, and Chrome on a pipe. `e2e/firefox` joins the two, so both browsers run the same test
@@ -236,7 +236,7 @@ On GitHub two more things apply. A release uses neither and runs everything from
 - Delivery speed. The earlier measurements used the native node, which has been removed.
 - A browser with a visible window, and any browser other than Chrome and Firefox. Safari is one.
 - Two Tor communities in one tab over a real network, as a repeatable check. It was tried once by hand.
-- In Firefox: passkeys, Tor communities, and the `interop` check.
+- In Firefox: passkeys, Tor communities, the list of communities on a 360-pixel page, and the `interop` check.
 - macOS and Linux arm64. The launcher pins their compilers, but nobody has run them.
 - A single 100 MB file, sustained load for hours, many members, and slow or lossy real networks.
 - A real hardware security key. All key checks use simulated ones.

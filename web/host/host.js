@@ -675,7 +675,7 @@ document.addEventListener("submit", async (event) => {
 // Opens the workspace of community `at`. `pair` is this profile's ML-KEM secret, or empty when the community
 // keeps one for each member.
 function launch(at, invite, onion, network, pair) {
-  const tab = call("app_open", at, desk, utf8.encode(invite), Number(onion), utf8.encode(network), pair);
+  const tab = call("app_open", at, switcher, utf8.encode(invite), Number(onion), utf8.encode(network), pair);
   if (!tab) return stop("Cannot open profile", onion ? "Invalid Tor invite or changed or missing network pin. No connection was made." : "Invalid saved workspace.");
   return tab;
 }

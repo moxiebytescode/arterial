@@ -302,7 +302,7 @@ Use the pinned Blood 0.0.24 compiler through the scripts. Set CHROME to a deskto
 | `./check` | Type check, lint, Blood tests, the encrypted test mount and `./web/check` |
 | `./web/check` | Three-member rooms, membership changes, room file digest, guest DMs, four profiles, manual direct channels, listing verification, a room poll with changed and offline votes, offline recovery after loss of first replica, two members paired without a volunteer, saved layout, wrong password, a damaged profile, a page that lost its post-quantum key, answers that wait for the save, a changed post-quantum signature, the revision on a held file, and a profile with two communities: both receive in one tab, unread counts, files, a reload, saved entries that stay apart, a 360-pixel page, and Tor and Standard refusing each other |
 | `./web/check passkeys` | Chrome virtual authenticator on localhost port 17912, missing PRF refusal, successful enrollment and decryption after lock, snapshot fields. A backup key: adding, unlocking with each, one lock for both, a used key, an old key and a full disk, removal, the removed key with its old wrap, exports from before each change. Also part of `./web/check` |
-| `./web/check firefox` | The checks of `./web/check` in Firefox, without passkeys |
+| `./web/check firefox` | The checks of `./web/check` in Firefox, without passkeys and the 360-pixel page |
 | `./web/check interop` | Embedded provider compatibility with Chrome Web Crypto |
 | `./web/check tor` | Tor community across three Chrome profiles: rooms, 400,000-byte file, a member away, the creator away and locked, a stalled and a damaged connection, forwarder loss and return, refusal by a copy without Tor or with a changed network, no other connection attempts, no plaintext at the exchange or forwarder |
 | `./tor/check` | Native and Wasm private Tor probes, relay loss, altered traffic and passphrase-protected restart |
@@ -314,12 +314,18 @@ The finite models in `web/web_tests.blood`, `web/vault_tests.blood`, `web/keys_t
 
 ### Local verification record
 
+On 28 December 2026 a profile could hold several communities. All Blood tests passed, and so did `web/check` in its `peers`,
+`firefox`, `interop` and `tor` forms. `peers` and `firefox` ran with `EARLIER` set to the page before this change: a profile made
+there opened, got a second community, went back to that page and returned with both. Two Tor communities in one tab were tried
+once, by hand, on a private network in Chrome: both received, and both reconnected after an unlock. A profile that opens with a
+key was not given a second community.
+
 On 28 December 2026 the page's rules for invites, records, room updates, profiles and the gate moved from JavaScript to
 Blood, and profiles got a backup key. [`membership_tests.blood`](../replay/membership_tests.blood) holds 43 values that
 the previous JavaScript made and 88 that it accepted or refused, recorded before the move. All Blood tests passed, and so did
 `web/check` in its `peers`, `firefox`, `interop` and `tor` forms. A profile made by the previous page with a simulated key
 opened in this one, got a second key and lost the first. To repeat that, set `EARLIER` to a page built from an earlier
-version and run `web/check passkeys`. `web/check peers` and `firefox` use it for a profile that gets a second community. No real security key was tried.
+version and run `web/check passkeys`. No real security key was tried.
 
 Some entries below describe the native node and the onion fixture. Both were removed on 27 December 2026, and their commands no longer exist.
 
