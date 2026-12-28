@@ -38,10 +38,10 @@ fn hall_pass(member: u64, a: u64) -> Option<Pass> { .Some(Pass.of(calls_key("mem
 struct RealHalls { start: CallsTown, t: CallsTown, seen: Halls, rule: HallRule }
 
 /// Client 0 hosts both addresses, client 1 is member 1, and client 2 is member 2, who hears nothing.
-fn RealHalls.open(rule: HallRule) -> RealHalls fails { Bad } {
+fn RealHalls.open(rule: HallRule, same: bool = false) -> RealHalls fails { Bad } {
     let t = calls_town(8)
     let h = t.enter()
-    for a in 0..2u64 { assert t.ends[h].c.host(hall_key(a), CALLS_PORT, .Listed([calls_member(1), calls_member(2)])) == a + 1 }
+    for a in 0..2u64 { assert t.ends[h].c.host(hall_key(a), CALLS_PORT, .Listed([calls_member(1), calls_member(2)]), 1, if same { .Some(1) } else { .None }) == a + 1 }
     t.list(h, CALLS_LIST, [])?
     t.wait(1)?
     for address in 1..3u64 { assert t.ends[h].heard.contains(.Found { address, found: true }) }
@@ -129,18 +129,18 @@ impl verify.Model<Slots, bool> for SlotModel {
         .Some(Slots { attempts, hosted: std.num.min(attempts, std.num.max(m.saved, 8)) })
     }
 }
-struct SlotClient { t: CallsTown, saved: u64, seen: Slots }
+struct SlotClient { grouped: bool = false, t: CallsTown, saved: u64, seen: Slots }
 fn SlotClient.start(saved: u64) -> SlotClient {
     let t = calls_town(8)
     let _ = t.enter()
     SlotClient { t, saved, seen: Slots { attempts: 0, hosted: 0 } }
 }
 impl verify.Sut<Slots, bool> for SlotClient {
-    fn reset(mut t: Self) { t = SlotClient.start(t.saved) }
+    fn reset(mut t: Self) { let grouped = t.grouped; t = SlotClient.start(t.saved); t.grouped = grouped }
     fn apply(mut t: Self, again: bool) fails { verify.Refused } {
         let key = hall_key(if again { 0 } else { t.seen.attempts })
         if !again { t.seen.attempts += 1 }
-        if t.t.ends[0].c.host(key, CALLS_PORT, .Listed([]), t.saved) > 0 { t.seen.hosted += 1 }
+        if t.t.ends[0].c.host(key, CALLS_PORT, .Listed([]), t.saved, if t.grouped { .Some((t.seen.attempts - 1) / 2) } else { .None }) > 0 { t.seen.hosted += 1 }
     }
     fn observe(t: Self) -> Slots { t.seen }
 }
@@ -154,4 +154,51 @@ test "a profile that already has nine communities hosts them all" {
         t = SlotClient.start(if saved == 9 { 0 } else { 9 })
         verify.breaks("the client uses the wrong profile size", spec.try_conform(space, mut t, .{ name: "addresses" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
     }
+}
+
+/// Alternate calls between the two names of one community. None completes.
+@derive(Copy)
+struct PendingLimit { most: u64 }
+impl verify.Named<bool> for PendingLimit { fn action_name(_m: Self, second: bool) -> str { if second { "second" } else { "first" } } }
+impl verify.Model<Slots, bool> for PendingLimit {
+    fn init(_m: Self, mut out: Vec<Slots>) { out.push(Slots { attempts: 0, hosted: 0 }) }
+    fn actions(_m: Self, s: Slots, mut out: Vec<bool>) { if s.attempts < 5 { out.push(s.attempts % 2 == 1) } }
+    fn step(m: Self, s: Slots, _second: bool) -> Option<Slots> {
+        .Some(Slots { attempts: s.attempts + 1, hosted: std.num.min(m.most, s.hosted + 1) })
+    }
+}
+struct Joint { halls: RealHalls, attempts: u64 = 0 }
+impl verify.Sut<Slots, bool> for Joint {
+    fn reset(mut j: Self) { j.halls.t = j.halls.start.clone(); j.attempts = 0; j.halls.seen.waiting = [0, 0] }
+    fn apply(mut j: Self, second: bool) fails { verify.Refused } {
+        if (try j.halls.act(.Knock(if second { 1 } else { 0 }))).is_err() { fail verify.Refused {} }
+        j.attempts += 1
+    }
+    fn observe(j: Self) -> Slots { Slots { attempts: j.attempts, hosted: (j.halls.seen.waiting[0] + j.halls.seen.waiting[1]).to_u64() } }
+}
+
+test "a meeting address and a device address share the limit for pending calls" {
+    for most in [2u64, 3] {
+        let spec = verify.spec<PendingLimit, Slots, bool>(PendingLimit { most })
+        let space = spec.explore(.{ name: "pending calls", deadlock: false })
+        for same in [true, false] {
+            let halls = RealHalls.open(.Arterial, same)?
+            if most == 2 { halls.act(.Remove(0))?; halls.act(.Remove(1))? }
+            halls.start = halls.t.clone()
+            let j = Joint { halls }
+            let checked = spec.try_conform(space, mut j, .{ name: "pending calls" })
+            if same { checked.assert_proved() }
+            else { verify.breaks("each address has its own limit", checked, .{ kind: .Some(.ConformDrift) }).assert_caught() }
+        }
+    }
+}
+
+test "five saved communities can each host two addresses" {
+    let spec = verify.spec<SlotModel, Slots, bool>(SlotModel { saved: 10 })
+    let space = spec.explore(.{ name: "device addresses", deadlock: false })
+    let client = SlotClient.start(5)
+    client.grouped = true
+    spec.try_conform(space, mut client, .{ name: "device addresses" }).assert_proved()
+    client.grouped = false
+    verify.breaks("one allowance per community", spec.try_conform(space, mut client, .{ name: "device addresses" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
 }

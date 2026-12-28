@@ -45,7 +45,7 @@ function openPeers() {
   function follow({kind,at,about,flag,rev,ticket,bytes,name}) {
     const {client} = tor, home = joined.get(at);
     if (kind === 1) {
-      const address = client.host(name,bytes.subarray(0,32),bytes.subarray(32),BigInt(joined.size));
+      const address = client.host(name,bytes.subarray(0,32),bytes.subarray(32),BigInt(joined.size),at);
       name.fill(0);
       step(11,address,empty,at);
       if (home) { home.hosted = !!address; report(home); }

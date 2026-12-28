@@ -1,0 +1,81 @@
+namespace arterial.web
+
+/// The public meeting address still works for a member with one device. Once
+/// two meet, each also hosts a name that only this run of this device uses.
+fn device_factor(record: [u8], key: arterial.Key, run: arterial.Id) -> arterial.Key {
+    let base = arterial.onion_factor(record, key)
+    arterial.Key { raw: std.crypto.hmac_sha256(base.raw, run.raw) }
+}
+
+/// Each line carries only the runs of this member's other connected devices.
+/// Replacing the entire list withdraws a departed device, even after a restart.
+fn Peers.introduce(mut p: Peers, now: u64, mut out: Vec<PeerOrder>) {
+    let others: Vec<arterial.Id> = []
+    for s in p.seats { if s.member == p.me.id && s.until_ms.is_none() { others.push(s.run) } }
+    if !p.named {
+        if others.is_empty() { return }
+        p.named = true
+        out.push(.Host { seed: p.me.sign_secret, factor: device_factor(p.record, p.me.sign, p.run), callers: p.callers() })
+    }
+    for i in 0..p.lines.len() {
+        if !(p.lines[i].stage is .Up) || p.lines[i].told == others { continue }
+        p.lines[i].told = others.clone()
+        let frame = p.lines[i].sealing.frame(.Idle, arterial.pack(others))
+        p.write(i, frame, now, mut out)
+    }
+}
+
+/// Accept hints only about the authenticated speaker's own key. They do not
+/// grant a seat or replace the greeting. Keep retry times separate per run.
+@derive(Copy)
+struct Destination { run: arterial.Id, next_ms: u64 = 0, rest_ms: u64 = 0 }
+
+fn Peers.learn(mut p: Peers, i: u64, bytes: [u8]) {
+    if bytes.len == 0 || bytes.len > 8 + 16 * arterial.MAX_DEVICES { return }
+    let .Ok(runs) = try arterial.unpack<Vec<arterial.Id>>(bytes) else { return }
+    if runs.len() >= arterial.MAX_DEVICES { return }
+    p.lines[i].others = runs
+}
+
+fn Peers.destinations(mut p: Peers, i: u64) {
+    let member = p.contacts[i].entry.id
+    let runs: Vec<arterial.Id> = []
+    for l in p.lines {
+        if l.member != member || !(l.stage is .Up) { continue }
+        for run in l.others {
+            if run != p.run && !runs.contains(run) && runs.len() < arterial.MAX_DEVICES { runs.push(run) }
+        }
+    }
+    p.contacts[i].devices.retain({ d => runs.contains(d.run) })
+    for run in runs {
+        if !p.contacts[i].devices.any({ d => d.run == run }) { p.contacts[i].devices.push(Destination { run }) }
+    }
+}
+
+fn Peers.dial_devices(mut p: Peers, i: u64, now: u64, mut out: Vec<PeerOrder>) {
+    let (member, key) = (p.contacts[i].entry.id, p.contacts[i].entry.sign)
+    for d in 0..p.contacts[i].devices.len() {
+        let run = p.contacts[i].devices[d].run
+        if now < p.contacts[i].devices[d].next_ms || p.seats.any({ s => s.member == member && s.run == run && s.until_ms.is_none() }) { continue }
+        if p.lines.any({ l => l.member == member && l.target == .Some(run) }) { continue }
+        p.contacts[i].asked = true
+        p.contacts[i].target = .Some(run)
+        let rest = std.num.min(std.num.max(p.contacts[i].devices[d].rest_ms * 2, REST_MS), REST_MOST_MS)
+        p.contacts[i].devices[d].rest_ms = rest
+        p.contacts[i].devices[d].next_ms = now + rest
+        out.push(.Dial { member, key, factor: device_factor(p.record, key, run) })
+        return
+    }
+}
+
+/// A late third device may publish the meeting address before it ever sees
+/// either earlier device. Only the lower run keeps looking there in that case.
+fn Peers.looks(p: Peers) -> bool {
+    let here = 1u64
+    for s in p.seats {
+        if s.member != p.me.id || s.until_ms.is_some() { continue }
+        if !p.is_lower(s.member, s.run) { return false }
+        here += 1
+    }
+    here > 1 && here < arterial.MAX_DEVICES
+}

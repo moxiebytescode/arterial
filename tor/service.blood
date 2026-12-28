@@ -1,6 +1,6 @@
 /// The client as an onion service: its introduction circuits, its descriptors, and the calls it answers.
 /// `Host` decides. This does what its orders say on the client's circuits, and reports what happened.
-/// One client can host several addresses. Each has its own `Service`, and shares nothing of it with another.
+/// One client can host several addresses. Each has its own `Service`, with its own points and descriptor.
 /// `s` is always the place of one in the list, which only grows. Outside it is counted from 1.
 namespace tor
 
@@ -14,6 +14,7 @@ struct Posting { id: u64, period: u64, holder: [u8; 32], revision: u64, document
 struct Call { conn: u64, told: Introduction, keys: PointKeys, secret: [u8; 32], is_open: bool, until_ms: u64 }
 
 struct Service {
+    community: Option<u64>
     key: OnionKey
     port: u16
     host: Host
@@ -36,14 +37,16 @@ pub const ADDRESSES: u64 = 8
 /// Hosts `key` for as long as this client lives, and returns the address's number. Callers reach it at `port`,
 /// and `Incoming` follows for each. 0 if this client hosts it already or has no room. Works before `Ready` too.
 /// A new client starts without a host, so call it again after every new link.
-pub fn Client.host(mut c: Client, move key: OnionKey, port: u16, move callers: Callers, saved: u64 = 0) -> u64 requires port > 0 {
+pub fn Client.host(mut c: Client, move key: OnionKey, port: u16, move callers: Callers, saved: u64 = 0, community: Option<u64> = .None) -> u64 requires port > 0 {
+    // A community has at most a meeting address and one temporary address.
+    let limit = if community.is_some() { saved * 2 } else { saved }
     let onion = key.onion()
-    if c.service.len() >= std.num.max(ADDRESSES, saved) || c.service.any({ x => x.key.onion().key == onion.key }) { return 0 }
+    if c.service.len() >= std.num.max(ADDRESSES, limit) || c.service.any({ x => x.key.onion().key == onion.key }) { return 0 }
     let raw = c.random.next()
     let sip: [u8; 16] = [0; 16]
     for i in 0..16u64 { sip[i] = raw[i] }
     c.service.push(Service {
-        key, port, host: Host.open(callers, std.crypto.SipKey.from_bytes(sip), c.now_ms), periods: [], subs: [], points: [], postings: [], next_posting: 1, calls: [],
+        community, key, port, host: Host.open(callers, std.crypto.SipKey.from_bytes(sip), c.now_ms), periods: [], subs: [], points: [], postings: [], next_posting: 1, calls: [],
     })
     if c.is_ready() { c.place_host(c.service.len() - 1) }
     c.service.len()
@@ -183,6 +186,21 @@ fn Client.called(mut c: Client, s: u64, n: u64, message: [u8]) {
         .No => return
         .Yes => {}
         .Instead(older) => if c.service[s].calls.find({ x => x.told.cookie == older && !x.is_open }) is .Some(x) { c.hang_up(x.conn) }
+    }
+    // A second address in a community does not give a caller a second share.
+    if c.service[s].community is .Some(group) {
+        let (share, most) = c.service[s].host.share(told.caller)
+        let pending = 0u64
+        let oldest = c.next_conn
+        for service in c.service {
+            if service.community != .Some(group) { continue }
+            for call in service.calls {
+                if call.is_open || service.host.share(call.told.caller).0 != share { continue }
+                pending += 1
+                oldest = std.num.min(oldest, call.conn)
+            }
+        }
+        if pending >= most { c.hang_up(oldest) }
     }
     let conn = c.next_conn
     c.next_conn += 1
