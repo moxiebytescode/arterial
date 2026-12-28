@@ -50,11 +50,11 @@ fn decode_sample(s: Sample) -> Option<Vec<u8>> {
     .Some(bytes)
 }
 
-test "a split stream delivers exactly one copy or rejects a gap" (seed: u64) {
+test "a split stream delivers exactly one copy or holds a gap" (seed: u64) {
     verify.compare<Sample, Option<Vec<u8>>>(
         .{ name: "stream", seed, trials: 64 },
         sample, decode_sample,
-        { s: Sample => if s.skip { .None } else { .Some(s.data.clone()) } },
+        { s: Sample => if s.skip { .Some([]) } else { .Some(s.data.clone()) } },
     )
 }
 
@@ -75,13 +75,13 @@ test "invalid Snowflake length prefixes permanently close the link" (seed: u64) 
 test "packet boundaries and retransmits preserve the stream" (_seed: u64, mut tape: std.Tape) {
     let s = sample(mut tape)
     let got = decode_sample(s)
-    if s.skip { assert got.is_none() } else { assert got == .Some(s.data.clone()) }
+    if s.skip { assert got == .Some([]) } else { assert got == .Some(s.data.clone()) }
 }
 
 /// Model the observable stream, without exposing any decoder counters.
 /// Packets 0..2 each carry one byte. The fourth input has a foreign conversation id.
 @derive(Copy, Eq, Hash)
-struct StreamView { delivered: u64 = 0, closed: bool = false }
+struct StreamView { seen: u64 = 0, delivered: u64 = 0, closed: bool = false }
 
 @derive(Copy)
 struct Ordered {}
@@ -96,13 +96,19 @@ impl verify.Model<StreamView, u8> for Ordered {
         for seq in 0..4u8 { out.push(seq) }
     }
     fn step(_m: Self, s: StreamView, seq: u8) -> Option<StreamView> {
-        if s.closed || seq.to_u64() < s.delivered { return .Some(s) }
-        if seq == 3 || seq.to_u64() > s.delivered { return .Some(StreamView { delivered: s.delivered, closed: true }) }
-        .Some(StreamView { delivered: s.delivered + 1 })
+        let next = s
+        if !next.closed {
+            if seq == 3 { next.closed = true }
+            else {
+                next.seen = next.seen | (1u64 << seq.to_u64())
+                while next.seen & (1u64 << next.delivered) != 0 { next.delivered += 1 }
+            }
+        }
+        .Some(next)
     }
 }
 
-struct Receiver { tunnel: Tunnel, seen: StreamView }
+struct Receiver { tunnel: Tunnel, seen: StreamView, skip_gap: bool = false }
 
 impl verify.Sut<StreamView, u8> for Receiver {
     fn reset(mut r: Self) {
@@ -119,6 +125,8 @@ impl verify.Sut<StreamView, u8> for Receiver {
             }
             .Ok(bytes) => {
                 if r.seen.closed { fail verify.Refused {} }
+                if r.skip_gap && seq.to_u64() > r.seen.delivered { r.seen.delivered = seq.to_u64() + 1 }
+                r.seen.seen = r.seen.seen | (1u64 << seq.to_u64())
                 for byte in bytes {
                     if byte.to_u64() != r.seen.delivered { fail verify.Refused {} }
                     r.seen.delivered += 1
@@ -129,10 +137,97 @@ impl verify.Sut<StreamView, u8> for Receiver {
     fn observe(r: Self) -> StreamView { r.seen }
 }
 
-test "every three-packet stream transition rejects gaps and foreign sessions or delivers in order" {
+test "every three-packet stream transition buffers gaps and rejects foreign sessions" {
     let spec = verify.spec<Ordered, StreamView, u8>(Ordered {})
     let space = spec.explore(.{ name: "ordered", deadlock: true })
-    assert space.states_len() == 8 && space.generated_edges() == 32
+    assert space.states_len() == 16 && space.generated_edges() == 64
     let receiver = Receiver { tunnel: Tunnel.open([0u8; 12]), seen: StreamView {} }
     spec.conform(space, mut receiver, .{ name: "ordered" })
+    receiver.skip_gap = true
+    verify.breaks("ignore a lost piece", spec.try_conform(space, mut receiver, .{ name: "ordered" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+/// A pair of endpoints exchange data and credit. Discard the SYNs here since both
+/// endpoints are clients. Lose one batch in seven, reverse two and repeat one.
+test "a long Snowflake stream survives loss, repeats and reordering" {
+    let a = Tunnel.open([0u8; 12])
+    let b = Tunnel.open([0u8; 12])
+    let _ = a.output([], 0)?
+    let _ = b.output([], 0)?
+    a.flight.clear()
+    b.flight.clear()
+    a.send_sn = 0
+    b.send_sn = 0
+    let expected = std.rand.stream_bytes(29, 4_000_000)
+    let got: Vec<u8> = []
+    let held: Vec<u8> = []
+    let back: Vec<u8> = []
+    for i in 0..500u64 {
+        let start = std.num.min(i * 24000, expected.len())
+        let end = std.num.min(start + 24000, expected.len())
+        let wire = a.output(expected[start..end], i * 100)?
+        if i % 7 == 1 { held = move wire; continue }
+        if i % 7 != 0 {
+            for j in 0..(wire.len() + 59999) / 60000 {
+                let part = wire[j * 60000..std.num.min(wire.len(), (j + 1) * 60000)]
+                got.push_bytes(b.receive(part)?)
+            }
+            if i % 7 == 2 {
+                got.push_bytes(b.receive(held)?)
+                assert b.receive(held)?.is_empty()
+            }
+        }
+        back = b.output([], i * 100)?
+        if i % 11 != 0 { assert a.receive(back)?.is_empty() }
+        if got.len() == expected.len() { break }
+    }
+    assert got == expected
+}
+
+test "a replacement repeats the identity and only unacknowledged data, discarding a torn chunk" {
+    let t = Tunnel.open([1u8,2,3,4,5,6,7,8,0,0,0,0])
+    let first = t.output(b"x", 5)?
+    assert first[..16] == [0x12u8,0x93,0x60,0x5d,0x27,0x81,0x75,0xf5,1,2,3,4,5,6,7,8]
+    assert first[16..49] == [160u8,0,0,0,0,81,0,128,0,5,0,0,0,0,0,0,0,0,0,0,0,8,0,0,0,2,0,0,0,3,0,0,0]
+    let ack = segment(0, [])
+    ack[5] = 82
+    ack[17] = 1
+    assert t.receive(ack)?.is_empty()
+    assert t.receive([192u8])?.is_empty()
+    t.replace_link()
+    let second = t.output([], 5)?
+    assert second[..16] == first[..16] && second[16..] == first[49..]
+    assert t.receive(segment(0, [2u8,2,1,0,3,0,0,0,42]))? == [42u8]
+}
+
+test "a zero KCP window holds new data until a report, and idle streams stay alive" {
+    let t = Tunnel.open([0u8; 12])
+    let _ = t.output([], 1)?
+    let control = segment(0, [])
+    control[5] = 84
+    control[7] = 0
+    control[17] = 1
+    assert t.receive(control)?.is_empty()
+    let probe = t.output(b"held", 2)?
+    assert probe.len() == 25 && probe[5] == 83
+    assert t.output([], 3)?.is_empty()
+    control[7] = 1
+    assert t.receive(control)?.is_empty()
+    let sent = t.output([], 4)?
+    assert sent[33..] == b"held"
+    control[5] = 83
+    control[17] = 2
+    assert t.receive(control)?.is_empty()
+    assert t.output([], 5)?[5] == 84
+    let ping = t.output([], 10001)?
+    assert ping[25..] == [2u8,3,0,0,0,0,0,0]
+}
+
+test "a KCP acknowledgment cannot retire a packet that has never left" {
+    let t = Tunnel.open([0u8; 12])
+    let _ = t.output([], 0)?
+    let ack = segment(1, [])
+    ack[5] = 82
+    assert (try t.receive(ack)).is_err()
+    assert (try t.output(b"no", 500)).is_err()
 }

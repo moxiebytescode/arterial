@@ -5,9 +5,9 @@ fn entropy(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Problem } {
     (try std.sys.Random.bytes(n)).ok() ?? fail Problem { what: "no randomness" }
 }
 
-fn upgrade(fd: std.os.Fd) needs { std.sys.Net, std.sys.Random } fails { Problem, std.sys.IoError } {
+fn upgrade(fd: std.os.Fd, port: u16) needs { std.sys.Net, std.sys.Random } fails { Problem, std.sys.IoError } {
     let key = std.enc.base64_str(entropy(16)?, .Standard)
-    std.sys.Net.send(fd, "GET / HTTP/1.1\r\nHost: 127.0.0.1:17801\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n")?
+    std.sys.Net.send(fd, "GET / HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n")?
     let buf = std.bytes.Bytes.new()
     while !std.text.from_utf8_lossy(buf).ends_with("\r\n\r\n") {
         if buf.len() >= 4096 || std.sys.Net.recv_upto(fd, mut buf, 1)? == 0 { fail Problem { what: "missing Snowflake upgrade" } }
@@ -40,4 +40,33 @@ fn decode(mut frames: Vec<u8>, bytes: [u8]) -> Vec<u8> fails { Problem } {
         }
     }
     out
+}
+
+/// The WebSocket itself is reliable. Disturb whole outbound KCP datagrams,
+/// keeping the identity header and chunk boundaries intact.
+struct Lossy { count: u64 = 0, held: Vec<u8> = [], dropped: u64 = 0 }
+
+fn Lossy.send(mut l: Lossy, fd: std.os.Fd, wire: [u8]) needs { std.sys.Net, std.sys.Random } fails { Problem, std.sys.IoError } {
+    if wire.len == 0 { return }
+    let out = std.bytes.Bytes.new()
+    let at = 0u64
+    if l.count == 0 { out.push_bytes(wire[..16]); at = 16 }
+    while at < wire.len {
+        let start = at
+        let size = (wire[at] & 63).to_u64()
+        at += 1
+        if wire[start] & 64 != 0 { size = size * 128 + wire[at].to_u64(); at += 1 }
+        at += size
+        l.count += 1
+        if l.count % 131 == 0 { l.dropped += 1; continue }
+        if l.count % 59 == 0 && at < wire.len && l.held.is_empty() {
+            l.held = std.slice.to_vec(wire[start..at])
+            continue
+        }
+        out.push_bytes(wire[start..at])
+        if l.count % 43 == 0 { out.push_bytes(wire[start..at]) }
+        out.push_bytes(l.held)
+        l.held.clear()
+    }
+    send_frame(fd, out)?
 }

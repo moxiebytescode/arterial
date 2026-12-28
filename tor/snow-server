@@ -1,0 +1,43 @@
+#!/bin/sh
+# Sourced by the two private checks. Caller owns work, net, server and cleanup of ref.
+: "${work:?}" "${net:?}" "${server:?}"
+base=${TESTNET_BASE:-17000}
+bridge=$((base + 9))
+relay=$((base + 801))
+mkdir -m700 "$net/bridge" "$work/state"
+sed "s/relay4/bridge/g; s/$((base + 4))/$bridge/" "$net/relay4/torrc" >"$net/bridge/torrc"
+printf 'BridgeRelay 1\nPublishServerDescriptor 0\n' >>"$net/bridge/torrc"
+"${TOR:-tor}" -f "$net/bridge/torrc" --quiet
+tries=0
+until grep -q 'Bootstrapped 100%' "$net/bridge/log" 2>/dev/null &&
+    [ "$(grep -c '^r ' "$net/bridge/cached-microdesc-consensus" 2>/dev/null)" = 8 ] &&
+    [ -s "$net/bridge/cached-microdescs.new" ]; do
+    tries=$((tries+1))
+    [ "$tries" -lt 90 ] || { tail "$net/bridge/log"; exit 1; }
+    sleep 1
+done
+# A new bridge may report bootstrap before it can serve the signed directory.
+# Wait for one fresh consensus (20-second votes in this fixture).
+consensus=$net/bridge/cached-microdesc-consensus
+first=$(grep "^valid-after " "$consensus")
+tries=0
+while [ "$(grep "^valid-after " "$consensus")" = "$first" ]; do
+    tries=$((tries+1))
+    [ "$tries" -lt 60 ] || exit 1
+    sleep 1
+done
+ed=$(cut -d' ' -f2 "$net/bridge/fingerprint-ed25519")
+rsa=$(cut -d' ' -f2 "$net/bridge/fingerprint")
+sed "s|^entry .*|entry 127.0.0.1:$bridge $ed|" "$net/client.conf" >"$net/snow.conf"
+echo "bridge $rsa" >>"$net/snow.conf"
+
+TOR_PT_MANAGED_TRANSPORT_VER=1 TOR_PT_STATE_LOCATION="$work/state" \
+TOR_PT_SERVER_TRANSPORTS=snowflake TOR_PT_SERVER_BINDADDR=snowflake-127.0.0.1:$relay \
+TOR_PT_ORPORT=127.0.0.1:$bridge "$server" -disable-tls >"$work/server.log" 2>&1 &
+ref=$!
+tries=0
+until grep -q "^SMETHOD snowflake 127.0.0.1:$relay" "$work/server.log"; do
+    tries=$((tries+1))
+    [ "$tries" -lt 10 ] && kill -0 "$ref" || { cat "$work/server.log"; exit 1; }
+    sleep 1
+done
