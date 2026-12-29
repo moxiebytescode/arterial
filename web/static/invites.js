@@ -19,11 +19,17 @@ function inviteField(id) {
   return value;
 }
 
+// Some messaging apps split the URL at the literal period before the
+// long payload. Old builds already decode percent escapes before parsing.
+function inviteURL(code) {
+  return location.origin + location.pathname + "#join=" + encodeURIComponent(code).replace(".", "%2E");
+}
+
 function prepareInvite(code) {
   $("guestKey").value = code;
   const hosted = location.protocol === "https:" || (location.protocol === "http:" && isSecureContext);
   const link = guestCode.test(code) && call("app_invite_links",Number(hosted),Number(front.tor),Number(!!introductionBroker));
-  $("guestLink").value = link ? location.origin + location.pathname + "#join=" + encodeURIComponent(code) : "";
+  $("guestLink").value = link ? inviteURL(code) : "";
   $("liveShare").dataset.available = String(link === 2);
   $("formats").querySelector('[data-format="link"]').disabled = !link;
   selectFormat(link ? "link" : "code");
@@ -37,18 +43,34 @@ function selectFormat(format) {
   $("manual").open = false;
   $("copyState").textContent = "";
   $("liveShare").hidden = $("liveShare").dataset.available !== "true" || format !== "link";
+  $("splitShare").hidden = format !== "code" || !$("guestLink").value;
+  $("joinPage").hidden = true;
+  $("joinPage").value = $("splitShare").hidden ? "" : location.origin + location.pathname + "#join";
   $("guestKey").hidden = format !== "code";
   $("guestLink").hidden = format !== "link";
   $("qrShare").hidden = format !== "qr";
   $("manual").hidden = $("copyGuest").hidden = format === "qr";
   $("copyGuest").textContent = format === "link" ? "Copy link" : "Copy code";
   $("formatHelp").textContent = {
-    link: front.tor ? "Opening this link loads the website before Tor starts. Send the code instead if you already have the app." : "Open the link to review the invite. If a chat app cuts it short, send the code as a text file.",
+    link: (front.tor ? "Opening this link loads the website before Tor starts. " : "") + "If Messages splits the link, choose Code to send the Join page and code separately.",
     code: "Paste the entire code into Join." + ($("guestLink").value ? "" : " Links require a secure hosted page."),
     qr: "On the other device, choose Join → Scan QR Code. Keep the camera steady through the sequence. Missed frames repeat."
   }[format];
   if (format === "qr") showFrames($("guestKey").value);
 }
+$("copyJoinPage").onclick = async () => {
+  const box = $("joinPage"), page = box.value;
+  if (!page) return;
+  try {
+    await navigator.clipboard.writeText(page);
+    if (box.value === page) $("copyState").textContent = "Join page copied. Send it, then copy the private code.";
+  } catch {
+    if (box.value !== page) return;
+    box.hidden = false;
+    box.select();
+    $("copyState").textContent = "Copy this page address, then send the private code separately.";
+  }
+};
 for (const b of $("formats").children) b.onclick = () => selectFormat(b.dataset.format);
 
 async function inviteDigest(code) {

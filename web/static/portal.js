@@ -187,6 +187,7 @@ function showRole({auth, tor}) {
   else delete document.body.dataset.manages;
   $("backup").hidden = tor || !auth.owner || auth.names.length < 2;
   if (auth.owner) $("hostKey").value = text.decode(saved.get(auth.place + "host"));
+  document.body.toggleAttribute("data-invites", auth.manages && auth.invites.length > 0);
   $("existingInvite").hidden = !auth.invites.length;
   $("anotherGuest").hidden = !auth.space || !auth.manages;
   const shown = Number($("inviteSelect").value);
@@ -225,7 +226,7 @@ function manageInvites() {
       $("consent").focus();
     }
   });
-  function openInvites(share) {
+  function openInvites(share, savedCode = false) {
     const {auth} = front;
     const page = call("app_invite_page", Number(auth.invites.length > 0), Number(auth.space), Number(share));
     if (!page) return;
@@ -237,15 +238,22 @@ function manageInvites() {
     $("inviteError").textContent = "";
     $("guest").value = "";
     if (page === 2) showInvite(Number($("inviteSelect").value) || auth.invites.at(-1));
+    if (page === 2 && savedCode) selectFormat("code");
     if (!dialog.open) dialog.showModal();
     dialog.scrollTop = 0;
     (page === 1 ? $("guest") : $("copyGuest")).focus();
   }
-  $("inviteSelect").onchange = () => showInvite(Number($("inviteSelect").value));
-  $("existingInvite").onclick = () => openInvites(true);
+  $("inviteSelect").onchange = () => {
+    const format = $("formats").querySelector('[aria-pressed="true"]')?.dataset.format;
+    showInvite(Number($("inviteSelect").value));
+    if (format === "code" || format === "qr") selectFormat(format);
+  };
+  $("existingInvite").onclick = () => openInvites(true,true);
   $("anotherGuest").onclick = () => openInvites(false);
   document.addEventListener("click", event => {
-    if (front.auth.manages && event.target.closest("#inviteSomeone,#inviteFromChat")) openInvites(false);
+    if (!front.auth.manages) return;
+    if (event.target.closest("#savedInvites") && front.auth.invites.length) openInvites(true,true);
+    else if (event.target.closest("#inviteSomeone,#inviteFromChat")) openInvites(false);
   });
   $("guest").oninput = () => { $("inviteError").textContent = ""; };
   $("guest").onkeydown = event => {
