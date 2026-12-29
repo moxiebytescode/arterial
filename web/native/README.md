@@ -172,6 +172,12 @@ page’s `Notices`. `help` needs neither, so the gate shows it too. Its text is 
 - `Notices.show(session)` goes before the first drawing of a community, `end(session)` when it closes, and
   `file(session, shell, before)` after files are done or failed. That last notice can stay when another community comes
   on screen, so it is no status. `Herald.hear_page` gets it from `Notices.page_words`.
+- The bell and notice bar share the latest signed result for the desktop and for conversations.
+  `Views.standing().reports` names the offered and running releases separately. A failed discovery
+  or a check that found nothing changes neither row. Closing the banner leaves the bell unread.
+  Opening a row takes the keyboard to Updates in Settings. Reading or dismissing a row clears its
+  banner. The page remembers these choices across community switches until it closes.
+  Only `Notices.page_words` announces these changes. Settings shows check details as ordinary text.
 - For `alert-open`, take `alert_topic(shell, arg)` before `Shell.handle`. Once Chat has its new scene, `alert_focus` gives
   the ids that may get the focus. The first one that the next frame has gets it.
 - `side-key-text` is an `Edit` of a field that can’t change. Drop it.

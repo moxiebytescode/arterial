@@ -146,7 +146,7 @@ async function bringDesktop(apply) {
     requireStandard();
     if (desktopFile && releaseSite.desktopKey) result = await checkDesktopUpdate(desktopFile,apply);
   } catch (error) { console.warn(error); }
-  call("app_desktop_heard",tab,utf8.encode(result.status),result.release ?? 0);
+  call("app_desktop_heard",tab,utf8.encode(result.status),result.release ?? 0,result.target ?? 0);
 }
 
 async function bringUpdate(attempt, name, most) {

@@ -72,6 +72,7 @@ pub struct Views {
     github: bool = false, retry_ms: u64 = 0
     desktop: DesktopStep = .Off, desktop_status: str = ""
     said: Said = .Nothing
+    reports: Vec<ReleaseReport> = []
     news: str = ""
     warned: u64 = 0
     drawn: [Option<Drawn>; 2] = [.None, .None]
@@ -132,8 +133,27 @@ pub fn Views.desktop_request(mut v: Views) -> Option<bool> {
     .Some(apply)
 }
 
-pub fn Views.desktop_answer(mut v: Views, status: str, release: u32) {
+priv fn Views.report(mut v: Views, part: ReleasePart, result: ReleaseResult, target: u64, running: u64) {
+    if target == 0 || running == 0 { return }
+    let r = ReleaseReport { part, result, target, running }
+    if v.reports.contains(r) { return }
+    v.reports.retain({ old => old.part != part })
+    v.reports.push(r)
+}
+
+/// Only a verified offer has a target. A failed discovery (including a missing
+/// GitHub release) says nothing about installation.
+pub fn Views.desktop_answer(mut v: Views, status: str, release: u32, target: u32 = 0) {
     if !v.desktop_busy() { return }
+    let applying = v.desktop is .Applying
+    let (to, now) = (target.to_u64(), release.to_u64())
+    match status {
+        "available" => if to > now { v.report(.Desktop, .Available, to, now) }
+        "updated" => if applying && to == now { v.report(.Desktop, .Installed, to, now) }
+        "restart-required" => v.report(.Desktop, .Restart, to, now)
+        "failed" => if applying && to > now { v.report(.Desktop, .Failed, to, now) }
+        _ => {}
+    }
     v.desktop = if status == "available" { .Available } else { .Idle }
     v.desktop_status = match status {
         "available" => "A desktop update is available."
@@ -197,6 +217,10 @@ pub fn Views.heard(mut v: Views, attempt: u64, reached: Reached, text: str) -> O
     v.list = .Some(l.clone())
     v.list_attempt = attempt
     let fetch = if v.wanted || v.kept.by_itself { v.go() } else { .None }
+    if fetch.is_none() {
+        if v.next() is .Some(o) { v.report(.Conversations, .Available, o.release, v.release()) }
+        else if !v.stuck() && l.offers[0].release > v.release() { v.report(.Conversations, .Restart, l.offers[0].release, v.release()) }
+    }
     if v.ended() && fetch.is_none() && v.warned != l.floor {
         v.warned = l.floor
         v.news = "This version of conversations has reached its end of support. It still works, and nothing is deleted. Settings says what to do."
@@ -224,6 +248,7 @@ pub fn Views.fits(mut v: Views, attempt: u64, bytes: [u8]) -> bool {
     v.doing = .Idle
     v.wanted = false
     v.said = .Damaged
+    v.report(.Conversations, .Failed, o.release, v.release())
     false
 }
 
@@ -238,6 +263,7 @@ pub fn Views.started(mut v: Views, attempt: u64, slot: u32, model: str) -> Optio
         if slot != 0 { Modules.stop(slot) }
         v.failed.push(o.release)
         v.said = .Failed(o.release)
+        v.report(.Conversations, .Failed, o.release, v.release())
         // Another one may still fit.
         return if v.wanted || v.kept.by_itself { v.go() } else { .None }
     }
@@ -246,6 +272,7 @@ pub fn Views.started(mut v: Views, attempt: u64, slot: u32, model: str) -> Optio
     v.running = next
     v.drawn = [.None, .None]
     v.said = .Updated(o.release)
+    v.report(.Conversations, .Installed, o.release, v.release())
     v.news = "Conversations now use release ${o.release}: ${o.news}"
     if v.wanted || v.kept.by_itself { v.go() } else { .None }
 }
@@ -274,6 +301,7 @@ priv fn Views.go_back(mut v: Views) -> bool needs { Modules } {
     v.wanted = false
     v.drawn = [.None, .None]
     v.said = .Returned(bad.about.release)
+    v.report(.Conversations, .Returned, bad.about.release, v.release())
     v.news = "Release ${bad.about.release} of conversations stopped, so release ${o.about.release} is back. Your messages are safe."
     true
 }
@@ -342,6 +370,7 @@ pub fn Views.tell(mut v: Views) -> str { std.mem.replace(mut v.news, "") }
 @derive(Eq, Show)
 pub struct Standing {
     pub release: u64, pub from: str
+    pub reports: Vec<ReleaseReport> = []
     /// Whether this page may ask the website. Without that, `why` says so and the rest is empty.
     pub asks: bool, pub why: str = ""
     /// Empty unless the running release has reached its end of support. `ended` says so, and `advice` what to do.
@@ -372,6 +401,7 @@ pub fn Views.standing(v: Views) -> Standing {
             else { "The next release needs a newer copy of this page. Finish what you are writing, then open Arterial again and unlock it. Your messages stay on this device." }
         s.advice = "It still works, and nothing is deleted. $how"
     }
+    s.reports = v.reports.clone()
     s.source = if v.github { "Updates come from GitHub Releases. Automatic checks run on opening and every six hours." }
         else { "Automatic checks run on opening and every six hours." }
     s.desktop = v.desktop_status.clone()

@@ -169,3 +169,93 @@ test "the end of a membership stays on screen, and a long list keeps its button 
     let .Some(c) = seen else { assert false; return }
     assert c.at.x >= 0.0 && c.at.x + c.at.w <= 360.0 && c.at.y + c.at.h <= 600.0
 }
+
+/// One signed target. The same offer can arrive at every check. It may
+/// succeed after a failure. Neither dismissal nor a redraw is a new event.
+@derive(Copy, Eq, Hash, Show)
+priv enum BulletinStep { Offer, Fail, Install, Close, Read, Drop, Redraw }
+@derive(Copy, Eq, Hash, Show)
+priv struct BulletinState {
+    outcome: u64 = 0, visible: bool = false, fresh: bool = false, banner: bool = false, said: bool = false
+}
+@derive(Copy)
+priv struct BulletinRule {}
+impl verify.Named<BulletinStep> for BulletinRule { fn action_name(_m: Self, a: BulletinStep) -> str { "$a" } }
+impl verify.Model<BulletinState, BulletinStep> for BulletinRule {
+    fn init(_m: Self, mut out: Vec<BulletinState>) { out.push(BulletinState {}) }
+    fn actions(_m: Self, s: BulletinState, mut out: Vec<BulletinStep>) {
+        for a in [BulletinStep.Close, .Read, .Drop, .Redraw] { out.push(a) }
+        if s.outcome != 3 { out.push(.Offer); out.push(.Fail); out.push(.Install) }
+    }
+    fn step(_m: Self, s: BulletinState, a: BulletinStep) -> Option<BulletinState> {
+        let n = s
+        n.said = false
+        match a {
+            .Offer => n.outcome = 1
+            .Fail => n.outcome = 2
+            .Install => n.outcome = 3
+            .Read => { n.fresh = false; n.banner = false }
+            .Drop => { n.visible = false; n.fresh = false; n.banner = false }
+            .Close => n.banner = false
+            .Redraw => {}
+        }
+        if n.outcome != s.outcome { n.visible = true; n.fresh = true; n.banner = true; n.said = true }
+        .Some(n)
+    }
+}
+
+priv struct BulletinPage {
+    n: Notices = Notices.new(), h: Herald = Herald.new(), reports: Vec<arterial.web.ReleaseReport> = []
+    said: bool = false, broken: bool = false
+}
+impl verify.Sut<BulletinState, BulletinStep> for BulletinPage {
+    fn reset(mut t: Self) { t.n = Notices.new(); t.h = Herald.new(); t.reports = []; t.said = false }
+    fn apply(mut t: Self, a: BulletinStep) fails { verify.Refused } {
+        match a {
+            .Offer | .Fail | .Install => {
+                let result: arterial.web.ReleaseResult = if a is .Install || (t.broken && a is .Offer) { .Installed } else if a is .Offer { .Available } else { .Failed }
+                t.reports = [arterial.web.ReleaseReport { part: .Desktop, result, target: 2, running: if a is .Install { 2 } else { 1 } }]
+            }
+            .Close => t.n.act("notice-updates-close")
+            .Read => t.n.act("alerts-read")
+            .Drop => t.n.act("notice-drop", "desktop")
+            .Redraw => {}
+        }
+        t.n.releases(t.reports)
+        t.said = !t.h.hear_page(t.n.page_words(), []).is_empty()
+    }
+    fn observe(t: Self) -> BulletinState {
+        let outcome: u64 = 0
+        for r in t.n.updates {
+            let words = r.report.words()
+            outcome = if words.contains("available") { 1 } else if words.contains("couldn’t") { 2 } else if words.contains("installed") { 3 } else { 99 }
+        }
+        BulletinState { outcome, visible: t.n.updates.count({ r => !r.dropped }) == 1, fresh: t.n.unread() == 1, banner: t.n.page_words().len() == 1, said: t.said }
+    }
+}
+
+test "a repeated release stays read, a new outcome is announced once, and an offer is not success" {
+    let spec = verify.spec<BulletinRule, BulletinState, BulletinStep>(BulletinRule {})
+    let space = spec.explore(.{ name: "one signed update" })
+    let page = BulletinPage {}
+    spec.try_conform(space, mut page, .{ name: "release notices" }).assert_proved()
+    page.broken = true
+    verify.breaks("an offer says installed", spec.try_conform(space, mut page, .{ name: "wrong outcome" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "a desktop and a conversation update share the bell across communities and never repeat each other" {
+    let n = Notices.new()
+    let h = Herald.new()
+    let desk = arterial.web.ReleaseReport { part: .Desktop, result: .Installed, target: 2, running: 2 }
+    let scene = arterial.web.ReleaseReport { part: .Conversations, result: .Failed, target: 11, running: 10 }
+    n.show(1)
+    n.releases([desk])
+    assert h.hear_page(n.page_words(), []) == [desk.words()].to_vec()
+    n.show(2)
+    n.releases([desk, scene])
+    assert n.unread() == 2 && h.hear_page(n.page_words(), []) == [scene.words()].to_vec()
+    n.act("notice-updates", "desktop")
+    n.show(1)
+    n.releases([desk, scene])
+    assert n.unread() == 1 && n.page_words() == [scene.words()].to_vec() && h.hear_page(n.page_words(), []).is_empty()
+}

@@ -63,6 +63,8 @@ async function check() {
       return new Uint8Array(data);
     },apply);
     assert.equal(result.status,status);
+    if (status === "available") assert.deepEqual([result.release,result.target],[1,2]);
+    if (status === "failed" && reads.length < 2) assert.equal(result.target,0);
   };
   const signed = (text,key = privateKey) => ({"desktop.txt":Buffer.from("signature " + sign(null,Buffer.from(text),key).toString("base64") + "\n" + text)});
   home.tor = true;

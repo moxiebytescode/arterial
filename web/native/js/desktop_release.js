@@ -5,7 +5,8 @@ let desktopRunning;
 async function checkDesktopUpdate(readFile, apply) {
   const home = front;
   const allowed = () => home && home === front && home.tor === false && !stopped;
-  const result = status => ({status,release:desktopRunning});
+  let target = 0;
+  const result = status => ({status,release:desktopRunning,target});
   if (!allowed() || !releaseSite?.desktopKey || releaseSite.desktopKey === releaseSite.key) return result("failed");
   const key = "arterial.desktop.1." + releaseSite.desktopKey;
   try {
@@ -18,6 +19,7 @@ async function checkDesktopUpdate(readFile, apply) {
       const seen = localStorage.getItem(key) ?? "";
       const offer = call("app_native_offer",body,utf8.encode(seen),desktopRunning);
       if (!offer) return result("failed");
+      target = Math.abs(offer);
       localStorage.setItem(key,text.decode(body));
       if (offer < 0) return result("restart-required");
       if (offer === desktopRunning) return result("current");
