@@ -1,5 +1,10 @@
-// What Chat asks the browser for: the bytes of an attached file, on their way to the saved profile. Only a browser can
-// hold and read a `File`. web/native/chat_state.blood decides everything else.
+// What Chat asks the browser for: the bytes of an attached file, on their way to the saved profile, and how far the
+// member's clock is from UTC. Only a browser can read a `File` and knows the time zone. web/native/chat_state.blood
+// decides everything else. web/native/js/check tests this file.
+
+// The seconds east of UTC at `ms`, not now: clocks change twice a year. For the `offset` of `Talk.show`.
+const zoneSeconds = ms => -60 * new Date(Number(ms)).getTimezoneOffset() || 0;
+
 {
   // Files by the number that Blood knows them by, with the errand they came through.
   const kept = new Map();

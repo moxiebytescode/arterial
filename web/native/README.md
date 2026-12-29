@@ -93,12 +93,15 @@ wallpaper and its colors, which are opaque so that Canvas 2D and WebGPU show the
 `chat.blood` draws the pane, `chat_thread.blood` the scene of the signed view, and `chat_composer.blood` what lies below
 it. `chat_dialogs` is drawn once at the root, over the windows. There is one `Talk` for each community. The loop:
 
-1. sets `Talk.model`, `scene`, `mark`, `has_invites`, `now_ms` and `zone` before it draws;
-2. gives `chat-` acts to `Talk.act`, the edit `chat-draft` to `Talk.edit` and news to `Talk.tell`, each with the `Shell`;
-3. calls `Talk.settle` after every `Shell.handle` and when another community comes to the front;
-4. then drains `take_order`. `Act`, `Compose`, `ChangeRoom`, `Appoint`, `ToNewest` and `Focus` are its own work. It answers
-   `Composed` after a `Compose` and after the act `poll`, and `Changed`, then `Saved` or `Refused`, after a change.
-   `Listen`, `SendFile` and `Forget` go to `js/chat.js`.
+1. calls `Talk.show(model, scene, now_ms, offset)` before every drawing, and sets `mark`, `has_invites` and `touch`. `offset` is
+   `zoneSeconds` of `js/chat.js`: how far the member's clock was from UTC at one time, asked for each message and for now;
+2. calls `Talk.watch(win, pane)` after every drawing. If that returns true, it starts again at 1 before the picture goes out,
+   at most three times;
+3. gives `chat-` acts to `Talk.act`, the edit `chat-draft` to `Talk.edit` and news to `Talk.tell`, each with the `Shell`;
+4. calls `Talk.settle` after every `Shell.handle` and when another community comes to the front;
+5. then drains `take_order`. `Act`, `Compose`, `ChangeRoom`, `Appoint` and `Focus` are its own work, and `chat_spot` names what
+   to focus. It answers `Composed` after a `Compose` and after the act `poll`, and `Changed`, then `Saved` or `Refused`, after
+   a change. `Listen`, `SendFile` and `Forget` go to `js/chat.js`.
 
 A button of the signed view comes back as `chat-do`. `arterial.view.deed` looks up what it means now, so a late press does
 nothing. Members opens the room editor of the conversation that the deed names, and only for somebody who manages it.
@@ -108,8 +111,18 @@ nothing. Members opens the room editor of the conversation that the deed names, 
 copies put a file into the wrong conversation, lose or repeat a message, publish a private room, take the creator out of
 one, let a late answer close the next editor, ask a hidden answer and leave a form open.
 
-Times are in the zone that the page has now, also for a message from the other half of the year. The whole conversation is
-laid out in every drawing.
+Only the newest 100 messages are drawn, and 100 more whenever somebody scrolls up to the first. `chat_place.blood` keeps
+what they read where it is, or the newest message in view. Best of five optimized native runs on a busy machine, in
+milliseconds. A browser was not measured.
+
+| Messages | Drawing all of them | Drawing the newest 100 | Model, scene and a copy, each time |
+| --- | --- | --- | --- |
+| 100 | 1.4 | 1.2 | 0.2 |
+| 1000 | 30.2 | 1.4 | 2.5 |
+| 3000 | 72.1 | 5.7 | 7.1 |
+
+`chat_place_tests.blood` has a model of that, turned with a real wheel event, and `chat_time_tests.blood` one of a clock on the
+wall while the clocks change in New York, on Lord Howe Island and in Berlin. Each has broken copies that must fail.
 
 ## Panes that only tell
 

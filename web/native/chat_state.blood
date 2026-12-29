@@ -41,7 +41,6 @@ pub enum ChatOrder {
     Forget(u64)
     ChangeRoom { turn: u64, room: str, title: str, mask: u32, mark: str }
     Appoint { turn: u64, who: str, on: bool }
-    ToNewest
     /// The composer, the poll's question or its newest answer, or the first field of the editor.
     Focus(Spot)
 }
@@ -65,6 +64,9 @@ struct Leaving { peer: str, words: str, file: Picked, all: bool, failed: bool = 
 
 enum PendingSend { Nothing, Message(str), Poll(str) }
 
+/// Whether fields have the larger text, as the browser's own fields over them have.
+fn Talk.big_fields(t: Talk, s: arterial.web.Shell) -> bool { t.touch || s.screen.phone }
+
 pub struct Talk {
     drafts: Map<str, Draft> = Map.new()
     polls: Map<str, PollDraft> = Map.new()
@@ -78,18 +80,45 @@ pub struct Talk {
     /// The rooms this member saw when the change left, to find the new one.
     rooms: u64 = 0
     orders: Vec<ChatOrder> = []
-    /// The open conversation, and what the signed view says to show of it. The page sets both before it draws.
-    pub model: arterial.view.Conversation = arterial.view.Conversation { at: 0 }
-    pub scene: Option<arterial.view.Scene> = .None
+    /// The open conversation, what the signed view says to show of it, and the times of what is drawn, the newest first.
+    model: arterial.view.Conversation = arterial.view.Conversation { at: 0 }
+    scene: Option<arterial.view.Scene> = .None
+    times: Vec<str> = []
+    reading: Reading = Reading {}
+    /// `look.is_phone` of the page, also a wide one that is worked with fingers. The loop sets it.
+    pub touch: bool = false
     /// The state of the membership that an editor opens on. The page sets these.
     pub mark: str = ""
     pub has_invites: bool = false
-    /// The clock, and the minutes to add to UTC, for the times beside messages.
-    pub now_ms: u64 = 0
-    pub zone: i64 = 0
 }
 
 pub fn Talk.new() -> Talk { Talk { orders: [.Listen] } }
+
+/// What to draw next. Call this before every drawing. `offset` says how many seconds east of UTC the member's clock was at
+/// a time in milliseconds. It is asked for each message on its own, and for now.
+pub fn Talk.show(mut t: Talk, move model: arterial.view.Conversation, move scene: Option<arterial.view.Scene>, now_ms: u64, offset: |u64| -> i64) {
+    if model.peer != t.reading.peer { t.reading.shown = PAGE }
+    else if !t.reading.held && t.reading.grown_from.is_none() && scene is .Some(s) && s.entries.find_index({ e => e.path == t.reading.from }) is .Some(n) { t.reading.shown = s.entries.len() - n }
+    t.times = []
+    if scene is .Some(s) {
+        let today = offset(now_ms)
+        let at = model.messages.len()
+        let from = t.first(s)
+        t.reading.from = if from < s.entries.len() { s.entries[from].path.clone() } else { "" }
+        for n in from..s.entries.len() {
+            let e = s.entries[s.entries.len() - 1 - (n - from)]
+            while at > 0 && model.messages[at - 1].path != e.path { at -= 1 }
+            if at == 0 { break }
+            at -= 1
+            t.times.push(when_text(model.messages[at].at_ms, offset(model.messages[at].at_ms), now_ms, today))
+        }
+    }
+    t.model = move model
+    t.scene = move scene
+}
+
+/// The first entry that is drawn.
+fn Talk.first(t: Talk, s: arterial.view.Scene) -> u64 { if s.entries.len() > t.reading.shown { s.entries.len() - t.reading.shown } else { 0 } }
 
 /// Always beside the others: a file may still be on its way to the disk while the member sends another.
 pub fn Talk.take_order(mut t: Talk) -> Option<Ask<ChatOrder>> {
@@ -124,7 +153,7 @@ pub fn Talk.act(mut t: Talk, s: arterial.web.Shell, name: str, arg: str) {
                 t.orders.push(.SendFile { peer: peer.clone(), words: d.words.value(), file: file.id, all: d.all })
                 t.leaving.push(Leaving { peer: peer.clone(), words: d.words.value(), file: file.clone(), all: d.all })
                 t.fill(peer, "", .None, false)
-                t.orders.push(.ToNewest)
+                t.reading.held = true
             } else {
                 t.asked = .Message(peer)
                 t.orders.push(.Compose(d.words.value()))
@@ -165,7 +194,11 @@ pub fn Talk.act(mut t: Talk, s: arterial.web.Shell, name: str, arg: str) {
             if parts.len() != 2 { return }
             let .Some(what) = act_named(parts[0]) else { return }
             let .Some((does, to)) = arterial.view.deed(t.model, parts[1], what) else { return }
-            if does == "members" { if (try arterial.Id.from_hex(to)).ok() is .Some(id) { t.open_room(s, .Some(id)) } } else { t.order(does, to) }
+            if does == "members" { if (try arterial.Id.from_hex(to)).ok() is .Some(id) { t.open_room(s, .Some(id)) } } else {
+                // Another choice of messages starts at its newest.
+                if does == "view" { t.reading.held = true }
+                t.order(does, to)
+            }
         }
         "chat-room-new" => t.open_room(s, .None)
         "chat-room-title" => if t.editor is .Room(r) && !t.busy { t.editor = .Room(RoomEditor { title: clipped(arg, MAX_TITLE), ..r.clone() }) }
@@ -294,12 +327,12 @@ pub fn Talk.tell(mut t: Talk, s: arterial.web.Shell, news: ChatNews) {
                 .Nothing => {}
                 .Message(peer) => if ok {
                     t.fill(peer, "", .None, false)
-                    t.orders.push(.ToNewest)
+                    t.reading.held = true
                 }
                 // A refused poll stays on the form, under the notice that says why.
                 .Poll(room) => if ok {
                     let _ = t.polls.shift_remove(room)
-                    t.orders.push(.ToNewest)
+                    t.reading.held = true
                     t.orders.push(.Focus(.Composer))
                 }
             }
