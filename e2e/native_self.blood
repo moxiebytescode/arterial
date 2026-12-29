@@ -1,0 +1,651 @@
+/// Shows that `e2e/native.blood` can be believed. A small page of its own stands in for Arterial. The model says which
+/// faults leave the button of that page usable, and the browser takes every combination. Then every other way to cheat
+/// is tried alone.
+namespace arterial.e2e.native
+
+/// Which rules the button keeps.
+@derive(Copy, Eq, Hash, Show)
+struct Kept { mirrored: bool, enabled: bool, free: bool, painted: bool }
+
+@derive(Copy, Eq, Hash, Show)
+enum Rule { Mirrored, Enabled, Free, Painted }
+const RULES: [Rule; 4] = [.Mirrored, .Enabled, .Free, .Painted]
+
+/// The person's side: whether a press on the button counts, whatever the harness thinks.
+@derive(Copy)
+struct Breaking {}
+impl verify.Named<Rule> for Breaking { fn action_name(_m: Self, a: Rule) -> str { "$a" } }
+impl verify.Model<Kept, Rule> for Breaking {
+    fn init(_m: Self, mut out: Vec<Kept>) { out.push(Kept { mirrored: true, enabled: true, free: true, painted: true }) }
+    fn actions(_m: Self, _s: Kept, mut out: Vec<Rule>) { for r in RULES { out.push(r) } }
+    fn step(_m: Self, s: Kept, a: Rule) -> Option<Kept> { .Some(turned(s, a)) }
+}
+
+fn turned(s: Kept, a: Rule) -> Kept {
+    match a {
+        .Mirrored => Kept { mirrored: !s.mirrored, ..s }
+        .Enabled => Kept { enabled: !s.enabled, ..s }
+        .Free => Kept { free: !s.free, ..s }
+        .Painted => Kept { painted: !s.painted, ..s }
+    }
+}
+
+/// A person needs all four at once. This does not say which one `judge` must name.
+fn reachable(s: Kept) -> bool { [s.mirrored, s.enabled, s.free, s.painted].all({ k => k }) }
+
+/// All sixteen, in an order that turns one rule at a time.
+fn tour() -> Vec<Kept> {
+    let out: Vec<Kept> = []
+    for n in 0u32..16 {
+        let gray = n ^ (n >> 1)
+        out.push(Kept { mirrored: gray & 1 == 0, enabled: gray & 2 == 0, free: gray & 4 == 0, painted: gray & 8 == 0 })
+    }
+    out
+}
+
+struct Judged { s: Kept, wrong: bool = false }
+impl verify.Sut<(Kept, bool), Rule> for Judged {
+    fn reset(mut j: Self) { j.s = Kept { mirrored: true, enabled: true, free: true, painted: true } }
+    fn apply(mut j: Self, a: Rule) fails { verify.Refused } { j.s = turned(j.s, a) }
+    fn observe(j: Self) -> (Kept, bool) {
+        let f = Facts { mirrored: j.s.mirrored, enabled: j.s.enabled, inside: true, free: j.s.free, drawn: j.s.painted || j.wrong }
+        (j.s, judge(f) is .Usable)
+    }
+}
+
+@derive(Copy)
+struct Promise {}
+impl verify.Named<Rule> for Promise { fn action_name(_m: Self, a: Rule) -> str { "$a" } }
+impl verify.Model<(Kept, bool), Rule> for Promise {
+    fn init(_m: Self, mut out: Vec<(Kept, bool)>) { let s = Kept { mirrored: true, enabled: true, free: true, painted: true }; out.push((s, reachable(s))) }
+    fn actions(_m: Self, _s: (Kept, bool), mut out: Vec<Rule>) { for r in RULES { out.push(r) } }
+    fn step(_m: Self, s: (Kept, bool), a: Rule) -> Option<(Kept, bool)> { let next = turned(s.0, a); .Some((next, reachable(next))) }
+}
+
+test "a control is usable exactly when no rule is broken, and a judge who ignores the picture is caught" {
+    let spec = verify.spec<Promise, (Kept, bool), Rule>(Promise {})
+    let space = spec.explore(.{ name: "usable controls", deadlock: false })
+    assert space.states_len() == 16 && space.generated_edges() == 64
+    let j = Judged { s: Kept { mirrored: true, enabled: true, free: true, painted: true } }
+    spec.try_conform(space, mut j, .{ name: "usable controls" }).assert_proved()
+    j.wrong = true
+    verify.breaks("a control that nobody can see", spec.try_conform(space, mut j, .{ name: "usable controls" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    assert judge(Facts { mirrored: true, enabled: true, inside: false, free: true, drawn: true }) == .Outside
+}
+
+test "the tour of the browser breaks every combination of rules once" {
+    let space = verify.spec<Breaking, Kept, Rule>(Breaking {}).explore(.{ name: "broken rules", deadlock: false })
+    let seen: Vec<Kept> = []
+    for s in tour() { if !seen.contains(s) { seen.push(s) } }
+    assert space.states_len() == 16 && seen.len() == 16
+}
+
+/// A question to the browser, asked in community A. `Old`: A was closed, locked or opened again since, or the question was
+/// cancelled. `Spent`: it was answered, and may be answered again.
+@derive(Copy, Eq, Hash, Show)
+pub enum Question { None, Now, Old, Spent }
+/// `away`: community B is on screen, and A goes on behind it. `kept` says whether A has the answer. B never does.
+@derive(Copy, Eq, Hash, Show)
+pub struct Waiting { pub question: Question, pub away: bool, pub kept: bool }
+/// `Switch` shows the other community. `Leave` locks and opens A again.
+@derive(Copy, Eq, Show)
+pub enum Event { Ask, Switch, Leave, Answer, Again }
+const EVENTS: [Event; 5] = [.Ask, .Switch, .Leave, .Answer, .Again]
+pub const FRESH: Waiting = Waiting { question: .None, away: false, kept: false }
+
+pub fn heard(s: Waiting, a: Event) -> Option<Waiting> {
+    match a {
+        .Ask => if !s.away && (s.question is .None | .Spent) { .Some(Waiting { question: .Now, ..s }) } else { .None }
+        // A still waits, so this alone never makes an answer late.
+        .Switch => .Some(Waiting { away: !s.away, ..s })
+        .Leave => .Some(Waiting { question: if s.question is .Now { .Old } else { s.question }, away: false, kept: false })
+        .Answer => match s.question {
+            .Now => .Some(Waiting { question: .Spent, kept: true, ..s })
+            .Old => .Some(Waiting { question: .Spent, ..s })
+            _ => .None
+        }
+        .Again => if s.question is .Spent { .Some(s) } else { .None }
+    }
+}
+
+/// What a person sees: A's answer, and only while A is on screen.
+pub fn seen(s: Waiting) -> bool { s.kept && !s.away }
+
+@derive(Copy)
+struct Replies {}
+impl verify.Named<Event> for Replies { fn action_name(_m: Self, a: Event) -> str { "$a" } }
+impl verify.Model<Waiting, Event> for Replies {
+    fn init(_m: Self, mut out: Vec<Waiting>) { out.push(FRESH) }
+    fn actions(_m: Self, s: Waiting, mut out: Vec<Event>) { for a in EVENTS { if heard(s, a).is_some() { out.push(a) } } }
+    fn step(_m: Self, s: Waiting, a: Event) -> Option<Waiting> { heard(s, a) }
+}
+
+/// Every transition of `heard` once: those before the first question, to which nothing leads back, and then the rest by
+/// the shortest way to one not taken yet.
+pub fn replies() -> Vec<Event> {
+    let steps: Vec<Event> = [.Switch, .Leave, .Leave, .Switch, .Switch]
+    let taken: Vec<(Waiting, Event)> = []
+    let s = FRESH
+    for a in steps { taken.push((s, a)); s = heard(s, a) ?? s }
+    loop {
+        let known: Vec<Waiting> = [s]
+        let ways: Vec<Vec<Event>> = [[]]
+        let i: u64 = 0
+        let found: Option<Vec<Event>> = .None
+        while found.is_none() && i < known.len() {
+            let at = known[i]
+            for a in EVENTS {
+                let .Some(next) = heard(at, a) else { continue }
+                let way = ways[i].clone()
+                way.push(a)
+                if !taken.contains((at, a)) { found = .Some(move way); break }
+                if !known.contains(next) { known.push(next); ways.push(move way) }
+            }
+            i += 1
+        }
+        let .Some(way) = found else { return steps }
+        for a in way {
+            if !taken.contains((s, a)) { taken.push((s, a)) }
+            steps.push(a)
+            s = heard(s, a) ?? s
+        }
+    }
+}
+
+test "the tour of late and repeated answers takes every step of its model" {
+    let space = verify.spec<Replies, Waiting, Event>(Replies {}).explore(.{ name: "browser answers", deadlock: true })
+    let taken: Vec<(Waiting, Event)> = []
+    let s = FRESH
+    for a in replies() {
+        assert heard(s, a).is_some()
+        if !taken.contains((s, a)) { taken.push((s, a)) }
+        s = heard(s, a) ?? s
+        assert !(s.away && seen(s))
+    }
+    assert space.states_len() == 12 && space.generated_edges() == 37 && taken.len() == 37
+}
+
+/// The first step after which the stand-in shows something else than the model, and which community was on screen. Or
+/// nothing.
+fn late(mut b: arterial.e2e.Browser) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    // `sight` shows that a person can use these buttons and read this line. Without a picture for each step, the whole
+    // tour takes a second.
+    let places: Vec<(i64, i64)> = []
+    for name in ["Pick", "Switch", "Leave"] { places.push(middle(usable(mut b, "button", name, name)?)) }
+    let s = FRESH
+    let n: u64 = 0
+    for a in replies() {
+        match a {
+            .Ask => { let known = asked(mut b)?.len(); drag(mut b, places[0], places[0])?; n = asked_directly(mut b, "files", known)? }
+            .Switch => drag(mut b, places[1], places[1])?
+            .Leave => drag(mut b, places[2], places[2])?
+            .Answer | .Again => answer_file(mut b, n, "a.txt", "words")?
+        }
+        s = heard(s, a) ?? s
+        let line = drawn(mut b)?.filter({ w => w.text.starts_with("Picked in ") })
+        let right = "Picked in ${if s.away { "B" } else { "A" }}: ${if seen(s) { "a.txt" } else { "" }}".trim().clone()
+        if line.len() != 1 || line[0].text.trim() != right { return "$a in ${if s.away { "B" } else { "A" }}" }
+    }
+    ""
+}
+
+/// Every answer reaches the community that asked, as long as that is still open.
+fn answers(mut b: arterial.e2e.Browser) needs { std.sys.Clock, std.sys.Stdio } fails { arterial.e2e.Problem } {
+    hold(mut b)?
+    broken(mut b, [])?
+    let wrong = late(mut b)?
+    must(wrong == "", "the page went wrong at $wrong")?
+    for (fault, at) in [("stale", "${Event.Answer} in A"), ("twice", "${Event.Again} in A"), ("elsewhere", "${Event.Answer} in B"), ("dropped", "${Event.Switch} in A")] {
+        broken(mut b, [fault.clone()])?
+        let found = late(mut b)?
+        must(found == at, "a page whose answers are $fault went wrong at “$found”, not at “$at”")?
+    }
+    std.sys.Stdio.eprintln("ok   ${b.name}: an answer reaches who asked, also behind another community, and nobody after a lock")
+    broken(mut b, ["later"])?
+    let known = asked(mut b)?.len()
+    click(mut b, "Pick", "Pick")?
+    must((try asked_directly(mut b, "files", known)).is_err(), "missed a file chooser that opens after the press")?
+}
+
+/// Whether the camera is off after the dialog was dismissed, before the person allowed it or after.
+fn camera_off(mut b: arterial.e2e.Browser, early: bool) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let known = asked(mut b)?.len()
+    click(mut b, "Scan", "Scan")?
+    let n = asked_directly(mut b, "camera", known)?
+    if early { click(mut b, "Done", "Done")? }
+    answer_camera(mut b, n)?
+    if !early {
+        must(cameras_on(mut b)? > 0, "the camera went off while it was in use")?
+        click(mut b, "Done", "Done")?
+    }
+    b.idle(100)?
+    let on = cameras_on(mut b)?
+    on == 0
+}
+
+fn camera(mut b: arterial.e2e.Browser) needs { std.sys.Clock, std.sys.Stdio } fails { arterial.e2e.Problem } {
+    hold(mut b)?
+    broken(mut b, [])?
+    must(camera_off(mut b, false)?, "the camera stayed on after the dialog")?
+    must(camera_off(mut b, true)?, "a camera that came after the dialog stayed on")?
+    broken(mut b, ["filming"])?
+    must(!camera_off(mut b, false)?, "missed a camera that stays on")?
+    broken(mut b, ["filmed"])?
+    must(!camera_off(mut b, true)?, "missed a camera that comes late and stays on")?
+    std.sys.Stdio.eprintln("ok   ${b.name}: the camera goes off with its dialog, also when it comes too late")
+}
+
+fn broken(mut b: arterial.e2e.Browser, names: Vec<str>) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.eval("broken(${std.text.join(names.map({ n => "'$n'" }), ",")})")?
+}
+
+fn must(holds: bool, what: str) fails { arterial.e2e.Problem } { if !holds { fail arterial.e2e.Problem { what: "the harness: $what" } } }
+
+/// The parts share nothing, so they can run at the same time.
+pub fn self_check(mut b: arterial.e2e.Browser, stand: str, part: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    open(mut b, "file://$stand")?
+    // Small, because every look takes a picture.
+    b.resize(620, 420)?
+    b.wait_for("the stand-in", "document.body.dataset.ready==='yes'")?
+    match part {
+        "sight" => sight(mut b)?
+        "hands" => hands(mut b)?
+        "told" => told(mut b)?
+        "answers" => answers(mut b)?
+        "camera" => camera(mut b)?
+        _ => fail arterial.e2e.Problem { what: "no part $part" }
+    }
+    must(b.errors.is_empty(), "the page reported an error")?
+}
+
+fn sight(mut b: arterial.e2e.Browser) needs { std.sys.Clock, std.sys.Stdio } fails { arterial.e2e.Problem } {
+    only_canvas(mut b)?
+    for s in tour() {
+        let names: Vec<str> = []
+        if !s.mirrored { names.push("mirrored") }
+        if !s.enabled { names.push("enabled") }
+        if !s.free { names.push("free") }
+        if !s.painted { names.push("painted") }
+        broken(mut b, names)?
+        let found = check(mut b, "button", "Count", "Count")?
+        must((found is .Usable) == reachable(s), "$s was called $found")?
+    }
+    std.sys.Stdio.eprintln("ok   ${b.name}: a control counts only with its name, its picture and a free way to it")
+    for (fault, named) in [("clipped", "text cut to a sliver"), ("ink", "text in the colour of its ground"), ("buried", "text under a later shape")] {
+        broken(mut b, [fault.clone()])?
+        must(check(mut b, "button", "Count", "Count")? is .Invisible, "missed $named")?
+    }
+    // The canvas of the words is there and drawn on, and the picture has none of it.
+    for style in ["visibility:hidden", "clip-path:inset(100%)"] {
+        broken(mut b, [])?
+        let _ = b.eval("document.querySelector('#labels').style.cssText = '$style'; 0")?
+        must(check(mut b, "button", "Count", "Count")? is .Invisible, "read words from a canvas with $style")?
+        let _ = b.eval("document.querySelector('#labels').style.cssText = ''; 0")?
+    }
+    resize(mut b, 620, 420, 2)?
+    must(check(mut b, "button", "Count", "Count")? is .Usable, "cannot read on a dense screen")?
+    resize(mut b, 620, 420)?
+    for (fault, named) in [("words", "div shows Real HTML"), ("picture", "img"), ("ground", "div has a colour"), ("shadow", "div has a shadow tree"), ("canvas", "canvas"), ("pseudo", "div::before shows"), ("area", "textarea shows Typed in HTML"), ("filled", "textarea has a colour"), ("loud", "h2 shows Only heard")] {
+        broken(mut b, [fault.clone()])?
+        let found = foreign(mut b)?
+        must(found.any({ f => f.starts_with(named) }), "missed $fault, and found ${std.text.join(found, ", ")}")?
+        must(foreign(mut b, ".extra")?.is_empty() || fault == "shadow", "$fault was allowed and still counted")?
+    }
+    for fine in ["lines", "heading"] {
+        broken(mut b, [fine.clone()])?
+        must(foreign(mut b)?.is_empty(), "refused the $fine of the mirror")?
+    }
+    // Only a copy out of a WebGPU canvas counts. A browser without WebGPU cannot make one.
+    must(gpu_copies(mut b)? == 0, "counted a copy that nobody made")?
+    let able = b.eval("(()=>{const make=()=>document.createElement('canvas'),plain=make(),gpu=make(),to=make().getContext('2d');plain.getContext('2d');const able=!!gpu.getContext('webgpu');to.drawImage(plain,0,0);if(able)to.drawImage(gpu,0,0);return able})()")?.as_bool() ?? false
+    must(gpu_copies(mut b)? == if able { 1 } else { 0 }, "counted ${gpu_copies(mut b)?} copies out of a WebGPU canvas")?
+    std.sys.Stdio.eprintln(if able { "ok   ${b.name}: a copy out of a WebGPU canvas is counted" } else { "--   ${b.name} has no WebGPU, so its copies were not tried" })
+    broken(mut b, [])?
+    only_canvas(mut b)?
+    laid_out(mut b)?
+    must(reads(mut b, "ends here, and goes on in the next one.")?, "did not read on in the next line")?
+    for fault in ["cut", "tangled", "split"] {
+        broken(mut b, [fault.clone()])?
+        must((try laid_out(mut b)).is_err(), "missed a text that is $fault")?
+    }
+    broken(mut b, [])?
+    sound(mut b)?
+    for fault in ["words", "cut", "painted", "free", "ring"] {
+        broken(mut b, [fault.clone()])?
+        must((try sound(mut b)).is_err(), "called a page with the fault $fault sound")?
+    }
+    std.sys.Stdio.eprintln("ok   ${b.name}: HTML in place of the canvas and text that nobody can read are caught")
+}
+
+/// What a screen reader learns: what is chosen, what is switched off, and each change once.
+/// Whether a screen reader has heard `count` things so far, and no more after the mouse moved.
+fn quiet(mut b: arterial.e2e.Browser, count: u64) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    for at in [(300i64, 300i64), (320, 310), (340, 320)] { hover(mut b, at)?; b.idle(100)? }
+    b.idle(200)?
+    said(mut b)?.len() == count
+}
+fn told(mut b: arterial.e2e.Browser) needs { std.sys.Clock, std.sys.Stdio } fails { arterial.e2e.Problem } {
+    broken(mut b, [])?
+    chosen(mut b, "Tab", false)?
+    let known = said(mut b)?.len()
+    click(mut b, "Tab", "Tab")?
+    said_once(mut b, known, "Tab is chosen")?
+    chosen(mut b, "Tab", true)?
+    must(quiet(mut b, known + 1)?, "heard something new when only the mouse moved")?
+    press_disabled(mut b, "Off")?
+    must(shows(mut b, "Presses: 0")?, "a disabled button did something")?
+    for (fault, named) in [("silent", "silence"), ("doubled", "a repeat")] {
+        broken(mut b, [fault.clone()])?
+        let before = said(mut b)?.len()
+        click(mut b, "Tab", "Tab")?
+        must((try said_once(mut b, before, "Tab is chosen")).is_err(), "missed $named")?
+    }
+    broken(mut b, ["again"])?
+    let heard_before = said(mut b)?.len()
+    click(mut b, "Tab", "Tab")?
+    must(!quiet(mut b, heard_before + 1)?, "missed news that comes again when the mouse moves")?
+    broken(mut b, ["unpressed"])?
+    must((try chosen(mut b, "Tab", false)).is_err(), "missed a tab that does not say whether it is chosen")?
+    for (fault, named) in [("vanished", "is gone"), ("armed", "still works")] {
+        broken(mut b, [fault.clone()])?
+        must((try press_disabled(mut b, "Off")).is_err(), "missed a disabled button that $named")?
+    }
+    broken(mut b, [])?
+    menu(mut b, "Menu", "Count")?
+    for (fault, named) in [("hushed", "a closed menu that says nothing"), ("stuck", "a closed menu that says it is open"), ("chatty", "an ordinary button that says it is closed")] {
+        broken(mut b, [fault.clone()])?
+        must((try menu(mut b, "Menu", "Count")).is_err(), "missed $named")?
+    }
+    std.sys.Stdio.eprintln("ok   ${b.name}: what is chosen, open, switched off or new is told, and only once")
+}
+
+fn hands(mut b: arterial.e2e.Browser) needs { std.sys.Clock, std.sys.Stdio } fails { arterial.e2e.Problem } {
+    click(mut b, "Count", "Count")?
+    wait_text(mut b, "Presses: 1")?
+    tap(mut b, "Count", "Count")?
+    wait_text(mut b, "Presses: 2")?
+    wait_text(mut b, "Touches: 1")?
+    fill(mut b, "Name", "Ada Ł")?
+    wait_text(mut b, "Name: Ada Ł")?
+    must(focus(mut b)? is .Some(f) && f.name == "Name" && f.value == "Ada Ł", "lost the field that has the focus")?
+    must(tab(mut b, true)?, "no frame around the control that has the keyboard")?
+    must(focus(mut b)? is .Some(f) && f.name == "Count", "Shift and Tab did not go back")?
+    press(mut b, "Enter")?
+    wait_text(mut b, "Presses: 3")?
+    press(mut b, "ArrowRight", true)?
+    press(mut b, "ArrowDown", false, false, 3)?
+    press(mut b, "k", false, true)?
+    wait_text(mut b, "Keys: Shift+ArrowRight ArrowDown ArrowDown* ArrowDown* Control+k")?
+    wheel(mut b, (450, 400), 100)?
+    wait_text(mut b, "Wheel: 1")?
+    drag(mut b, (320, 220), (420, 320))?
+    must(b.text("state.square.join()")? == "400,300", "the mouse did not drag")?
+    swipe(mut b, (420, 320), (320, 220))?
+    keeps_source(mut b, "Source")?
+    for (fault, named) in [("spaced", "when it is pasted"), ("retyped", "at the next key")] {
+        broken(mut b, [fault.clone()])?
+        must((try keeps_source(mut b, "Source")).is_err(), "missed tabs that become spaces $named")?
+    }
+    broken(mut b, ["ring"])?
+    click(mut b, "Name", "", "field")?
+    must(!tab(mut b)? && focus(mut b)? is .Some(f) && f.name == "Pick", "missed a control without a frame")?
+    broken(mut b, [])?
+    // Last, so that a miss cannot pass for a page that is only slow.
+    must(!shows(mut b, "Presses: 4")?, "read words that are not there")?
+    std.sys.Stdio.eprintln("ok   ${b.name}: mouse, finger, keys and wheel arrive as a person's do")
+}
+
+/// Each part needs a DIR of its own, with the stand-in page in it.
+/// Chat and Files on the real page: what is chosen, and a refusal that is said once.
+fn page_chat(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    click(mut b, "Chat", "Chat")?
+    click(mut b, "Room general", "general")?
+    chosen(mut b, "Chat", true)?
+    chosen(mut b, "Room general", true)?
+    click(mut b, "Create room", "New")?
+    wait_text(mut b, "Room name")?
+    let known = said(mut b)?.len()
+    // Its button alone may have this name now, because the dialog keeps everything behind it out of reach.
+    click(mut b, "Create room", "CREATE ROOM")?
+    let refusal = "Choose a short room name that isn’t taken. A community can have 24 rooms."
+    said_once(mut b, known, refusal)?
+    must(reads(mut b, refusal)?, "the refusal is said and cannot be read")?
+    must(quiet(mut b, known + 1)?, "the refusal is said again when the mouse moves")?
+    press(mut b, "Escape")?
+    click(mut b, "Files", "Files")?
+    chosen(mut b, "Files", true)?
+    click(mut b, "List view")?
+    chosen(mut b, "List view", true)?
+    chosen(mut b, "Grid view", false)?
+    click(mut b, "Grid view")?
+    chosen(mut b, "Grid view", true)?
+    chosen(mut b, "List view", false)?
+}
+
+const NEWS: str = "Painted words 42"
+/// Which words of Chat a person cannot read in the picture: the title of its window, the room, and a message.
+fn unread(mut b: arterial.e2e.Browser) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let out: Vec<str> = []
+    if !labelled(mut b, "Chat window", "CHAT")? { out.push("title") }
+    if !labelled(mut b, "Room general", "general")? { out.push("room") }
+    if !shows(mut b, NEWS)? { out.push("message") }
+    std.text.join(out, " ")
+}
+fn all_read(mut b: arterial.e2e.Browser, when: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let missing = ""
+    for _ in 0..30 {
+        missing = unread(mut b)?
+        if missing.is_empty() { return }
+        b.idle(100)?
+    }
+    fail arterial.e2e.Problem { what: "${b.name}: nobody can read the $missing of Chat $when" }
+}
+/// The words of Chat stay in the picture when it is drawn again and when the window changes, also on a dense screen.
+/// On 29 December 2026 a person saw the icons and windows without any text.
+fn page_text(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    // A room with one member takes no message. Until the canvas has this dialog, the page behind it makes the invite.
+    let _ = b.eval("document.querySelector('#inviteSomeone').click(); 0")?
+    b.type_into("#guest", "Grace")?
+    b.click("#makeInvite")?
+    b.wait_for("an invite", "document.querySelector('#inviteName').textContent==='Invite Grace'")?
+    b.click("#closeInvite")?
+    click(mut b, "Chat", "Chat")?
+    click(mut b, "Room general", "general")?
+    let to = controls(mut b)?.filter({ c => c.kind == "field" && c.name.starts_with("Message to") })
+    must(to.len() == 1, "there are ${to.len()} composers")?
+    fill(mut b, to[0].name, NEWS)?
+    press(mut b, "Enter")?
+    all_read(mut b, "at first")?
+    for n in 0i64..6 { hover(mut b, (300 + n * 60, 300 + n * 20))?; b.idle(50)? }
+    all_read(mut b, "after it was drawn again")?
+    for (w, h, dense) in [(1180u32, 800u32, 2u32), (900, 640, 2), (1000, 740, 1), (1000, 740, 2)] {
+        resize(mut b, w, h, dense)?
+        all_read(mut b, "at $w × $h with $dense pixels to one")?
+    }
+    // Hidden, and there for every script but cut away from the picture. The controls stay in both.
+    for style in ["visibility:hidden", "clip-path:inset(100%)"] {
+        let _ = b.eval("document.querySelector('#labels').style.cssText += ';$style'; 0")?
+        b.idle(200)?
+        must(control(mut b, "button", "Room general")?.is_some(), "the control went with the text")?
+        must(unread(mut b)? == "title room message", "a page whose text has $style was called readable")?
+        let _ = b.eval("document.querySelector('#labels').style.visibility = document.querySelector('#labels').style.clipPath = ''; 0")?
+        all_read(mut b, "after the text came back")?
+    }
+}
+
+const APPS: [str; 5] = ["Chat", "Directory", "Files", "Apps", "Settings"]
+const BAR: [str; 5] = ["Connections", "Lock", "Help", "Notifications", "Your profile"]
+/// The launcher of an app also says what its window does: "Chat, open".
+fn is_launcher(name: str, app: str) -> bool { name == app || name.starts_with("$app,") }
+
+/// What a person misses on the desktop: a launcher or its name, a sign in the bar, or the title of a window.
+/// `whole` says how much of each was light while nothing was open.
+fn missing(mut b: arterial.e2e.Browser, whole: Vec<(str, u64)>, windows: Vec<str>) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let out: Vec<str> = []
+    let now = lit(mut b)?
+    let words = read(mut b)?
+    for (name, before) in whole {
+        let found = now.filter({ x => (is_launcher(x.0.name, name) || x.0.name == name) && x.0.kind == "button" })
+        if found.len() != 1 { out.push("$name (${found.len()} controls)"); continue }
+        let (c, n) = found[0].clone()
+        // Colours change a little with the state. Half of it gone is no such change.
+        if n * 2 < before { out.push("$name ($n of $before light pixels)") }
+        else if APPS.any({ a => a == name }) && !words.any({ w => w.text == name && within(w, c) }) { out.push("the name of $name") }
+    }
+    for app in windows { if !labelled(mut b, "$app window", app.upper())? { out.push("the title of $app") } }
+    std.text.join(out, ", ")
+}
+fn complete(mut b: arterial.e2e.Browser, whole: Vec<(str, u64)>, windows: Vec<str>, when: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    // A tip hangs over the dock while the mouse is there, and its shadow darkens the launchers.
+    hover(mut b, (20, 440))?
+    // The page needs a moment for its movements.
+    let gone = ""
+    for _ in 0..8 { b.idle(150)?; gone = missing(mut b, whole, windows)?; if gone.is_empty() { return } }
+    fail arterial.e2e.Problem { what: "${b.name}: after $when a person misses $gone" }
+}
+fn launch(mut b: arterial.e2e.Browser, app: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let all = controls(mut b)?.filter({ c => c.kind == "button" && is_launcher(c.name, app) })
+    if all.len() != 1 { fail arterial.e2e.Problem { what: "${b.name}: ${all.len()} launchers for $app" } }
+    click(mut b, all[0].name)?
+}
+/// Whether these words are in the picture below the bar, written exactly so: the dock says "Settings", the window "SETTINGS".
+fn names(mut b: arterial.e2e.Browser, words: str) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    read(mut b)?.any({ w => w.text.contains(words) && w.y > 60.0 })
+}
+/// Everything that opens from the bar, and Settings: each can be read, and Escape or its button puts it away.
+fn page_side(mut b: arterial.e2e.Browser, dir: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let wrong: Vec<str> = []
+    for (name, words) in [("Your profile", "Ada"), ("Notifications", "NOTIFICATIONS"), ("Help", "HELP"), ("Online. Pulse", "PULSE"), ("Settings", "SETTINGS")] {
+        click(mut b, name)?
+        b.idle(400)?
+        if !names(mut b, words)? { wrong.push("$name does not show $words") }
+        for rule in ["html", "words"] {
+            let broke = if rule == "html" { try only_canvas(mut b) } else { try laid_out(mut b) }
+            if broke.err() is .Some(arterial.e2e.Problem { what }) { wrong.push("$name: $what") }
+        }
+        b.screenshot("$dir/${name.replace(" ", "-")}.png")?
+        if name == "Online. Pulse" || name == "Settings" { click(mut b, "Close")? } else { press(mut b, "Escape")? }
+        b.idle(300)?
+        if names(mut b, words)? { wrong.push("$name does not go away") }
+    }
+    if !wrong.is_empty() { fail arterial.e2e.Problem { what: "${b.name}: ${std.text.join(wrong, "; ")}" } }
+}
+/// Whether the last sign of the bar is at the right edge, where the desktop puts it.
+fn fills(mut b: arterial.e2e.Browser) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let width = b.count("innerWidth")?.to_f64()
+    control(mut b, "button", "Your profile")? is .Some(c) && c.x + c.w > width - 40.0 && c.x + c.w <= width + 1.0
+}
+/// A new size of the window reaches the bar and the dock without another touch.
+fn page_size(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    for (w, h, dense) in [(1200u32, 880u32, 2u32), (900, 700, 2), (1100, 800, 1)] {
+        resize(mut b, w, h, dense)?
+        let good = false
+        for _ in 0..20 { if fills(mut b)? { good = true; break }; b.idle(100)? }
+        must(good, "two seconds after the window became $w × $h, the bar still has the old size")?
+        sound(mut b)?
+    }
+}
+/// The bar, all launchers and the title in front stay in the picture while windows open, move, hide, lie on each other
+/// and close, on a dense screen.
+fn page_desk(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    must(fills(mut b)?, "the bar does not reach the edge of the window")?
+    let whole: Vec<(str, u64)> = []
+    for (c, n) in lit(mut b)? {
+        for a in APPS { if is_launcher(c.name, a) { whole.push((a.clone(), n)) } }
+        for a in BAR { if c.name == a { whole.push((a.clone(), n)) } }
+    }
+    must(whole.len() == 10, "the bare desktop has ${whole.len()} of its 10 launchers and signs")?
+    for (name, n) in whole { must(n >= 20, "$name is dark before anything is open")? }
+    complete(mut b, whole, [], "nothing")?
+    for app in APPS {
+        launch(mut b, app)?
+        complete(mut b, whole, [app.clone()], "opening $app")?
+        must(gpu_copies(mut b)? == 0, "${b.name}: with $app open the page copies out of a WebGPU canvas, which Safari loses")?
+        let c = control(mut b, "button", "$app window")? ?? fail arterial.e2e.Problem { what: "${b.name}: $app has no title to hold" }
+        let grip = ((c.x + c.w / 2.0).to_i64(), (c.y + c.h / 2.0).to_i64())
+        drag(mut b, grip, (grip.0 - 60, grip.1 + 30))?
+        complete(mut b, whole, [app.clone()], "moving $app")?
+        click(mut b, "Minimize")?
+        complete(mut b, whole, [], "minimizing $app")?
+        launch(mut b, app)?
+        complete(mut b, whole, [app.clone()], "bringing $app back")?
+    }
+    // The check itself: without the canvas of the words something is gone, though every control is still there.
+    for id in ["labels"] {
+        let _ = b.eval("document.querySelector('#$id').style.clipPath = 'inset(100%)'; 0")?
+        b.idle(200)?
+        let gone = missing(mut b, whole, ["Settings"])?
+        let _ = b.eval("document.querySelector('#$id').style.clipPath = ''; 0")?
+        must(!gone.is_empty(), "called a desktop without its #$id complete")?
+    }
+    // From the top down. Only the window in front has the short name, and after it closes none is in front.
+    for n in 0..APPS.len() {
+        let left = APPS.len() - 1 - n
+        let short = control(mut b, "button", "Close")?.is_some()
+        click(mut b, if short { "Close" } else { "Close ${APPS[left]}" })?
+        complete(mut b, whole, if left == 0 { [] } else { [APPS[left - 1].clone()] }, "closing ${APPS[left]}")?
+    }
+}
+
+/// Types into the one field whose name begins like this. A hint may follow in the name.
+fn enter(mut b: arterial.e2e.Browser, name: str, text: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let all = controls(mut b)?.filter({ c => c.kind == "field" && c.name.starts_with(name) })
+    if all.len() != 1 { fail arterial.e2e.Problem { what: "${b.name}: ${all.len()} fields are called $name" } }
+    fill(mut b, all[0].name, text)?
+    holds(mut b, all[0].name, text)?
+}
+
+/// The page that `web/native/bundle` makes, from its gate to its first community. It names nothing that the page draws.
+fn page(mut b: arterial.e2e.Browser, url: str, part: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    open(mut b, url)?
+    b.wait_for("the page", "document.body?.dataset.ready==='yes'", 60_000)?
+    // Most screens are dense. `page-size` begins as the browser does, and changes the size later.
+    if part != "page-size" { resize(mut b, 1200, 880, 2)? }
+    // Only the gate on the canvas counts. The page's old one is still there for a moment.
+    b.wait_for("the gate on the canvas", "nativeProbe.controls().some(c=>c.name==='Create community')", 30_000)?
+    if part == "page" { sound(mut b)? }
+    enter(mut b, "Community name", "Arterial lab")?
+    enter(mut b, "Your display name", "Ada")?
+    let routes = controls(mut b)?.filter({ c => c.name.starts_with("Standard.") })
+    for c in routes { click(mut b, c.name)? }
+    // One part types a password, and the others let the page make one.
+    if part == "page" { enter(mut b, "Choose a password", "synthetic vault only")? } else {
+        click(mut b, "Generate password", "Generate password")?
+        click(mut b, "I saved this password", "", if controls(mut b)?.any({ c => c.kind == "checkbox" }) { "checkbox" } else { "switch" })?
+    }
+    click(mut b, "Create community", "CREATE COMMUNITY")?
+    b.wait_for("the desktop", "nativeProbe.controls().some(c=>c.name==='Your profile')", 60_000)?
+    b.idle(500)?
+    // The desktop has this menu. A page without it fails here.
+    let shown = match part {
+        "page-menu" => { menu(mut b, "Your profile", "Lock")?; "its menu says when it is open" }
+        "page-chat" => { page_chat(mut b)?; "Chat and Files say what is chosen, and a refusal once" }
+        "page-text" => { page_text(mut b)?; "the words of Chat stay in the picture, also on a dense screen" }
+        "page-side" => { page_side(mut b, url[7..url.len() - 10])?; "the menu, notifications, Help, Pulse and Settings can be read" }
+        "page-size" => { page_size(mut b)?; "the desktop follows the size of the window by itself" }
+        "page-desk" => { page_desk(mut b)?; "the bar, every launcher and the titles stay in the picture around five windows" }
+        "page" => { sound(mut b)?; "what is there can be read and used" }
+        _ => fail arterial.e2e.Problem { what: "no part $part" }
+    }
+    must(b.errors.is_empty(), "the page reported an error")?
+    std.sys.Stdio.eprintln("ok   ${b.name}: the page opens a community on the canvas, and $shown")
+}
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let a = std.os.args()
+            if a.len() != 3 { fail arterial.e2e.Problem { what: "expected BROWSER DIR sight|hands|told|answers|camera|page|page-menu|page-chat|page-text|page-desk|page-size|page-side" } }
+            let b = arterial.e2e.Browser.start(a[0], "${a[1]}/profile", if a[0].contains("firefox") { "Firefox" } else { "Chrome" })?
+            defer b.quit()
+            try {
+                if a[2].starts_with("page") { page(mut b, "file://${a[1]}/page.html", a[2])? } else { self_check(mut b, "${a[1]}/stand.html", a[2])? }
+            }
+            catch { arterial.e2e.Problem { what } => { b.screenshot("${a[1]}/failed.png")?; fail arterial.e2e.Problem { what: "$what. See ${a[1]}/failed.png" } }, _ => ? }
+            std.sys.Stdio.eprintln("PASS native ${a[2]}")
+            0
+        } catch {
+            arterial.e2e.Problem { what } => { std.sys.Stdio.eprintln("FAIL $what"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("FAIL $kind $path"); 1 }
+        }
+    }
+}

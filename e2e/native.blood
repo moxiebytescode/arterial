@@ -1,0 +1,453 @@
+/// Drives a page that Blood's `ui.web` draws on a canvas, the way a person does: a real pointer, a real finger and real
+/// keys. Controls are found by their name in the accessibility mirror, and words by what the page drew.
+///
+/// `e2e/native/probe.js` watches the page. `Browser` keeps driving it, so pages of HTML and canvas can use both.
+/// `e2e/native_self.blood` breaks a small page rule by rule and requires these answers to change.
+namespace arterial.e2e.native
+
+/// A control of the mirror. `inside`: its middle is on the screen. `free`: no HTML from elsewhere lies over it.
+@derive(std.Json, Show)
+pub struct Control {
+    pub kind: str, pub name: str, pub value: str, pub about: str, pub x: f64, pub y: f64, pub w: f64, pub h: f64
+    pub enabled: bool, pub inside: bool, pub free: bool, pub pressed: str, pub expanded: str, pub secret: bool, pub readonly: bool
+}
+
+/// Words that the page drew, and where.
+@derive(std.Json, Show)
+pub struct Words { pub text: str, pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub ink: str, pub cut: f64 }
+
+@derive(std.Json, Show)
+pub struct Focus { pub kind: str, pub name: str, pub value: str }
+
+/// What is known about a control before anyone presses it.
+@derive(Copy, Eq, Show)
+pub struct Facts { pub mirrored: bool, pub enabled: bool, pub inside: bool, pub free: bool, pub drawn: bool }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Finding { Usable, Unnamed, Disabled, Outside, Covered, Invisible }
+
+/// Whether a person can use a control. The first reason why not, from the one that explains the others.
+pub fn judge(f: Facts) -> Finding {
+    if !f.mirrored { return .Unnamed }
+    if !f.enabled { return .Disabled }
+    if !f.inside { return .Outside }
+    if !f.free { return .Covered }
+    if !f.drawn { return .Invisible }
+    .Usable
+}
+
+priv fn problem(b: arterial.e2e.Browser, what: str) -> arterial.e2e.Problem { arterial.e2e.Problem { what: "${b.name}: $what" } }
+
+/// Opens `url` with the probe in place before the first script of the page. Every later page of this tab has it too.
+pub fn open(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let probe = std.text.from_utf8_lossy(std.sys.Fs.read("e2e/native/probe.js")?)
+    b.visit("about:blank")?
+    let _ = if b.firefox {
+        b.call("script.addPreloadScript", "{\"functionDeclaration\":${arterial.e2e.quote("() => {$probe}")}}")?
+    } else { b.call("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${arterial.e2e.quote(probe)}}")? }
+    b.visit(url)?
+    b.wait_for("the probe", "globalThis.nativeProbe && document.readyState !== 'loading'")?
+}
+
+priv fn ask<T: std.Json>(mut b: arterial.e2e.Browser, js: str) -> T needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let told = b.text("JSON.stringify(nativeProbe.$js)")?
+    (try std.json.decode<T>(told)).ok() ?? fail problem(b, "the probe answered nativeProbe.$js with $told")
+}
+
+pub fn controls(mut b: arterial.e2e.Browser) -> Vec<Control> needs { std.sys.Clock } fails { arterial.e2e.Problem } { ask<Vec<Control>>(mut b, "controls()")? }
+
+/// The words that the page drew and has not wiped or clipped away. Something may still lie over them: see `read`.
+pub fn drawn(mut b: arterial.e2e.Browser) -> Vec<Words> needs { std.sys.Clock } fails { arterial.e2e.Problem } { ask<Vec<Words>>(mut b, "texts()")? }
+
+/// Takes a picture of the page for `read` and `check`.
+priv fn look(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let shot = if b.firefox { b.call("browsingContext.captureScreenshot", "{\"context\":${arterial.e2e.quote(b.session)}}")? }
+        else { b.call("Page.captureScreenshot", "{\"format\":\"png\"}")? }
+    let .Some(data) = shot.get_view("data") else { fail problem(b, "no picture") }
+    let _ = b.eval("nativeProbe.look(${arterial.e2e.quote(data.as_str() ?? "")})")?
+}
+
+/// The words that a person can see now: drawn, and in the picture that the browser took.
+pub fn read(mut b: arterial.e2e.Browser) -> Vec<Words> needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    look(mut b)?
+    ask<Vec<Words>>(mut b, "inked()")?
+}
+
+/// Whether one drawn run contains `text`, and a person can see it.
+pub fn shows(mut b: arterial.e2e.Browser, text: str) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } { read(mut b)?.any({ w => w.text.contains(text) }) }
+
+/// Whether `text` can be read when it goes on over several lines or runs, from top to bottom and left to right.
+pub fn reads(mut b: arterial.e2e.Browser, text: str) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let all = read(mut b)?
+    // Runs of one line may differ a little in height, so they are compared by whole lines of twelve pixels.
+    all.sort_by { a, b => (line_of(a) * 100_000 + a.x.to_i64()).cmp(line_of(b) * 100_000 + b.x.to_i64()) }
+    std.text.join(all.map({ w => w.text.trim().clone() }), " ").contains(text)
+}
+
+priv fn line_of(w: Words) -> i64 { ((w.y + w.h / 2.0) / 12.0).round().to_i64() }
+
+/// Fails if readable words lie on each other, or if one of them is cut off at the side without a sign of it, or if a line
+/// ends inside a character, such as half a flag.
+pub fn laid_out(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let seen = read(mut b)?
+    for w in seen { if w.cut > 1.0 { fail problem(b, "${w.cut} pixels of “${w.text}” are cut off at the side") } }
+    let pairs = ask<Vec<str>>(mut b, "tangled()")?
+    let halves = ask<Vec<str>>(mut b, "split()")?
+    if !halves.is_empty() { fail problem(b, "a line is broken inside a character: ${halves[0]}") }
+    if !pairs.is_empty() { fail problem(b, "words lie on each other: ${pairs[0]}") }
+}
+
+/// Every visible piece of HTML that stands in for the canvas. `allow` is a selector for real portals, or empty.
+pub fn foreign(mut b: arterial.e2e.Browser, allow: str = "") -> Vec<str> needs { std.sys.Clock } fails { arterial.e2e.Problem } { ask<Vec<str>>(mut b, "foreign(${arterial.e2e.quote(allow)})")? }
+
+/// Fails if a person sees anything that the canvas did not draw.
+pub fn only_canvas(mut b: arterial.e2e.Browser, allow: str = "") needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let found = foreign(mut b, allow)?
+    if !found.is_empty() { fail problem(b, "HTML in place of the canvas: ${found[0]} (${found.len()} in all)") }
+}
+
+/// The one control of that kind and name.
+pub fn control(mut b: arterial.e2e.Browser, kind: str, name: str) -> Option<Control> needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let all = controls(mut b)?.filter({ c => c.kind == kind && c.name == name })
+    if all.len() > 1 { fail problem(b, "${all.len()} controls are called $name") }
+    (try all.pop()).ok()
+}
+
+/// What a person can do with a control now. `label` is what is drawn on it, where that is text.
+pub fn check(mut b: arterial.e2e.Browser, kind: str, name: str, label: str = "") -> Finding needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let .Some(c) = control(mut b, kind, name)? else { return judge(Facts { mirrored: false, enabled: false, inside: false, free: false, drawn: false }) }
+    let drawn = if label.is_empty() {
+        look(mut b)?
+        b.eval("nativeProbe.drawnIn({x:${c.x},y:${c.y},w:${c.w},h:${c.h}})")?.as_bool() ?? false
+    } else { read(mut b)?.any({ w => w.text.contains(label) && within(w, c) }) }
+    judge(Facts { mirrored: true, enabled: c.enabled, inside: c.inside, free: c.free, drawn })
+}
+
+/// Whether the middle of some words lies on a control.
+priv fn within(w: Words, c: Control) -> bool {
+    let (x, y) = (w.x + w.w / 2.0, w.y + w.h / 2.0)
+    x >= c.x && y >= c.y && x <= c.x + c.w && y <= c.y + c.h
+}
+
+/// Waits until a person can use the control, and says why they cannot if that never comes.
+pub fn usable(mut b: arterial.e2e.Browser, kind: str, name: str, label: str = "", timeout_ms: u64 = 10_000) -> Control
+    needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let until = std.sys.Clock.now() + timeout_ms * 1_000_000
+    loop {
+        let found = check(mut b, kind, name, label)?
+        if found is .Usable && control(mut b, kind, name)? is .Some(c) { return c }
+        if std.sys.Clock.now() >= until {
+            let names = controls(mut b)?.map({ c => "${c.kind} ${c.name}" })
+            fail problem(b, "the $kind $name is $found. The mirror has: ${std.text.join(names, ", ")}")
+        }
+        b.idle(100)?
+    }
+}
+
+/// Waits until a person can read `text`.
+pub fn wait_text(mut b: arterial.e2e.Browser, text: str, timeout_ms: u64 = 10_000) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let until = std.sys.Clock.now() + timeout_ms * 1_000_000
+    while !shows(mut b, text)? {
+        if std.sys.Clock.now() >= until {
+            let seen = read(mut b)?.map({ w => w.text.clone() })
+            fail problem(b, "nobody can read “$text”. The canvas shows: ${std.text.join(seen, " | ")}")
+        }
+        b.idle(100)?
+    }
+}
+
+/// The middle of a control, in whole pixels.
+priv fn middle(c: Control) -> (i64, i64) { ((c.x + c.w / 2.0).round().to_i64(), (c.y + c.h / 2.0).round().to_i64()) }
+
+/// What holds on every canvas page, whatever it shows: only the canvas is seen, its words can be read, every control in
+/// reach is drawn and can be pressed, and the keyboard shows where it is. A control outside the window is left out.
+pub fn sound(mut b: arterial.e2e.Browser, allow: str = "") needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    only_canvas(mut b, allow)?
+    laid_out(mut b)?
+    let ready = controls(mut b)?.filter({ c => c.enabled && c.inside })
+    if ready.is_empty() { fail problem(b, "nothing on the canvas can be pressed") }
+    look(mut b)?
+    for c in ready {
+        let drawn = b.eval("nativeProbe.drawnIn({x:${c.x},y:${c.y},w:${c.w},h:${c.h}})")?.as_bool() ?? false
+        let found = judge(Facts { mirrored: true, enabled: true, inside: true, free: c.free, drawn })
+        if !(found is .Usable) { fail problem(b, "the ${c.kind} ${c.name} is $found") }
+    }
+    if !tab(mut b)? { fail problem(b, "Tab does not show where the keyboard is") }
+}
+
+/// Presses a control with the mouse, after making sure that a person could.
+pub fn click(mut b: arterial.e2e.Browser, name: str, label: str = "", kind: str = "button") needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let (x, y) = middle(usable(mut b, kind, name, label)?)
+    drag(mut b, (x, y), (x, y))?
+}
+
+/// Presses at one point with the mouse, moves in steps, and lets go at the other.
+pub fn drag(mut b: arterial.e2e.Browser, start: (i64, i64), end: (i64, i64)) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let (x, y) = start
+    let (u, v) = end
+    let steps: Vec<(i64, i64)> = if start == end { [] } else { [((x + u) / 2, (y + v) / 2), end] }
+    if b.firefox {
+        let moves = std.text.join(steps.map({ s => "{\"type\":\"pointerMove\",\"x\":${s.0},\"y\":${s.1}}," }), "")
+        pointer(mut b, "mouse", "{\"type\":\"pointerMove\",\"x\":$x,\"y\":$y},{\"type\":\"pointerDown\",\"button\":0},$moves{\"type\":\"pointerUp\",\"button\":0}")?
+        return
+    }
+    mouse(mut b, "mouseMoved", start, 0)?
+    mouse(mut b, "mousePressed", start, 1)?
+    for s in steps { mouse(mut b, "mouseMoved", s, 1)? }
+    mouse(mut b, "mouseReleased", end, 0)?
+}
+
+priv fn mouse(mut b: arterial.e2e.Browser, kind: str, at: (i64, i64), held: u32) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let button = if kind == "mouseMoved" && held == 0 { "none" } else { "left" }
+    let _ = b.call("Input.dispatchMouseEvent", "{\"type\":\"$kind\",\"x\":${at.0},\"y\":${at.1},\"button\":\"$button\",\"buttons\":$held,\"clickCount\":1}")?
+}
+
+priv fn pointer(mut b: arterial.e2e.Browser, kind: str, steps: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.call("input.performActions", "{\"context\":${arterial.e2e.quote(b.session)},\"actions\":[{\"type\":\"pointer\",\"id\":\"$kind\",\"parameters\":{\"pointerType\":\"$kind\"},\"actions\":[$steps]}]}")?
+}
+
+/// Sets the window, and how many pixels of the screen make one of the page: 2 on most laptops and phones.
+pub fn resize(mut b: arterial.e2e.Browser, w: u32, h: u32, dense: u32 = 1) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = if b.firefox { b.call("browsingContext.setViewport", "{\"context\":${arterial.e2e.quote(b.session)},\"viewport\":{\"width\":$w,\"height\":$h},\"devicePixelRatio\":$dense}")? }
+        else { b.call("Emulation.setDeviceMetricsOverride", "{\"width\":$w,\"height\":$h,\"deviceScaleFactor\":$dense,\"mobile\":false}")? }
+    b.wait_for("a window of $w × $h at $dense", "innerWidth===$w && innerHeight===$h && devicePixelRatio===$dense")?
+    b.idle(300)?
+}
+
+/// Whether a person can read `text` on one control. The same words elsewhere do not count.
+pub fn labelled(mut b: arterial.e2e.Browser, name: str, text: str) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let .Some(c) = control(mut b, "button", name)? else { return false }
+    read(mut b)?.any({ w => w.text.contains(text) && within(w, c) })
+}
+
+/// How much of each control a person sees now: the bright pixels in its box, which are its words and icon.
+pub fn lit(mut b: arterial.e2e.Browser) -> Vec<(Control, u64)> needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    look(mut b)?
+    let out: Vec<(Control, u64)> = []
+    for c in controls(mut b)? { let n = ask<u64>(mut b, "light({x:${c.x},y:${c.y},w:${c.w},h:${c.h}})")?; out.push((c.clone(), n)) }
+    out
+}
+
+/// How often the page copied out of a WebGPU canvas so far. Safari loses what is copied, and no other browser shows it.
+pub fn gpu_copies(mut b: arterial.e2e.Browser) -> u64 needs { std.sys.Clock } fails { arterial.e2e.Problem } { ask<u64>(mut b, "copies()")? }
+
+/// Moves the mouse there and presses nothing.
+pub fn hover(mut b: arterial.e2e.Browser, at: (i64, i64)) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    if b.firefox { pointer(mut b, "mouse", "{\"type\":\"pointerMove\",\"x\":${at.0},\"y\":${at.1}}")? }
+    else { mouse(mut b, "mouseMoved", at, 0)? }
+}
+
+/// One finger from `start` to `end`. A tap ends where it began.
+pub fn swipe(mut b: arterial.e2e.Browser, start: (i64, i64), end: (i64, i64)) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let (x, y) = start
+    let (u, v) = end
+    let way: Vec<(i64, i64)> = []
+    if start != end { for n in 1i64..9 { way.push((x + (u - x) * n / 8, y + (v - y) * n / 8)) } }
+    if b.firefox {
+        let moves = std.text.join(way.map({ s => "{\"type\":\"pointerMove\",\"x\":${s.0},\"y\":${s.1},\"duration\":16}," }), "")
+        pointer(mut b, "touch", "{\"type\":\"pointerMove\",\"x\":$x,\"y\":$y},{\"type\":\"pointerDown\",\"button\":0},$moves{\"type\":\"pointerUp\",\"button\":0}")?
+        return
+    }
+    let _ = b.call("Input.dispatchTouchEvent", "{\"type\":\"touchStart\",\"touchPoints\":[{\"x\":$x,\"y\":$y}]}")?
+    for s in way { let _ = b.call("Input.dispatchTouchEvent", "{\"type\":\"touchMove\",\"touchPoints\":[{\"x\":${s.0},\"y\":${s.1}}]}")? }
+    let _ = b.call("Input.dispatchTouchEvent", "{\"type\":\"touchEnd\",\"touchPoints\":[]}")?
+}
+
+/// Presses a control with a finger, after making sure that a person could.
+pub fn tap(mut b: arterial.e2e.Browser, name: str, label: str = "", kind: str = "button") needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let at = middle(usable(mut b, kind, name, label)?)
+    swipe(mut b, at, at)?
+}
+
+/// Turns the wheel over a point. A positive number shows what lies further down.
+pub fn wheel(mut b: arterial.e2e.Browser, at: (i64, i64), down: i64) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = if b.firefox {
+        b.call("input.performActions", "{\"context\":${arterial.e2e.quote(b.session)},\"actions\":[{\"type\":\"wheel\",\"id\":\"wheel\",\"actions\":[{\"type\":\"scroll\",\"x\":${at.0},\"y\":${at.1},\"deltaX\":0,\"deltaY\":$down}]}]}")?
+    } else { b.call("Input.dispatchMouseEvent", "{\"type\":\"mouseWheel\",\"x\":${at.0},\"y\":${at.1},\"deltaX\":0,\"deltaY\":$down}")? }
+}
+
+/// The keys with names: what Chrome and its older code call them, and Firefox's sign.
+priv const KEYS: [(str, u64, str); 14] = [
+    ("Tab", 9, "\u{E004}"), ("Enter", 13, "\u{E007}"), ("Escape", 27, "\u{E00C}"), ("Backspace", 8, "\u{E003}"), ("Delete", 46, "\u{E017}")
+    ("ArrowLeft", 37, "\u{E012}"), ("ArrowUp", 38, "\u{E013}"), ("ArrowRight", 39, "\u{E014}"), ("ArrowDown", 40, "\u{E015}")
+    ("Home", 36, "\u{E011}"), ("End", 35, "\u{E010}"), ("PageUp", 33, "\u{E00E}"), ("PageDown", 34, "\u{E00F}"), (" ", 32, " ")
+]
+
+/// Presses one key and lets it go. `name` is a name from `KEYS` or one character. `times` above 1 holds it down.
+pub fn press(mut b: arterial.e2e.Browser, name: str, shift: bool = false, control: bool = false, times: u64 = 1) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    // A character is its own sign.
+    let code: u64 = 0
+    let sign = name.clone()
+    for k in KEYS { if k.0 == name { code = k.1; sign = k.2.clone() } }
+    if code == 0 && name.char_count() != 1 { fail problem(b, "no key is called $name") }
+    // The browser knows its own shortcuts, such as Control+V, by the code of the letter.
+    if control && code == 0 && name.is_ascii() { code = name.upper().byte(0).to_u64() }
+    if b.firefox {
+        let steps: Vec<str> = []
+        let held: Vec<str> = []
+        if shift { held.push("\u{E008}") }
+        if control { held.push("\u{E009}") }
+        for h in held { steps.push("{\"type\":\"keyDown\",\"value\":${arterial.e2e.quote(h)}}") }
+        for _ in 0..times { steps.push("{\"type\":\"keyDown\",\"value\":${arterial.e2e.quote(sign)}}") }
+        steps.push("{\"type\":\"keyUp\",\"value\":${arterial.e2e.quote(sign)}}")
+        for h in held { steps.push("{\"type\":\"keyUp\",\"value\":${arterial.e2e.quote(h)}}") }
+        let _ = b.call("input.performActions", "{\"context\":${arterial.e2e.quote(b.session)},\"actions\":[{\"type\":\"key\",\"id\":\"keys\",\"actions\":[${std.text.join(steps, ",")}]}]}")?
+        return
+    }
+    let mods = (if shift { 8u32 } else { 0u32 }) + (if control { 2u32 } else { 0u32 })
+    // A key that writes says so. Enter writes a line end, which presses the button that has the focus.
+    let writes = if control { "" } else if name == "Enter" { ",\"text\":\"\\r\"" } else if code == 0 || name == " " { ",\"text\":${arterial.e2e.quote(name)}" } else { "" }
+    let about = "\"key\":${arterial.e2e.quote(name)},\"windowsVirtualKeyCode\":$code,\"modifiers\":$mods"
+    for n in 0..times { let _ = b.call("Input.dispatchKeyEvent", "{\"type\":\"${if writes.is_empty() { "rawKeyDown" } else { "keyDown" }}\",$about$writes,\"autoRepeat\":${n > 0}}")? }
+    let _ = b.call("Input.dispatchKeyEvent", "{\"type\":\"keyUp\",$about}")?
+}
+
+/// Types into whatever has the focus, one real key at a time.
+pub fn keys(mut b: arterial.e2e.Browser, text: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    for c in text.chars() { press(mut b, std.text.from_scalar(c))? }
+}
+
+/// Puts the focus into a field with the mouse and types there.
+pub fn fill(mut b: arterial.e2e.Browser, name: str, text: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    click(mut b, name, "", "field")?
+    keys(mut b, text)?
+}
+
+/// What has the keyboard, if it is a control of the mirror.
+pub fn focus(mut b: arterial.e2e.Browser) -> Option<Focus> needs { std.sys.Clock } fails { arterial.e2e.Problem } { ask<Option<Focus>>(mut b, "focus()")? }
+
+/// Moves on with Tab, or back, and says whether the control that then has the keyboard looks different from before.
+pub fn tab(mut b: arterial.e2e.Browser, back: bool = false) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    look(mut b)?
+    press(mut b, "Tab", back)?
+    b.idle(200)?
+    let .Some(f) = focus(mut b)? else { return false }
+    let .Some(c) = control(mut b, f.kind, f.name)? else { return false }
+    look(mut b)?
+    // A frame around the smallest control there is has more than this.
+    ask<u64>(mut b, "changed({x:${c.x},y:${c.y},w:${c.w},h:${c.h}})")? >= 40
+}
+
+/// Something the page asked of the browser: files, passkey, copy, paste, camera or notify. `direct`: in the press
+/// itself, where every browser allows it.
+@derive(std.Json, Show)
+pub struct Asked { pub what: str, pub active: bool, pub direct: bool }
+
+pub fn asked(mut b: arterial.e2e.Browser) -> Vec<Asked> needs { std.sys.Clock } fails { arterial.e2e.Problem } { ask<Vec<Asked>>(mut b, "asked()")? }
+
+/// From now on nothing is really asked, and the check answers with `answer_file`, `answer_text`, `answer_camera` or `refuse`.
+pub fn hold(mut b: arterial.e2e.Browser, on: bool = true) needs { std.sys.Clock } fails { arterial.e2e.Problem } { let _ = ask<bool>(mut b, "hold($on)")? }
+
+/// Answers request `n` with one file. It may come late, or once more.
+pub fn answer_file(mut b: arterial.e2e.Browser, n: u64, name: str, words: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = ask<bool>(mut b, "answer($n,[[${arterial.e2e.quote(name)},${arterial.e2e.quote(words)}]])")?
+}
+pub fn answer_text(mut b: arterial.e2e.Browser, n: u64, text: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } { let _ = ask<bool>(mut b, "answer($n,${arterial.e2e.quote(text)})")? }
+/// Allows the camera that request `n` asked for. The picture comes from the check.
+pub fn answer_camera(mut b: arterial.e2e.Browser, n: u64) needs { std.sys.Clock } fails { arterial.e2e.Problem } { let _ = ask<bool>(mut b, "camera($n)")? }
+/// How many of those cameras are still on.
+pub fn cameras_on(mut b: arterial.e2e.Browser) -> u64 needs { std.sys.Clock } fails { arterial.e2e.Problem } { ask<u64>(mut b, "filming()")? }
+pub fn refuse(mut b: arterial.e2e.Browser, n: u64) needs { std.sys.Clock } fails { arterial.e2e.Problem } { let _ = ask<bool>(mut b, "refuse($n)")? }
+
+/// Waits for one request after the first `known`. It must be `what`, made in the press itself. Returns its number.
+pub fn asked_directly(mut b: arterial.e2e.Browser, what: str, known: u64) -> u64 needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    for _ in 0..40 { if asked(mut b)?.len() > known { break }; b.idle(50)? }
+    let all = asked(mut b)?
+    if all.len() != known + 1 { fail problem(b, "expected one request, for $what, and got ${all.len() - known}") }
+    let one = all[known]
+    if one.what != what || !one.direct || !one.active { fail problem(b, "expected $what directly from the press, and got $one") }
+    known
+}
+
+/// Everything the page has told a screen reader by itself, in order. What is said twice is there twice.
+pub fn said(mut b: arterial.e2e.Browser) -> Vec<str> needs { std.sys.Clock } fails { arterial.e2e.Problem } { ask<Vec<str>>(mut b, "said()")? }
+
+/// Waits for something new to be said after the first `known`, and a little longer. It must be `words`, once.
+pub fn said_once(mut b: arterial.e2e.Browser, known: u64, words: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    for _ in 0..40 { if said(mut b)?.len() > known { break }; b.idle(50)? }
+    b.idle(300)?
+    let all = said(mut b)?
+    let fresh = if all.len() > known { all[known..].to_vec() } else { [] }
+    if fresh.len() != 1 || fresh[0] != words { fail problem(b, "a screen reader should hear “$words” once, and heard: ${std.text.join(fresh, " | ")}") }
+}
+
+/// Fails unless a screen reader is told that the control is chosen, or that it is not. Silence is neither.
+pub fn chosen(mut b: arterial.e2e.Browser, name: str, on: bool, kind: str = "button") needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let .Some(c) = control(mut b, kind, name)? else { fail problem(b, "no $kind is called $name") }
+    if c.pressed != "$on" { fail problem(b, "$name should say $on for chosen, and says “${c.pressed}”") }
+}
+
+/// Fails unless the control says exactly this about what it opens: "true", "false", or "" for one that opens nothing.
+pub fn opened(mut b: arterial.e2e.Browser, name: str, state: str, kind: str = "button") needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let tries: u64 = 0
+    loop {
+        let .Some(c) = control(mut b, kind, name)? else { fail problem(b, "no $kind is called $name") }
+        if c.expanded == state { return }
+        if tries == 20 { fail problem(b, "$name should say “$state” for open, and says “${c.expanded}”") }
+        tries += 1
+        b.idle(100)?
+    }
+}
+
+/// Opens a menu by its button, closes it with Escape and opens it again. Its button must say each of them, and the
+/// ordinary button `plain` must never say anything about it.
+pub fn menu(mut b: arterial.e2e.Browser, name: str, plain: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    opened(mut b, name, "false")?
+    opened(mut b, plain, "")?
+    click(mut b, name)?
+    opened(mut b, name, "true")?
+    press(mut b, "Escape")?
+    opened(mut b, name, "false")?
+    opened(mut b, plain, "")?
+    click(mut b, name)?
+    opened(mut b, name, "true")?
+    press(mut b, "Escape")?
+    opened(mut b, name, "false")?
+}
+
+/// Copies `text` with a real Control+C that the page does not hear, and pastes it with a real Control+V.
+pub fn paste(mut b: arterial.e2e.Browser, text: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = ask<bool>(mut b, "lay(${arterial.e2e.quote(text)})")?
+    press(mut b, "c", false, true)?
+    if !ask<bool>(mut b, "laid()")? { fail problem(b, "the browser did not copy") }
+    press(mut b, "v", false, true)?
+}
+
+/// Pastes lines with tabs into an empty field and edits them at the end and inside. Every tab must stay a tab.
+pub fn keeps_source(mut b: arterial.e2e.Browser, name: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    click(mut b, name, "", "field")?
+    holds(mut b, name, "")?
+    paste(mut b, "if a\n\tb\tc")?
+    holds(mut b, name, "if a\n\tb\tc")?
+    press(mut b, "d")?
+    holds(mut b, name, "if a\n\tb\tcd")?
+    for _ in 0..3 { press(mut b, "ArrowLeft")? }
+    press(mut b, "e")?
+    holds(mut b, name, "if a\n\tbe\tcd")?
+    press(mut b, "Backspace")?
+    holds(mut b, name, "if a\n\tb\tcd")?
+}
+
+/// Waits until a field holds exactly `text`, and requires that it stays so.
+pub fn holds(mut b: arterial.e2e.Browser, name: str, text: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let tries: u64 = 0
+    let steady: u64 = 0
+    while steady < 2 {
+        let .Some(c) = control(mut b, "field", name)? else { fail problem(b, "no field is called $name") }
+        if c.value == text { steady += 1 } else { steady = 0 }
+        if tries == 20 { fail problem(b, "$name should hold ${arterial.e2e.quote(text)}, and holds ${arterial.e2e.quote(c.value)}") }
+        tries += 1
+        b.idle(100)?
+    }
+}
+
+/// Tries a control that is switched off, by mouse, by finger and as a screen reader does. It must still be there and say
+/// that it is off. The caller then looks whether anything happened.
+pub fn press_disabled(mut b: arterial.e2e.Browser, name: str, kind: str = "button") needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let .Some(c) = control(mut b, kind, name)? else { fail problem(b, "a screen reader cannot find the disabled $name") }
+    if c.enabled { fail problem(b, "$name does not say that it is disabled") }
+    let at = middle(c)
+    drag(mut b, at, at)?
+    swipe(mut b, at, at)?
+    let _ = ask<bool>(mut b, "press(${arterial.e2e.quote(kind)},${arterial.e2e.quote(name)})")?
+}
