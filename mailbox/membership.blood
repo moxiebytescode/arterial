@@ -115,6 +115,8 @@ pub struct Rooms {
 
 /// The texts are kept as they were read, so writing a record again changes only what changed.
 pub struct Membership {
+    /// A trusted second device. This is a local single-writer rule, not a separate signing identity.
+    pub linked: bool = false
     /// Counted from 1. 1 is the creator and 0 a volunteer.
     pub slot: u32
     /// This member's ticket, or the one without a seed for a volunteer. Empty in a community that has had an admin.
@@ -175,22 +177,23 @@ pub fn Membership.read(bytes: [u8], alone: bool, network: [u8]) -> Membership ne
 }
 
 /// Takes in what another tab announced. `.Behind` if this one knows more. Without admins, only the pinned creator
-/// makes updates, and the creator's own tab follows nobody.
+/// makes updates, and the original creator tab follows nobody. Linked devices follow signed updates.
 pub fn Membership.follow(m: Membership, packet: [u8], network: [u8]) -> Change needs { Quantum, arterial.port.Entropy } fails { Unwelcome } {
     if packet == m.packet().view_of() { fail Unwelcome { why: .Update } }
     if is_ledger(packet) && packet.len <= MAX_LEDGER { return m.hear(packet, network)? }
     if m.rooms.is_none() || packet.len > MAX_RECORD { fail Unwelcome { why: .Update } }
     let update = read_update(parse(std.text.from_utf8_lossy(packet))?)?
     if m.ledger().is_some() || (member(parse(update.body)?, "rev")?.as_u64() ?? 0) < m.revision() { fail Unwelcome { why: .Behind } }
-    if m.slot == 1 { fail Unwelcome { why: .Update } }
+    if m.slot == 1 && !m.linked { fail Unwelcome { why: .Update } }
     m.changed(judge(m.private, update, m.rooms, network)?, .None)
 }
 
 /// The entries of a room community after an update, and a new member's invite if there is one.
 fn Membership.changed(m: Membership, move next: Membership, guest: Option<str>) -> Change {
-    let entries: Vec<(str, Option<Vec<u8>>)> = [("ticket", .Some(std.bytes.of_str(next.token())))]
+    next.linked = m.linked
+    let entries: Vec<(str, Option<Vec<u8>>)> = [("ticket", .Some(next.saved_ticket()))]
     if guest is .Some(text) { entries.push(("invite/${next.keys.len()}", .Some(std.bytes.of_str(text)))) }
-    if m.slot == 1 { entries.push(("host", .Some(std.bytes.of_str(next.volunteer_token())))) }
+    if m.slot == 1 && !m.linked { entries.push(("host", .Some(std.bytes.of_str(next.volunteer_token())))) }
     Change { member: next, entries }
 }
 
@@ -446,6 +449,7 @@ pub fn found(title: str, owner: str, network: [u8]) -> Change needs { Quantum, a
 /// key for the whole room.
 pub fn Membership.invite(m: Membership, name: str, network: [u8]) -> Change
     needs { Quantum, arterial.port.Entropy, arterial.port.Store } fails { Unwelcome, arterial.port.Unavailable } {
+    if m.linked { fail Unwelcome { why: .Manage } }
     if m.ledger() is .Some(l) { return m.admit(l, name, network)? }
     if m.slot != 1 { fail Unwelcome { why: .Manage } }
     let authority: arterial.Key = try { arterial.unpack<arterial.Key>(arterial.port.Store.get("authority")? ?? [])? } catch {
@@ -525,6 +529,7 @@ pub fn Membership.edit_room_from(m: Membership, room: str, title: str, mask: u32
 /// Makes a room when `room` is empty, or else changes who is in that private room.
 pub fn Membership.edit_room(m: Membership, room: str, title: str, mask: u32, network: [u8]) -> Change
     needs { Quantum, arterial.port.Entropy } fails { Unwelcome } {
+    if m.linked { fail Unwelcome { why: .Manage } }
     let .Some(r) = m.rooms else { fail Unwelcome { why: .Room } }
     let id: Option<arterial.Id> = if room.is_empty() { .None } else {
         .Some(try { arterial.Id.from_hex(room)? } catch { std.Malformed { .. } => fail Unwelcome { why: .Room } })
@@ -558,7 +563,7 @@ pub fn Membership.invites(m: Membership) -> Vec<u32> needs { arterial.port.Store
 
 // Entering a community from the gate.
 
-pub enum Arrival { Create { title: str, owner: str, onion: bool }, Join(Vec<u8>), Volunteer(Vec<u8>), Return }
+pub enum Arrival { Create { title: str, owner: str, onion: bool }, Join(Vec<u8>), Link(Vec<u8>), Volunteer(Vec<u8>), Return }
 
 pub struct Entered {
     pub member: Membership
@@ -569,7 +574,35 @@ pub struct Entered {
     pub roster: Roster
 }
 
-pub fn Entered.is_owner(e: Entered) -> bool { e.member.slot == 1 }
+pub fn Entered.is_owner(e: Entered) -> bool { e.member.slot == 1 && !e.member.linked }
+
+/// A distinct local format prevents an older client from reopening a companion as a writer.
+/// Never accepted by Membership.read or by ordinary invite preview.
+priv const LINKED: str = "arterial-device-1."
+
+fn Membership.saved_ticket(m: Membership) -> Vec<u8> {
+    std.bytes.of_str(if m.linked { "$LINKED${m.token()}" } else { m.token() })
+}
+
+pub fn Membership.linkable(m: Membership) -> bool { !m.linked && m.slot > 0 && m.rooms.is_some() }
+
+pub fn Membership.for_device(m: Membership) -> Option<Vec<u8>> {
+    if !m.linkable() { return .None }
+    .Some(std.bytes.of_str(m.token()))
+}
+
+fn companion(text: [u8], network: [u8]) -> Membership needs { Quantum } fails { Unwelcome } {
+    let m = Membership.read(text, false, network)?
+    if !m.linkable() { fail Unwelcome { why: .Role } }
+    m.linked = true
+    m
+}
+
+pub fn preview_device(text: [u8], network: [u8]) -> Preview needs { Quantum } fails { Unwelcome } {
+    let m = companion(text, network)?
+    let .Some(i) = m.invite_to_core()? else { fail Unwelcome { why: .Role } }
+    Preview { community: i.workspace_name.clone(), name: i.name.clone(), volunteer: false, onion: m.is_onion() }
+}
 
 /// Checks everything before anything is saved or opened.
 pub fn enter(how: Arrival, network: [u8]) -> Entered
@@ -583,19 +616,27 @@ pub fn enter(how: Arrival, network: [u8]) -> Entered
             if onion && network.len == 0 { fail Unwelcome { why: .OtherNetwork } }
             found(title, owner, if onion { network } else { network[0..0] })?
         }
+        .Link(text) => {
+            let m = companion(text, network)?
+            let entries: Vec<(str, Option<Vec<u8>>)> = [("ticket", .Some(m.saved_ticket()))]
+            Change { member: m, entries }
+        }
         .Join(text) | .Volunteer(text) =>
             Change { member: Membership.read(text, false, network)?, entries: [("ticket", .Some(text.clone()))] }
         .Return => {
             let alone = arterial.port.Store.get("authority")?.is_some()
-            Change { member: Membership.read(arterial.port.Store.get("ticket")? ?? [], alone, network)?, entries: [] }
+            let raw = arterial.port.Store.get("ticket")? ?? []
+            let member = if raw.view_of().starts_with(LINKED) { companion(raw[LINKED.len()..], network)? }
+                else { Membership.read(raw, alone, network)? }
+            Change { member, entries: [] }
         }
     }
     let m = change.member
     let invite = m.invite_to_core()?
     let roster = m.roster() ?? fail Unwelcome { why: .Role }
     if invite.is_some() != (m.slot != 0) || (how is .Volunteer(_) && m.slot != 0) || (how is .Join(_) && m.slot == 0) { fail Unwelcome { why: .Role } }
-    // Slot 1 opens only with what the creator's profile holds, and that profile opens as nothing else.
-    if creator != (m.slot == 1) || (creator && m.ledger().is_none() && creator_roster(m.ticket).is_none()) { fail Unwelcome { why: .Creator } }
+    // Only the original creator profile opens slot 1 for management. A normal invite can never open it.
+    if creator != (m.slot == 1 && !m.linked) || (creator && m.ledger().is_none() && creator_roster(m.ticket).is_none()) { fail Unwelcome { why: .Creator } }
     if !(how is .Return) {
         let name = if invite is .Some(i) { i.name.clone() } else { "Mailbox" }
         change.entries.push(("profile-label", .Some(std.bytes.of_str("$name · ${roster.name}"))))

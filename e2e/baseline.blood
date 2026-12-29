@@ -39,7 +39,8 @@ pub fn main() -> u8 {
             if a[3] == "tabs" { local_tabs(s)?; return 0 }
             if a[3] == "relay" { relay_tabs(s)?; return 0 }
             if a[3] == "direct" { direct(s)?; return 0 }
-            if a[3] == "devices" { devices(s)?; return 0 }
+            if a[3] == "linktest" { linked_phone(s, a[1])?; return 0 }
+            if a[3] == "devices" { linked_phone(s, a[1])?; devices(s)?; return 0 }
             if a[3] == "interop" {
                 let b = arterial.e2e.Browser.start(s.chrome, "${s.dir}/reference", "Web Crypto")?
                 defer b.quit()
@@ -976,4 +977,80 @@ fn relay_tabs(s: Lab) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std
     relay_mode(mut h,"stopRelay")?
     h.wait_for("stopped","document.querySelector('#relayState').value==='Relay off'")?
     std.sys.Stdio.eprintln("ok   one-hop browser relay between separate profiles")
+}
+
+/// Two profiles. Decode the actual QR pixels without needing a camera or waiting for the frame timer.
+fn linked_phone(s: Lab, page: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    let source = arterial.e2e.rules.any_script(std.text.from_utf8_lossy(std.sys.Fs.read(page)?))?
+    let patched = arterial.e2e.rules.swap(arterial.e2e.rules.with_fake_tor(source)?, "boot().catch(crash);", "window.receiveScan = scannedDevice; boot().catch(crash);")?
+    let path = "${s.dir}/link.html"
+    std.sys.Fs.write(path, std.bytes.of_str(patched))?
+    let url = "file://$path"
+    let b = arterial.e2e.Browser.start(s.chrome, "${s.dir}/primary", "Device link")?
+    defer b.quit()
+    arterial.e2e.communities.gate(mut b, url)?
+    b.click("[data-mode=new]")?
+    b.type_into("#community", "Lab")?
+    b.type_into("#myname", "Ada")?
+    b.click("#useTor")?
+    b.type_into("#pass", "synthetic primary password")?
+    b.click("#create")?
+    finish_open(mut b, "create")?
+    let _ = b.eval("document.querySelector('#links').open=true")?
+    b.click("#linkDevice")?
+    b.click("#makeDevice")?
+    b.wait_for("encrypted frames", "document.querySelector('#deviceCount').textContent.includes('/')")?
+    let code = b.text(r#"(() => {
+        const q = document.querySelector('#deviceQR'), pieces = [];
+        document.querySelector('#pauseDevice').click();
+        for (let i=0; i<512; i++) {
+            const pixels = q.getContext('2d').getImageData(0,0,q.width,q.height);
+            const [,digest,count,index,part] = jsQR(pixels.data,q.width,q.height).data.split(':');
+            pieces[index]=part;
+            if (i+1===Number(count)) return pieces.join('');
+            document.querySelector('#nextDevice').click();
+        }
+        return '';
+    })()"#)?
+    if !code.starts_with("art-device-1.") { fail arterial.e2e.Problem { what: "expected a sealed device transfer" } }
+    b.click("#showDeviceKey")?
+    let key = b.text("document.querySelector('#linkSecret').textContent")?
+    b.click("#closeDevice")?
+    let primary = b.new_tab()?
+    arterial.e2e.communities.gate(mut b, url)?
+    b.click("[data-mode=join]")?
+    let _ = b.eval("window.receiveScan('$code'); 0")?
+    b.type_into("#deviceKey", "00000000000000000000000000000000")?
+    b.click("#readDevice")?
+    b.wait_for("wrong key refused", "document.querySelector('#scanProgress').textContent.includes('Could not unlock') && document.querySelector('#preview').hidden")?
+    b.type_into("#deviceKey", key)?
+    b.click("#readDevice")?
+    b.wait_for("creator preview", "document.querySelector('#joinName').textContent==='Ada' && !document.querySelector('#ticket').value")?
+    b.type_into("#pass", "synthetic vault only")?
+    b.click("#accept")?
+    finish_open(mut b, "accept")?
+    // The discovery notice appears only once. Wait before navigating so a fast browser
+    // cannot persist the pairing and discard the notice during the reload.
+    arterial.e2e.sharing(mut b, 2)?
+    b.visit("about:blank")?
+    arterial.e2e.communities.gate(mut b, url)?
+    b.click("[data-mode=resume]")?
+    b.type_into("#pass", "synthetic vault only")?
+    b.click("#resume")?
+    finish_open(mut b, "resume")?
+    b.wait_for("linked without management", "document.querySelector('#role').textContent.includes('Linked device') && !document.body.dataset.manages && document.querySelector('#linkDevice').hidden")?
+    let phone = b.session.clone()
+    b.switch_tab(primary)
+    invite_later(mut b)?
+    b.click("#closeInvite")?
+    arterial.e2e.sharing(mut b, 2)?
+    b.click("#nav-chat")?
+    b.switch_tab(phone)
+    b.click("#nav-chat")?
+    b.type_into("#text", "hello from phone")?
+    b.click("#send")?
+    b.switch_tab(primary)
+    b.wait_for("phone post", "[...document.querySelectorAll('#thread .text')].filter(x=>x.textContent==='hello from phone').length===1")?
+    std.sys.Stdio.eprintln("ok   creator QR, wrong key, linked profile after unlock and a message from the phone")
 }
