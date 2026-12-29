@@ -174,6 +174,7 @@ function showOnion() {
 function showConnections(home) {
   const {auth, member, tor} = home, title = titleOf(home);
   $("links").open = false;
+  if (sendingDevice && (sendingDevice.at !== auth.at || !auth.linkable)) endDevice();
   $("linkDevice").hidden = !auth.linkable;
   $("role").textContent = title + (auth.linked ? " · Linked device" : auth.owner ? " · Creator" : member ? " · Member" : " · Volunteer");
   $("connectNote").textContent = tor
@@ -413,6 +414,7 @@ function openProfile(ats, action) {
     }
   });
   $("lock").onclick = async () => {
+    endDevice();
     for (const home of homes.values()) home.close();
     stopped = true;
     document.body.replaceChildren();
@@ -530,6 +532,7 @@ function loading(title, detail) {
 function connectingScreen(action) {
   const line = torLine, since = performance.now();
   const detail = action === "create" ? "Community saved on this device."
+    : action === "device" ? "Your profile is saved. Use Unlock next time."
     : action === "accept" ? "Invite and profile saved on this device." : "Your profile is open.";
   loading("Connecting to Tor",detail + " This can take a minute or more.");
   const clock = $("routeElapsed"), skip = $("backgroundTor");
@@ -571,7 +574,7 @@ function networkStart() {
   return answer;
 }
 
-async function enter(action, selectedId = null) {
+async function enter(action, selectedId = null, reuse = false) {
   const gate = $("gate"), pressed = document.activeElement;
   if (gate.inert) return;
   clearChoices();
@@ -580,7 +583,7 @@ async function enter(action, selectedId = null) {
   gate.setAttribute("aria-busy","true");
   $("problem").textContent = "";
   try {
-    await accessProfile(action,selectedId);
+    await accessProfile(action,selectedId,reuse);
   } catch (error) {
     if ($("problem")) problem(error.message);
   } finally {
@@ -597,20 +600,26 @@ async function enter(action, selectedId = null) {
   }
 }
 
-async function accessProfile(action,selectedId) {
+async function accessProfile(action,selectedId,reuse) {
+  const link = action === "accept" && deviceTicket;
+  if (reuse && !link) return;
   const start = networkStart();
-  const usingKey = !$("keyInfo").hidden;
+  const usingKey = reuse || !$("keyInfo").hidden;
   const invited = action === "volunteer" ? !$("volunteer").hidden : !$("preview").hidden;
   const facts = [field("community"),field("myname"),invited,usingKey,generated,$("kept").checked,selectedId];
   const step = call("app_gate",utf8.encode(action),facts.reduce((bits,fact,i) => bits | (fact ? 1 << i : 0),0),start,$("pass").value.length);
   if (!step) return problem(decoded(31));
-  const title = {create:"Creating community",accept:"Joining community",resume:"Unlocking Arterial",volunteer:"Opening mailbox"}[action];
+  const title = {create:"Creating community",accept:link ? "Saving this device" : "Joining community",resume:"Unlocking Arterial",volunteer:"Opening mailbox"}[action];
   loading(title, usingKey ? "Waiting for your passkey…" : step === 1 ? "Preparing your keys…" : "Checking your profile…");
   let id = selectedId;
   let pass = $("pass").value;
   if (usingKey) {
-    pass = await askKey(step === 1);
+    pass = await askKey(step === 1 && !reuse);
     if (step === 1) {
+      if (reuse) {
+        await openDatabase();
+        if (!call("app_link_key_available",await savedKeys(),pass.id)) return problem(decoded(31));
+      }
       call("app_key_slot",pass.id);
       id = decoded(24);
     } else {
@@ -630,7 +639,6 @@ async function accessProfile(action,selectedId) {
       default: throw Error("Could not select a profile.");
     }
   }
-  const link = action === "accept" && deviceTicket;
   const first = action === "create" ? field("community") : field("ticket");
   const onion = Number($("useTor").checked);
   loading(title, step === 1 ? "Setting up your encrypted profile…" : "Opening your encrypted profile…");
@@ -643,14 +651,29 @@ async function accessProfile(action,selectedId) {
     if (vault.used) rememberKey(vault.used);
     const dial = action === "accept" && !$("joinAuto").hidden && $("dialOwner").checked;
     clearDevice();
-    openProfile(ats,action);
+    openProfile(ats,link ? "device" : action);
     if (dial) front.dial(1,true);
   });
 }
+function deviceSetup(linked) {
+  $("welcome").textContent = linked ? "Finish linking this device" : "Open Arterial";
+  $("intro").hidden = $("modes").hidden = linked;
+  $("existingDeviceKey").hidden = !linked || $("switchMethod").hidden;
+  $("replaceInvite").textContent = linked ? "Cancel" : "Change";
+  $("accept").textContent = linked ? "Save profile and open" : "Join community";
+  if (!$("switchMethod").hidden && $("keyInfo").hidden)
+    $("switchMethod").textContent = linked ? "Create a new passkey" : "Use a passkey or security key";
+  if (linked) {
+    $("welcome").tabIndex = -1;
+    $("welcome").focus();
+  }
+}
+$("existingDeviceKey").onclick = () => enter("accept",null,true);
 // Check a pasted ticket before asking the guest to create a profile. Keep the
 // input local and recheck on submit.
 function inspectInvite(link = false) {
   if (link !== true) clearDevice();
+  if ($("modes").hidden) deviceSetup(false);
   stopScan();
   $("joinAuto").hidden = true;
   $("dialOwner").checked = false;
@@ -689,10 +712,12 @@ function inspectInvite(link = false) {
   $("preview").hidden = false;
   $("accept").hidden = hosting;
   $("volunteer").hidden = !hosting;
-  $("ticketStatus").textContent = deviceTicket ? "Choose a password for this device. Manage members and rooms on your original device." : hosting
+  if (deviceTicket) deviceSetup(true);
+  $("ticketStatus").textContent = deviceTicket ? "Profile received. Choose how to unlock it on this device." +
+    ($("existingDeviceKey").hidden ? "" : " If your desktop passkey is available here, select it to save and open your profile.") : hosting
     ? "This tab will store the private member list and sealed messages. Keep it open to host."
     : "Check the name and community, then choose your own password.";
-  if (!$("gate").inert) ($("keyInfo").hidden ? $("pass") : hosting ? $("volunteer") : $("accept")).focus();
+  if (!deviceTicket && !$("gate").inert) ($("keyInfo").hidden ? $("pass") : hosting ? $("volunteer") : $("accept")).focus();
 }
 
 async function hasSavedProfile(prefix) {
@@ -728,7 +753,7 @@ function desktop() {
     $("passwordLabel").hidden = key;
     $("intro").textContent = words.intro;
     $("passwordLabel").textContent = words.password;
-    $("switchMethod").textContent = words.other;
+    $("switchMethod").textContent = deviceTicket && !key ? "Create a new passkey" : words.other;
     $("resume").textContent = words.unlock;
     $("keyHint").textContent = words.key;
     if (key) visibility(false);

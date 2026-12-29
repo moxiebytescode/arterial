@@ -7,12 +7,13 @@ function cancelPhone() {
   phonePair?.abort();
   phonePair = null;
   if ($("phonePair")) {
-    $("phonePair").hidden = true;
+    $("phonePair").close();
     $("phoneStart").onclick = null;
     $("phoneDigits").textContent = "";
   }
 }
 $("phoneCancel").onclick = cancelPhone;
+$("phonePair").oncancel = cancelPhone;
 function pairingKey(seed) {
   if (!call("app_link_public",seed)) throw Error();
   return outputs[24].slice();
@@ -22,27 +23,50 @@ function pairSession(desktop) {
   const started = performance.now(), wall = Date.now();
   const age = () => Math.max(performance.now()-started,Date.now()-wall);
   const active = () => !stopped && !signal.aborted && age() < 300000 &&
-    (desktop ? sendingDevice === desktop && front.auth.at === desktop.at && $("devicesDialog").open :
+    (desktop ? sendingDevice === desktop && front.auth.at === desktop.at && front.auth.linkable :
       phonePair === control && $("join") && !$("join").hidden);
-  const note = words => {
-    const el = $(desktop ? "deviceHelp" : "pairNote");
-    if (el && !signal.aborted) el.textContent = words;
+  const clock = $(desktop ? "desktopTime" : "pairTime");
+  const originalTitle = document.title;
+  function tick() {
+    const left = Math.max(0,Math.ceil((300000-age())/1000));
+    clock.textContent = !desktop ? Math.floor(age()/1000)+"s elapsed" : Math.floor(left/60)+":"+String(left%60).padStart(2,"0")+" left to pair";
+  }
+  tick();
+  const countdown = setInterval(tick,1000);
+  const note = (words,title,busy = false) => {
+    if (signal.aborted) return;
+    if (title) $(desktop ? "devicesTitle" : "pairTitle").textContent = title;
+    if (!desktop) $("pairTrace").toggleAttribute("hidden",!busy);
+    $(desktop ? "deviceHelp" : "pairNote").textContent = words;
   };
   const fail = () => {
     if (signal.aborted) return;
-    note("Link closed. Start again on the desktop or use offline transfer.");
+    note("Open Link a device on the desktop and scan a new QR code, or use offline transfer.",
+      age() >= 300000 ? "Pairing expired" : "Couldn’t connect");
+    if (!desktop) {
+      $("phoneStart").hidden = true;
+      $("phoneDigits").textContent = "";
+      $("phoneCancel").textContent = "Back to Join";
+    }
     control.abort();
   };
   const timer = setTimeout(fail,300000);
   signal.addEventListener("abort",() => {
     clearTimeout(timer);
+    clearInterval(countdown);
+    clock.textContent = "";
+    if (desktop && document.title === "Approve device · Arterial") document.title = originalTitle;
     if (desktop && $("compareDevice")) {
+      desktop.hide = desktop.resume = null;
+      $("hideDevice").hidden = $("resumePair").hidden = true;
+      if (!$("devicesDialog").open && sendingDevice === desktop) sendingDevice = null;
       $("compareDevice").hidden = $("deviceFrames").hidden = true;
       $("approveDevice").onclick = null;
+      $("closeDevice").textContent = "Close";
       $("deviceQR").width = 0;
     }
   });
-  return {control,active,note,fail,age};
+  return {control,active,note,fail,age,originalTitle};
 }
 
 // Same encrypted signaling as Standard pairing. Only the direct data channel
@@ -83,12 +107,14 @@ function onionPair(session,seed,remote,factor,desktop,open,receive) {
     if (!active()) return;
     if (!up) {
       if (connected) return fail();
+      note("Tor disconnected. Keep both screens open while we retry.", "Reconnecting to Tor", true);
       address = line = 0n;
       return;
     }
     address = client.host(seed.slice(),factor,remote,1n,1n);
     if (!address) return fail();
-    note(desktop ? "Tor ready. Scan with Join → Scan QR Code on your phone." : "Tor ready. Looking for the desktop…");
+    if (desktop) note("Tor connected. Waiting for your phone…","Scan with your phone");
+    else note("Tor is ready. Keep Arterial open and unlocked on your desktop. An approval request will appear there.","Reaching your desktop",true);
     if (!desktop) dial();
   }
   function opened() {
@@ -125,7 +151,20 @@ async function pairChannel(session,desktop,tor,seed,remote,factor) {
   let phase = 0, buffer = "", write, keys, expected = true;
   function transition(event) {
     phase = call("app_link_step",phase,event,Math.min(300000,age()),Number(active()));
-    if (!active() || phase !== [0,1,2,4][event]) throw Error();
+    if (!active() || phase !== [0,1,2,4,5,0][event]) throw Error();
+  }
+  if (desktop) {
+    desktop.hide = () => {
+      try { transition(4); } catch { return fail(); }
+      $("devicesDialog").close();
+      $("resumePair").hidden = false;
+    };
+    desktop.resume = () => {
+      try { transition(5); } catch { return fail(); }
+      $("resumePair").hidden = true;
+      $("devicesDialog").showModal();
+    };
+    $("hideDevice").hidden = false;
   }
   function send(value) {
     const line = value+"\n";
@@ -134,6 +173,8 @@ async function pairChannel(session,desktop,tor,seed,remote,factor) {
   }
   async function request(keyText) {
     transition(1);
+    desktop.hide = desktop.resume = null;
+    $("hideDevice").hidden = $("resumePair").hidden = true;
     const bytes = Uint8Array.fromBase64(keyText);
     const key = await crypto.subtle.importKey("spki",bytes,rsaLink,false,["encrypt"]);
     if (key.algorithm.modulusLength !== 3072) throw Error();
@@ -143,7 +184,11 @@ async function pairChannel(session,desktop,tor,seed,remote,factor) {
     $("deviceQR").width = 0;
     $("desktopDigits").textContent = code;
     $("compareDevice").hidden = false;
-    note("A device wants to link.");
+    if (!$("devicesDialog").open) $("devicesDialog").showModal();
+    document.title = "Approve device · Arterial";
+    note("A device wants to link. Do the codes match?", "Compare codes");
+    $("devicesDialog").scrollTop = 0;
+    $("devicesTitle").focus({preventScroll:true});
     $("approveDevice").onclick = async () => {
       $("approveDevice").onclick = null;
       try {
@@ -158,7 +203,8 @@ async function pairChannel(session,desktop,tor,seed,remote,factor) {
           expected = true;
           send([new Uint8Array(wrap),iv,new Uint8Array(sealed)].map(b=>b.toBase64()).join("."));
           $("compareDevice").hidden = true;
-          note("Approved. Waiting for your phone…");
+          document.title = session.originalTitle;
+          note("Waiting for your phone to confirm…","Sending your profile");
         } finally { raw.fill(0); ticket.fill(0); }
       } catch { fail(); }
     };
@@ -190,7 +236,8 @@ async function pairChannel(session,desktop,tor,seed,remote,factor) {
     expected = false;
     buffer = "";
     if (desktop && phase === 4) {
-      note(line === "received" ? "Transfer complete. Finish setup on the phone." : "Transfer interrupted.");
+      if (line !== "received") return fail();
+      note("On your phone, choose how to unlock your profile and save it.","Profile transferred");
       return control.abort();
     }
     (desktop ? request(line) : deliver(line)).catch(fail);
@@ -198,8 +245,9 @@ async function pairChannel(session,desktop,tor,seed,remote,factor) {
   function open(out) {
     if (!active() || write) return fail();
     write = out;
+    if (desktop) note("Phone connected. Waiting for its code…");
     if (!desktop) {
-      note("Compare this code with the desktop before approving.");
+      note("If the codes match, choose Approve on your desktop. If they differ, cancel pairing.","Compare codes");
       $("phoneDigits").textContent = code;
       try { send(pub.toBase64()); } catch { fail(); }
     }
@@ -220,7 +268,8 @@ $("liveDevice").onclick = () => {
   if (!desktop || desktop.pair || front.auth.at !== desktop.at) return;
   const session = pairSession(desktop);
   desktop.pair = session.control;
-  $("liveDevice").hidden = $("makeDevice").hidden = true;
+  $("pairChoices").hidden = true;
+  $("closeDevice").textContent = "Cancel pairing";
   try {
     const tor = front.tor, seed = random(32), caller = random(32), factor = random(32);
     const payload = tor ? [pairingKey(seed),caller,factor] : [factor];
@@ -235,7 +284,8 @@ $("liveDevice").onclick = () => {
     ctx.fillStyle = "black";
     for (let y=0;y<n;y++) for (let x=0;x<n;x++) if (qr.isDark(y,x)) ctx.fillRect(24+x*6,24+y*6,6,6);
     $("deviceFrames").hidden = false;
-    session.note("On your phone choose Join → Scan QR Code. This code lasts five minutes."+(tor?" Connecting to Tor…":""));
+    session.note(tor ? "Connecting this desktop to Tor…" : "Waiting for your phone…","Scan with your phone");
+    $("devicesDialog").scrollTop = 0;
     pairChannel(session,desktop,tor,seed,tor ? pairingKey(caller) : null,factor).catch(session.fail);
   } catch { session.fail(); }
 };
@@ -253,12 +303,15 @@ function offerDevice(raw) {
   phonePair = session.control;
   $("retrieve").hidden = true;
   $("ticket").value = "";
-  $("phonePair").hidden = $("phoneStart").hidden = false;
-  session.note(tor ? "Connect to the desktop through Tor only?" : "Direct linking shares your IP with the other device, EMQX and Cloudflare STUN.");
+  $("phoneStart").hidden = false;
+  $("phoneCancel").textContent = "Cancel pairing";
+  session.note(tor ? "This phone will use Tor. Keep the desktop tab open and unlocked until you approve." : "Keep the desktop tab open. Connecting shares your IP with the other device, EMQX and Cloudflare STUN.","Link to your desktop");
+  $("phonePair").showModal();
   $("phoneStart").onclick = () => {
     if (!session.active()) return;
     $("phoneStart").hidden = true;
-    session.note(tor ? "Connecting to Tor…" : "Connecting to the desktop…");
+    session.note("Keep this screen open and your desktop unlocked. We’ll ask you to compare codes.",tor ? "Connecting to Tor" : "Reaching your desktop",true);
+    $("phoneCancel").focus();
     const parts = fields.map(x=>Uint8Array.fromBase64(x));
     pairChannel(session,null,tor,parts[1],parts[0],parts.at(-1)).catch(session.fail);
   };

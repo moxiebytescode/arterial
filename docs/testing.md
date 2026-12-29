@@ -45,9 +45,13 @@ blood=.toolchain/blood-0.0.24/blood
   broken copy that makes the phone a second writer. A separate test follows an admin edit from both
   a linked creator and a linked admin and compares the exact signed packet.
   The approval model in `web/device_link_tests.blood` checks expiry, replacement and single release
-  against the Blood transitions and catches a version that skips approval.
-  The browser scenario feeds QR pixels through a synthetic camera, compares the codes, checks that
+  against the Blood transitions and catches both skipped approval and a listener that stops when hidden.
+  The browser scenario feeds QR pixels through a synthetic camera, hides and restores the desktop QR,
+  checks that the approval dialog returns from the background, compares the codes and checks that
   preview waits for approval and imports the profile. Standard uses local WebRTC with simulated signaling.
+  The Chrome passkey test keeps a virtual authenticator across fresh test storage, checks that a claimed key
+  is refused, then saves and reopens a linked profile with the same credential. The key ownership model
+  in `web/keys_tests.blood` covers the shared availability rule and rejects a key taken from another profile.
   The simulated Tor case also checks reopening and message delivery. Offline coverage checks that no QR appears, pastes the encrypted code and rejects a wrong key.
   Run the scenario alone with
   `build/baseline "$browser" "$PWD/build/arterial.html" "$dir" linktest` after building the browser fixtures.

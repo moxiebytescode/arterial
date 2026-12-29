@@ -24,9 +24,11 @@ Run `./web/bundle` from the project root. Open `build/arterial.html` in recent d
 Use up to three devices for the same identity, including the creator. A member or admin can still reuse a personal invite.
 
 1. Open the community on the original device and choose **Connections → Link a device → Link with one QR code**.
-2. On the phone open the same site, choose **Join → Scan QR Code**, scan once and connect. Keep both screens open.
-3. Compare the codes on the two screens. Only choose **Codes match · Approve** on the original device if they match exactly. Otherwise close the link and start again.
-4. Check the community and your name, set a local password or passkey and join. Use **Unlock** on later visits.
+2. On the phone open the same site, choose **Join → Scan QR Code**, scan once and tap **Connect to desktop**. You can choose **Wait in background** on the desktop. Leave its tab open and unlocked in this community. **Pairing · Show QR** brings back the same code.
+3. When the desktop approval window appears, compare the codes on the two screens. Only choose **Codes match · Approve** on the original device if they match exactly. Otherwise close the link and start again.
+4. On **Finish linking this device**, check the community and your name. Choose **Use an existing passkey** if the phone can use your Arterial passkey. Otherwise choose a password or create a new passkey and select **Save profile and open**. Use **Unlock** on later visits.
+
+The phone saves its own profile. A passkey must support PRF and cannot already belong to a local profile. Pairing does not transfer a passkey.
 
 Live links expire after five minutes. Tor communities need both devices connected through Tor.
 Standard uses a direct WebRTC connection and shares your IP with the other device, EMQX and Cloudflare STUN.
