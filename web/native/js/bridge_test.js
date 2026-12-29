@@ -86,10 +86,22 @@ test("caught: a refused font that ends the page",async () => {
 
 test("the open Tor panel reads current hops and drops them on loss, pause or community switch",() => {
   let open = false, reads = 0;
-  const read = Function("nativeUi","call","return " + /function nativeCircuits[^]*?\n}/.exec(text)[0])({tab:1n},() => open);
+  const source = readFileSync(join(__dirname,"integration.js"),"utf8");
+  const doc = {getElementById:() => ({textContent:'{"version":1,"features":[]}'})};
+  const {read,install} = Function("nativeUi","call","document",source +
+    "\nreturn {read:nativeCircuits,install: value => desktopAdapter = parseDesktopAdapter(value)};")
+    ({tab:1n},() => open,doc);
   const home = {tab:1n,tor:true}, line = {up:true,client:{circuits:() => [++reads]}};
   assert.deepEqual(read(home,line),[]);
   open = true;
+  assert.deepEqual(read(home,line),[]);
+  for (const bad of [{version:2,features:[]},{version:1,features:["circuits","circuits"]},
+                     {version:1,features:["script"]},{version:1,features:"circuits"},
+                     {version:1,features:["circuits"],code:"throw Error()"}]) {
+    assert.throws(() => install(bad),/Unsupported desktop adapter/);
+    assert.deepEqual(read(home,line),[]);
+  }
+  install(JSON.parse(readFileSync(join(__dirname,"../integration.json"),"utf8")));
   assert.deepEqual(read(home,line),[1]);
   assert.deepEqual(read(home,line),[2]);
   assert.deepEqual(read(home,{...line,paused:true}),[]);

@@ -26,10 +26,14 @@ async function check() {
   const blob = (id,data) => '<script type="application/octet-stream" id="' + id + '">' + data + '</script>';
   writeFileSync(file("page"),'<style>body{}</style>' + blob("binary",gzipSync(bytes).toString("base64")) +
     blob("pq","AA==") + blob("evaluator","AQ==") +
+    '<script type="application/json" id="desktopAdapter">{"version":1,"features":["circuits"]}</script>' +
     '<script type="module">const releaseSite = {desktopKey:"' + site.desktopKey + '"};\nconst drawsScenes = true;</script>');
   const body = execFileSync("web/release-desktop",[file("page"),file("key"),"2",file("public")]).toString();
   const publicFiles = new Map(["desktop.txt","desktop.wasm","desktop.assets"].map(name => [name,readFileSync(file("public/" + name))]));
   assert.deepEqual(publicFiles.get("desktop.wasm"),bytes);
+  const pack = JSON.parse(publicFiles.get("desktop.assets"));
+  assert.equal(pack.version,2);
+  assert.deepEqual(pack.adapter,{version:1,features:["circuits"]});
   execFileSync("git",["init","-q"],{cwd:dir});
   const git = (...args) => execFileSync("git",args,{cwd:dir,maxBuffer:64 << 20});
   git("config","user.name","Test");
@@ -104,6 +108,8 @@ async function check() {
     corrupt[0] ^= 1;
     await ask("failed",{[name]:corrupt});
   }
+  pack.adapter.features = [];
+  await ask("failed",{"desktop.assets":Buffer.from(JSON.stringify(pack))});
   assert.equal(stageCount,0);
   reject = true;
   await ask("restart-required");
@@ -132,6 +138,18 @@ async function automatic(path,site) {
     const testNames = ["desktop.txt","desktop.wasm","desktop.assets"];
     const testFiles = testNames.map(name => Uint8Array.fromBase64(document.getElementById(name).textContent));
     globalThis.testRelease = () => desktopRunning;
+    // Simulate an open Tor panel on this network-free page. The signed adapter
+    // determines whether the host even asks for the current diagnostic.
+    globalThis.testCircuits = () => {
+      const original = call;
+      try {
+        call = name => {
+          if (name !== "app_native_wants_circuits") throw Error("unexpected call");
+          return true;
+        };
+        return nativeCircuits({tab:nativeUi.tab,tor:true},{up:true,client:{circuits:() => ["hop"]}});
+      } finally { call = original; }
+    };
     globalThis.testRequests = [];
     const now = Date.now;
     let next = 2, offline = false, elapsed = 0;
@@ -167,7 +185,11 @@ async function automatic(path,site) {
     const data = readFileSync(file(name.startsWith("offer") ? name + "/desktop.txt" : "auto/" + name));
     return '<script type="application/octet-stream" id="' + name + '">' + data.toString("base64") + '</script>';
   }).join("");
-  writeFileSync(page,copy.replace('<script type="module">',() => tags + '<script type="module">'));
+  // The running page predates the diagnostic. Only inert data differs from
+  // the signed page. Both have the same pinned module and CSP.
+  const before = copy.replace(/(id="desktopAdapter">)[^<]+/,'$1{"version":1,"features":[]}');
+  assert.notEqual(before,copy);
+  writeFileSync(page,before.replace('<script type="module">',() => tags + '<script type="module">'));
   await drive("scheduled and manual signed desktop installs",async b => {
     async function installed(release) {
       for (let i = 0; i < 200 && await b.ask("testRelease()") !== release; i++) await pause(100);
@@ -183,11 +205,13 @@ async function automatic(path,site) {
     }
     await b.call("Page.navigate",{url:require("node:url").pathToFileURL(page).href});
     await b.fill("Community name","Lab");
+    assert.deepEqual(await b.ask("testCircuits()"),[]);
     await b.fill("Your display name","Ada");
     await b.fill("Choose a password","synthetic look pass");
     await b.press("Create community");
     await b.place("Your profile");
     await installed(2);
+    assert.deepEqual(await b.ask("testCircuits()"),["hop"]);
     async function readNotice(label) {
       await press("Dismiss update notices");
       await press(/^Notifications, 1 new/);

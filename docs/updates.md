@@ -147,6 +147,10 @@ The signed text starts with `arterial desktop release 1`. It binds a monotonical
 | Host script, security policy, network configuration | These stay with the page. Script or network mismatches require a new page. Downloaded JavaScript is never evaluated. |
 | Conversation scene | Its own signer, revision and recovery rules still apply independently. |
 
+The native build embeds [integration.json](../web/native/integration.json) as inert data. The desktop publisher includes it in version 2 of `desktop.assets`, so the desktop signature covers the adapter along with the providers. Adapter version 1 accepts `{"version":1,"features":[]}` or `{"version":1,"features":["circuits"]}`. The latter lets Blood request current hops while the active community’s Tor panel is open and its line is usable. A release can enable this feature on an already open page that has the matching host and a compatible Tor provider.
+
+The browser compares the signed script digest with SHA-256 of the entire running module. Changing even one byte requires a new page. A new browser API needs a host build that implements it before a signed adapter can select it. Unknown features, extra fields and unsupported adapter versions stop activation.
+
 The host verifies both files before staging either. It commits both changes in one browser turn and reverses a partial activation before returning control. A failed check leaves the running generation in place. If Settings asks for a newer copy, open a verified new page and unlock normally. No forced restart or persistent installation occurs. A bug after a successful desktop activation needs a corrected release with a higher number or a fresh page. An older manifest cannot undo it. Turn automatic updates off before reopening if necessary.
 
 ### Prepare and publish

@@ -133,12 +133,6 @@ function nativeSeasons() {
   return found;
 }
 
-// One Tor client serves the profile. Read it afresh for the visible Tor community only.
-function nativeCircuits(home,line) {
-  if (!home?.tor || home.tab !== nativeUi.tab || !line?.up || line.paused) return [];
-  return call("app_native_wants_circuits",nativeUi.canvas,home.tab) ? line.client?.circuits?.() ?? [] : [];
-}
-
 // What the desktop shows and only the page knows. Compared as text, so that nothing is drawn again for the same facts.
 function nativeFacts() {
   if (stopped || !nativeUi.canvas) return;
