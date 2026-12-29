@@ -51,12 +51,20 @@ async function drive(name, work, {size = "1200,800", dense = 2, flags = ["--disa
   }
   async function fill(label, words) { await press(label,"input"); await call("Input.insertText",{text:words}); }
   async function key(name, code) { for (const type of ["keyDown","keyUp"]) await call("Input.dispatchKeyEvent",{type,key:name,code:name,windowsVirtualKeyCode:code}); await pause(200); }
-  let clock;
-  try {
+  // Each session owns a page. Bring it to the foreground for real keyboard
+  // input and canvas animation even when the other member is still online.
+  async function newTab() {
+    session = undefined;
     const {targetId} = await call("Target.createTarget",{url:"about:blank"});
     session = (await call("Target.attachToTarget",{targetId,flatten:true})).sessionId;
     for (const area of ["Page","Runtime"]) await call(area + ".enable");
-    return await Promise.race([work({call,ask,place,press,fill,key,pause,errors}),new Promise((_done,fail) => { clock = setTimeout(() => fail(Error("took too long")),ms); }),gone.then(() => { throw Error("Chrome ended"); })]);
+    const tab = session;
+    return async () => { session = tab; await call("Page.bringToFront"); };
+  }
+  let clock;
+  try {
+    const firstTab = await newTab();
+    return await Promise.race([work({call,ask,place,press,fill,key,pause,errors,newTab,firstTab}),new Promise((_done,fail) => { clock = setTimeout(() => fail(Error("took too long")),ms); }),gone.then(() => { throw Error("Chrome ended"); })]);
   } catch (error) { throw Error(name + ": " + error.message); }
   finally {
     clearTimeout(clock);

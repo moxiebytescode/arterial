@@ -26,10 +26,12 @@ external effects cannot be undone. The trial cannot guarantee every path in a tr
 
 After `web/native/check-preview build/native-test.html`, run `web/native/check-generation build/native-test.html`
 with `CHROME` set. It compiles a changed desktop and an incompatible one in temporary files.
-The signed Connections test uses disposable keys, a mock GitHub release and a fresh Standard profile.
-It keeps the header code linked in both images and hides the X in the first by changing a width check.
-The automatic update must restore the X in the open dialog and preserve an unfinished Apps edit.
-Give the check a second argument naming an output directory to keep before, after and closed screenshots.
+The signed Connections test opens a second member in another tab. The candidate adds a connection
+summary to the running dialog and a field to the desktop. The test requires a new memory, then checks
+the moved Chat window, the Apps draft, the earlier message and delivery in both directions. It repeats
+the conversation when a state version is unsupported and when the asset change fails after activation.
+Both failures must leave the original generation running. The test uses disposable signing keys
+and a mock GitHub release. Give the check a second argument to save screenshots there.
 
 ## Views
 
