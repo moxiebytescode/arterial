@@ -590,17 +590,24 @@ Two lay themselves out differently, one of them with groups inside groups and he
   Lock that leaves the worker to the reload. The workers alive are counted once Lock has emptied the page and before it reloads,
   because leaving a page ends its workers too.
 - `programs` runs every example as it ships, read from the editor, and the app that [Blood apps](blood-apps.md) shows. It
-  compares the whole output after each press. It also checks what the model leaves out:
+  compares the whole output after each press. An app of 150 loops must run, and one that overflows must go on afterwards. It also checks what the model leaves out:
   - 400 letters without a break fit inside a column in a row, 1000 and 360 pixels wide. With wrapping turned off the measurement must fail.
   - A pressed button below the fold stays in place and keeps the focus. A copy that scrolls back to the top must fail.
+  - Run and Reset show the start of a tall app again, 1000 and 360 pixels wide. The check repeats the app's own first answer
+    before the browser can draw the empty stage, because drawing it moves the place anyway. A copy
+    that only measures the stage must fail at 360, where the editor scrolls along with the output.
+  - In a window 330 pixels high, closed far down, Apps opens at the editor. Only Firefox keeps the old place, so the copy without
+    this rule must fail there and pass in Chrome.
   - A paste above the limit stays whole and is refused in words, for one-byte and three-byte characters. A copy that cuts it must fail.
   - Close ends the idle worker of an app that failed to start and puts the focus on the launcher. A copy without each must fail.
   - Two communities in one tab keep their own text, app and state, and Lock drops both. A copy with one shared text must fail.
 
 `e2e/guest.blood`, the part `guest`, follows the worker itself. Its model says which run is heard and when the worker ends.
-The page takes every step of the model with a stand-in worker and clock, and its broken copies must fail. Then real apps run in a
-real worker. One that never comes back is ended by the 5-second limit, by Stop and by a newer run. Under the page's own policy the worker is
-refused fetch, WebSocket, a further script and eval. A copy with a loose policy lets all four through.
+The page takes 5,127 ways through the model with a stand-in worker and clock, and eleven broken copies must fail. Then real apps
+run in a real worker. One that never comes back is ended by the 5-second limit, by Stop and by a newer run. A worker that
+is really busy also ends when the page stops after an error or is left, and in two broken copies it lives on. The worker gives up its
+network, storage and further scripts before it takes the evaluator, so it has none even in a page whose policy allows a
+server. A control copy keeps those functions and does connect.
 
 Not covered: the browser with its network switched off, a touch screen, and what an app may use of Blood beyond these
 programs. [The evaluator's format](../runtime/ABI.md) lists its limits.

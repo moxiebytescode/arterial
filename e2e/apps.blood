@@ -48,6 +48,10 @@ fn programs(mut b: arterial.e2e.Browser, browser: str, source: str, dir: str) ne
     if wrong != "" { fail arterial.e2e.Problem { what: "apps: $wrong. ${b.text("document.querySelector('[data-window=Apps]')?.innerText ?? 'no window'")?}" } }
     for (name, old, new, step) in [
         ("jumpy", paint.clone(), "$paint if (PANES[pane]==='app-stage') queueMicrotask(() => { for (let e=$('app-view'); e; e=e.parentElement) e.scrollTop=0; });", "a button below the fold stays under the hand at 1000")
+        // Measuring alone takes the stage to its top. In a narrow window something else scrolls.
+        ("unmoved", "    el.parentElement.scrollTop += el.getBoundingClientRect().top - el.parentElement.getBoundingClientRect().top;\n", "    el.getBoundingClientRect();\n", "Run shows the start of a tall app at 360")
+        // Only Firefox keeps the place of a closed window.
+        ("stuck", "  if (el.id === \"app-stage\" && opened) el.parentElement.scrollTop = 0;\n", "", if b.firefox { "Apps opens at the editor in a low window" } else { "" })
         ("cut", paint, "$paint html = html.replace(\"id='app-source'\",\"id='app-source' maxlength='65536'\");", "a long paste of letters stays whole")
         ("idling", "host_guest_stop: at => endGuest(at)", "host_guest_stop: at => { if (guests.get(at)?.job) endGuest(at); }", "Close ends the worker of an app that failed")
         ("lost", "land(\"#nav-\" + ({Chat:\"chat\",Directory:\"directory\"}[before] ?? before),\"#nav-chat\");", "land(\"#nav-chat\");", "Close gives the focus to the launcher")
@@ -56,7 +60,7 @@ fn programs(mut b: arterial.e2e.Browser, browser: str, source: str, dir: str) ne
         if got != step { fail arterial.e2e.Problem { what: "the copy $name should fail at “$step” and got “$got”" } }
     }
     if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "a page reported an error: ${b.errors[0]}" } }
-    std.sys.Stdio.eprintln("ok   the examples and the documented app run, long words fit, a pressed button stays where it was, and four broken copies are caught")
+    std.sys.Stdio.eprintln("ok   the examples and the documented app run, long words fit, a pressed button stays where it was, and the broken copies are caught")
     // Two communities in one tab. In the copy they share what the editor keeps.
     let shared = arterial.e2e.rules.swap(source, "function paint(pane, html) {", "function paint(pane, html) { html = html.replace(/data-draft='[^']*\\/apps\\//,\"data-draft='apps/\");")?
     for (name, html, step) in [("apart", source.clone(), ""), ("mixed", shared, "Club starts with its own text")] {
@@ -240,16 +244,22 @@ fn drawn(source: Source, n: u64, mark: str) -> str {
     }
 }
 
-/// Counts the workers, keeps an answer back while `late`, and fires the time limit of a call that was kept back by hand.
-/// `lined` says whether rows run to the right and columns down.
+/// Counts the workers. While `quick`, the first answer of the app comes again before the browser can draw. While `late`, an
+/// answer is kept back, and the time limit of that call fires by hand. `lined` says whether rows run to the right and
+/// columns down.
 const TOOLS: str = r#"(() => {
-    window.living = new Set(); window.late = false; window.real = false; window.kept = null; window.limits = new Map(); window.breaches = [];
+    window.living = new Set(); window.late = false; window.real = false; window.quick = false; window.begun = null; window.kept = null; window.limits = new Map(); window.breaches = [];
     addEventListener('securitypolicyviolation', event => breaches.push(event.violatedDirective + ' ' + event.blockedURI));
     window.Worker = class extends Worker {
-        constructor(...args) { super(...args); living.add(this); }
+        constructor(...args) {
+            super(...args); living.add(this);
+            this.addEventListener('message', ({data}) => { if (this.begins && data instanceof Uint8Array) begun = data; });
+        }
         terminate() { living.delete(this); super.terminate(); }
         postMessage(data, ...rest) {
-            if (late && data?.id !== undefined) kept = () => { if (living.has(this)) super.postMessage(data,...rest); };
+            this.begins = data?.event === 0n;
+            if (quick && this.begins) { const answer = begun.slice(); queueMicrotask(() => this.onmessage({data:answer})); }
+            else if (late && data?.id !== undefined) kept = () => { if (living.has(this)) super.postMessage(data,...rest); };
             else super.postMessage(data,...rest);
         }
     };
@@ -510,7 +520,19 @@ fn examples(mut b: arterial.e2e.Browser) -> str needs { std.sys.Clock, std.sys.F
     write(mut b, documented()?)?
     let cups = "text(today))button(Add a cup)button(Clear)"
     let missed = plays(mut b, [(0, "heading(Cups of water)row(number(0)$cups"), (1, "heading(Cups of water)row(number(1)$cups"), (1, "heading(Cups of water)row(number(2)$cups"), (2, "heading(Cups of water)row(number(0)$cups")])?
-    if missed == "" { "" } else { "the documented app, $missed" }
+    if missed != "" { return "the documented app, $missed" }
+
+    // An app that stops itself is told apart from an evaluator that breaks, and it can go on.
+    if !tries(mut b, code(.Log, "stopped"), "phase()==='ready'")? { return "an app that can stop itself" }
+    b.click("#app-view [data-event='9']")?
+    if !settles(mut b, "phase()==='error' && at('#app-diagnostics').textContent.includes('Your app') && !at('#app-diagnostics').textContent.includes('evaluator') && tree(at('#app-view')).startsWith('heading(Log stopped)')")? { return "an overflow is the app's own" }
+    b.click("#app-view [data-event='1']")?
+    if !settles(mut b, "phase()==='ready' && tree(at('#app-view')).includes('number(1)')")? { return "an app goes on after an overflow" }
+
+    // Many statements in a row. Each one adds a branch, and the module must not run out of stack on them.
+    let many = "    for i in 0..1 {}\n".repeat(150)
+    if !tries(mut b, "fn app(state: u64, event: u64) -> u64 {\n$many    ui.text(\"done\")\n    state\n}", "phase()==='ready' && tree(at('#app-view'))==='text(done)'")? { return "an app of 150 loops" }
+    ""
 }
 
 /// What the walk leaves out. The first thing that is wrong, or nothing.
@@ -555,7 +577,26 @@ fn details(mut b: arterial.e2e.Browser, source: str, dir: str, name: str) -> str
             b.click("#app-view [data-event='1']")?
             if !settles(mut b, "phase()==='ready' && at('#app-view [data-ui=number]').textContent==='$n' && Math.abs($button.getBoundingClientRect().top-stood)<=2 && document.activeElement===$button")? { return "a button below the fold stays under the hand at $width" }
         }
+        // Starting over shows the start, just under the controls. On a phone the editor above scrolls along with it.
+        for (control, what) in [("#app-run", "Run"), ("#app-reset", "Reset")] {
+            let _ = b.eval("$button.scrollIntoView({block:'center'}); window.first=at('#app-view [data-ui]').getBoundingClientRect().top; 0")?
+            if !settles(mut b, "first<0")? { return "the tall app scrolls before $what at $width" }
+            // Once the browser has drawn the empty stage, the place is lost anyway. An app that answers sooner needs the page's rule.
+            let _ = b.eval("quick=true; 0")?
+            b.click(control)?
+            let _ = b.eval("quick=false; 0")?
+            if !settles(mut b, "phase()==='ready' && at('#app-view [data-ui=number]').textContent==='0' && ((top,under) => top>=under-1 && top<innerHeight)(at('#app-view [data-ui]').getBoundingClientRect().top,at('.stage-head').getBoundingClientRect().bottom)")? { return "$what shows the start of a tall app at $width" }
+            b.click("#app-view [data-event='1']")?
+            if !settles(mut b, "phase()==='ready' && at('#app-view [data-ui=number]').textContent==='1'")? { return "a press after $what at $width" }
+        }
     }
+    // Closed far down in a low window, where the editor and the output scroll together, Apps opens at the editor again.
+    b.resize(1000, 330)?
+    let _ = b.eval("at(\"#app-view [data-event='1']\").scrollIntoView({block:'center'}); 0")?
+    if !settles(mut b, "at('#app-source').getBoundingClientRect().bottom<0")? { return "a low window scrolls past the editor" }
+    b.click("#titlebar [data-arg=close]")?
+    b.click("#nav-Apps")?
+    if !settles(mut b, "phase()==='idle' && at('#app-source').contains((r => document.elementFromPoint(r.left+r.width/2,r.top+20))(at('#app-source').getBoundingClientRect()))")? { return "Apps opens at the editor in a low window" }
     b.resize(1000, 700)?
 
     // The limit counts bytes. Nothing that was pasted is cut off without a word.
