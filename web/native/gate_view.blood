@@ -1,0 +1,210 @@
+/// How the gate looks. Every line is a node of its own, so that a screen reader and a narrow screen both get all of it.
+namespace arterial.native
+
+/// Where the keyboard goes for `spot`, when `parent` holds the gate.
+pub fn gate_spot(parent: ui.Id, spot: GateSpot) -> ui.Id {
+    let gate = parent.child("gate")
+    let form = gate.child("form")
+    match spot {
+        .Title => form.child("title"), .Community => form.child("community"), .Name => form.child("name"), .Ticket => form.child("ticket")
+        .LinkKey => form.child("link-key"), .Pass => form.child("pass"), .Route => form.child("standard").child("action"), .Kept => form.child("kept").child("action")
+        .Go => form.child("go").child("action"), .Choice => form.child("found-0").child("action"), .MeetName => form.child("guest"), .Meet => form.child("meet").child("action"), .Continue => gate.child("wait").child("continue").child("action")
+    }
+}
+
+/// Draws the gate over the room that its parent gives it. `wide` is the width of that room in points.
+pub fn gate_view(g: Gate, mut v: ui.View<GateMsg>, wide: f32) {
+    let ground = v.style(ui.Style { bg: .Some(arterial.native.look.Paint.Panel.color()) })
+    let column = std.num.min(std.num.max(wide - 36.0, 200.0), 444.0)
+    let inner = ui.Insets { left: 18.0, right: 18.0, top: 20.0, bottom: 32.0 }
+    v.scroll("gate", ui.Box { style: ground, w: .Fill, h: .Fill, align: .Center }) { mut v =>
+        match g.cover {
+            .Form => v.col("form", ui.Box { w: .Fixed(column + 36.0), pad: inner, gap: 8.0 }) { mut v => if g.meet is .Some(with) { meeting(g, with, mut v, column) } else { form(g, mut v, column) } }
+            .Waiting { title, detail } => waiting(mut v, inner, column, title, detail)
+            .Open => waiting(mut v, inner, column, "Opening Arterial", "Opening your workspace…")
+            .Tor { detail, stage, retry, seconds } => {
+                let more = if seconds >= 60 { "Still trying Tor. You can reopen this profile with Unlock." } else { "This can take a minute or more." }
+                v.col("wait", ui.Box { w: .Fixed(column + 36.0), pad: inner, gap: 12.0 }) { mut v =>
+                    heading(mut v, "title", "Connecting to Tor", column)
+                    arterial.native.look.status(mut v, "detail", "$detail $more", .Muted, column)
+                    // It changes every second, so it is not read out.
+                    arterial.native.look.words(mut v, "time", "${seconds / 60}:${if seconds % 60 < 10 { "0" } else { "" }}${seconds % 60}", .Small, .Soft)
+                    v.decorative()
+                    if !stage.is_empty() { arterial.native.look.status(mut v, "stage", stage, .Muted, column) }
+                    if retry { press(mut v, "retry", "Retry Tor", .Plain, column, .RetryTor) }
+                    press(mut v, "continue", "Continue while connecting", .Stamp, column, .Continue)
+                }
+            }
+            .Stopped { title, words } => v.col("stopped", ui.Box { w: .Fixed(column + 36.0), pad: inner, gap: 12.0 }) { mut v =>
+                heading(mut v, "title", title, column)
+                arterial.native.look.status(mut v, "words", words, .Muted, column)
+                press(mut v, "reload", "Reload", .Stamp, column, .Reload)
+            }
+        }
+    }
+}
+
+priv fn waiting(mut v: ui.View<GateMsg>, inner: ui.Insets, column: f32, title: str, detail: str) {
+    v.col("wait", ui.Box { w: .Fixed(column + 36.0), pad: inner, gap: 12.0 }) { mut v =>
+        heading(mut v, "title", title, column)
+        arterial.native.look.status(mut v, "detail", detail, .Muted, column)
+    }
+}
+
+priv fn form(g: Gate, mut v: ui.View<GateMsg>, wide: f32) {
+    let words = g.words()
+    let linking = g.linking()
+    heading(mut v, "title", if linking { "Finish linking this device" } else { "Open Arterial" }, wide)
+    if !linking {
+        arterial.native.look.para(mut v, "intro", words.intro, .Small, .Soft, wide)
+        v.row("modes", ui.Box { gap: 4.0 }) { mut v =>
+            for (mode, label) in [(GateMode.Create, "Create"), (.Join, "Join"), (.Unlock, "Unlock")] {
+                arterial.native.look.button(mut v, "mode-${mode.word()}", label, arterial.native.look.Press { role: .Tab, chosen: g.mode == mode, fill: true }, .Mode(mode))
+            }
+        }
+    }
+    match g.mode { .Create => creating(g, mut v, wide), .Join => joining(g, mut v, wide), .Unlock => {} }
+    if linking && g.facts.can_use_keys { press(mut v, "same-key", "Use an existing passkey", .Plain, wide, .SameKey) }
+    if !g.note().is_empty() { arterial.native.look.para(mut v, "tor-note", g.note(), .Small, .Soft, wide) }
+    unlocking(g, mut v, wide, words)
+    if !g.problem.is_empty() {
+        arterial.native.look.status(mut v, "problem", g.problem, .Error, wide)
+    }
+    if g.found.is_empty() {
+        let go = match g.mode {
+            .Create => "Create community"
+            .Join => if linking { "Save profile and open" } else if g.hosting() { "Host mailbox" } else { "Join community" }
+            .Unlock => words.unlock
+        }
+        press(mut v, "go", go, .Stamp, wide, .Go)
+    } else {
+        arterial.native.look.words(mut v, "found-title", "Choose a profile", .Strong, .Ink)
+        for i in 0..g.found.len() {
+            let p = g.found[i]
+            // Two with one name are told apart by how their records end.
+            let twin = g.found.any({ q => q.id != p.id && q.name == p.name })
+            press(mut v, "found-$i", if twin { "${p.name} · ${tail(p.id)}" } else { p.name.clone() }, .Plain, wide, .Pick(p.id.clone()))
+        }
+    }
+    press(mut v, "about", if g.about { "Hide encryption details" } else { "About encryption" }, .Link, wide, .About)
+    if g.about {
+        if !g.facts.can_use_keys { arterial.native.look.para(mut v, "no-keys", "Passkeys and security keys need a recent browser and an HTTPS hostname or localhost. This page supports passwords.", .Small, .Soft, wide) }
+        arterial.native.look.para(mut v, "post-quantum", "Messages, files and member requests always use post-quantum keys: ML-KEM and ML-DSA. Profiles and invites without them are refused.", .Small, .Soft, wide)
+    }
+    arterial.native.look.para(mut v, "tor-kind", arterial.web.tor_footer(g.facts.tor), .Small, .Soft, wide)
+}
+
+priv fn meeting(g: Gate, with: GateMeet, mut v: ui.View<GateMsg>, wide: f32) {
+    heading(mut v, "title", with.title, wide)
+    for i in 0..with.parts.len() { arterial.native.look.para(mut v, "part-$i", with.parts[i], .Number, .Accent, wide) }
+    arterial.native.look.status(mut v, "note", with.note, .Muted, wide)
+    if !with.time.is_empty() {
+        // It changes every second, so it is not read out.
+        arterial.native.look.words(mut v, "time", with.time, .Small, .Soft)
+        v.decorative()
+    }
+    let asking = with.at is .Asking
+    if asking && with.named { field(mut v, g.facts.touch, "guest", "Your display name", "Ada", g.guest, .Meet, { move c => .Guest(move c) }) }
+    if !with.phone && !(with.at is .Over) {
+        arterial.native.look.para(mut v, "trust", "Only join someone you trust. They keep a copy of your keys and can read and send messages as you.", .Small, .Soft, wide)
+    }
+    if asking { press(mut v, "meet", if with.phone { "Connect to desktop" } else if with.named { "Request to join" } else { "Request invite" }, .Stamp, wide, .Meet) }
+    let back = if with.at is .Over { if with.phone { "Back to Join" } else { "Close" } } else if with.phone { "Cancel pairing" } else { "Cancel" }
+    press(mut v, "part", back, .Plain, wide, .Part)
+}
+
+priv fn tail(id: str) -> str { if id.len() > 8 { id[id.len() - 8..].clone() } else { id.clone() } }
+
+priv fn creating(g: Gate, mut v: ui.View<GateMsg>, wide: f32) {
+    field(mut v, g.facts.touch, "community", "Community name", "The Lab", g.community, .Go, { move c => .Community(move c) })
+    field(mut v, g.facts.touch, "name", "Your display name", "Ada", g.name, .Go, { move c => .Name(move c) })
+    if g.facts.tor.is_none() {
+        arterial.native.look.para(mut v, "standard-only", "Standard only. To create a Tor community, open a Tor-enabled copy in a new profile.", .Small, .Soft, wide)
+        return
+    }
+    arterial.native.look.para(mut v, "routes", "How members connect. You can’t change this later.", .Small, .Soft, wide)
+    arterial.native.look.button(mut v, "standard", "Standard. Devices connect directly. Tor can introduce them.", arterial.native.look.Press { chosen: g.route is .Standard, choice: true, start: true, fill: true, width: wide, wrap: true }, .Route(.Standard))
+    arterial.native.look.button(mut v, "tor", "Tor (experimental). Any device that can open this page.", arterial.native.look.Press { chosen: g.route is .Tor, choice: true, start: true, fill: true, width: wide, wrap: true }, .Route(.Tor))
+    press(mut v, "privacy", "What each one means for your privacy", .Link, wide, .Help("Privacy"))
+}
+
+priv fn joining(g: Gate, mut v: ui.View<GateMsg>, wide: f32) {
+    if g.invite is .Some(i) {
+        arterial.native.look.para(mut v, "to", i.community, .Strong, .Ink, wide)
+        let role = if i.hosting { "Volunteer mailbox" } else if i.device { "Linking as ${i.name}" } else { "Joining as ${i.name}" }
+        arterial.native.look.para(mut v, "as", role, .Body, .Ink, wide)
+        if i.onion {
+            arterial.native.look.para(mut v, "by", "Connects through Tor (experimental)", .Small, .Soft, wide)
+            press(mut v, "privacy", "What Tor means for your privacy", .Link, wide, .Help("Privacy"))
+        }
+        press(mut v, "change", if i.device { "Cancel" } else { "Change" }, .Plain, wide, .Change)
+        if i.can_dial && !g.facts.dial_note.is_empty() { arterial.native.look.check(mut v, "dial", g.facts.dial_note, g.dial, wide, .Dial) }
+    } else {
+        if !g.live.is_empty() {
+            arterial.native.look.para(mut v, "live", g.live, .Small, .Soft, wide)
+            press(mut v, "retrieve", "Retrieve private invite", .Plain, wide, .Retrieve)
+        }
+        arterial.native.look.words(mut v, "ticket-label", "Private invite", .Small, .Ink)
+        let how = arterial.native.input.How { spec: field_box(mut v, 66.0, g.facts.touch), hint: "Paste a private link, invite or encrypted device code" }
+        g.ticket.view(mut v, "ticket", "Private invite", how) { move c => .Ticket(move c) }
+        v.on_key(.Enter, ui.Mods {}, .Go)
+        press(mut v, "scan", if g.scanning { "Stop scanning" } else { "Scan QR Code" }, .Plain, wide, .Scan)
+        if g.scanning { v.surface("camera", CAMERA_SLOT, .Fixed(wide), .Fixed(wide)) }
+        if !g.scan_note.is_empty() { arterial.native.look.status(mut v, "scan-note", g.scan_note, .Muted, wide) }
+        if g.sealed {
+            secret(mut v, g.facts.touch, "link-key", "Link key from your other device", "32 characters", g.link_key, .Unseal, { move c => .LinkKey(move c) })
+            press(mut v, "unseal", "Unlock link", .Plain, wide, .Unseal)
+            press(mut v, "cancel", "Cancel", .Plain, wide, .CancelUnseal)
+        }
+    }
+    if !g.ticket_note.is_empty() { arterial.native.look.status(mut v, "ticket-note", g.ticket_note, .Muted, wide) }
+    press(mut v, "invites", "How do invites work?", .Link, wide, .Help("Invites"))
+}
+
+priv fn unlocking(g: Gate, mut v: ui.View<GateMsg>, wide: f32, words: arterial.web.GateWords) {
+    if g.facts.can_use_keys { press(mut v, "method", if g.linking() && !g.key { "Create a new passkey" } else { words.other }, .Link, wide, .Method) }
+    if g.key {
+        arterial.native.look.words(mut v, "key", "Your key", .Strong, .Ink)
+        arterial.native.look.para(mut v, "key-hint", words.key, .Small, .Soft, wide)
+        press(mut v, "profiles", "How passkeys and security keys work", .Link, wide, .Help("Profiles"))
+        return
+    }
+    secret(mut v, g.facts.touch, "pass", words.password, if g.mode is .Unlock { "" } else { "12 or more characters" }, g.pass, .Go, { move c => .Pass(move c) })
+    let making = !(g.mode is .Unlock)
+    v.row("pass-tools", ui.Box { gap: 8.0 }) { mut v =>
+        press(mut v, "show", if g.pass.shown() { "Hide" } else { "Show" }, .Plain, 80.0, .Show)
+        if making { press(mut v, "generate", "Generate password", .Plain, wide - 88.0, .Generate) }
+    }
+    if making && g.pass.len() > 0 { press(mut v, "copy", "Copy password", .Link, wide, .CopyPass) }
+    if !g.hint.is_empty() { arterial.native.look.status(mut v, "hint", g.hint, .Muted, wide) }
+    if g.generated { arterial.native.look.check(mut v, "kept", "I saved this password", g.kept, wide, .Kept) }
+}
+
+@inline
+priv fn press(mut v: ui.View<GateMsg>, key: str, label: str, role: arterial.native.look.Role, wide: f32, move m: GateMsg) {
+    arterial.native.look.button(mut v, key, label, arterial.native.look.Press { role, fill: role is .Stamp, width: wide, wrap: true }, move m)
+}
+priv fn heading(mut v: ui.View<GateMsg>, key: str, text: str, wide: f32) {
+    arterial.native.look.para(mut v, key, text, .Heading, .Ink, wide)
+    v.describe_heading()
+}
+priv fn field_box(mut v: ui.View<GateMsg>, tall: f32, touch: bool) -> ui.FieldSpec {
+    let look = arterial.native.look.field_style()
+    // A phone zooms in on smaller text.
+    if arterial.native.look.is_phone(v.vp().w, touch) { look.font = ui.Font { size_pt: 16.0, letter_spacing: look.font.letter_spacing * 16.0 / look.font.size_pt, ..look.font } }
+    let style = v.style(look)
+    ui.FieldSpec { h: .Fixed { pt: tall }, style }
+}
+priv fn field(mut v: ui.View<GateMsg>, touch: bool, key: str, label: str, hint: str, f: ui.TextField, move enter: GateMsg, send: |move ui.FieldChange| -> GateMsg) {
+    arterial.native.look.words(mut v, "$key-label", label, .Small, .Ink)
+    let spec = field_box(mut v, 44.0, touch)
+    v.text_field(key, label, f, spec, send)
+    v.on_key(.Enter, ui.Mods {}, move enter)
+    if f.value.is_empty() { arterial.native.look.words(mut v, "$key-example", "For example, $hint", .Tiny, .Soft) }
+}
+priv fn secret(mut v: ui.View<GateMsg>, touch: bool, key: str, label: str, hint: str, s: arterial.native.input.Secret, move enter: GateMsg, send: |move ui.FieldChange| -> GateMsg) {
+    arterial.native.look.words(mut v, "$key-label", label, .Small, .Ink)
+    let how = arterial.native.input.How { spec: field_box(mut v, 44.0, touch), hint: hint.clone() }
+    s.view(mut v, key, label, how, send)
+    v.on_key(.Enter, ui.Mods {}, move enter)
+}
