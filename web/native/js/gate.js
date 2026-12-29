@@ -58,7 +58,12 @@
       rest();
       if (talk === self) talk = null;
     }
-    signal.addEventListener("abort",() => { if (tor && !tor.kept) tor.client.end(); });
+    signal.addEventListener("abort",() => {
+      if (!tor || tor.kept) return;
+      // Ending the client tells nobody. The other side would go on asking about somebody who left.
+      if (line) tor.client.close(line);
+      tor.client.end();
+    });
 
     function step(what, id = 0n, data = empty) {
       if (signal.aborted) return;

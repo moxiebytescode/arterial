@@ -30,7 +30,7 @@ function page({blood = () => [],kind = "arterial-friend",tor = false,covers = tr
     },
     everySecond(f) { g.beat = f; return () => log.push("clock stopped"); },
     introduce(_keys,_label,_offers,control,parts) { g.parts = parts; g.control = control; return {agree:() => log.push("agree"),shown:() => log.push("shown"),say() {},connected() {}}; },
-    newTorLine:() => ({changed:new Set(),up:true,client:{pair:() => 3n,end:() => log.push("tor ended"),finishPair:() => true,send:() => true}}),
+    newTorLine:() => ({changed:new Set(),up:true,client:{pair:() => 3n,close:line => log.push(`line ${line} closed`),end:() => log.push("tor ended"),finishPair:() => true,send:() => true}}),
     snowflake() {},discardTor() {},takeTor() {},holdTor:() => log.push("held"),requestKey:() => new Promise(() => {}),
     openDatabase:async () => {},supportsPasskeys:async () => true,savedKeys:async () => new Uint8Array(1),rememberKey() {},
     askKey:async () => { log.push("askKey"); return {id:new Uint8Array(1)}; },openStore:async () => { log.push("openStore"); },
@@ -118,6 +118,15 @@ test("no description of the connection passes without Blood's seal", async () =>
   const h = page({blood:guest});
   h.nativeOrders.gate(LINK,errand());
   assert.equal(await h.parts.cover().seal("answer","v=0"),"sealed");
+});
+
+test("whoever leaves over Tor hangs up first, so the other side does not wait", () => {
+  for (const [dialed,wanted] of [[true,["line 3 closed","tor ended"]],[false,["tor ended"]]]) {
+    const g = page({tor:true,blood:what => what === "open" ? ["StartTor",...dialed ? ["Dial"] : []] : what === 13 ? ["End"] : []});
+    g.nativeOrders.gate(LINK,errand());
+    g.nativeOrders.gate("Forget",errand());
+    assert.deepEqual(plain(g.log.filter(x => /closed|ended/.test(x))),wanted);
+  }
 });
 
 test("the Tor client that brought an invite stays for its community", () => {
