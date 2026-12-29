@@ -1,0 +1,34 @@
+#!/bin/sh
+# Each copy of dialogs.js has one fault, and the tests must fail on it. QR=qrcode.js:jsQR.js names the two unpacked
+# libraries, without which the QR test is skipped and its fault is not caught.
+set -eu
+here=$(dirname "$0"); all=$(mktemp -d); trap 'rm -r "$all"' EXIT
+n=0
+fault() {
+  n=$((n+1))
+  one "$n" "$@" &
+  if [ $((n % 4)) = 0 ]; then wait; fi
+}
+one() {
+  out=$all/$1; mkdir "$out"; shift
+  python3 -c 'import sys;s=open(sys.argv[1]).read();assert s.count(sys.argv[3])==1,sys.argv[3];open(sys.argv[2],"w").write(s.replace(sys.argv[3],sys.argv[4]))' "$here/dialogs.js" "$out/dialogs.js" "$2" "$3"
+  if DIALOGS="$out/dialogs.js" node --test "$here/dialogs_test.js" >"$out/log" 2>&1; then echo "NOT CAUGHT: $1"; exit; fi
+  echo "caught: $1"; touch "$out/caught"
+}
+fault "a short key is good enough" "key.algorithm.modulusLength !== 3072" "false"
+fault "the label is not bound" ",label:new TextEncoder().encode(name)" ""
+fault "the clipboard comes after the press" "Promise.resolve(page.copy(order.text))" "Promise.resolve().then(() => page.copy(order.text))"
+fault "an address without its seal" "if (on) question?.resolve(text); else question?.reject(Error());" "question?.resolve(text);"
+fault "a meeting that outlives Cancel" "stop: late => late ? setTimeout(() => control.abort(),1500) : control.abort()," "stop: () => {},"
+fault "QR codes that nobody sees go on" "if (answer.over()) return clearInterval(timer);" ""
+fault "two timers" "    clearInterval(beat);" ""
+fault "a member with another key is called" "if (again && found && !(" "if (false && !("
+fault "talks on after Disconnect" "    say = () => {};
+    allowed" "    allowed"
+fault "an old failure told to the next attempt" "catch { if (say === own) said(" "catch { said("
+fault "an error that quotes the invite" "error?.name === \"Error\"" "error instanceof Error"
+fault "a packet of any size" "length > 5242880" "false"
+fault "a lock forgets the member" "if (!on) page.forget(); end();" "page.forget(); end();"
+fault "turned QR codes" "code.dark(x,y)" "code.dark(x+1,y)"
+wait
+[ "$(ls "$all"/*/caught | wc -l)" = "$n" ]

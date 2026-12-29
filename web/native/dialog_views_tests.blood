@@ -11,7 +11,7 @@ priv fn sitter_draw(s: Sitter, mut v: ui.View<Msg>) {
     }
     dialogs(s.d, mut v)
     // The slip that the test of secrets must notice.
-    if s.both && s.d.pairing.clone() is .Some(p) { dialog_say(mut v, "slip", p.key, 300.0) }
+    if s.both && s.d.pairing.clone() is .Some(p) { dialog_state(mut v, "slip", p.key, 300.0) }
 }
 priv fn sitter_on(mut s: Sitter, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     let .Act { name, arg } = m else { return cmds }
@@ -41,7 +41,37 @@ priv fn DialogRoom.act(mut r: DialogRoom, name: str, arg: str = "") { r.at.d.act
 priv fn DialogRoom.tell(mut r: DialogRoom, move n: DialogNews) { r.at.d.tell(n, r.at.now); r.draw() }
 priv fn DialogRoom.friend_run(r: DialogRoom) -> u32 { if r.at.d.friend.clone() is .Some(f) { f.run } else { 0 } }
 priv fn DialogRoom.pair_run(r: DialogRoom) -> u32 { if r.at.d.pairing.clone() is .Some(p) { p.run } else { 0 } }
-priv fn DialogRoom.orders(mut r: DialogRoom) -> Vec<str> { [o.act.clone() for ask in r.at.d.take_orders() if ask is .Also(o)] }
+priv fn DialogRoom.orders(mut r: DialogRoom) -> Vec<str> { [o.act.clone() for ask in r.at.d.decisions() if ask is .Also(o)] }
+
+priv fn dialog_heard(mut d: Dialogs, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let .Act { name, arg } = m else { return cmds }
+    let now = d.now
+    d.act(name, arg, now)
+    cmds
+}
+/// Draws the dialogs, puts the focus in the field `key` of `dialog` and presses Enter, as the web adapter does. `heard`
+/// is false for a page that loses the key.
+fn dialog_enter(mut d: Dialogs, dialog: str, key: str, heard: bool = true) {
+    let scene = ui.Scene.open<Msg>(512, 1000.0, 900.0)
+    let window = ui.Window.headless(.Dark)
+    let _ = scene.step_with(d, mut window, ui.OutlineText {}, dialogs)
+    let id = dialog_panel(dialog).child(key).child("text")
+    scene.input_with(mut d, .Focus { id }, dialogs, dialog_heard)
+    assert scene.focused() == id
+    if heard { scene.input_with(mut d, .Key { key: .Enter }, dialogs, dialog_heard) }
+}
+
+test "Enter in the name of a guest makes the invite once, and says what is missing" {
+    let r = dialog_room(false)
+    r.act("invite")
+    let _ = r.orders()
+    dialog_enter(mut r.at.d, "invites", "name")
+    assert r.at.d.invite.problem == "Enter their name." && r.orders().is_empty()
+    r.act("invite-name", "Cleo")
+    dialog_enter(mut r.at.d, "invites", "name")
+    dialog_enter(mut r.at.d, "invites", "name")
+    assert r.orders() == ["member"]
+}
 
 test "a friend is let in by the drawn buttons, and only the button that says so approves" {
     let r = dialog_room(false)
@@ -103,6 +133,79 @@ priv fn code_and_key_seen(slip: bool) -> bool {
 test "the encrypted device code and its key are never on screen together" {
     assert !code_and_key_seen(false)
     assert code_and_key_seen(true)
+}
+
+/// Whether a text for `Herald` has any of `secrets` in it, or a part of a key.
+priv fn DialogRoom.tells(r: DialogRoom, secrets: [str]) -> bool {
+    let news = arterial.native.look.news(r.scene.slab.v.decl)
+    secrets.any({ s => news.any({ n => n.text.contains(s) }) })
+}
+/// Goes through every step that shows a key, code or private link, and says whether a screen reader is told of one.
+priv fn secret_told(slip: bool) -> bool {
+    let told = false
+    let r = dialog_room(false, 1000.0, slip)
+    r.act("devices")
+    r.press("devices", "offline")
+    let run = r.pair_run()
+    let secrets = ["sealedcode", "4821", "7730"]
+    r.tell(DialogNews { what: "pair-offline", run, text: "sealedcode", name: "4821 7730" })
+    if r.tells(secrets) { told = true }
+    r.act("pair-copy")
+    r.tell(DialogNews { what: "copied", run, tag: "pair", on: false })
+    // Something is said here, so an empty list is not why this passes.
+    assert !arterial.native.look.news(r.scene.slab.v.decl).is_empty()
+    if r.tells(secrets) { told = true }
+    r.act("pair-key")
+    assert r.words().contains("4821")
+    if r.tells(secrets) { told = true }
+
+    let f = dialog_room(false, 1000.0, slip)
+    f.act("invite")
+    f.press("invites", "friend")
+    let run = f.friend_run()
+    let secrets = ["#friend=", "Acorn", "Boat", "Cedar"]
+    f.tell(DialogNews { what: "friend-link", run, text: "https://garden.example/#friend=x" })
+    f.act("friend-copy")
+    f.tell(DialogNews { what: "copied", run, tag: "friend", on: false })
+    if f.tells(secrets) { told = true }
+    f.tell(DialogNews { what: "friend-asked", run, name: "Cleo" })
+    f.tell(DialogNews { what: "friend-proved", run, text: "Acorn · Boat · Cedar" })
+    assert f.words().contains("Acorn")
+    if f.tells(secrets) { told = true }
+
+    let i = dialog_room(false, 1000.0, slip)
+    i.act("invite")
+    i.at.d.invite.sharing = true
+    i.at.d.invite.code = "privatecode"
+    i.at.d.invite.level = 2
+    let secrets = ["privatecode", "#live="]
+    for format in ["code", "link"] {
+        i.act("invite-format", format)
+        i.act("invite-copy")
+        i.tell(DialogNews { what: "copied", run: i.at.d.invite.copying, tag: "invite", on: false })
+        assert i.at.d.invite.shown && !arterial.native.look.news(i.scene.slab.v.decl).is_empty()
+        if i.tells(secrets) { told = true }
+    }
+    i.at.d.invite.live = .On
+    i.at.d.invite.live_since = i.at.now
+    i.at.d.invite.live_link = "https://garden.example/#live=07"
+    i.act("invite-copy-live")
+    i.tell(DialogNews { what: "copied", run: i.at.d.invite.copying, tag: "invite-live", on: false })
+    assert i.at.d.invite.said == "Select the live link and copy it."
+    if i.tells(secrets) { told = true }
+
+    let a = dialog_room(false, 1000.0, slip)
+    a.act("add")
+    a.at.d.adding.ticket = "privatecode"
+    a.at.d.adding.seen = "Join Garden as Cleo"
+    a.draw()
+    if a.tells(["privatecode"]) { told = true }
+    told
+}
+
+test "no key, code, private link or word to compare is ever announced" {
+    assert !secret_told(false)
+    assert secret_told(true)
 }
 
 test "each dialog says its name, fits a phone and closes with its button" {

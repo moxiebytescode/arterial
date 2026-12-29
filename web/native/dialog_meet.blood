@@ -1,0 +1,90 @@
+/// Puts `HostTalk` between the dialogs and the page: the dialogs say what the people decided, and the page only carries.
+namespace arterial.native
+
+/// Whether the order is for the meeting and not for the page.
+fn Dialogs.host(mut d: Dialogs, o: DialogOrder, random: Vec<u8>, mut out: Vec<Ask<DialogOrder>>) -> bool {
+    match o.act {
+        "friend" | "pair" => {
+            let phone = o.act == "pair"
+            let onion = if phone { o.on } else { o.tag != "standard" }
+            let talk = HostTalk.open(o.run, phone, onion, o.tag == "resend", random)
+            let link = if !phone && d.place.hosted { "${d.place.page}${talk.link}" } else { talk.link.clone() }
+            out.push(.Also(DialogOrder { act: "meet", run: o.run, tag: if onion { "tor" } else { "standard" }, name: if phone { "phone" } else { "friend" }, text: talk.route(), slot: if phone { d.pairing_left() } else { d.friend_left() } }))
+            d.talk = .Some(talk)
+            d.hear(DialogNews { what: if phone { "pair-link" } else { "friend-link" }, run: o.run, text: link })
+            let tor = onion || d.place.introducing.by == "onion"
+            d.note(o.run, phone, if phone { if onion { "Connecting this desktop to Tor…" } else { "Waiting for your phone…" } } else if tor { "Connecting to Tor…" } else { "Waiting for your friend…" })
+        }
+        "friend-stop" | "pair-stop" => {
+            // An offline code has no meeting.
+            if d.talk.clone() is .Some(t) && t.run == o.run {
+                d.talk = .None
+                out.push(.Also(DialogOrder { act: "meet-stop", run: o.run, on: o.on }))
+            }
+        }
+        "friend-direct" | "pair-direct" => d.talk_on(o.run, .Approve, random, mut out)
+        "friend-release" | "pair-release" => d.talk_on(o.run, .Release, random, mut out)
+        "pair-offline" => out.push(.Also(DialogOrder { act: "goods", run: o.run, tag: "device" }))
+        _ => return false
+    }
+    true
+}
+
+fn Dialogs.note(mut d: Dialogs, run: u32, phone: bool, words: str) { d.hear(DialogNews { what: if phone { "pair-note" } else { "friend-note" }, run, text: words.clone() }) }
+
+/// Something came over the meeting. News of an earlier one changes nothing.
+fn Dialogs.meet(mut d: Dialogs, news: DialogNews, random: Vec<u8>, mut out: Vec<Ask<DialogOrder>>) {
+    if d.pairing.clone() is .Some(p) && p.part is .Offline && news.what == "goods" && news.run == p.run {
+        let made = if unbase(news.text) is .Some(ticket) && !ticket.is_empty() { offline_code(ticket, random) } else { Option<(str, str)>.None }
+        let (code, key) = made ?? ("", "")
+        d.hear(DialogNews { what: "pair-offline", run: news.run, text: code, name: key })
+        return
+    }
+    let .Some(t) = d.talk.clone() else { return }
+    if news.run != t.run { return }
+    match news.what {
+        "meet-note" => d.note(t.run, t.phone, news.text)
+        "meet-open" => {
+            d.talk_on(t.run, .Open, random, mut out)
+            if t.phone { d.note(t.run, true, "Phone connected. Waiting for its code…") }
+        }
+        "meet-heard" => d.talk_on(t.run, .Heard(news.text.clone()), random, mut out)
+        "meet-wrapped" => d.talk_on(t.run, .Wrapped(news.text.clone()), random, mut out)
+        "meet-direct" => d.talk_on(t.run, .Direct, random, mut out)
+        "goods" => d.talk_on(t.run, .Goods(news.text.clone()), random, mut out)
+        "meet-lost" => d.talk_on(t.run, .Lost, random, mut out)
+        // `slot` is the number of the page's question. `on` says that there is an answer.
+        "meet-cover" => {
+            let words = t.cover(news.tag, news.text, random)
+            out.push(.Also(DialogOrder { act: "meet-covered", run: t.run, slot: news.slot, on: words.is_some(), text: words ?? "" }))
+        }
+        "meet-uncover" => {
+            let words = t.uncover(news.tag, news.text)
+            out.push(.Also(DialogOrder { act: "meet-covered", run: t.run, slot: news.slot, on: words.is_some(), text: words ?? "" }))
+        }
+        _ => {}
+    }
+}
+
+fn Dialogs.talk_on(mut d: Dialogs, run: u32, move input: HostInput, random: Vec<u8>, mut out: Vec<Ask<DialogOrder>>) {
+    let .Some(t) = d.talk.clone() else { return }
+    if t.run != run { return }
+    let orders = t.step(move input, random)
+    let phone = t.phone
+    d.talk = .Some(t)
+    for o in orders {
+        match o {
+            .Say(text) => out.push(.Also(DialogOrder { act: "meet-say", run, text: text.clone() }))
+            .Wrap { key, label, raw } => out.push(.Also(DialogOrder { act: "meet-wrap", run, text: key.clone(), name: label.clone(), tag: std.enc.base64_str(raw, .Standard) }))
+            .Connect => out.push(.Also(DialogOrder { act: "meet-direct", run }))
+            .Fetch => out.push(.Also(DialogOrder { act: "goods", run, tag: if phone { "device" } else { "invite" }, slot: d.friend_slot() }))
+            .Asked(who) => d.hear(if phone { DialogNews { what: "pair-asked", run, text: who.clone() } } else { DialogNews { what: "friend-asked", run, name: who.clone() } })
+            .Proved(words) => d.hear(DialogNews { what: "friend-proved", run, text: words.clone() })
+            .Connected => d.hear(DialogNews { what: if phone { "pair-direct" } else { "friend-direct" }, run })
+            .Received => d.hear(DialogNews { what: if phone { "pair-received" } else { "friend-delivered" }, run })
+            .Fail => d.hear(DialogNews { what: if phone { "pair-lost" } else { "friend-lost" }, run })
+        }
+    }
+}
+
+priv fn Dialogs.friend_slot(d: Dialogs) -> u32 { if d.friend.clone() is .Some(f) { f.slot } else { 0 } }

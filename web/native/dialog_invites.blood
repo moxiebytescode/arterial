@@ -26,6 +26,8 @@ pub struct Invites {
     pub level: u32 = 0
     pub format: InviteFormat = .Link
     pub said: str = ""
+    /// The copy whose answer `said` waits for, or 0.
+    pub copying: u32 = 0
     /// The text is on screen to select, by choice or because the clipboard refused.
     pub shown: bool = false
     pub playing: bool = false
@@ -36,6 +38,8 @@ pub struct Invites {
     pub live_run: u32 = 0
     pub live_since: Moment = Moment {}
     pub live_link: str = ""
+    /// When it last answered somebody.
+    live_said: Option<Moment> = .None
 }
 
 pub fn frame_count(code: str) -> u64 { (code.len() + FRAME - 1) / FRAME }
@@ -87,6 +91,7 @@ fn Dialogs.stop_invites(mut d: Dialogs) {
     d.invite.live_link = ""
     d.invite.qr = QrCode {}
     d.invite.code = ""
+    d.invite.copying = 0
 }
 
 /// An invite that ended, or a role that did, leaves the screen.
@@ -114,6 +119,7 @@ fn Dialogs.set_format(mut d: Dialogs, format: InviteFormat) {
     d.invite.live_link = ""
     d.invite.format = format
     d.invite.said = ""
+    d.invite.copying = 0
     d.invite.shown = false
     d.invite.playing = false
     d.invite.frame = 0
@@ -143,8 +149,8 @@ fn Dialogs.invite_act(mut d: Dialogs, what: str, arg: str) {
             if d.invite.sharing && slot <= 0xffff && d.place.invites.contains(slot.to_u32()) { d.share(slot.to_u32(), format) }
         }
         "invite-format" => d.set_format(if arg == "link" { .Link } else if arg == "qr" { .Qr } else { .Code })
-        "invite-copy" => { let text = d.invite_text(); if !text.is_empty() { d.ask(DialogOrder { act: "copy", run: d.invite.run, tag: "invite", text }) } }
-        "invite-copy-page" => if d.invite.format is .Code && d.invite.level > 0 { d.ask(DialogOrder { act: "copy", run: d.invite.run, tag: "invite-page", text: "${d.place.page}#join" }) }
+        "invite-copy" => { let text = d.invite_text(); if !text.is_empty() { let run = d.to_clipboard("invite", text); d.invite.copying = run } }
+        "invite-copy-page" => if d.invite.format is .Code && d.invite.level > 0 { let run = d.to_clipboard("invite-page", "${d.place.page}#join"); d.invite.copying = run }
         "invite-show" => d.invite.shown = !d.invite.shown
         "invite-pause" => if d.invite.format is .Qr && frame_count(d.invite.code) > 1 {
             d.invite.playing = !d.invite.playing
@@ -157,15 +163,30 @@ fn Dialogs.invite_act(mut d: Dialogs, what: str, arg: str) {
         }
         "invite-live" => if d.invite.level == 2 && !d.place.onion && d.invite.format is .Link && !(d.invite.live is .Starting | .On) {
             d.invite.live = .Starting
+            // What was copied before is not this link.
+            d.invite.copying = 0
             d.invite.live_since = d.now
             d.invite.live_run = d.new_run()
             d.ask(DialogOrder { act: "live", run: d.invite.live_run, text: d.invite.code.clone() })
         }
-        "invite-copy-live" => if d.invite.live is .On { d.ask(DialogOrder { act: "copy", run: d.invite.run, tag: "invite-live", text: d.invite.live_link.clone() }) }
+        "invite-copy-live" => if d.invite.live is .On { let link = d.invite.live_link.clone(); let run = d.to_clipboard("invite-live", link); d.invite.copying = run }
         // Both tabs then share their addresses, which the words beside the button say.
         "invite-dial" => if d.invite.sharing && !d.place.onion && !d.place.introducing.by.is_empty() { d.dial(d.invite.slot) }
         _ => {}
     }
+}
+
+@derive(std.Json)
+priv struct LiveSaid { challenge: str, code: str }
+
+/// Somebody with the live link asks for the invite. Each question gets one answer, and only while the invite is here.
+fn Dialogs.answer_live(mut d: Dialogs, challenge: str) {
+    let plain = challenge.len == 32 && std.bytes.of_str(challenge).all({ b => b >= '0' && b <= '9' || b >= 'a' && b <= 'f' })
+    let here = d.shown && d.page is .Invite && d.invite.live is .On && d.invite.level == 2 && !d.place.onion && !d.invite.code.is_empty()
+    if !arterial.web.live_invite(here, plain, d.now.since(d.invite.live_since)) { return }
+    if d.invite.live_said is .Some(last) && d.now.since(last) < 1500 { return }
+    d.invite.live_said = .Some(d.now)
+    d.ask(DialogOrder { act: "live-say", run: d.invite.live_run, text: std.json.encode(LiveSaid { challenge: challenge.clone(), code: d.invite.code.clone() }) })
 }
 
 fn Dialogs.next_frame(mut d: Dialogs) {
@@ -176,8 +197,9 @@ fn Dialogs.next_frame(mut d: Dialogs) {
 }
 
 fn Dialogs.invite_news(mut d: Dialogs, news: DialogNews) {
-    let live = news.what == "live" || news.what == "live-lost"
-    if news.run == 0 || news.run != (if live { d.invite.live_run } else { d.invite.run }) { return }
+    let live = news.what == "live" || news.what == "live-lost" || news.what == "live-asked"
+    let wanted = if live { d.invite.live_run } else if news.what == "copied" { d.invite.copying } else { d.invite.run }
+    if news.run == 0 || news.run != wanted { return }
     match news.what {
         "added" => if d.invite.busy {
             d.invite = Invites {}
@@ -192,15 +214,20 @@ fn Dialogs.invite_news(mut d: Dialogs, news: DialogNews) {
             d.invite.level = news.name_level()
             d.set_format(if d.invite.format is .Link && d.invite.level == 0 { .Code } else { d.invite.format })
         }
-        "matrix" => if d.page is .Invite && d.invite.format is .Qr && news.slot.to_u64() == d.invite.frame { d.invite.qr = news.code() }
+        "matrix" => if d.page is .Invite && d.invite.format is .Qr && news.slot.to_u64() == d.invite.frame {
+            d.invite.qr = news.code()
+            if !d.invite.qr.is_whole() { d.invite.said = "QR unavailable. Choose Code." }
+        }
         "beat" => if d.page is .Invite && d.invite.playing { d.next_frame() }
-        "live" => if d.invite.live is .Starting { d.invite.live = .On; d.invite.live_link = news.text.clone() }
+        "live" => if d.invite.live is .Starting { d.invite.live = .On; d.invite.live_link = "${d.place.page}#live=${news.text}" }
+        "live-asked" => d.answer_live(news.text)
         "live-lost" => if d.invite.live is .Starting | .On { d.invite.live = .Ended; d.invite.live_link = "" }
-        "copied" => if d.page is .Invite {
+        "copied" => {
+            d.invite.copying = 0
             match news.tag {
                 "invite" => { d.invite.said = if news.on { "Copied. Now send it privately." } else { "Select the text below and copy it." }; d.invite.shown = d.invite.shown || !news.on }
                 "invite-page" => d.invite.said = if news.on { "Join page copied. Send it, then copy the private code." } else { "Send this page address, then the private code separately: ${d.place.page}#join" }
-                "invite-live" => d.invite.said = if news.on { "Copied. Keep this invite open until they receive it." } else { "Select the live link and copy it." }
+                "invite-live" => if d.invite.live is .On { d.invite.said = if news.on { "Copied. Keep this invite open until they receive it." } else { "Select the live link and copy it." } }
                 _ => {}
             }
         }
@@ -236,7 +263,7 @@ priv fn new_invite(d: Dialogs, mut v: ui.View<Msg>, wide: f32) {
     }
     if d.place.invites.len() > 0 { dialog_button(mut v, "saved", "View saved invites", .Plain, dialog_act("${DIALOG}saved")) }
     dialog_say(mut v, "label-note", "This name is a label in ${d.place.title}. Arterial won’t look anyone up or send an invite for you.", wide)
-    dialog_entry(mut v, d.touch, "name", "Their display name", d.invite.name, wide, "${DIALOG}invite-name")
+    dialog_entry(mut v, d.touch, "name", "Their display name", d.invite.name, wide, "${DIALOG}invite-name", "invite-make")
     dialog_say(mut v, "adds", "Creating the invite adds a member to community rooms right away. You can’t remove them later.", wide, .Small, .Soft)
     dialog_say(mut v, "copies", "Your page makes this person’s keys and keeps a copy. With it you could read their private messages and write in their name. Tell them before you invite them.", wide, .Small, .Soft)
     dialog_problem(mut v, "problem", d.invite.problem, wide)
