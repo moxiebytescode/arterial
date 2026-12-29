@@ -186,6 +186,11 @@ $("scanInvite").onclick = async () => {
         if (canvas.width !== size || canvas.height !== size) canvas.width = canvas.height = size;
         ctx.drawImage(video,(w-side)/2,(h-side)/2,side,side,0,0,size,size);
         const raw = self.jsQR(ctx.getImageData(0,0,size,size).data,size,size,{inversionAttempts:"dontInvert"})?.data;
+        if (raw?.includes("#friend=")) {
+          stopScan();
+          $("ticket").value = raw.slice(raw.indexOf("#"));
+          return inspectInvite();
+        }
         if (raw?.startsWith("art-pair-1.")) { stopScan(); return offerDevice(raw); }
         const match = /^art1:([a-f0-9]{64}):([1-9]\d{0,2}):(0|[1-9]\d{0,2}):([ -~]{1,400})$/.exec(raw);
         if (match) {
@@ -389,6 +394,7 @@ $("linkDevice").onclick = () => {
   $("copyDevice").textContent = "Copy encrypted code";
   $("deviceQR").hidden = false;
   $("deviceHelp").textContent = front.tor ? "QR linking uses Tor on both devices." : introductionBroker ? "QR linking shares your IP with the other device, EMQX and Cloudflare STUN." : "";
+  endFriend();
   sendingDevice = {at:auth.at};
   $("devicesDialog").showModal();
 };

@@ -174,6 +174,7 @@ function showOnion() {
 function showConnections(home) {
   const {auth, member, tor} = home, title = titleOf(home);
   $("links").open = false;
+  if (friend && (friend.home !== home || !auth.manages)) endFriend();
   if (sendingDevice && (sendingDevice.at !== auth.at || !auth.linkable)) endDevice();
   $("linkDevice").hidden = !auth.linkable;
   $("role").textContent = title + (auth.linked ? " · Linked device" : auth.owner ? " · Creator" : member ? " · Member" : " · Volunteer");
@@ -253,6 +254,9 @@ function manageInvites() {
     stopFrames();
     $("share").hidden = page !== 2;
     $("addGuest").hidden = page !== 1;
+    $("friendOption").hidden = !auth.manages || !auth.space || (!front.tor && !introductionBroker) || !!sendingDevice;
+    $("friendInvite").textContent = friend ? "Resume friend invite" : "Invite a friend";
+    $("friendRoute").textContent = friendRoute(front.tor);
     $("inviteTitle").textContent = page === 2 ? "Invite ready" : "Invite someone";
     $("inviteError").textContent = "";
     $("guest").value = "";
@@ -414,6 +418,7 @@ function openProfile(ats, action) {
     }
   });
   $("lock").onclick = async () => {
+    endFriend();
     endDevice();
     for (const home of homes.values()) home.close();
     stopped = true;
@@ -687,6 +692,10 @@ function inspectInvite(link = false) {
   inviteTor = null;
   networkStart();
   if ((!deviceTicket && !value) || $("join").hidden) return;
+  if (!deviceTicket && /^(?:https?:\/\/[^#]*)?#friend=/i.test(value)) {
+    $("ticket").value = "";
+    return offerFriend(value.slice(value.indexOf("#")));
+  }
   if (!deviceTicket && value.startsWith(devicePrefix)) {
     if (value.length > 1000000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value.slice(devicePrefix.length))) {
       $("ticketStatus").textContent = "Paste the complete encrypted device code.";
@@ -855,11 +864,12 @@ function desktop() {
 }
 function readGuestLink() {
   const hash = location.hash;
-  if (hash !== "#join" && !hash.startsWith("#join=") && !hash.startsWith("#live=")) return false;
+  if (hash !== "#join" && !hash.startsWith("#join=") && !hash.startsWith("#friend=") && !hash.startsWith("#live=")) return false;
   history.replaceState(null, "", location.href.split("#")[0]);
   if (!$("gate")) return false;
   offerLive(hash);
-  $("ticket").value = inviteFromHash(hash);
+  endFriend();
+  $("ticket").value = hash.startsWith("#friend=") ? hash : inviteFromHash(hash);
   return true;
 }
 async function boot() {

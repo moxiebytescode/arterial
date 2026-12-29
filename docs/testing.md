@@ -40,6 +40,14 @@ blood=.toolchain/blood-0.0.24/blood
 
 ### Exhaustive checks
 
+- **Invite a friend** in `web/friend_tests.blood`. The independent model checks the challenge,
+  comparison, local approval, expiry, replacement and single release. It catches implementations
+  that skip proof or approval. The `linktest` scenario below uses a fragment with local WebRTC
+  and one scanned QR with simulated Tor. It checks hide and resume, matching words, a declined
+  Standard request, receipt, and saving a guest profile without management rights.
+  These fixtures exercise browser behavior with synthetic data. They do not validate public
+  connectivity, a physical camera, messaging app link handling or cryptographic security.
+
 - **Link a device** in `replay/membership_tests.blood`. The phone model checks a valid creator transfer,
   a wrong network, a volunteer ticket, roster updates, management attempts and reopening. It catches a
   broken copy that makes the phone a second writer. A separate test follows an admin edit from both

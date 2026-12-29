@@ -73,7 +73,7 @@ function pairSession(desktop) {
 // carries the device request and the sealed membership.
 async function directPair(session,secret,desktop,open,receive) {
   const {control,fail,active} = session;
-  const label = "arterial-link";
+  const label = session.friend ? "arterial-friend" : "arterial-link";
   let channel;
   await introduce(secret,label,desktop ? 1 : 2,control,gathered => {
     const pc = new RTCPeerConnection({iceServers:[{urls:"stun:stun.cloudflare.com:3478"}]});
@@ -113,7 +113,8 @@ function onionPair(session,seed,remote,factor,desktop,open,receive) {
     }
     address = client.host(seed.slice(),factor,remote,1n,1n);
     if (!address) return fail();
-    if (desktop) note("Tor connected. Waiting for your phone…","Scan with your phone");
+    if (session.friend) note(desktop ? "Tor connected. Waiting for your friend…" : "Tor connected. Looking for your friend…");
+    else if (desktop) note("Tor connected. Waiting for your phone…","Scan with your phone");
     else note("Tor is ready. Keep Arterial open and unlocked on your desktop. An approval request will appear there.","Reaching your desktop",true);
     if (!desktop) dial();
   }
@@ -263,6 +264,19 @@ async function pairChannel(session,desktop,tor,seed,remote,factor) {
   else await directPair(session,factor,desktop,open,receive);
 }
 
+function drawPairQR(canvas,value) {
+  const qr = qrcode(0,"M");
+  qr.addData(value,"Byte");
+  qr.make();
+  const n = qr.getModuleCount();
+  canvas.width = canvas.height = (n+8)*6;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "white";
+  ctx.fillRect(0,0,canvas.width,canvas.height);
+  ctx.fillStyle = "black";
+  for (let y=0;y<n;y++) for (let x=0;x<n;x++) if (qr.isDark(y,x)) ctx.fillRect(24+x*6,24+y*6,6,6);
+}
+
 $("liveDevice").onclick = () => {
   const desktop = sendingDevice;
   if (!desktop || desktop.pair || front.auth.at !== desktop.at) return;
@@ -273,16 +287,7 @@ $("liveDevice").onclick = () => {
   try {
     const tor = front.tor, seed = random(32), caller = random(32), factor = random(32);
     const payload = tor ? [pairingKey(seed),caller,factor] : [factor];
-    const qr = qrcode(0,"M");
-    qr.addData("art-pair-1."+(tor?"t":"s")+"."+payload.map(x=>x.toBase64()).join("."),"Byte");
-    qr.make();
-    const canvas = $("deviceQR"), n = qr.getModuleCount();
-    canvas.width = canvas.height = (n+8)*6;
-    const ctx = canvas.getContext("2d");
-    ctx.fillStyle = "white";
-    ctx.fillRect(0,0,canvas.width,canvas.height);
-    ctx.fillStyle = "black";
-    for (let y=0;y<n;y++) for (let x=0;x<n;x++) if (qr.isDark(y,x)) ctx.fillRect(24+x*6,24+y*6,6,6);
+    drawPairQR($("deviceQR"),"art-pair-1."+(tor?"t":"s")+"."+payload.map(x=>x.toBase64()).join("."));
     $("deviceFrames").hidden = false;
     session.note(tor ? "Connecting this desktop to Tor…" : "Waiting for your phone…","Scan with your phone");
     $("devicesDialog").scrollTop = 0;
