@@ -163,6 +163,6 @@ that mistake:
 | `page-evaluator-short` | keeps the source field low |
 
 Only a pass on a page as built, without other changes, counts. On 29 December 2026 `page-evaluator` passed that way in
-Chrome, on the canvas page built from `ba286d9`, whose SHA-256 starts with `31c1f3c8`. An earlier build, `974d28f`,
-stopped it before Apps opened, because the buttons of the gate could not be seen. The broken copies and Firefox have
-not run, and `web/check` does not start this check yet.
+Chrome and Firefox, on the canvas page built from `ba286d9`, whose SHA-256 starts with `31c1f3c8`. All five broken
+copies of that page were caught in both browsers. An earlier build, `974d28f`, stopped the check before Apps opened,
+because the buttons of the gate could not be seen. `web/check` does not start this check yet.
