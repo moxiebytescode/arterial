@@ -9,7 +9,7 @@ pub enum Progress { Idle, Running, Ready, Error, Stopped }
 /// What the page has to do. A new run ends the one before it, so only the last order counts.
 pub enum GuestOrder { Run { id: u64, state: u64, event: u64, source: str }, Stop }
 
-/// The call whose answer is awaited. A `fresh` one starts the app, and the others are presses.
+/// The call whose answer is awaited. A `fresh` one starts the app, and a candidate tries edited source against the current state.
 @derive(Copy)
 priv struct Call { id: u64, fresh: bool }
 
@@ -19,6 +19,10 @@ pub struct Workshop {
     sample: u64 = 0
     /// What runs, which the text in the editor may have left behind.
     source: str = ""
+    owner: u64 = 0
+    candidate: Option<str> = .None
+    /// Keep an edit diagnostic while buttons of the last working program still run.
+    rejected: bool = false
     state: u64 = 0
     frame: Option<Vec<GuestNode>> = .None
     call: Option<Call> = .None
@@ -34,8 +38,9 @@ pub fn Workshop.take_order(mut w: Workshop) -> Option<GuestOrder> { std.mem.repl
 priv fn Workshop.ask(mut w: Workshop, event: u64, fresh: bool) {
     w.calls += 1
     w.call = .Some(Call { id: w.calls, fresh })
-    w.order = .Some(.Run { id: w.calls, state: w.state, event, source: w.source.clone() })
+    w.order = .Some(.Run { id: w.calls, state: w.state, event, source: w.candidate.clone() ?? w.source.clone() })
     w.stage = .Running
+    if w.rejected { return }
     w.trouble = ""
     w.remarks = []
 }
@@ -43,6 +48,8 @@ priv fn Workshop.ask(mut w: Workshop, event: u64, fresh: bool) {
 /// Ends whatever runs, and leaves an empty stage. The page is always told: a worker outlives a refused source and a
 /// trap, and stopping none does no harm.
 priv fn Workshop.end(mut w: Workshop, stage: Progress) {
+    w.candidate = .None
+    w.rejected = false
     w.order = .Some(.Stop)
     w.call = .None
     w.frame = .None
@@ -58,13 +65,41 @@ priv fn Workshop.failed(mut w: Workshop, trouble: str, remarks: Vec<Remark> = []
     w.remarks = [r.clone() for r in remarks]
 }
 
+priv fn source_problem(source: str) -> Option<str> {
+    if source.trim().is_empty() { return .Some("There is nothing to run yet. Write an app, or choose an example.") }
+    if source.len() > MAX_SOURCE { return .Some("This source is too long. The limit is ${size_text(MAX_SOURCE)}.") }
+    .None
+}
+
 /// Starts an app from the beginning.
-priv fn Workshop.start(mut w: Workshop, source: str) {
+priv fn Workshop.start(mut w: Workshop, source: str, owner: u64) {
     w.end(.Idle)
-    if source.trim().is_empty() { w.failed("There is nothing to run yet. Write an app, or choose an example."); return }
-    if source.len() > MAX_SOURCE { w.failed("This source is too long. The limit is ${size_text(MAX_SOURCE)}."); return }
+    if source_problem(source) is .Some(problem) { w.failed(problem); return }
     w.source = source.clone()
+    w.owner = owner
     w.ask(0, true)
+}
+
+/// A different example is a separate draft, even while the previous one runs.
+pub fn Workshop.live(w: Workshop) -> bool { w.owner == w.sample && (w.frame.is_some() || w.call.is_some()) }
+
+pub fn Workshop.reloading(w: Workshop) -> bool { w.candidate.is_some() }
+
+priv fn Workshop.cancel_edit(mut w: Workshop) {
+    if w.candidate.is_none() { return }
+    w.candidate = .None
+    w.call = .None
+    w.order = .Some(.Stop)
+    w.stage = .Ready
+}
+
+priv fn Workshop.reload(mut w: Workshop, source: str) {
+    if !w.live() || w.busy() { return }
+    w.rejected = false
+    if source == w.source { w.stage = .Ready; w.trouble = ""; w.remarks = []; return }
+    if source_problem(source) is .Some(problem) { w.rejected = true; w.failed(problem); return }
+    w.candidate = .Some(source.clone())
+    w.ask(0, false)
 }
 
 /// Only a button that is on the stage can be pressed, and only between two calls.
@@ -77,11 +112,13 @@ priv fn Workshop.press(mut w: Workshop, event: u64) {
 /// A button of the window.
 pub fn Workshop.act(mut w: Workshop, action: str, arg: str) {
     match action {
-        "apps-run" => w.start(arg)
-        "apps-reset" => if !w.source.is_empty() { let source = w.source.clone(); w.start(source) }
+        "apps-run" => w.start(arg, w.sample)
+        "apps-edited" => w.cancel_edit()
+        "apps-reload" => w.reload(arg)
+        "apps-reset" => if !w.source.is_empty() { let source = w.source.clone(); w.start(source, w.owner) }
         "apps-stop" => if w.can_stop() { w.end(.Stopped) }
         "apps-press" => if (try std.num.parse_u64(arg)).ok() is .Some(event) { w.press(event) }
-        "apps-example" => for i in 0..SAMPLES.len() { if SAMPLES[i].0 == arg { w.sample = i } }
+        "apps-example" => for i in 0..SAMPLES.len() { if SAMPLES[i].0 == arg { w.cancel_edit(); w.sample = i } }
         _ => {}
     }
 }
@@ -98,9 +135,15 @@ pub fn Workshop.done(mut w: Workshop, id: u64, outcome: u32, bytes: [u8]) -> boo
     let .Some(call) = w.call else { return false }
     if call.id != id { return false }
     w.call = .None
+    let candidate = std.mem.replace(mut w.candidate, .None)
     match outcome {
         0 => match GuestAnswer.read(bytes) {
-            .Some(.Frame { next, nodes }) => { w.state = next; w.frame = .Some(nodes); w.stage = .Ready }
+            .Some(.Frame { next, nodes }) => {
+                if candidate is .Some(source) { w.source = source.clone() }
+                w.state = next
+                w.frame = .Some(nodes)
+                w.stage = if w.rejected { .Error } else { .Ready }
+            }
             .Some(.Trouble { status, remarks }) => w.failed(trouble_words(status), remarks)
             .None => w.failed("The answer of the evaluator could not be read, so it was not shown.")
         }
@@ -108,6 +151,7 @@ pub fn Workshop.done(mut w: Workshop, id: u64, outcome: u32, bytes: [u8]) -> boo
         4 => w.failed("The evaluator could not start in this browser. Reload the page and try again.")
         _ => w.failed("The evaluator could not finish. Your app may need too much memory. Make the source shorter or simpler, then press Run.")
     }
+    if w.stage is .Error && candidate.is_some() { w.rejected = true }
     true
 }
 

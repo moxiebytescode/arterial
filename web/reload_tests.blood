@@ -1,0 +1,134 @@
+namespace arterial.web
+
+test "an edit keeps state and only a checked frame replaces the running source" {
+    let w = Workshop {}
+    w.act("apps-run", "first")
+    assert w.done(1, 0, counter(7))
+    w.act("apps-reload", "second")
+    assert w.take_order() is .Some(.Run { id: 2, state: 7, event: 0, source: "second" })
+    assert w.done(2, 0, trouble(1, 4, "wrong type"))
+    assert w.failure() is .Some((_, lines)) && lines.len() == 1 && w.drawn().is_some()
+    w.act("apps-press", "1")
+    assert w.take_order() is .Some(.Run { state: 7, event: 1, source: "first", .. })
+    assert w.done(3, 0, counter(8)) && w.failure().is_some()
+    w.act("apps-reload", "third")
+    assert w.take_order() is .Some(.Run { state: 8, event: 0, source: "third", .. })
+    assert w.done(4, 0, counter(8)) && w.failure().is_none()
+    w.act("apps-reset", "")
+    assert w.take_order() is .Some(.Run { state: 0, event: 0, source: "third", .. })
+}
+
+/// A program with one button. A replacement is provisional until it draws a frame.
+/// The model observes both the source that a press uses and the argument of each call.
+@derive(Copy, Eq, Hash, Show)
+struct Live { new: bool = false, count: u64 = 1, trying: bool = false, bad: bool = false, stopped: bool = false }
+@derive(Copy)
+struct Editing {}
+impl verify.Named<str> for Editing { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<Live, str> for Editing {
+    fn init(_m: Self, mut out: Vec<Live>) { out.push(Live {}) }
+    fn actions(_m: Self, s: Live, mut out: Vec<str>) {
+        out.push("reset"); out.push("run"); out.push("late")
+        if s.stopped { return }
+        out.push("stop")
+        if s.trying { out.push("accept"); out.push("reject"); out.push("edit") }
+        else { out.push("try"); if s.count < 2 { out.push("add") } }
+    }
+    fn step(_m: Self, s: Live, a: str) -> Option<Live> {
+        .Some(match a {
+            "try" => Live { trying: true, bad: false, ..s }
+            "edit" => Live { trying: false, ..s }
+            "accept" => Live { new: !s.new, trying: false, ..s }
+            "reject" => Live { bad: true, trying: false, ..s }
+            "add" => Live { count: s.count + 1, ..s }
+            "stop" => Live { stopped: true, new: s.new, count: 0 }
+            "reset" => Live { new: s.new, count: 0 }
+            "run" => Live { count: 0 }
+            _ => s
+        })
+    }
+}
+
+struct Editor { w: Workshop = Workshop {}, slip: str, last: u64 = 0, input: u64 = 0 }
+impl verify.Sut<Live, str> for Editor {
+    fn reset(mut t: Self) {
+        t.w = Workshop {}
+        t.w.act("apps-run", "one")
+        let _ = t.w.take_order()
+        assert t.w.done(1, 0, counter(1))
+        t.last = 1
+    }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        match a {
+            "try" => {
+                let other = if t.w.source == "one" { "two" } else { "one" }
+                t.w.act("apps-reload", other)
+                let .Some(.Run { id, state, event, source }) = t.w.take_order() else { fail verify.Refused {} }
+                assert event == 0 && source == other
+                t.last = id
+                t.input = if t.slip == "zero" { 0 } else { state }
+            }
+            "accept" => { let _ = t.w.done(t.last, 0, counter(t.input)) }
+            "reject" => {
+                let _ = t.w.done(t.last, 0, trouble(1, 3, "bad"))
+                if t.slip == "blank" { t.w.frame = .None }
+            }
+            "edit" => if t.slip != "stale" { t.w.act("apps-edited", "") }
+            "late" => { let _ = t.w.done(t.last - 1, 0, counter(42)) }
+            "stop" => t.w.act("apps-stop", "")
+            _ => {
+                if a == "run" { t.w.act("apps-run", "one") }
+                else if a == "reset" { t.w.act("apps-reset", "") }
+                else { t.w.act("apps-press", "1") }
+                let .Some(.Run { id, state, event, .. }) = t.w.take_order() else { fail verify.Refused {} }
+                t.last = id
+                let _ = t.w.done(id, 0, counter(state + event))
+            }
+        }
+    }
+    fn observe(t: Self) -> Live {
+        Live { new: t.w.source == "two", count: t.w.state, trying: t.w.busy(), bad: t.w.failure().is_some(), stopped: t.w.drawn().is_none() }
+    }
+}
+
+test "a reload preserves state and buttons until accepted and ignores stale results" {
+    let spec = verify.spec<Editing, Live, str>(Editing {})
+    let space = spec.explore(.{ name: "live edits", deadlock: true })
+    for slip in ["", "zero", "blank", "stale"] {
+        let t = Editor { slip: slip.clone() }
+        let proof = spec.try_conform(space, mut t, .{ name: "running app" })
+        if slip == "" { proof.assert_proved() }
+        else { verify.breaks(slip, proof, .{ kind: .Some(.ConformDrift) }).assert_caught() }
+    }
+}
+
+test "new edits, Stop, Reset, Run and closing invalidate a reload before its answer" {
+    for action in ["apps-edited", "apps-stop", "apps-reset", "apps-run", "close", "apps-example"] {
+        let w = Workshop {}
+        w.act("apps-run", "original")
+        assert w.done(1, 0, counter(9))
+        w.act("apps-reload", "obsolete")
+        if action == "close" { w.close() } else { w.act(action, if action == "apps-example" { SAMPLES[1].0 } else { "manual" }) }
+        assert !w.done(2, 0, counter(99)) && !w.done(2, 3, [])
+        if action == "apps-reset" || action == "apps-run" {
+            assert w.take_order() is .Some(.Run { id: 3, state: 0, event: 0, source }) && source == (if action == "apps-reset" { "original" } else { "manual" })
+        } else { assert w.take_order() is .Some(.Stop) }
+        if action == "apps-example" { assert !w.live() && w.state == 9 }
+    }
+}
+
+test "invalid source, malformed replies and worker failures preserve the last good frame" {
+    let w = Workshop {}
+    w.act("apps-run", "good")
+    assert w.done(1, 0, counter(5))
+    let _ = w.take_order()
+    for text in [" ", times("x", 65537)] {
+        w.act("apps-reload", text)
+        assert w.take_order().is_none() && w.failure().is_some() && w.drawn().is_some()
+    }
+    for outcome in [0u32, 2, 3, 4] {
+        w.act("apps-reload", "broken")
+        assert w.done(w.calls, outcome, [1, 2])
+        assert w.failure().is_some() && w.state == 5 && w.source == "good" && w.drawn().is_some()
+    }
+}

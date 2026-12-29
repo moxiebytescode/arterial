@@ -22,8 +22,8 @@ fn app(state: u64, event: u64) -> u64 {
 }
 ```
 
-`state` is what the app remembers, and starts at 0. `event` is 0 when the app starts, and after that the number of the
-button that was pressed. The function draws the whole screen each time and returns the next state.
+`state` is what the app remembers, and starts at 0. `event` is 0 at startup and on a live edit. A button
+press supplies the number of the button instead. The function draws the whole screen each time and returns the next state.
 
 | Call | Draws |
 | --- | --- |
@@ -55,8 +55,13 @@ app, so test before you subtract.
 
 ## Run it
 
-- **Run** starts the text in the editor from state 0. Later changes to the text wait for the next **Run**.
-- **Reset** starts the app that ran last from state 0, also if the text has changed since.
+- **Run** starts the current text from state 0. Use it to start an example or deliberately start over.
+- In the canvas editor, pause for half a second while editing a running app to reload it. The new code receives
+  the current state and event 0. Return the state unchanged for that event to keep a counter at its current value.
+- If the edit fails, the reason appears above the last working output. Its buttons still use the working code.
+  Correct the text to try again. Choosing another example cancels a pending edit and keeps the current app running.
+- **Reset** cancels pending edits and starts the last accepted program from state 0. After a manual **Run** it
+  retries that program even if the initial evaluation failed.
 - **Stop** ends the app and clears its output.
 - If a start fails, there is no output. If a button fails, the app keeps the state and the screen it had.
 - A press keeps the place you scrolled to. **Run** and **Reset** show the beginning of the output. In a narrow window the
@@ -91,8 +96,13 @@ An app can still show any words, for example a false request for a password. Rea
 Nothing else answers for a run: an answer with any other number is dropped, so one that comes after **Stop** or a newer
 **Run** changes nothing. Closing always orders a stop, because a worker outlives a refused source.
 Its orders go out through `host_guest_run` and `host_guest_stop`, and answers come back through
-[`app_guest_done`](../web/wasm/apps.blood). The editor and the stage are two panes, so a running app never repaints the
-text that is being typed.
+[`app_guest_done`](../web/wasm/apps.blood). The editor and the stage are separate, so a running app never replaces the text being typed.
+
+The native pane uses the surface clock to schedule one evaluation after the last text change. Selections do not
+schedule work. If a button press is pending, the pane waits for its result before trying the edited program.
+The workshop keeps that source separate until the evaluator returns a valid frame. A later edit cancels the
+candidate, and its call number can no longer change the program. [Editing](../web/reload_tests.blood) checks this
+against an independent model and catches copies that reset state, discard the frame or retain a stale call.
 
 [`apps_tests.blood`](../web/apps_tests.blood) replays two models against this code:
 
@@ -146,7 +156,7 @@ does not count.
 
 #### Programs in the window
 
-[`e2e/native_apps.blood`](../e2e/native_apps.blood) is the only check here in which the real evaluator runs a program
+[`e2e/native_apps.blood`](../e2e/native_apps.blood) runs the real evaluator
 behind the canvas. It writes a new program with numbers that only this run knows: two columns in a row, one with a row
 inside. Its model `Running` has every edit, run, press, reset, stop and reopening with the right and a wrong version,
 up to two presses. After each step the check reads the picture for the numbers, for the places of the columns, and
@@ -164,6 +174,8 @@ that mistake:
 | Part | The copy |
 | --- | --- |
 | `page-evaluator-forgetful` | loses the state of the program |
+| `page-evaluator-live` | changes the heading and button while preserving the count, breaks and repairs the source, then resets |
+| `page-evaluator-cold` | resets the count on each edit |
 | `page-evaluator-deaf` | keeps the first source |
 | `page-evaluator-chatty` | asks an address on the network |
 | `page-evaluator-covered` | paints over the words of the buttons |
