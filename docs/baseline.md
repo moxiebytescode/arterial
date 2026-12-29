@@ -239,6 +239,33 @@ that each module shrinks and decodes byte for byte. Chrome streams the
 embedded gzip into the Wasm compiler and reuses the compiled module on
 reconnect. The network configuration keeps its original encoding.
 
+Every page also carries the [evaluator](../runtime/ABI.md) for [Blood apps](blood-apps.md), packed the same way.
+`web/bundle` builds it with `runtime/build`. A page unpacks and compiles it only when the first app runs, so opening Arterial costs no more than reading a longer
+file. It is most of the file, as measured on 29 December 2026:
+
+| Part | Bytes |
+| --- | --- |
+| `arterial.html` before the evaluator | 1,927,918 |
+| `arterial.html` | 8,213,044 |
+| The evaluator in it, as gzip and base64 | 6,227,000 |
+| The evaluator, unpacked | 13,578,950 |
+| A page that asks a website for updates | 8,213,324 |
+
+[`guest.js`](../web/static/guest.js) runs it in a worker, one for each community that uses it. The page's policy
+allows `worker-src blob:` for the worker's script, which is a constant in the page. The worker inherits the rest of the
+policy: `connect-src` and the ban on other scripts and on `eval`. The source of an app reaches it as bytes and never as a
+script.
+
+Two separate things keep an app from the network. The evaluator imports nothing, so no app can ask for anything, whatever
+the page may do. The worker around it is a script of ours, and it is as strong as its page: a page with Tor, a broker or
+updates has addresses in `connect-src`, and a worker may use those too. So the worker deletes `fetch`, the other ways to
+connect, storage, `navigator`, further scripts and further workers before it takes the evaluator. It does not start in a
+browser that keeps one of them.
+
+Each run gets a new instance. The page ends the worker after 5 seconds of one
+run or 60 seconds of starting, on Stop, on a newer run during a run, on Lock, when the page stops and when it is left.
+A page that the browser keeps after leaving is frozen with its worker, which goes on if the page returns.
+
 See [payload compression](protocol.md#payload-compression) for the Zstandard
 wire format and compatibility limits. Run `./check` for the finite models in
 `core/compression_tests.blood` and `web/embed/embed_tests.blood`. They compare

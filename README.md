@@ -11,7 +11,7 @@ Arterial is an experimental browser workspace. Chat and Directory share a deskto
 
 ## Open the single file
 
-Run `./web/bundle`, then open `build/arterial.html` in desktop Chrome. This build embeds a Blood Wasm provider linked with pinned C implementations of ML-KEM and ML-DSA. The first build fetches their sources from GitHub. No Arterial server or browser-native post-quantum API is required. Open **Help** for the desktop guide. The question mark in each app opens its guide.
+Run `./web/bundle`, then open `build/arterial.html` in desktop Chrome. This build embeds a Blood Wasm provider linked with pinned C implementations of ML-KEM and ML-DSA. The first build fetches their sources and that of the Blood compiler, which runs [Blood apps](docs/blood-apps.md), from GitHub. No Arterial server or browser-native post-quantum API is required. Open **Help** for the desktop guide. The question mark in each app opens its guide.
 
 On a private HTTPS hostname or localhost, compatible browsers offer **Use a passkey or security key** when creating or joining. The browser and provider must support WebAuthn PRF. Hardware security keys work as well as passkeys, and a profile can have a backup key. Keep your local profile data and your keys. Direct HTML files use passwords. Existing profiles keep their original unlock method.
 

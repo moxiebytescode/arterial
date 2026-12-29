@@ -10,7 +10,7 @@ Only a page built with a website and a public key does this. Every other page as
 | --- | --- |
 | The conversation view: messages, polls, files, filters and what a screen reader hears | Replaced live |
 | The core: identity, encryption, storage, delivery, rooms, connections, and the other windows | Needs a new page |
-| The Tor client, the post-quantum provider, the page’s script and styles | Needs a new page |
+| The Tor client, the post-quantum provider, the evaluator for Blood apps, the page’s script and styles | Needs a new page |
 
 A new page means opening Arterial again and unlocking it. Formats, invites, profiles and the protocol between members do not depend on the release of the view. Members with different releases, or with pages from before live updates, talk to each other as before.
 

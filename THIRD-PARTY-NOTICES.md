@@ -31,3 +31,7 @@ SOFTWARE.
 The desktop embeds [qrcode-generator 1.4.4](https://github.com/kazuhikoarase/qrcode-generator) (MIT, Kazuhiko Arase) and [jsQR 1.4.0](https://github.com/cozmo/jsQR) (Apache-2.0). The build verifies both archives and includes the licenses in the page.
 
 The optional online build embeds Eclipse Paho MQTT JavaScript 1.1.0 under the Eclipse Distribution License 1.0. The page includes the license and copyright notice.
+
+## Blood compiler
+
+The desktop embeds an evaluator built from the compiler and standard library of [Blood 0.0.24](https://github.com/anomalyco/blood) (MIT, the license above). `runtime/build` fetches that source at a pinned commit. Its Unicode tables are © Unicode, Inc., under the Unicode License V3. Its `THIRD-PARTY-NOTICES.md` lists the other works in it. The page includes both licenses and that list.

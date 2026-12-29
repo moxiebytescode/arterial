@@ -31,6 +31,37 @@ grep -q "connect-src 'none'" "$page" || fail "a page without a network may conne
 if grep -q "id=\"network\"" "$page"; then fail "a page without a network has one built in"; fi
 grep -q '^const releaseSite = null;$' "$page" || fail "an ordinary page knows a website for updates"
 
+# Apps run offline, so every page brings the evaluator, whole. Its worker comes from the page itself.
+evaluator_in() {
+  sed -n 's/^<script type="application\/octet-stream" id="evaluator">\(.*\)<\/script>$/\1/p' "$1" | openssl base64 -d -A >"$dir/evaluator.gz"
+  # Not in one pipe: a cut file can yield every byte and only then fail.
+  gzip -dc "$dir/evaluator.gz" >"$dir/evaluator" 2>/dev/null && cmp -s "$dir/evaluator" build/blood-evaluator.wasm
+}
+[ -s build/blood-evaluator.wasm ] || fail "there is no evaluator"
+evaluator_in "$page" || fail "a page does not have the evaluator that was built"
+grep -q "; connect-src 'none'; worker-src blob:; " "$page" || fail "a worker may come from elsewhere, or may connect"
+# One missing block and a page without it must both be noticed.
+sed 's/\(id="evaluator">.*\)....<\/script>$/\1<\/script>/' "$page" >"$dir/cut.html"
+sed '/id="evaluator"/d' "$page" >"$dir/bare.html"
+for copy in cut bare; do
+  if evaluator_in "$dir/$copy.html"; then fail "the $copy page passed for one with the evaluator"; fi
+done
+rm "$dir/cut.html" "$dir/bare.html" "$dir/evaluator" "$dir/evaluator.gz"
+
+# A build that fails halfway leaves the page of an earlier one alone, and nothing beside it. Here a license is missing.
+halfway() {
+  sed 's/blood-source-0\.0\.24\/LICENSE/made-up-license/' "$1" >build/bundle-broken
+  chmod +x build/bundle-broken
+  mkdir -p "$dir/half"
+  echo earlier >"$dir/half/page.html"
+  if build/bundle-broken "" "$dir/half/page.html" >"$dir/log" 2>&1; then fail "a page was built without a license"; fi
+  grep -q made-up-license "$dir/log" || fail "the build without a license failed for another reason"
+  [ "$(cat "$dir"/half/* 2>/dev/null)" = earlier ]
+}
+halfway web/bundle || fail "a build that failed left a part of a page"
+sed 's/^part=.*/part=$out/' web/bundle >"$dir/direct"
+if halfway "$dir/direct"; then fail "the broken copy that writes the page in place was not caught"; fi
+
 # These keys sign nothing that anyone uses.
 openssl genpkey -algorithm ed25519 -out "$dir/key.pem" 2>/dev/null
 openssl pkey -in "$dir/key.pem" -pubout -out "$dir/public.pem"
