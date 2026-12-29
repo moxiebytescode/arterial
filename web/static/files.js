@@ -61,8 +61,8 @@ function fileProblem(at,why) {
 // Nothing refers to these parts any more. If they cannot be erased either, the draft must still come back.
 const discard = place => eraseParts(place).catch(() => {});
 
-async function writeFile(at,file,element,kind,value) {
-  const handle = call("app_begin_file",at,utf8.encode(file.name),BigInt(file.size),kind==="chat" && !!$("for-all")?.checked,utf8.encode(kind),utf8.encode(value));
+async function writeFile(at,file,element,kind,value,ask=false) {
+  const handle = call("app_begin_file",at,utf8.encode(file.name),BigInt(file.size),ask,utf8.encode(kind),utf8.encode(value));
   if (!handle) return fileProblem(at,"unreadable-file");
   const place = decoded(32), step = Number(decoded(33));
   progress(place,decoded(35));
@@ -106,7 +106,7 @@ async function readFile(at,kind,name,place,count,peer) {
   if (kind==="publish") return writeFile(at,file,explorer,"publish","");
   if (kind==="copy") return writeFile(at,file,explorer,"import","my");
   if (at!==tab) return;
-  if (kind==="stage") return stageFile(peer,name,file);
+  if (kind==="stage") { if (stageFile(peer,name,file)) $("text").focus(); return; }
   if (kind==="plain") return saveBlob(file,name);
   const bytes = new Uint8Array(await file.arrayBuffer());
   if (stopped || tab!==at) return;

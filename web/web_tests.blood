@@ -1294,21 +1294,24 @@ test "preparing a file keeps the chosen destination and leaves the new view alon
 @derive(Copy, Eq, Hash, Show)
 enum Composing { Empty, Newer, Back(bool) }
 /// Ada attaches a file in #general. Grace is a direct message, and another community can cover both.
+/// `kept` is a failed draft that waits for its room, and `barred` means that Ada lost the room.
 @derive(Copy, Eq, Hash, Show)
-struct Drafting { direct: bool, front: bool, room: Composing, dm: Composing, saving: Option<bool>, sent: Option<bool> }
+struct Drafting { direct: bool, front: bool, room: Composing, dm: Composing, saving: Option<bool>, kept: Option<bool>, sent: Option<bool>, barred: bool }
 
 @derive(Copy)
 struct DraftRule {}
 impl verify.Named<str> for DraftRule { fn action_name(_m: Self, a: str) -> str { a.clone() } }
 impl verify.Model<Drafting, str> for DraftRule {
     fn init(_m: Self, mut out: Vec<Drafting>) {
-        out.push(Drafting { direct: false, front: true, room: .Empty, dm: .Empty, saving: .None, sent: .None })
+        out.push(Drafting { direct: false, front: true, room: .Empty, dm: .Empty, saving: .None, kept: .None, sent: .None, barred: false })
     }
     fn actions(_m: Self, s: Drafting, mut out: Vec<str>) {
         out.push("community")
-        if s.saving.is_some() { out.push("fail"); out.push("save") }
+        if s.saving.is_some() { out.push("fail"); if !s.barred { out.push("save") } }
+        if s.direct { out.push(if s.barred { "admit" } else { "bar" }) }
         if !s.front { return }
-        for a in ["general", "grace", "type", "clear"] { out.push(a.clone()) }
+        if !s.barred { out.push("general") }
+        for a in ["grace", "type", "clear"] { out.push(a.clone()) }
         if s.direct { return }
         if s.room is .Back(_) { out.push("replace") }
         if s.saving.is_some() { return }
@@ -1322,6 +1325,8 @@ impl verify.Model<Drafting, str> for DraftRule {
             "community" => n.front = !s.front
             "general" => n.direct = false
             "grace" => n.direct = true
+            "bar" => { n.barred = true; n.kept = .None }
+            "admit" => n.barred = false
             "type" => if here is .Empty { if s.direct { n.dm = .Newer } else { n.room = .Newer } }
             "clear" => if s.direct { n.dm = .Empty } else { n.room = .Empty }
             // Another file is a new choice, and a new choice starts as Download.
@@ -1329,10 +1334,12 @@ impl verify.Model<Drafting, str> for DraftRule {
             "attach" | "attach for all" => { n.saving = .Some(a != "attach"); n.sent = .None }
             "retry" => if s.room is .Back(ask) { n.room = .Empty; n.saving = .Some(ask); n.sent = .None }
             "save" => { n.sent = s.saving; n.saving = .None }
-            _ => {
-                if s.saving is .Some(ask) && s.front && !s.direct && s.room is .Empty { n.room = .Back(ask) }
-                n.saving = .None
-            }
+            _ => { n.kept = if s.barred { .None } else { s.saving }; n.saving = .None }
+        }
+        // Whoever sees the room again gets the draft, or keeps what is newer. Either way it no longer waits.
+        if n.front && !n.direct {
+            if n.kept is .Some(ask) && n.room is .Empty { n.room = .Back(ask) }
+            n.kept = .None
         }
         .Some(n)
     }
@@ -1340,10 +1347,26 @@ impl verify.Model<Drafting, str> for DraftRule {
 
 /// The real workspace with two composers in place of the page. The page writes what comes back into the
 /// composer on screen, whichever that is, so the workspace alone keeps it out of the wrong one.
-struct DraftCheck { b: Bench, s: Shell, room: Composing = .Empty, dm: Composing = .Empty, saving: Option<bool> = .None, sent: Option<bool> = .None, broken: str }
+struct DraftCheck { b: Bench, s: Shell, room: Composing = .Empty, dm: Composing = .Empty, saving: Option<bool> = .None, kept: Option<bool> = .None, sent: Option<bool> = .None, broken: str }
 
 fn DraftCheck.put(mut t: DraftCheck, value: Composing) {
     if t.s.peer == .Some(card("Grace").id) { t.dm = value } else { t.room = value }
+}
+
+/// What the page does with a waiting draft after each repaint.
+fn DraftCheck.settle(mut t: DraftCheck) {
+    let .Some(ask) = t.kept else { return }
+    let general = secret("general").to_id()
+    let here = if t.s.peer == .Some(general) { t.room } else { t.dm }
+    let to = if t.broken == "anywhere" { t.s.peer ?? general } else { general }
+    let back = t.s.restore(to, ask, t.broken == "overwrite" || here is .Empty, t.s.shown || t.broken == "background")
+    match back {
+        .Wait => { if t.broken == "lost" { t.kept = .None }; return }
+        .Drop => { if t.broken == "access" { return } }
+        .Download => t.put(.Back(false))
+        .Everyone => t.put(.Back(t.broken != "fresh"))
+    }
+    if t.broken != "again" { t.kept = .None }
 }
 
 impl verify.Sut<Drafting, str> for DraftCheck {
@@ -1355,6 +1378,7 @@ impl verify.Sut<Drafting, str> for DraftCheck {
         t.room = .Empty
         t.dm = .Empty
         t.saving = .None
+        t.kept = .None
         t.sent = .None
     }
     fn apply(mut t: Self, a: str) fails { verify.Refused } {
@@ -1385,35 +1409,30 @@ impl verify.Sut<Drafting, str> for DraftCheck {
                 t.sent = if item.file is .Some(f) { .Some(f.ask) } else { .None }
                 t.saving = .None
             }
-            _ => {
-                let .Some(ask) = t.saving else { fail verify.Refused {} }
-                t.saving = .None
-                if t.broken == "lost" { return }
-                let shown = t.s.shown
-                if t.broken == "background" { t.s.shown = true }
-                let to = if t.broken == "anywhere" { t.s.peer ?? general } else { general }
-                let back = t.s.restore(to, ask, t.broken == "overwrite" || here is .Empty)
-                t.s.shown = shown
-                match back {
-                    .Leave => {}
-                    .Download => t.put(.Back(false))
-                    .Everyone => t.put(.Back(t.broken != "fresh"))
-                }
+            "bar" | "admit" => {
+                let .Some(c) = std.mem.replace(mut t.s.client, .None) else { assert false; return }
+                let board = community()
+                if a == "bar" { assert (try board.rooms.remove(0)).is_ok() }
+                c.board = .Some(board)
+                t.s.client = .Some(c)
             }
+            _ => { t.kept = t.saving; t.saving = .None }
         }
+        t.settle()
     }
     fn observe(t: Self) -> Drafting {
-        Drafting { direct: t.s.peer == .Some(card("Grace").id), front: t.s.shown, room: t.room, dm: t.dm, saving: t.saving, sent: t.sent }
+        Drafting { direct: t.s.peer == .Some(card("Grace").id), front: t.s.shown, room: t.room, dm: t.dm, saving: t.saving, kept: t.kept, sent: t.sent,
+            barred: t.s.client is .Some(c) && c.room(secret("general").to_id()).is_none() }
     }
 }
 
-test "a failed attachment returns as it was, only to its own conversation and never over a newer edit" {
+test "a failed attachment waits for its own conversation and returns as it was, never over a newer edit" {
     let spec = verify.spec<DraftRule, Drafting, str>(DraftRule {})
     let space = spec.explore(.{ name: "failed attachment", deadlock: true })
     let b = Bench.new()
     let t = DraftCheck { b, s: b.joined("Grace")?, broken: "" }
     spec.try_conform(space, mut t, .{ name: "failed attachment" }).assert_proved()
-    for fault in ["fresh", "lost", "anywhere", "overwrite", "background"] {
+    for fault in ["fresh", "lost", "anywhere", "overwrite", "background", "access", "again"] {
         t.broken = fault.clone()
         verify.breaks(fault, spec.try_conform(space, mut t, .{ name: "failed attachment" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
     }
@@ -1424,16 +1443,16 @@ test "a failed attachment stays away once its conversation is out of reach" {
     let s = b.joined("Grace")?
     b.enter(mut s, "general")
     let general = secret("general").to_id()
-    assert s.restore(general, true, true) is .Everyone && s.restore(general, false, true) is .Download
+    assert s.restore(general, true, true, true) is .Everyone && s.restore(general, false, true, true) is .Download
     let _ = b.send(mut s, act("talk", card("Grace").id.hex()))?
     // Only a room has everyone to ask.
-    assert s.restore(card("Grace").id, true, true) is .Download
+    assert s.restore(card("Grace").id, true, true, true) is .Download
     b.enter(mut s, "alone")
-    assert s.restore(secret("alone").to_id(), true, true) is .Leave
+    assert s.restore(secret("alone").to_id(), true, true, true) is .Drop
     b.enter(mut s, "general")
     let .Some(c) = std.mem.replace(mut s.client, .None) else { assert false; return }
-    assert s.restore(general, true, true) is .Leave
+    assert s.restore(general, true, true, true) is .Drop
     c.board = .Some(arterial.Board { members: community().members, rooms: [] })
     s.client = .Some(c)
-    assert s.restore(general, true, true) is .Leave
+    assert s.restore(general, true, true, true) is .Drop
 }
