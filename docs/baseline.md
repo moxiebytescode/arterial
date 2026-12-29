@@ -532,3 +532,7 @@ Build with `web/bundle online` to allow a temporary WebSocket to [EMQX's public 
 The creator chooses **Connect to guest** and keeps the tab open. Within two minutes the guest checks **Join and connect to the creator** before joining. Already joined or invited by an admin? Both people open **Pair trusted devices**, check both permissions, select each other, then choose **Connect automatically**. The waiting screen links to this panel. Disconnect clears permission and cancels pending introductions.
 
 Each pair derives a separate signaling key from its existing shared key. Each side authenticates encrypted, direction-bound setup messages, requiring its fresh random challenge before accepting SDP. The broker subscription ends on connection, timeout or cancellation. Chat and file packets never use MQTT. If discovery fails, retry or exchange codes manually.
+
+### Remember a Standard connection
+
+After a successful automatic pairing, both people select each other in **Pair trusted devices** and choose **Remember selected member**. Each encrypted profile remembers one peer per community and checks a pairing fingerprint before reconnecting. Unlocking that community starts a new introduction. A lost channel retries after 2, 8 and 30 seconds, with up to two minutes per attempt. Keep both tabs open. **Forget automatic reconnect** cancels future attempts. **Disconnect devices** also closes live connections and clears consent. A person who never chooses Remember still needs to opt in after reload.
