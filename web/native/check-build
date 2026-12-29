@@ -1,0 +1,86 @@
+#!/bin/sh
+# What the native page may load, and that a changed adapter stops the build. Run web/native/bundle first.
+set -eu
+cd "$(dirname "$0")/../.."
+page=${1:-build/native.html}
+# What the page may connect to, `'none'` unless it was built with a network. For one with a network that is
+#   web/native/check-build PAGE "$(build/embed network CONF [public])"
+connect=${2:-"'none'"}
+parts=build/native
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+fail() { echo "native/check-build: $1" >&2; exit 1; }
+
+# The page has one script, whose hash is in the policy, and connects nowhere else.
+sound() {
+  grep -Fq "script-src '$(build/embed script "$parts/page.js")' 'wasm-unsafe-eval'; connect-src $connect; worker-src blob:; base-uri 'none'" "$1" &&
+    [ "$(grep -c '<script type="module">' "$1")" = 1 ] && grep -q 'id="surface"' "$1"
+}
+sound "$page" || fail "the page may run or load something else"
+sed "s/connect-src /connect-src * /" "$page" >"$dir/loose.html"
+if sound "$dir/loose.html"; then fail "a page that may connect passed"; fi
+
+# The browser refuses a script that has another hash. This finds it here, and any other part that is not the built one.
+cat >"$dir/parts.mjs" <<'END'
+import {readFileSync} from "node:fs";
+import {gunzipSync} from "node:zlib";
+const [page,parts] = process.argv.slice(2), text = readFileSync(page,"utf8"), open = '<script type="module">', close = "</script></body></html>\n";
+const wrong = [];
+if (!text.endsWith(close) || text.slice(text.lastIndexOf(open) + open.length,-close.length) !== readFileSync(parts + "/page.js","utf8")) wrong.push("script");
+const files = {pq:"build/pq/provider.wasm",view:parts + "/view.wasm",evaluator:"build/blood-evaluator.wasm",binary:parts + "/app.wasm",tor:"build/tor.wasm"};
+const blobs = [...text.matchAll(/<script type="application\/octet-stream" id="(\w+)">([^<]*)<\/script>/g)];
+// The network file is the caller's own.
+const names = blobs.map(([,id]) => id).filter(id => id !== "network").sort().join(" ");
+if (names !== "binary evaluator pq view" && !(names === "binary evaluator pq tor view" && blobs.some(([,id]) => id === "network"))) wrong.push("list of modules");
+for (const [,id,packed] of blobs) if (files[id]) try {
+  if (!gunzipSync(Buffer.from(packed,"base64")).equals(readFileSync(files[id]))) throw Error();
+} catch { wrong.push(id); }
+if (wrong.length) { console.error(wrong.join(" ")); process.exit(1); }
+END
+node "$dir/parts.mjs" "$page" "$parts" || fail "the page has other parts than the built ones"
+sed 's/^const introductionBroker = ".*/const introductionBroker = "wss:other";/' "$page" >"$dir/other.html"
+if node "$dir/parts.mjs" "$dir/other.html" "$parts" 2>"$dir/log"; then fail "a page with another script passed"; fi
+[ "$(cat "$dir/log")" = script ] || fail "another script was refused for another reason: $(cat "$dir/log")"
+sed 's/id="evaluator">..../id="evaluator">AAAA/' "$page" >"$dir/other.html"
+if node "$dir/parts.mjs" "$dir/other.html" "$parts" 2>"$dir/log"; then fail "a page with another evaluator passed"; fi
+[ "$(cat "$dir/log")" = evaluator ] || fail "another evaluator was refused for another reason: $(cat "$dir/log")"
+
+# What stays when no script runs: the loading screen, and after a while a way to reload.
+helps() { grep -q '<div id="loading" role="status"' "$1" && grep -q '<p id="loadLate">.*<a href="">reload</a>' "$1" && grep -q '<noscript>' "$1"; }
+helps "$page" || fail "nothing helps when the script does not run"
+sed '/<p id="loadLate">/d' "$page" >"$dir/mute.html"
+if helps "$dir/mute.html"; then fail "a page without a way to reload passed"; fi
+
+# Everything that the module imports is in the page. Without one of them it does not start.
+cat >"$dir/imports.mjs" <<'END'
+import {readFileSync} from "node:fs";
+const [module,page] = process.argv.slice(2).map(name => readFileSync(name));
+const text = page.toString(), stubs = /for \(const name of (\["a11y_update".*?\])\)/.exec(text)?.[1] ?? "[]";
+const known = new Set(JSON.parse(stubs).map(name => "blood_ui_" + name));
+const missing = WebAssembly.Module.imports(new WebAssembly.Module(module)).filter(({name}) => !known.has(name) && !new RegExp("(^|[ .{,])" + name + "\\b *(=|:|\\()","m").test(text));
+if (missing.length) { console.error(missing.map(({name}) => name).join(" ")); process.exit(1); }
+END
+node "$dir/imports.mjs" "$parts/app.wasm" "$parts/page.js" || fail "the module imports what the page does not have"
+sed 's/"gpu_fence",//' "$parts/page.js" >"$dir/less.js"
+if node "$dir/imports.mjs" "$parts/app.wasm" "$dir/less.js" 2>"$dir/log"; then fail "a page without an import passed"; fi
+grep -q '^blood_ui_gpu_fence$' "$dir/log" || fail "a missing import was refused for another reason: $(cat "$dir/log")"
+
+# Nothing in the adapter loads a file, starts a second module, or uses the fonts of the system.
+alone() { ! grep -Eq "import\.meta|surface\.wasm|WebAssembly\.instantiate|system-ui,sans|^(import|export) " "$1"; }
+alone "$parts/adapter.js" || fail "the adapter still does what a page of its own does"
+for name in host window render; do
+  mkdir -p "$dir/raw"
+  cat "$parts/$name.js" >"$dir/raw/$name"
+  if alone "$dir/raw/$name"; then fail "$name.js from upstream passed unchanged"; fi
+done
+
+# One line that upstream says another way stops the build, and names the module.
+mkdir "$dir/new"
+cp "$parts"/*.js "$parts/adapter.json" "$parts/ui.wgsl" "$dir/new/"
+"$parts/adapter" "$dir/new" >"$dir/same.js"
+cmp -s "$dir/same.js" "$parts/adapter.js" || fail "the same modules make another script"
+sed "s/surface\.wasm/app.wasm/" "$parts/host.js" >"$dir/new/host.js"
+if "$parts/adapter" "$dir/new" >"$dir/out.js" 2>"$dir/log"; then fail "a changed host.js was accepted"; fi
+grep -q "adapter: host has 0 of" "$dir/log" || fail "a changed host.js was refused for another reason: $(cat "$dir/log")"
+[ ! -s "$dir/out.js" ] || fail "a refused adapter left a script"
+echo "ok: native build"

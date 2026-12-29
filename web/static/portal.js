@@ -396,7 +396,7 @@ function manageCommunities() {
 
 // Opens every community of the profile. The first one is on screen.
 function openProfile(ats, action) {
-  switcher = call("app_switcher",firstView,!!releaseSite);
+  switcher = call("app_switcher",firstView,!!releaseSite,drawsScenes);
   if (!switcher) return stop("Conversations unavailable","The part of this page that shows conversations could not start. Reopen a verified copy.");
   const opened = ats.map(connect), [first] = opened;
   $("pass").value = "";
@@ -885,20 +885,26 @@ function readGuestLink() {
   $("ticket").value = hash.startsWith("#friend=") ? hash : inviteFromHash(hash);
   return hash;
 }
-async function boot() {
-  const joining = readGuestLink();
-  const mode = desktop();
-  $("gate").inert = true;
+// Loads the cryptography, Blood and the conversation view. True if they run.
+async function startBlood() {
   loading("Opening Arterial", "Starting encryption…");
   try { await loadProvider(); }
   catch (error) {
     console.error(error);
-    return stop("Encryption unavailable","The embedded cryptography could not start. Reopen a verified copy in a recent browser.");
+    stop("Encryption unavailable","The embedded cryptography could not start. Reopen a verified copy in a recent browser.");
+    return false;
   }
   loading("Opening Arterial", "Starting the workspace…");
   wasm = (await WebAssembly.instantiate(await embeddedModule("binary"), {env})).exports;
   wasm.__wasm_call_ctors?.();
   firstView = await startView(await embeddedModule("view"));
+  return true;
+}
+async function boot() {
+  const joining = readGuestLink();
+  const mode = desktop();
+  $("gate").inert = true;
+  if (!await startBlood()) return;
   loading("Opening Arterial", "Checking saved profiles…");
   await openDatabase().catch(() => {});
   const [passwords, keys, available] = await Promise.all([

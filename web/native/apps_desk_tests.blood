@@ -1,0 +1,110 @@
+/// Apps in a window of the real desktop, inside the scopes that the loop puts around a pane. What an app draws changes
+/// where its buttons are, and the keyboard has to stay on the same one, or go to Run. The answers are written by hand.
+namespace arterial.native
+
+struct BenchDrawn { s: arterial.web.Shell, d: Desktop, window: arterial.web.Window, facts: Facts, pane: arterial.native.apps.Pane, heard: Vec<Msg> }
+fn draw_bench(a: BenchDrawn, mut v: ui.View<Msg>) {
+    v.stack("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        desktop(a.d, a.s, a.window, a.facts, mut v) { mut v, app, size =>
+            v.scope("pane", { move m => Msg.Inside { app, what: Box.new(move m) } }) { mut v =>
+                if app is .Apps { v.scope("own", { move m => Msg.App(move m) }) { mut v => arterial.native.apps.view(a.pane, a.s.workshop, mut v, size, false) } }
+            }
+        }
+    }
+}
+fn hear_bench(mut a: BenchDrawn, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> { a.heard.push(move m); move c }
+
+struct Workbench { p: DeskPage, pane: arterial.native.apps.Pane, follows: bool }
+/// One turn as the loop does it: what was asked, a drawing after that, and then where the keyboard goes.
+fn Workbench.step(mut b: Workbench, kind: u32, mods: u32, a: i32, c: i32) {
+    for m in b.draw(kind, mods, a, c) { b.obey(m) }
+    assert b.draw(0, 0, 0, 0).is_empty()
+    let apps = b.pane.follow(b.p.s.workshop, b.p.ui.win)
+    let desk = b.p.d.follow(b.p.s, b.p.ui.win, ui.Id.root().child("all"))
+    let to = if desk.focus.is_some() || !b.follows { desk.focus } else { apps }
+    if to is .Some(id) {
+        let _ = b.draw(ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_FOCUS, (id.bits & 0xffffffff).to_u32().to_i32(), (id.bits >> 32).to_u32().to_i32())
+        // The loop asks for another turn at once whenever it moved the keyboard.
+        b.step(0, 0, 0, 0)
+    }
+}
+fn Workbench.draw(mut b: Workbench, kind: u32, mods: u32, a: i32, c: i32) -> Vec<Msg> {
+    b.p.d.fit(mut b.p.s, b.p.window, b.p.size, b.p.facts)
+    let page = BenchDrawn { s: b.p.s.clone(), d: b.p.d.clone(), window: b.p.window.clone(), facts: b.p.facts.clone(), pane: b.pane.clone(), heard: [] }
+    b.p.now += 100_000_000
+    b.p.ui.win.invalidate()
+    let _ = b.p.ui.step_with(mut page, b.p.now, kind, mods, a, c, draw_bench, hear_bench)
+    page.heard
+}
+fn Workbench.obey(mut b: Workbench, m: Msg) {
+    match m {
+        .Inside { what, .. } => b.obey(what.get())
+        .App(x) => if b.pane.hear(b.p.s.workshop, x.clone()) is .Some((name, arg)) { b.p.send(.Act { name, arg }) }
+        .Act { name, arg } => b.p.obey(name, arg)
+        _ => assert false
+    }
+}
+fn Workbench.press(mut b: Workbench, name: str) {
+    let .Some(c) = b.p.find(name) else { assert false; return }
+    let (x, y) = (((c.at.x + c.at.w / 2.0) * 16.0).to_i32(), ((c.at.y + c.at.h / 2.0) * 16.0).to_i32())
+    b.step(ui.engine.EV_DOWN, 0, x, y)
+    b.step(ui.engine.EV_UP, 0, x, y)
+}
+fn Workbench.focus(mut b: Workbench, name: str) {
+    let .Some(c) = b.p.find(name) else { assert false; return }
+    b.step(ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_FOCUS, (c.id & 0xffffffff).to_u32().to_i32(), (c.id >> 32).to_u32().to_i32())
+}
+
+/// A node, by runtime/ABI.md.
+fn put_node(mut body: Vec<u8>, kind: u8, value: u64, label: str) {
+    body.push(kind)
+    body.push(0)
+    body.push_u16_le(label.len().to_u16())
+    body.push_u64_le(value)
+    for b in std.bytes.of_str(label) { body.push(b) }
+}
+/// Buttons in one row. The number of each is its place in `names`, from 1, and an empty name is left out.
+fn row_of(names: [str]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    put_node(mut body, 2, 0, "")
+    for i in 0..names.len() { if !names[i].is_empty() { put_node(mut body, 7, i + 1, names[i]) } }
+    put_node(mut body, 3, 0, "")
+    let out: Vec<u8> = []
+    out.push_u32_le(1); out.push_u32_le(0); out.push_u64_le(0)
+    out.push_u32_le(([n.clone() for n in names if !n.is_empty()].len() + 2).to_u32()); out.push_u32_le(body.len().to_u32())
+    for b in body { out.push(b) }
+    out
+}
+fn Workbench.answer(mut b: Workbench, names: [str]) {
+    let .Some(.Run { id, .. }) = b.p.s.workshop.take_order() else { assert false; return }
+    assert b.p.s.workshop.done(id, 0, row_of(names))
+    b.step(0, 0, 0, 0)
+}
+
+/// What has the keyboard after an app moved its buttons, and after it took the button away.
+fn apps_story(follows: bool) -> Vec<str> fails { arterial.port.Unavailable, std.Malformed } {
+    let b = Workbench { p: DeskPage.open(1400.0, 900.0)?, pane: arterial.native.apps.Pane.new(), follows }
+    b.step(0, 0, 0, 0)
+    b.press("Apps")
+    b.step(0, 0, 0, 0)
+    b.press("Run")
+    b.answer(["First", "Second", "Third"])
+    b.focus("Third")
+    let out: Vec<str> = [b.p.at()]
+    b.p.send(.Act { name: "apps-press", arg: "3" })
+    // So long that the last button goes to another line, which gives it another identity.
+    let long = "A label as long as the whole of the output, and some more"
+    b.answer([long.clone(), long.clone(), "Third"])
+    out.push(b.p.at())
+    b.p.send(.Act { name: "apps-press", arg: "3" })
+    b.answer(["First", "Second", ""])
+    out.push(b.p.at())
+    out
+}
+
+test "in a window of the desktop the keyboard stays on the button of an app, and goes to Run without it" {
+    assert apps_story(true)? == ["Third", "Third", "Run"].to_vec()
+    // Without `Pane.follow` it is lost with the first change.
+    let lost = apps_story(false)?
+    assert lost[0] == "Third" && lost[1] != "Third" && lost[2] != "Run"
+}

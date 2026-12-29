@@ -1,0 +1,67 @@
+namespace arterial.native.adapter
+
+/// In the order in which each finds the ones before it.
+priv const MODULES: [str; 7] = ["abi", "trap", "editor", "render", "window", "native", "host"]
+
+/// What differs in a page that runs one module for everything, has its own fonts, and may fetch nothing.
+priv const CHANGES: [Change; 17] = [
+    Change {
+        module: "render", old: "await (await load(new URL('ui.wgsl', import.meta.url))).text()", new: "nativeShader"
+    }
+    // The page has two fonts, in the slots that web/native/look names. 16 is the first that ui leaves to its user.
+    Change { module: "render", old: "[FACE.regular]: '400 {s}px system-ui,sans-serif'", new: "[FACE.regular]: '400 {s}px \"OpenMono Kinky\"'" }
+    Change { module: "render", old: "[FACE.medium]: '500 {s}px system-ui,sans-serif'", new: "[FACE.medium]: '700 {s}px \"OpenMono Kinky\"'" }
+    Change { module: "render", old: "[FACE.semibold]: '600 {s}px system-ui,sans-serif'", new: "[FACE.semibold]: '700 {s}px \"OpenMono Kinky\"'" }
+    Change { module: "render", old: "[FACE.bold]: '700 {s}px system-ui,sans-serif'", new: "[FACE.bold]: '700 {s}px \"OpenMono Kinky\"'" }
+    Change { module: "render", old: "[FACE.mono]: '400 {s}px ui-monospace,SFMono-Regular,Menlo,monospace'", new: "[FACE.mono]: '400 {s}px \"OpenMono Kinky\"'" }
+    Change { module: "render", old: "[FACE.light]: '300 {s}px system-ui,sans-serif'", new: "[FACE.light]: '400 {s}px \"OpenMono Kinky\"'" }
+    Change { module: "render", old: "[FACE.tabularMono]: '400 {s}px ui-monospace,SFMono-Regular,Menlo,monospace'", new: "[FACE.tabularMono]: '400 {s}px \"OpenMono Kinky\"',\n  16: '500 {s}px \"OpenMono Cond\"'" }
+    // Chrome rounds the width of each letter to whole pixels on some screens, and then texts are wider than Blood measured.
+    Change { module: "render", old: "    ink.textAlign = ['left', 'center', 'right'][align] ?? 'left'", new: "    ink.textRendering = 'geometricPrecision'\n    ink.textAlign = ['left', 'center', 'right'][align] ?? 'left'" }
+    // The ring that `ui` draws has a fixed color. web/native/surface.css outlines the control with the focus instead.
+    Change { module: "render", old: "frame.pointerFocus ? target : null]", new: "target]" }
+    // The page's module already runs, with imports. The page answers for it.
+    Change {
+        module: "window"
+        old: "  const { module, instance: { exports: e } } = await WebAssembly.instantiate(bytes, {})\n  if (WebAssembly.Module.imports(module).length) throw Error('Unexpected imports')\n"
+        new: "  const e = bytes\n"
+    }
+    Change { module: "host", old: "load('surface.wasm').then(r => r.arrayBuffer())", new: "opts.exports" }
+    // These ids are other things in this page.
+    Change { module: "host", old: "const setText = (id, text) => { const n = el(id); if (n) n.textContent = text }", new: "const setText = () => {}" }
+    Change { module: "host", old: "    else clearSchedule()\n    fail(err)", new: "    else clearSchedule()\n    opts.fail(err)" }
+    Change { module: "host", old: "    teardown.announce = announcer.announce\n", new: "    teardown.announce = announcer.announce\n    teardown.step = send\n" }
+    // `ui` only says where the page may draw something of its own.
+    Change { module: "host", old: "      paint(frame)\n      sync(", new: "      paint(frame)\n      opts.painted(frame, ink)\n      sync(" }
+    // The page starts it, once there is something to draw.
+    Change { module: "host", old: "\nif (typeof document !== 'undefined' && document.getElementById('surface')) {\n  start().catch(fail)\n}\n", new: "\n" }
+]
+
+/// One entry of `web/native/input/js/adapter.json`: where the pinned adapter calls native.js.
+@derive(std.Json)
+priv struct Edit { file: str, old: str, new: str }
+
+/// `DIR` holds the modules and `ui.wgsl` of the pinned `ui.web`, and both files of `web/native/input/js`. Prints the
+/// script.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() != 1 { std.sys.Stdio.eprintln("adapter: name the folder"); return 2 }
+    try {
+        let shader = std.text.from_utf8_lossy(std.sys.Fs.read("${args[0]}/ui.wgsl")?)
+        let out = "const nativeShader = ${std.json.encode(shader)};\n"
+        let edits = std.json.decode<Vec<Edit>>(std.text.from_utf8_lossy(std.sys.Fs.read("${args[0]}/adapter.json")?))?
+        // Those come first, and find the module as it was published.
+        let changes = [Change { module: e.file.replace(".js", ""), old: e.old.clone(), new: e.new.clone() } for e in edits]
+        for c in changes { if !MODULES.to_vec().contains(c.module) { fail Misfit { why: "adapter.json names ${c.module}" } } }
+        for c in CHANGES { changes.push(c.clone()) }
+        for name in MODULES {
+            let source = std.text.from_utf8_lossy(std.sys.Fs.read("${args[0]}/$name.js")?)
+            out = "$out${enclose(name, change(name, source, changes)?)?}"
+        }
+        std.sys.Stdio.write_out(out)?
+        0
+    } catch {
+        Misfit { why } => { std.sys.Stdio.eprintln("adapter: $why"); 1 }
+        _ => { std.sys.Stdio.eprintln("adapter: could not read the modules"); 1 }
+    }
+}

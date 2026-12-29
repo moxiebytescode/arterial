@@ -23,7 +23,7 @@ priv struct Hearing {
 priv const HERALD_WORDS: [u8; 3] = [4, 2, 3]
 
 @derive(Copy, Eq, Hash, Show)
-priv enum HeraldEvent { Text { which: u8, text: u8 }, Both(u8), Swap, Redraw, Front(u8), Reopen(u8) }
+priv enum HeraldEvent { Again(u8), Text { which: u8, text: u8 }, Both(u8), Swap, Redraw, Front(u8), Reopen(u8) }
 
 @derive(Copy)
 priv struct HeraldModel {}
@@ -41,18 +41,22 @@ priv fn herald_close_up(said: [u8; 3]) -> [u8; 3] {
 impl verify.Named<HeraldEvent> for HeraldModel { fn action_name(_m: Self, e: HeraldEvent) -> str { "$e" } }
 impl verify.Model<Hearing, HeraldEvent> for HeraldModel {
     fn init(_m: Self, mut out: Vec<Hearing>) { out.push(Hearing {}) }
-    fn actions(_m: Self, _s: Hearing, mut out: Vec<HeraldEvent>) {
+    fn actions(_m: Self, s: Hearing, mut out: Vec<HeraldEvent>) {
         for which in 0..3u8 { for text in 0..HERALD_WORDS[which.to_u64()] { out.push(.Text { which, text }) } }
         // The same notice at two places at once, and two that change places.
         for text in 0..2u8 { out.push(.Both(text)) }
         out.push(.Swap)
         out.push(.Redraw)
+        // A press that ends with the words that are there already.
+        for which in 0..3u8 { if herald_home(which.to_u64()) == s.front && s.shows[which.to_u64()] != 0 { out.push(.Again(which)) } }
         for home in 0..2u8 { out.push(.Front(home)); out.push(.Reopen(home)) }
     }
     fn step(_m: Self, before: Hearing, e: HeraldEvent) -> Option<Hearing> {
         let s = before
         s.said = [0; 3]
+        let anew: u8 = 0
         match e {
+            .Again(which) => anew = before.shows[which.to_u64()]
             .Text { which, text } => s.shows[which.to_u64()] = text
             .Both(text) => { s.shows[0] = text; s.shows[1] = text }
             .Swap => s.shows = [s.shows[1], s.shows[0], s.shows[2]]
@@ -70,6 +74,7 @@ impl verify.Model<Hearing, HeraldEvent> for HeraldModel {
             let beside: u8 = if i == 2 { 0 } else { s.shows[1 - i] }
             let old = s.drawn
             let before = if i == 2 { (if old[2] == text { 1 } else { 0 }) } else { (if old[0] == text { 1u64 } else { 0 }) + (if old[1] == text { 1 } else { 0 }) }
+            if anew != 0 && anew == text { before -= 1 }
             let there: u64 = if beside == text { 2 } else { 1 }
             // The first of two equal ones speaks for both.
             let echo = i == 1 && beside == text
@@ -83,7 +88,7 @@ impl verify.Model<Hearing, HeraldEvent> for HeraldModel {
 }
 
 @derive(Copy, Eq)
-priv enum HeraldSlip { None, EveryDrawing, OneMemory, SaysOld, TellsSecrets, KeepsClosed, ByPlace, TwiceAtOnce }
+priv enum HeraldSlip { None, EveryDrawing, OneMemory, SaysOld, TellsSecrets, KeepsClosed, ByPlace, TwiceAtOnce, OnlyChanges }
 
 priv struct HeraldStage { surface: ui.web.Surface<Msg>, herald: Herald, sessions: [u64; 2], next: u64, state: Hearing, clock: u64, slip: HeraldSlip, last: Vec<(u64, arterial.native.look.News)> = [] }
 
@@ -133,6 +138,7 @@ impl verify.Sut<Hearing, HeraldEvent> for HeraldStage {
     fn reset(mut s: Self) { s = HeraldStage.new(s.slip) }
     fn apply(mut s: Self, e: HeraldEvent) fails { verify.Refused } {
         match e {
+            .Again(which) => if s.slip != .OnlyChanges { let text = HERALD_TEXTS[s.state.shows[which.to_u64()].to_u64()]; s.herald.again(s.sessions[s.state.front.to_u64()], text, text) }
             .Text { which, text } => s.state.shows[which.to_u64()] = text
             .Both(text) => { s.state.shows[0] = text; s.state.shows[1] = text }
             .Swap => s.state.shows = [s.state.shows[1], s.state.shows[0], s.state.shows[2]]
@@ -166,7 +172,7 @@ test "broken heralds are caught" {
     for (name, slip) in [
         ("say it with every drawing", HeraldSlip.EveryDrawing), ("one memory for all communities", .OneMemory)
         ("say what stood there before", .SaysOld), ("say a password", .TellsSecrets), ("remember a closed community", .KeepsClosed)
-        ("say a notice again because it moved", .ByPlace), ("say what stands at two places twice", .TwiceAtOnce)
+        ("say a notice again because it moved", .ByPlace), ("say what stands at two places twice", .TwiceAtOnce), ("keep silent about the same words after another press", .OnlyChanges)
     ] {
         let broken = HeraldStage.new(slip)
         verify.breaks(name, spec.try_conform(space, mut broken, .{ name: "herald" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
@@ -194,4 +200,70 @@ test "what the page says about a file is heard once, whatever community is on sc
     assert kept != [1u64, 5].to_vec()
     // Passwords.
     assert page_story({ mut h, _at, words => h.hear_page(words, []) }) == [1u64, 5, 7].to_vec()
+}
+
+/// Messages in two conversations of the first community, and in the second community. The place on screen is 0, 1 or 2.
+@derive(Copy, Eq, Hash, Show)
+priv struct NewMail { front: u8 = 0, newest: [u8; 3] = [0; 3], next: u8 = 1, told: [u8; 2] = [0; 2], said: u8 = 0 }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum NewMailEvent { Came(u8), Look(u8), Again }
+
+@derive(Copy)
+priv struct NewMailModel {}
+
+impl verify.Named<NewMailEvent> for NewMailModel { fn action_name(_m: Self, e: NewMailEvent) -> str { "$e" } }
+impl verify.Model<NewMail, NewMailEvent> for NewMailModel {
+    fn init(_m: Self, mut out: Vec<NewMail>) { out.push(NewMail {}) }
+    fn actions(_m: Self, s: NewMail, mut out: Vec<NewMailEvent>) {
+        for place in 0..3u8 { if s.next <= 4 { out.push(.Came(place)) }; out.push(.Look(place)) }
+        out.push(.Again)
+    }
+    fn step(_m: Self, before: NewMail, e: NewMailEvent) -> Option<NewMail> {
+        let s = before
+        match e {
+            .Came(place) => { if s.next > 4 { return .None }; s.newest[place.to_u64()] = s.next; s.next += 1 }
+            .Look(place) => s.front = place
+            .Again => {}
+        }
+        // Whoever looks at a conversation hears of its newest message, unless this community already spoke of it or a later one.
+        let (home, seen) = (herald_home(s.front.to_u64()).to_u64(), s.newest[s.front.to_u64()])
+        s.said = if seen > s.told[home] { seen } else { 0 }
+        if s.said != 0 { s.told[home] = seen }
+        .Some(s)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum NewMailSlip { None, EveryDrawing, Backwards, OneMemory }
+
+priv struct NewMailStage { herald: Herald, state: NewMail, slip: NewMailSlip }
+impl verify.Sut<NewMail, NewMailEvent> for NewMailStage {
+    fn reset(mut s: Self) { s.herald = Herald {}; s.state = NewMail {} }
+    fn apply(mut s: Self, e: NewMailEvent) fails { verify.Refused } {
+        match e {
+            .Came(place) => { if s.state.next > 4 { fail verify.Refused {} }; s.state.newest[place.to_u64()] = s.state.next; s.state.next += 1 }
+            .Look(place) => s.state.front = place
+            .Again => {}
+        }
+        let (home, seen) = (herald_home(s.state.front.to_u64()).to_u64(), s.state.newest[s.state.front.to_u64()])
+        let session: u64 = if s.slip is .OneMemory { 1 } else { home + 1 }
+        if s.slip is .EveryDrawing { s.herald.end(session) }
+        if s.slip is .Backwards && seen != s.state.told[home] { s.herald.end(session) }
+        let now: Option<arterial.view.Spoken> = if seen == 0 { .None } else { .Some(.{ order: seen.to_u64(), text: "New message $seen" }) }
+        s.state.said = if s.herald.hear_message(session, now) is .Some(text) { if text == "New message $seen" { seen } else { 99 } } else { 0 }
+        if s.state.said != 0 { s.state.told[home] = seen }
+    }
+    fn observe(s: Self) -> NewMail { s.state }
+}
+
+test "a message is announced once, by its own community, and never an older one after it" {
+    let spec = verify.spec<NewMailModel, NewMail, NewMailEvent>(NewMailModel {})
+    let space = spec.explore(.{ name: "messages", deadlock: false })
+    let s = NewMailStage { herald: Herald {}, state: NewMail {}, slip: .None }
+    spec.try_conform(space, mut s, .{ name: "messages" }).assert_proved()
+    for (what, slip) in [("said with every drawing", NewMailSlip.EveryDrawing), ("an older message after a newer one", .Backwards), ("one community silences the other", .OneMemory)] {
+        s.slip = slip
+        verify.breaks(what, spec.try_conform(space, mut s, .{ name: "messages" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
 }

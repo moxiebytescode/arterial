@@ -3,8 +3,8 @@
 Blood draws the whole desktop on a canvas with its own `ui`, through the `ui.web` adapter at the commit in
 `package.lock`. The browser supplies the canvas, keyboard, clipboard, files, storage and network.
 
-**Status:** the package and its message exist. The loop, the exports, the bundle and the page described below are
-being built, and no page uses them yet.
+**Status:** `web/native/bundle` builds a page of its own. The gate, Chat, Files, Directory, Pulse, Settings, Apps, what
+lies over the windows and the dialogs are drawn in it. The page that people use is still the other one.
 
 ## Views
 
@@ -53,7 +53,7 @@ closed or opened again, or twice. `errands.blood` decides who still hears it, an
 `answer.over()` says whether anybody still listens. A browser part asks it after each `await`, and then stops the camera
 or drops the bytes. An order never calls into Blood while Blood is running.
 
-Areas: `Gate`, `Chat`, `Files`, `Dialog`, `Shell`.
+Areas: `gate`, `chat`, `files`, `dialog`, `side`, `shell`. `answer.home` is the community that asked, or nothing for the gate.
 
 ## The desktop around the panes
 
@@ -203,13 +203,18 @@ as live. So a pane shows what just happened with `look.status`, and the loop has
 
 1. After the last drawing of a turn, the loop gives `look.news(decl)` to its `Herald`, with the session on screen.
 2. The `Herald` returns what is new: a text that appeared or changed. It is said once, not with every drawing, and not
-   again after another community was on screen. What a session shows when it is first drawn is not news. If a text
+   again after another community was on screen. What a session shows when it is first drawn is not news, except the
+   community's own notice, `notice_words`: that somebody was removed is new to whoever comes there. If a text
    changed while another community was on screen, it is said when its own comes back.
 3. A text that goes and comes back is said again, because something happened again. One that only moves, as notices do
    on a phone, or that comes at two places at once, is said once.
+   The answer to a press is an exception. If a second copy or a form that is still wrong ends with the words that are there
+   already, the loop calls `Herald.again` with them, and they are said once more. `outcome.blood` finds the words.
 4. What the page shows whatever community is on screen, such as a file that failed in another one, is no status. The loop
    gives its words to `Herald.hear_page`, which knows no change of community.
-5. `host_native_say` hands each text to `nativeAnnounce` in the page. That belongs to `web/native/input`. It only touches
+5. A new message is announced in the words of the signed view, `Views.spoken`. `Herald.hear_message` says each once, and
+   never an older one after a newer one of the same community.
+6. `host_native_say` hands each text to `nativeAnnounce` in the page. That belongs to `web/native/input`. It only touches
    the page, because Blood is still running, and nothing else may put these texts in a live region.
 
 A status never contains a password, a key or an invite. The words would go into the page, where other software reads
@@ -222,7 +227,11 @@ The numbers are in `message.blood`: composer 1, source editor 2, picture 3, came
 
 ## Files
 
-- The loop, the exports in `web/wasm/native.blood`, `web/native/bundle`, the changes to the pinned adapter and the
-  canvas fonts belong together. Each change to the adapter is a replacement that has to match exactly once.
+- The loop is `web/native/wasm/exports.blood`, with `turn.blood`, `road.blood` and `gate_room.blood`, which have the tests. Each
+  change to the pinned adapter, in `web/native/adapter` and `web/native/input/js/adapter.json`, is a replacement that has
+  to match exactly once. Those of the input come first.
+- `web/native/js/bridge.js` runs the page: it starts Blood and the canvas, carries orders out, and tells Blood what only the
+  page knows. Lost graphics start again without losing what is on the canvas.
 - Browser parts of a pane are `web/native/js/<area>.js`.
-- `web/native/bundle [OUT.html]` will write `build/native.html`, and never `build/arterial.html`.
+- `web/native/bundle [OUT.html]` writes `build/native.html`, and never `build/arterial.html`. `web/native/check-build
+  [PAGE [CONNECT]]` checks it. For a page with a network, `CONNECT` is what `build/embed network CONF [public]` prints.

@@ -1,0 +1,315 @@
+// Puts the canvas that Blood draws over the page. Blood runs once, for the canvas and for everything else, so the
+// adapter of `ui.web` gets that running module under the names it expects.
+const NATIVE_START_MS = 30000;
+const nativeUi = {tab:0n, canvas:0n, frames:null, woken:false, stepping:false, lost:0, facts:"", place:"", tor:null};
+
+const nativeExports = () => {
+  const run = name => (...args) => call("app_native_" + name,...args);
+  const reads = ["quads","tris","icons","runs","glyphs","strokes","images","clips","text","controls","names","surfaces"];
+  return {
+    get memory() { return wasm.memory; },
+    blood_alloc: wasm.blood_alloc,
+    blood_free: wasm.blood_free,
+    open_surface(...size) {
+      // After lost graphics, what was on the canvas goes on.
+      if (nativeUi.canvas) call("app_native_again",nativeUi.canvas,...size);
+      else nativeUi.canvas = call("app_native_open",...size);
+      nativeUi.facts = "";
+      nativeFacts();
+      return nativeUi.canvas;
+    },
+    step_surface(...event) {
+      return nativeCall("step",...event);
+    },
+    edit_surface(...change) {
+      return nativeCall("edit",...change);
+    },
+    // Blood keeps the canvas as long as the page.
+    close_surface() {},
+    ...Object.fromEntries(reads.map(name => ["read_surface_" + name,run(name)])),
+  };
+};
+
+// Something changed outside a step: a message came, or a second passed. Several changes make one frame. Blood may be
+// running, and cannot be called again before it is done.
+function wakeNative() {
+  if (nativeUi.stepping || nativeUi.woken || !nativeUi.frames) return;
+  nativeUi.woken = true;
+  queueMicrotask(() => {
+    nativeUi.woken = false;
+    if (stopped || !nativeUi.frames) return;
+    call("app_native_changed",nativeUi.canvas);
+    nativeUi.frames.step();
+  });
+}
+
+// Runs Blood for the canvas. What it asked the page for comes right after, in the call stack of the press, so a browser
+// still counts it as one. An order may open a community or a dialog, and so make Blood draw again.
+function nativeCall(name,...args) {
+  const outer = nativeUi.stepping;
+  nativeUi.stepping = true;
+  try { return call("app_native_" + name,...args); } finally {
+    nativeUi.stepping = outer;
+    if (!outer) runNativeOrders();
+  }
+}
+const nativeQueue = [], nativeAreas = ["shell","chat","files","dialog","gate","side"];
+function runNativeOrders() {
+  for (const [ticket,area,text] of nativeQueue.splice(0)) {
+    if (stopped) return;
+    // `news` is what the pane hears. An order that has nothing to tell only ends.
+    const say = last => (news = null) => {
+      if (stopped) return;
+      nativeCall("answer",nativeUi.canvas,ticket,Number(last),utf8.encode(news === null ? "" : JSON.stringify(news)));
+      wakeNative();
+    };
+    const answer = say(true);
+    answer.more = say(false);
+    // The community that asked. It need not be on screen.
+    answer.home = [...homes.values()].find(home => home.tab === call("app_native_whose",nativeUi.canvas,ticket));
+    answer.over = () => stopped || !call("app_native_waits",nativeUi.canvas,ticket);
+    // Only for a file that Files wants to show.
+    answer.preview = bytes => {
+      if (stopped) return;
+      nativeCall("preview",nativeUi.canvas,ticket,utf8.encode(JSON.parse(text).key),Number(!!bytes),bytes || new Uint8Array());
+      wakeNative();
+    };
+    const carry = nativeOrders[nativeAreas[area]];
+    if (!carry) { console.warn("Not on the canvas yet: " + nativeAreas[area]); answer(); continue; }
+    try {
+      const done = carry(JSON.parse(text),answer);
+      done?.catch?.(crash);
+    } catch (error) { crash(error); }
+  }
+}
+const nativeDialogs = new Map();
+// What the page does itself. A dialog of its own lies above the canvas.
+const nativeOrders = {
+  shell({name,arg},answer) {
+    if (name === "community") {
+      const home = homes.get(handle(arg));
+      if (home) showHome(home);
+    }
+    else if (name === "lock") {
+      nativeCall("lock",nativeUi.canvas,BigInt(Math.ceil(performance.now())));
+      $("lock").click();
+    }
+    else if (name === "copy") navigator.clipboard.writeText(arg).catch(console.warn);
+    else if (name === "tor-retry") nativeRetryTor();
+    else console.warn("Not on the canvas yet: " + name);
+    answer();
+  },
+  dialog(order,answer) {
+    const home = answer.home;
+    if (!home) return answer();
+    if (!nativeDialogs.has(home)) nativeDialogs.set(home,dialogOrders(nativeDialogPage(home)));
+    return nativeDialogs.get(home)(order,answer);
+  },
+  side({act,text},answer) {
+    if (act === "copy") return navigator.clipboard.writeText(text).then(() => answer({ok:true}),() => answer({ok:false}));
+    // The browser asks the member during this press.
+    if (act === "allow") allowNotifications(tab).catch(crash);
+    else if (act === "read-lost") front.readLost().catch(crash);
+    answer();
+  },
+};
+
+// How far local time is ahead of UTC, and since when, for the last two years. A message can be from another season.
+let nativeSeasonsOf = [0,[]];
+function nativeSeasons() {
+  const day = 86400000, today = Math.floor(Date.now()/day);
+  if (nativeSeasonsOf[0] === today) return nativeSeasonsOf[1];
+  const ahead = at => -new Date(at).getTimezoneOffset(), found = [{at:0,ahead:ahead((today-730)*day)}];
+  for (let d = today-730; d <= today; d++) {
+    if (ahead(d*day) === ahead((d+1)*day)) continue;
+    let [low,high] = [d*day,(d+1)*day];
+    while (high-low > 1000) { const middle = Math.floor((low+high)/2); if (ahead(middle) === ahead(d*day)) low = middle; else high = middle; }
+    found.push({at:Math.round(high/60000)*60000,ahead:ahead(high)});
+  }
+  nativeSeasonsOf = [today,found];
+  return found;
+}
+
+// What the desktop shows and only the page knows. Compared as text, so that nothing is drawn again for the same facts.
+function nativeFacts() {
+  if (stopped || !nativeUi.canvas) return;
+  const typing = document.documentElement.hasAttribute("data-short") && document.activeElement?.matches("#access textarea, #access-overlay textarea");
+  const facts = [clock.textContent, matchMedia("(pointer: coarse)").matches, !!typing, JSON.stringify(front?.onion() || ""),
+    JSON.stringify({mark:String(front?.auth.rev ?? ""),has_invites:!!front?.auth.invites?.length,
+      seasons:nativeSeasons(),keys:!!vault?.used,tor:nativeUi.tor,by:introduction().by ?? ""})];
+  if (JSON.stringify(facts) === nativeUi.facts) return;
+  nativeUi.facts = JSON.stringify(facts);
+  const [time,coarse,short,onion,about] = facts;
+  call("app_native_facts",nativeUi.canvas,utf8.encode(time),Number(coarse),Number(short),utf8.encode(onion),utf8.encode(about));
+  wakeNative();
+}
+
+// The dialogs count time by themselves, and know of a community what `Shell` doesn't.
+function nativeSecond() {
+  if (stopped || !nativeUi.canvas) return;
+  const now = BigInt(Math.ceil(performance.now()));
+  if (front?.tab && front.tab === nativeUi.tab && typeof nativeDialogPlace !== "undefined") {
+    const place = JSON.stringify(nativeDialogPlace(front)), known = String(front.tab) + place;
+    if (known !== nativeUi.place) {
+      nativeUi.place = known;
+      nativeCall("dialogs",nativeUi.canvas,now,utf8.encode(place));
+      wakeNative();
+    }
+  }
+  if (nativeCall("tick",nativeUi.canvas,now)) wakeNative();
+  nativeFacts();
+}
+
+// A trap in Blood ends the session like everywhere else. A lost graphics device only takes the picture, so the canvas
+// starts again with what Blood holds. One that keeps failing would do so forever.
+function nativeFailed(error) {
+  if (stopped) return;
+  nativeUi.frames = null;
+  if (error instanceof WebAssembly.RuntimeError || ++nativeUi.lost > 3) return crash(error);
+  console.warn(error);
+  startNative().catch(crash);
+}
+
+// Elements of the page that lie where Blood left room for them, by the number of the place.
+const nativePlaces = new Map();
+function nativePlace(slot, element) {
+  nativePlaces.get(slot)?.remove();
+  nativePlaces.delete(slot);
+  if (!element) return;
+  Object.assign(element.style,{position:"absolute",display:"none"});
+  nativePlaces.set(slot,element);
+  $("surface").append(element);
+  wakeNative();
+}
+
+// Opens the sessions of a profile that is saved, for the gate. A Tor community is open at once, and hears nobody before
+// its line is up.
+function nativeOpen({ats,action,dial}, answer) {
+  openProfile(ats,action);
+  if (stopped) return;
+  if (dial) front.dial(1,true);
+  const line = front.tor && torLine;
+  if (!line || line.up) return answer({Opened:{tor:false}});
+  answer.more({Opened:{tor:true}});
+  const since = performance.now();
+  const tell = up => ({Tor:{stage:up ? "" : line.client?.stage || "",retry:!up && !!line.client?.canRetry,seconds:Math.floor((performance.now()-since)/1000),up}});
+  const timer = setInterval(() => {
+    if (answer.over()) return end();
+    answer.more(tell(false));
+  },1000);
+  function end() { clearInterval(timer); line.changed.delete(changed); }
+  function changed(ready) {
+    if (!ready) return;
+    end();
+    if (!answer.over()) answer(tell(true));
+  }
+  line.changed.add(changed);
+  answer.more(tell(false));
+}
+// A link that came while the page was open. Only the gate can use one.
+function nativePasted(link) {
+  if (stopped || !nativeUi.canvas) return;
+  nativeCall("pasted",nativeUi.canvas,utf8.encode(link));
+  wakeNative();
+}
+function nativeRetryTor() {
+  if (!stopped && torLine && !torLine.up && torLine.client?.canRetry) torLine.client.retry();
+}
+
+// The picture of a file lies where Blood left room for it. js/files.js has it.
+const NATIVE_PICTURE = 3;
+function nativePainted(frame, ink) {
+  for (const [slot,element] of nativePlaces) {
+    const at = frame.surfaces.find(s => s.slotId === slot && s.visible);
+    element.style.display = at ? "block" : "none";
+    if (at) ["left","top","width","height"].forEach((side,i) => { element.style[side] = at.rect[i] + "px"; });
+  }
+  const at = frame.surfaces.find(s => s.slotId === NATIVE_PICTURE && s.visible);
+  if (!at || typeof nativePicture === "undefined") return;
+  const scale = ink.canvas.width / innerWidth, [x,y,w,h] = at.rect, clip = at.clip;
+  ink.save();
+  ink.setTransform(scale,0,0,scale,0,0);
+  ink.beginPath();
+  ink.rect(...clip);
+  ink.clip();
+  nativePicture.draw(ink,x,y,w,h);
+  ink.restore();
+}
+
+const NATIVE_FONTS = ['400 14px "OpenMono Kinky"','700 14px "OpenMono Kinky"','500 14px "OpenMono Cond"'];
+async function startNative() {
+  // Text is painted once, not again when its font arrives.
+  await Promise.all(NATIVE_FONTS.map(font => document.fonts.load(font)));
+  nativeUi.frames = await native_host.start({exports:nativeExports(),fail:nativeFailed,painted:nativePainted,captureScroll:true});
+  for (const words of nativeSaid.splice(0)) nativeAnnounce(words);
+}
+
+// What a screen reader is to say. Blood calls this in the middle of a step, so it only touches the page. The first words
+// can come before the canvas is ready.
+const nativeSaid = [];
+function nativeAnnounce(words) {
+  if (nativeUi.frames) nativeUi.frames.announce(words);
+  else nativeSaid.push(words);
+}
+
+// Until every pane is drawn by Blood, the page behind the canvas goes on as before, out of sight and out of reach.
+{
+  const behind = showHome;
+  showHome = home => {
+    behind(home);
+    if (stopped || !tab) return;
+    nativeUi.tab = tab;
+    nativeCall("show",nativeUi.canvas,tab);
+    nativeSecond();
+    nativeFacts();
+    wakeNative();
+  };
+  // Plain HTML, since Blood may be what failed. The words are fixed: an error can quote what somebody typed.
+  const end = stop;
+  stop = (title,words) => {
+    if (stopped) return;
+    end(title,words);
+    nativeUi.frames = null;
+    const again = Object.assign(document.createElement("button"),{textContent:"Reload",onclick:() => location.reload()});
+    $("stopped").append(again);
+    again.focus();
+  };
+  // The gate is on the canvas too, so it comes before any profile. js/gate.js loads what it needs.
+  boot = async () => {
+    let late;
+    try {
+      if (!await startBlood()) return;
+      nativeUi.tor = [null,"Private","Public"][torKind()] ?? null;
+      document.body.dataset.native = "yes";
+      for (const id of ["bar","communities","shelf","desktop","gate"]) $(id).inert = true;
+      await Promise.race([startNative(),new Promise((_,reject) => { late = setTimeout(() => reject(Error("The canvas did not start")),NATIVE_START_MS); })]);
+    } catch (error) {
+      console.error(error);
+      return stop("Arterial could not start","This browser could not load or draw it. Nothing was opened or changed. Reload, or try a recent browser.");
+    } finally { clearTimeout(late); }
+    loading();
+    // From here on Blood says what it waits for, also for Tor. The page's own screens would lie over it.
+    loading = connectingScreen = () => {};
+    nativeFacts();
+    document.body.dataset.ready = "yes";
+  };
+  const noticed = fileNotice;
+  fileNotice = (at,before) => {
+    noticed(at,before);
+    if (stopped || !nativeUi.canvas) return;
+    nativeCall("file",nativeUi.canvas,at,utf8.encode(before || ""));
+    wakeNative();
+  };
+  setInterval(nativeSecond,1000);
+  // A mouse or a finger came. The fields change their size with it.
+  matchMedia("(pointer: coarse)").addEventListener("change",nativeFacts);
+  // `ui` exports a callback for windows of the computer, and that brings these along. On a canvas nothing calls them. If
+  // something does, the page has to stop, because no window is there.
+  for (const name of ["a11y_update","font_metrics","gpu_fence","measure_text","present_frame","set_ime_cursor","set_overlay_hits","toggle_fullscreen"])
+    env["blood_ui_" + name] = () => { throw Error("Blood asked for a window of the computer: " + name); };
+  env.host_native_order = (ticket, area, text, n) => { nativeQueue.push([ticket,area,string(text,n)]); };
+  env.host_native_zone = ms => BigInt(zoneSeconds(ms));
+  env.host_native_say = (words, n) => nativeAnnounce(string(words,n));
+  const painted = env.host_paint;
+  env.host_paint = (...pane) => { painted(...pane); wakeNative(); };
+}

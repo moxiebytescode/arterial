@@ -1,0 +1,125 @@
+/// A press is carried out once, and the picture that comes back shows what it did. The model has a number and the number
+/// on screen. The code draws two buttons and a text with the real `ui.web`, and reads the text back from the canvas.
+namespace arterial.native
+
+@derive(Copy, Eq, Hash, Show)
+priv struct TallySum { value: u64, seen: u64 }
+
+/// `More` and `Twice` do not commute, so the order counts as well. `News` arrives from outside, and shows after `Wake`.
+@derive(Copy, Eq, Hash, Show)
+priv enum TallyPress { More, Twice, News, Wake }
+
+@derive(Copy)
+priv struct TallyModel {}
+
+impl verify.Named<TallyPress> for TallyModel { fn action_name(_m: Self, p: TallyPress) -> str { "$p" } }
+impl verify.Model<TallySum, TallyPress> for TallyModel {
+    fn init(_m: Self, mut out: Vec<TallySum>) { out.push(TallySum { value: 1, seen: 1 }) }
+    fn actions(_m: Self, _s: TallySum, mut out: Vec<TallyPress>) { for p in [TallyPress.More, .Twice, .News, .Wake] { out.push(p) } }
+    fn step(_m: Self, s: TallySum, p: TallyPress) -> Option<TallySum> {
+        let value = match p { .More => (s.value + 1) % 7, .Twice => s.value * 2 % 7, .News => (s.value + 3) % 7, .Wake => s.value }
+        .Some(TallySum { value, seen: if p == .News { s.seen } else { value } })
+    }
+}
+
+@derive(Copy, Eq)
+priv enum TallySlip { None, DrawsOnce, ActsTwice, Forgets, KeepsOld }
+
+priv struct Tally { value: u64, asked: Vec<Msg>, seen: u64 }
+priv struct TallyBoard { surface: ui.web.Surface<Msg>, desk: Tally, ids: Vec<u64>, clock: u64, press: Option<u64> = .None, slip: TallySlip }
+
+priv fn draw_tally(d: Tally, mut v: ui.View<Msg>) {
+    v.col("all", ui.Box { h: .Fill }) { mut v =>
+        v.button("more", "More", .Act { name: "more", arg: "" })
+        v.button("twice", "Twice", .Act { name: "twice", arg: "" })
+        v.text("sum", "sum ${d.value}", ui.StyleId.none())
+    }
+}
+priv fn hear_tally(mut d: Tally, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> { d.asked.push(move m); move c }
+
+priv fn TallyBoard.new(slip: TallySlip) -> TallyBoard {
+    let b = TallyBoard { surface: ui.web.Surface.open<Msg>(800.0, 600.0, true), desk: Tally { value: 1, asked: [], seen: 0 }, ids: [], clock: 0, slip }
+    let first = b.surface.step_with(mut b.desk, 0, 0, 0, 0, 0, draw_tally, hear_tally)
+    let blank = ui.engine.A11yNode {
+        id: 0, parent: 0, x: 0.0, y: 0.0, w: 0.0, h: 0.0, label_at: 0, label_len: 0, value_at: 0, value_len: 0
+        pos_in_set: 0, set_size: 0, role: 0, flags: 0, reserved: 0, pad: 0
+    }
+    let nodes = Vec.filled<ui.engine.A11yNode>(first.controls.to_u64(), blank)
+    let _ = b.surface.copy_controls(mut nodes)
+    b.ids = nodes.map({ n => n.id })
+    b.look(first)
+    b
+}
+
+/// What a person reads on the canvas.
+priv fn TallyBoard.look(mut b: TallyBoard, h: ui.web.FrameHeader) {
+    let bytes = Vec.filled<u8>(h.text_bytes.to_u64(), 0)
+    let _ = b.surface.copy_text(mut bytes)
+    let words = std.text.from_utf8_lossy(bytes)
+    b.desk.seen = 99
+    for n in 0..7u64 { if words.contains("sum $n") { b.desk.seen = n } }
+}
+
+priv fn step_tally(mut w: TallyBoard, first: bool) -> Vec<Msg> {
+    if first || w.slip != .DrawsOnce {
+        if (!first || w.press is .None) && w.slip != .KeepsOld { w.surface.win.invalidate() }
+        let press: Option<u64> = if first { w.press } else { .None }
+        let (kind, act, id) = if press is .Some(i) { (ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_PRESS, w.ids[i]) } else { (0u32, 0u32, 0u64) }
+        let h = w.surface.step_with(mut w.desk, w.clock, kind, act, id.to_u32().to_i32(), (id >> 32).to_u32().to_i32(), draw_tally, hear_tally)
+        w.look(h)
+    }
+    std.mem.replace(mut w.desk.asked, [])
+}
+
+priv fn act_tally(mut w: TallyBoard, move m: Msg) {
+    let times: u64 = match w.slip { .ActsTwice => 2, .Forgets => 0, _ => 1 }
+    for _ in 0..times {
+        if m is .Act { name, .. } { w.desk.value = if name == "more" { (w.desk.value + 1) % 7 } else { w.desk.value * 2 % 7 } }
+    }
+}
+
+priv fn TallyBoard.play(mut b: TallyBoard, press: Option<u64>) {
+    b.clock += 1000
+    b.press = press
+    let _ = turn<TallyBoard>(mut b, step_tally, act_tally)
+}
+
+impl verify.Sut<TallySum, TallyPress> for TallyBoard {
+    fn reset(mut b: Self) { b = TallyBoard.new(b.slip) }
+    fn apply(mut b: Self, p: TallyPress) fails { verify.Refused } {
+        match p {
+            .More => b.play(.Some(0))
+            .Twice => b.play(.Some(1))
+            .News => b.desk.value = (b.desk.value + 3) % 7
+            .Wake => b.play(.None)
+        }
+    }
+    fn observe(b: Self) -> TallySum { TallySum { value: b.desk.value, seen: b.desk.seen } }
+}
+
+test "a press is carried out once, and the picture shows what it did" {
+    let spec = verify.spec<TallyModel, TallySum, TallyPress>(TallyModel {})
+    let space = spec.explore(.{ name: "turn", deadlock: false })
+    let real = TallyBoard.new(.None)
+    spec.try_conform(space, mut real, .{ name: "turn" }).assert_proved()
+    for (name, slip) in [("show the picture from before", TallySlip.DrawsOnce), ("carry out a press twice", .ActsTwice), ("forget a press", .Forgets), ("trust that ui sees every change", .KeepsOld)] {
+        let broken = TallyBoard.new(slip)
+        verify.breaks(name, spec.try_conform(space, mut broken, .{ name: "turn" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+priv fn step_late(mut w: Vec<str>, first: bool) -> Vec<Msg> {
+    w.push(if first { "event" } else { "again" })
+    [.Act { name: if first { "press" } else { "timer" }, arg: "" }]
+}
+priv fn step_quiet(mut w: Vec<str>, _first: bool) -> Vec<Msg> { w.push("event"); [] }
+priv fn act_late(mut w: Vec<str>, move m: Msg) { if m is .Act { name, .. } { w.push(name.clone()) } }
+
+test "what a second drawing asks for is carried out, and one more turn is due" {
+    let world: Vec<str> = []
+    assert turn<Vec<str>>(mut world, step_late, act_late)
+    assert world == ["event", "press", "again", "timer"].to_vec()
+    let quiet: Vec<str> = []
+    assert !turn<Vec<str>>(mut quiet, step_quiet, act_late)
+    assert quiet == ["event"].to_vec()
+}

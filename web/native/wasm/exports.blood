@@ -1,0 +1,787 @@
+/// What the browser half of `ui.web` calls, by its names with `app_native_` in front. A step ends before anything that
+/// somebody did is carried out, so no pane is drawn half changed.
+namespace arterial.native.wasm
+
+extern service Page {
+    /// Something for the page to do. It waits until this step is over, and then runs in the same call stack, so a press
+    /// is still a press. `ticket` comes back with the answer.
+    fn order(ticket: u64, area: u32, text: [u8]) = "host_native_order";
+    /// How many seconds east of UTC the member's clock is at a time in milliseconds.
+    fn zone(ms: u64) -> i64 = "host_native_zone";
+}
+
+/// An order for the page itself.
+@derive(std.Json)
+priv struct Wish { name: str, arg: str }
+
+/// An order for the browser's part of Files. `limit` is in bytes.
+@derive(std.Json)
+priv struct FileWish { name: str, key: str = "", dir: str = "", limit: u64 = 0 }
+
+extern service Voice {
+    /// Has a screen reader say this. The page may not call Blood from it.
+    fn say(text: [u8]) = "host_native_say";
+}
+
+/// What the page knows of the member's place in the community on the canvas.
+@derive(std.Json)
+priv struct About { mark: str = "", has_invites: bool = false, seasons: Vec<Season> = [], keys: bool = false, tor: Option<arterial.web.Reach> = .None, by: str = "" }
+
+/// From `at`, local time is `ahead` minutes ahead of UTC.
+@derive(Copy, std.Json)
+priv struct Season { at: u64, ahead: i64 }
+
+/// What is kept for a community beside its `Shell`.
+priv struct Place { tab: u64, session: u64, desk: arterial.native.Desktop = arterial.native.Desktop.new(), talk: arterial.native.Talk = arterial.native.Talk.new(), side: arterial.native.Side, dialogs: arterial.native.Dialogs = arterial.native.Dialogs.new(), apps: arterial.native.apps.Pane = arterial.native.apps.Pane.new() }
+
+/// The one canvas. `tab` is the community on it, or 0 before there is one.
+priv struct Canvas {
+    surface: ui.web.Surface<arterial.native.Msg>
+    tab: u64 = 0
+    /// While it is there, no community is drawn, also if one is open already.
+    door: Option<arterial.native.GateRoom> = .None
+    errands: arterial.native.Errands
+    /// Each community that was on the canvas.
+    places: Vec<Place> = []
+    herald: arterial.native.Herald
+    notices: arterial.native.Notices = arterial.native.Notices.new()
+    /// The page's clock, which stands still while the computer sleeps, in milliseconds.
+    mono: u64 = 0
+    /// What the signed view says of the newest message in the open conversation.
+    message: Option<arterial.view.Spoken> = .None
+    /// The row of the drawer that was opened. The next drawing has what it leads to.
+    topic: Option<arterial.web.Topic> = .None
+    size: ui.Size
+    facts: arterial.native.Facts = arterial.native.Facts {}
+    about: About = About {}
+    /// Something happened to the community since its panes were last told.
+    stale: bool = true
+    /// Where Chat wants the keyboard after the next drawing, and the conversation that is open.
+    spot: Option<arterial.native.Spot> = .None
+    /// The node that Files is drawn under, and where Files wants the keyboard: the first of these that there is.
+    under: ui.Id = ui.Id.none()
+    wants: Vec<ui.Id> = []
+    /// The file that Files wants to show.
+    due: Option<str> = .None
+    /// How far Files was scrolled when it was last drawn.
+    scrolled: f32 = 0.0
+    peer: str = ""
+}
+
+/// Which of `places` is on the canvas. It opens a session for a new one.
+priv fn Canvas.place(mut c: Canvas) -> u64 { let tab = c.tab; c.place_of(tab) }
+priv fn Canvas.place_of(mut c: Canvas, tab: u64) -> u64 {
+    for i in 0..c.places.len() { if c.places[i].tab == tab { return i } }
+    c.places.push(Place { tab, session: c.errands.begin(), side: arterial.native.Side.new() })
+    c.places.len() - 1
+}
+
+/// The community that is drawn, or 0 while the gate is.
+priv fn Canvas.on(c: Canvas) -> u64 { if c.door is .Some(_) { 0 } else { c.tab } }
+
+/// One step: the community as it is drawn, and what somebody did.
+priv struct Seen { tab: arterial.wasm.Tab, desk: arterial.native.Desktop, talk: arterial.native.Talk, side: arterial.native.Side, dialogs: arterial.native.Dialogs, apps: arterial.native.apps.Pane, notices: arterial.native.Notices, about: About, window: arterial.web.Window, scrolled: f32, when: str, phone: bool }
+priv struct Frame { seen: Option<Seen>, door: Option<arterial.native.GateRoom> = .None, size: ui.Size, facts: arterial.native.Facts, asked: Vec<arterial.native.Msg> = [] }
+
+priv fn draw(f: Frame, mut v: ui.View<arterial.native.Msg>) {
+    if f.door is .Some(d) {
+        v.stack("all", ui.Box { w: .Fill, h: .Fill }) { mut v => arterial.native.gate_room(d, mut v, f.size) }
+        return
+    }
+    let .Some(s) = f.seen else { return }
+    v.stack("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        arterial.native.desktop(s.desk, s.tab.shell, s.window, f.facts, mut v) { mut v, app, size =>
+            v.scope("pane", { move m => arterial.native.Msg.Inside { app, what: Box.new(move m) } }) { mut v => pane(s, app, size, mut v) }
+        }
+        arterial.native.desktop_over(s.desk, mut v) { mut v, over, size => above(s, over, size, mut v) }
+        arterial.native.chat_dialogs(s.tab.shell, s.talk, mut v)
+        arterial.native.dialogs(s.dialogs, mut v)
+        arterial.native.desktop_notice(s.desk, mut v) { mut v, size => arterial.native.notices(s.notices, s.tab.shell, mut v, size) }
+    }
+}
+
+/// The member's menu, the alerts or Help.
+priv fn above(s: Seen, over: arterial.native.Over, size: ui.Size, mut v: ui.View<arterial.native.Msg>) {
+    match over {
+        .Nothing => {}
+        .Menu => arterial.native.profile_menu(s.tab.shell, s.side, mut v, size)
+        .Alerts => arterial.native.alerts(s.tab.shell, s.side, mut v, size)
+        .Help(topic) => arterial.native.help(topic, s.about.tor, arterial.native.introduced(s.about.by), mut v, size)
+    }
+}
+
+/// What is in a window.
+priv fn pane(s: Seen, app: arterial.web.Program, size: ui.Size, mut v: ui.View<arterial.native.Msg>) {
+    match app {
+        .Chat => arterial.native.chat(s.tab.shell, s.talk, size, mut v)
+        .Files => arterial.native.files(s.tab.shell, mut v, size, s.when, s.scrolled, s.phone)
+        .Directory => arterial.native.directory(s.tab.shell, mut v, size, s.talk.has_invites)
+        .Pulse => arterial.native.pulse(s.tab.shell, s.side, mut v, size)
+        .Settings => arterial.native.settings(s.tab.shell, s.side, mut v, size)
+        .Apps => v.scope("own", { move m => arterial.native.Msg.App(move m) }) { mut v => arterial.native.apps.view(s.apps, s.tab.shell.workshop, mut v, size, s.phone) }
+    }
+}
+
+priv fn hear(mut f: Frame, move m: arterial.native.Msg, move c: ui.Cmds<arterial.native.Msg>) -> ui.Cmds<arterial.native.Msg> {
+    f.asked.push(move m)
+    move c
+}
+
+@export("app_native_open")
+pub fn open(width: f32, height: f32, reduced: bool) -> u64 {
+    let errands = arterial.native.Errands.new()
+    let door = arterial.native.GateRoom.new(errands.begin())
+    std.hot.box_new<Canvas>(Canvas {
+        surface: ui.web.Surface.open<arterial.native.Msg>(width, height, reduced)
+        door: .Some(door), errands, herald: arterial.native.Herald.new(), size: ui.Size { w: width, h: height }
+    })
+}
+
+/// The browser lost its graphics and starts them again. What is on the canvas stays as it was.
+@export("app_native_again")
+pub fn again(canvas: u64, width: f32, height: f32, reduced: bool) {
+    let c = std.hot.box_take<Canvas>(canvas)
+    c.surface = ui.web.Surface.open<arterial.native.Msg>(width, height, reduced)
+    c.size = ui.Size { w: width, h: height }
+    c.stale = true
+    std.hot.box_put<Canvas>(canvas, move c)
+}
+
+/// A link that was opened or pasted while the page was here already. Without the gate it means nothing.
+@export("app_native_pasted")
+pub fn pasted(canvas: u64, link: [u8]) needs { Page } {
+    let c = std.hot.box_take<Canvas>(canvas)
+    let text = std.text.from_utf8_lossy(link)
+    c.at_door({ mut d => d.tell(.Pasted(text.clone())) })
+    c.surface.win.invalidate()
+    std.hot.box_put<Canvas>(canvas, move c)
+}
+
+/// Lets something happen at the gate, if it is still there, and has the page do what it asks for.
+priv fn Canvas.at_door(mut c: Canvas, body: |mut arterial.native.GateRoom| -> ()) needs { Page } {
+    let .Some(d) = std.mem.replace(mut c.door, .None) else { return }
+    body(mut d)
+    let session = d.session
+    while d.take_order() is .Some(ask) {
+        match ask {
+            .Drop => c.errands.drop_all(session, .Gate)
+            .Also(.RetryTor) | .Instead(.RetryTor) => c.order_of(session, .Shell, .Also(std.json.encode(Wish { name: "tor-retry", arg: "" })))
+            .Also(o) => c.order_of(session, .Gate, .Also(std.json.encode(o)))
+            .Instead(o) => c.order_of(session, .Gate, .Instead(std.json.encode(o)))
+        }
+    }
+    // The desktop is next. Nothing that the gate waited for matters any more.
+    if d.gate.is_done() { c.errands.end(session); c.herald.end(session); c.stale = true } else { c.door = .Some(move d) }
+}
+
+/// Puts a community on the canvas, or none.
+@export("app_native_show")
+pub fn show(canvas: u64, tab: u64) needs { arterial.wasm.Host } {
+    let c = std.hot.box_take<Canvas>(canvas)
+    if c.tab != 0 && c.tab != tab && c.door is .None {
+        // A window that is under the hand stays where it is.
+        let (at, old) = (c.place(), c.tab)
+        let t = std.hot.box_take<arterial.wasm.Tab>(old)
+        let left = c.places[at].desk.leave(mut t.shell)
+        std.hot.box_put<arterial.wasm.Tab>(old, move t)
+        if left is .Some(_) { arterial.wasm.save_windows(old) }
+    }
+    c.tab = tab
+    c.stale = true
+    c.surface.win.invalidate()
+    std.hot.box_put<Canvas>(canvas, move c)
+}
+
+/// Files of a community are saved, or failed. It may be another one than on the canvas, and then the page says so.
+/// `before` is what its notice said before that.
+@export("app_native_file")
+pub fn file(canvas: u64, tab: u64, before: [u8]) {
+    let c = std.hot.box_take<Canvas>(canvas)
+    let session = c.places[c.place_of(tab)].session
+    std.hot.with_box<arterial.wasm.Tab, ()>(tab, { t => c.notices.file(session, t.shell, std.text.from_utf8_lossy(before)) })
+    c.stale = true
+    c.surface.win.invalidate()
+    std.hot.box_put<Canvas>(canvas, move c)
+}
+
+/// Something changed that nobody did on the canvas: a message came, or a second passed. The next step draws it.
+@export("app_native_changed")
+pub fn changed(canvas: u64) { std.hot.with_box_mut<Canvas, ()>(canvas, { mut c => c.stale = true; c.surface.win.invalidate() }) }
+
+/// What only the page knows. `onion` is empty without Tor, and otherwise what `app_onion` told the page, as JSON.
+@export("app_native_facts")
+pub fn facts(canvas: u64, clock: [u8], coarse: bool, typing: bool, onion: [u8], about: [u8]) {
+    let words = (try std.json.decode<arterial.web.OnionWords>(std.text.from_utf8_lossy(onion))).ok()
+    let more = (try std.json.decode<About>(std.text.from_utf8_lossy(about))).ok() ?? About {}
+    std.hot.with_box_mut<Canvas, ()>(canvas, { mut c =>
+        c.about = more.clone()
+        c.stale = true
+        c.facts = arterial.native.Facts { clock: std.text.from_utf8_lossy(clock), coarse, typing, onion: words.clone() }
+        c.surface.win.invalidate()
+    })
+}
+
+/// The answer to an order, as JSON for the pane that asked, or empty if there is nothing to tell. One that nobody waits for any more goes nowhere.
+@export("app_native_answer")
+pub fn answer(canvas: u64, ticket: u64, last: bool, text: [u8]) needs { arterial.wasm.Host, arterial.wasm.Provider, Page } {
+    let c = std.hot.box_take<Canvas>(canvas)
+    if c.errands.answer(ticket, last) is .Some(e) && text.len > 0 {
+        let news = std.text.from_utf8_lossy(text)
+        if e.area is .Gate { c.hear_gate(news) } else if c.places.find({ p => p.session == e.session }) is .Some(_) { c.hear_news(e, news) }
+        c.surface.win.invalidate()
+    }
+    std.hot.box_put<Canvas>(canvas, move c)
+}
+
+/// The bytes of a file for its preview, or that they could not be read. A file that is no longer chosen is not shown.
+@export("app_native_preview")
+pub fn preview(canvas: u64, ticket: u64, key: [u8], good: bool, bytes: [u8]) {
+    let c = std.hot.box_take<Canvas>(canvas)
+    if c.errands.answer(ticket, true) is .Some(e) && c.places.find({ p => p.session == e.session }) is .Some(p) {
+        let t = std.hot.box_take<arterial.wasm.Tab>(p.tab)
+        t.shell.show_preview(std.text.from_utf8_lossy(key), if good { .Some(std.slice.to_vec(bytes)) } else { .None })
+        std.hot.box_put<arterial.wasm.Tab>(p.tab, move t)
+        c.surface.win.invalidate()
+    }
+    std.hot.box_put<Canvas>(canvas, move c)
+}
+
+priv fn Canvas.hear_gate(mut c: Canvas, text: str) needs { Page } {
+    let .Ok(news) = try std.json.decode<arterial.native.GateNews>(text) else { assert false; return }
+    let (session, before, after) = (0u64, "", "")
+    c.at_door({ mut d => session = d.session; before = d.gate.outcome(news); d.tell(news); after = d.gate.outcome(news) })
+    c.herald.again(session, before, after)
+}
+
+priv fn Canvas.moment(c: Canvas) -> arterial.native.Moment needs { arterial.wasm.Host } { arterial.native.Moment { mono: c.mono, wall: arterial.wasm.Host.now() } }
+
+/// Has the page do what the dialogs of place `at` ask for, whether or not that community is on screen.
+priv fn Canvas.dialog_orders(mut c: Canvas, at: u64) needs { arterial.wasm.Host, Page } {
+    let fresh = Vec.filled<u8>(32, 0)
+    arterial.wasm.Host.random(mut fresh)
+    let session = c.places[at].session
+    for ask in c.places[at].dialogs.take_orders(fresh) {
+        match ask {
+            .Drop => c.errands.drop_all(session, .Dialog)
+            .Also(o) => c.order_of(session, .Dialog, .Also(std.json.encode(o)))
+            .Instead(o) => c.order_of(session, .Dialog, .Instead(std.json.encode(o)))
+        }
+    }
+}
+
+/// What the page knows of the community on the canvas for its dialogs, as JSON. Those of the others are put away.
+@export("app_native_dialogs")
+pub fn dialogs(canvas: u64, mono: u64, place: [u8]) needs { arterial.wasm.Host, Page } {
+    let c = std.hot.box_take<Canvas>(canvas)
+    c.mono = mono
+    let read = (try std.json.decode<arterial.native.DialogPlace>(std.text.from_utf8_lossy(place))).ok()
+    assert read is .Some(_)
+    if c.on() != 0 && read is .Some(p) {
+        let (here, now) = (c.place(), c.moment())
+        for i in 0..c.places.len() {
+            if i == here { c.places[i].dialogs.show(p.clone(), now) } else { c.places[i].dialogs.hide(now) }
+            c.dialog_orders(i)
+        }
+    }
+    c.surface.win.invalidate()
+    std.hot.box_put<Canvas>(canvas, move c)
+}
+
+/// A second passed. True if a dialog is open, which may show how long is left.
+@export("app_native_tick")
+pub fn tick(canvas: u64, mono: u64) -> bool needs { arterial.wasm.Host, Page } {
+    let c = std.hot.box_take<Canvas>(canvas)
+    c.mono = mono
+    let (now, open) = (c.moment(), false)
+    for i in 0..c.places.len() {
+        let before = c.places[i].dialogs.page
+        c.places[i].dialogs.tick(now)
+        c.dialog_orders(i)
+        if c.places[i].tab == c.tab && !(before is .Closed && c.places[i].dialogs.page is .Closed) { open = true }
+    }
+    if open { c.surface.win.invalidate() }
+    std.hot.box_put<Canvas>(canvas, move c)
+    open
+}
+
+/// The profile locks. The page carries out what comes of it before it goes.
+@export("app_native_lock")
+pub fn lock(canvas: u64, mono: u64) needs { arterial.wasm.Host, Page } {
+    let c = std.hot.box_take<Canvas>(canvas)
+    c.mono = mono
+    let now = c.moment()
+    for i in 0..c.places.len() { c.places[i].dialogs.lock(now); c.dialog_orders(i) }
+    std.hot.box_put<Canvas>(canvas, move c)
+}
+
+/// Its community need not be on the canvas.
+priv fn Canvas.hear_news(mut c: Canvas, e: arterial.native.Errand, text: str) needs { arterial.wasm.Host, arterial.wasm.Provider, Page } {
+    let at = 0u64
+    while c.places[at].session != e.session { at += 1 }
+    if e.area is .Dialog {
+        let .Ok(news) = try std.json.decode<arterial.native.DialogNews>(text) else { assert false; return }
+        let said = if news.what == "copied" { c.places[at].dialogs.copy_words(news.tag) } else { "" }
+        c.places[at].dialogs.tell(news, c.moment())
+        if news.what == "copied" { c.herald.again(e.session, said, c.places[at].dialogs.copy_words(news.tag)) }
+        c.dialog_orders(at)
+    }
+    if e.area is .Side {
+        let .Ok(news) = try std.json.decode<arterial.native.SideNews>(text) else { assert false; return }
+        let said = c.places[at].side.copied.clone()
+        c.places[at].side.tell(news)
+        c.herald.again(e.session, said, c.places[at].side.copied)
+    }
+    if e.area is .Chat {
+        let .Ok(news) = try std.json.decode<arterial.native.ChatNews>(text) else { assert false; return }
+        let t = std.hot.box_take<arterial.wasm.Tab>(c.places[at].tab)
+        c.places[at].talk.tell(t.shell, news)
+        std.hot.box_put<arterial.wasm.Tab>(c.places[at].tab, move t)
+        c.run_orders(at)
+    }
+}
+
+/// The community that an open errand is for, or 0 if there is none any more.
+@export("app_native_whose")
+pub fn whose(canvas: u64, ticket: u64) -> u64 {
+    std.hot.with_box<Canvas, u64>(canvas, { c => if c.errands.asker(ticket) is .Some(e) && c.places.find({ p => p.session == e.session }) is .Some(p) { p.tab } else { 0 } })
+}
+
+@export("app_native_waits")
+pub fn waits(canvas: u64, ticket: u64) -> bool { std.hot.with_box<Canvas, bool>(canvas, { c => c.errands.waits(ticket) }) }
+
+/// One event of the browser, and the picture after it.
+priv struct Turn { canvas: Canvas, now: u64, kind: u32, mods: u32, a: i32, b: i32, seen: Option<ui.web.FrameHeader> = .None }
+
+/// Lends the community to `body` for one step, and returns what was asked.
+priv fn Canvas.lend(mut c: Canvas, body: |mut Canvas, mut Frame| -> ()) -> Vec<arterial.native.Msg> needs { arterial.wasm.Host, Page } {
+    let f = Frame { seen: .None, door: std.mem.replace(mut c.door, .None), size: c.size, facts: c.facts.clone() }
+    let at = 0u64
+    if f.door is .Some(d) {
+        let door = d.clone()
+        door.desk.fit_alone(c.size, c.facts)
+        // `gate_view` looks at the width itself. A keyboard or mouse can come or go while the gate is open.
+        door.gate.facts.touch = c.facts.coarse
+        f.door = .Some(move door)
+    } else if c.tab != 0 {
+        at = c.place()
+        let t = std.hot.box_take<arterial.wasm.Tab>(c.tab)
+        let window = t.window()
+        c.places[at].desk.fit(mut t.shell, window, c.size, c.facts)
+        let scrolled = c.surface.win.scroll_of(arterial.native.files_scroll(t.shell, c.under))
+        c.scrolled = scrolled
+        let when = if t.shell.files_view() is .Some(f) && f.detail is .Some(d) && d.at != 0 { arterial.native.when_text(d.at, Page.zone(d.at), arterial.wasm.Host.now(), Page.zone(arterial.wasm.Host.now())) } else { "" }
+        let talk = std.mem.replace(mut c.places[at].talk, arterial.native.Talk.new())
+        let apps = std.mem.replace(mut c.places[at].apps, arterial.native.apps.Pane.new())
+        if c.stale {
+            c.stale = false
+            talk.settle(t.shell)
+            if t.shell.preview_due() is .Some(key) { c.due = .Some(key) }
+            let (model, scene) = t.scene()
+            c.message = t.spoken(model)
+            c.peer = model.peer.clone()
+            let now = arterial.wasm.Host.now()
+            talk.show(model, scene, now, { ms => Page.zone(ms) })
+            talk.mark = c.about.mark.clone()
+            talk.has_invites = c.about.has_invites
+            c.places[at].side.now_ms = now
+            c.places[at].side.ahead = c.about.seasons.map({ s => (s.at, s.ahead) })
+            c.places[at].side.keys = c.about.keys
+            c.places[at].side.updates = t.standing()
+        }
+        c.notices.show(c.places[at].session)
+        let phone = arterial.native.look.is_phone(c.size.w, c.facts.coarse)
+        talk.touch = phone
+        c.places[at].dialogs.touch = c.facts.coarse
+        c.places[at].side.touch = phone
+        f.seen = .Some(Seen { tab: move t, desk: c.places[at].desk.clone(), talk: move talk, side: c.places[at].side.clone(), dialogs: c.places[at].dialogs.clone(), apps: move apps, notices: c.notices.clone(), about: c.about.clone(), window, scrolled, when, phone })
+    }
+    body(mut c, mut f)
+    let Frame { seen, door, asked, .. } = move f
+    c.door = move door
+    if seen is .Some(s) {
+        let Seen { tab, talk, apps, .. } = move s
+        c.places[at].talk = move talk
+        c.places[at].apps = move apps
+        std.hot.box_put<arterial.wasm.Tab>(c.tab, move tab)
+    }
+    asked
+}
+
+/// Draws, and again while Chat still has to move its messages or needs older ones. Only the last drawing goes out.
+priv fn draw_turn(mut t: Turn, first: bool) -> Vec<arterial.native.Msg> needs { arterial.wasm.Host, Page } {
+    let (asked, again) = draw_once(mut t, first)
+    for _ in 0..3 {
+        if !again { break }
+        t.canvas.stale = true
+        let (more, still) = draw_once(mut t, false)
+        for m in more { asked.push(m.clone()) }
+        again = still
+    }
+    asked
+}
+
+priv fn draw_once(mut t: Turn, first: bool) -> (Vec<arterial.native.Msg>, bool) needs { arterial.wasm.Host, Page } {
+    let (now, kind, mods, a, b) = if first { (t.now, t.kind, t.mods, t.a, t.b) } else { (t.now, 0u32, 0u32, 0i32, 0i32) }
+    if !first { t.canvas.surface.win.invalidate() }
+    let seen: Option<ui.web.FrameHeader> = .None
+    let again = false
+    let asked = t.canvas.lend({ mut c, mut f =>
+        // `ui` does not know that everything here depends on the size, and would only lay the old picture out again.
+        if kind == ui.engine.EV_RESIZE { c.surface.win.invalidate() }
+        if arterial.native.input.before(mut c.surface, kind, mods, a, b) { let _ = c.surface.step_with(mut f, now, 0, 0, 0, 0, draw, hear) }
+        let h = c.surface.step_with(mut f, now, kind, mods, a, b, draw, hear)
+        arterial.native.input.semantics(mut c.surface, mut h)
+        seen = .Some(h)
+        let pane = c.chat_pane()
+        if std.mem.replace(mut f.seen, .None) is .Some(s) {
+            let drawn = move s
+            again = drawn.talk.watch(mut c.surface.win, pane)
+            f.seen = .Some(move drawn)
+        }
+    })
+    t.seen = seen
+    (move asked, again)
+}
+
+/// Carries out one message.
+priv fn Canvas.act(mut c: Canvas, move m: arterial.native.Msg) needs { arterial.wasm.Host, arterial.wasm.Provider, Page } {
+    if c.door is .Some(_) {
+        let (session, before, after) = (0u64, "", "")
+        c.at_door({ mut d => session = d.session; before = d.gate.form_problem(m); d.act(m); after = d.gate.form_problem(m) })
+        c.herald.again(session, before, after)
+        return
+    }
+    if c.tab == 0 { return }
+    c.stale = true
+    match m {
+        .Gate(_) => {}
+        .App(m) => {
+            let at = c.place()
+            let t = std.hot.box_take<arterial.wasm.Tab>(c.tab)
+            let next = c.places[at].apps.hear(t.shell.workshop, m)
+            std.hot.box_put<arterial.wasm.Tab>(c.tab, move t)
+            if next is .Some((name, arg)) { c.send(name, arg) }
+        }
+        .Inside { app, what } => {
+            // Somebody uses a window behind the others, so it comes forward first.
+            let desk = c.places[c.place()].desk.clone()
+            let first = std.hot.with_box<arterial.wasm.Tab, Option<arterial.native.Msg>>(c.tab, { t => desk.front_first(t.shell, app) })
+            if first is .Some(f) { c.act(f.clone()) }
+            c.act(what.get().clone())
+        }
+        .Act { name, arg } => {
+            let at = c.place()
+            if !c.places[at].desk.takes(name) { c.send(name, arg); return }
+            let t = std.hot.box_take<arterial.wasm.Tab>(c.tab)
+            let next = c.places[at].desk.act(mut t.shell, name, arg)
+            std.hot.box_put<arterial.wasm.Tab>(c.tab, move t)
+            // What comes back can have a name that the desktop takes. It has seen it, so it does not get it again.
+            if next is .Some(.Act { name: n, arg: a }) { c.send(n, a) }
+        }
+        .Edit { name, change } => {
+            if !(arterial.native.road(name).0 is .Chat) { return }
+            let at = c.place()
+            let t = std.hot.box_take<arterial.wasm.Tab>(c.tab)
+            c.places[at].talk.edit(t.shell, name, change)
+            std.hot.box_put<arterial.wasm.Tab>(c.tab, move t)
+            c.run_orders(at)
+        }
+    }
+}
+
+/// Carries out what is not for the desktop.
+priv fn Canvas.send(mut c: Canvas, name: str, arg: str) needs { arterial.wasm.Host, arterial.wasm.Provider, Page } {
+    let (way, known) = arterial.native.road(name)
+    match way {
+        .Save => arterial.wasm.save_windows(c.tab)
+        .Shell => {
+            let before = std.hot.with_box<arterial.wasm.Tab, arterial.native.FilesBefore>(c.tab, { t => arterial.native.files_before(t.shell) })
+            if known == "alert-open" { c.topic = std.hot.with_box<arterial.wasm.Tab, Option<arterial.web.Topic>>(c.tab, { t => arterial.native.alert_topic(t.shell, arg) }) }
+            let taken = arterial.wasm.act(c.tab, known.clone(), arg.clone())
+            let under = c.under
+            let wants = std.hot.with_box<arterial.wasm.Tab, Vec<ui.Id>>(c.tab, { t => arterial.native.files_focus(t.shell, before, known, under) })
+            if !wants.is_empty() { c.wants = wants }
+            if known == "poll" { c.composed(taken) }
+        }
+        .Chat => {
+            let at = c.place()
+            let t = std.hot.box_take<arterial.wasm.Tab>(c.tab)
+            c.places[at].talk.act(t.shell, known, arg)
+            std.hot.box_put<arterial.wasm.Tab>(c.tab, move t)
+            c.run_orders(at)
+        }
+        .Files => c.order(c.place(), .Files, .Also(std.json.encode(FileWish { name: known, dir: arg.clone(), limit: arterial.web.max_file() })))
+        .Side => {
+            let at = c.place()
+            c.places[at].side.act(known, arg)
+            let session = c.places[at].session
+            while c.places[at].side.take_order() is .Some(ask) {
+                match ask {
+                    .Drop => c.errands.drop_all(session, .Side)
+                    .Also(o) => c.order_of(session, .Side, .Also(std.json.encode(o)))
+                    .Instead(o) => c.order_of(session, .Side, .Instead(std.json.encode(o)))
+                }
+            }
+        }
+        .Notices => c.notices.act(known)
+        .Dialog => {
+            let (at, now) = (c.place(), c.moment())
+            let problem = c.places[at].dialogs.form_problem(known)
+            c.places[at].dialogs.act(known, arg, now)
+            c.herald.again(c.places[at].session, problem, c.places[at].dialogs.form_problem(known))
+            c.dialog_orders(at)
+        }
+        .Page => c.order(c.place(), .Shell, .Also(std.json.encode(Wish { name: known, arg: arg.clone() })))
+    }
+}
+
+/// Gives the page something to do for place `at`.
+priv fn Canvas.order(mut c: Canvas, at: u64, area: arterial.native.Area, move what: arterial.native.Ask<str>) needs { Page } { c.order_of(c.places[at].session, area, move what) }
+
+priv fn Canvas.order_of(mut c: Canvas, session: u64, area: arterial.native.Area, move what: arterial.native.Ask<str>) needs { Page } {
+    let number: u32 = match area { .Shell => 0, .Chat => 1, .Files => 2, .Dialog => 3, .Gate => 4, .Side => 5 }
+    match what {
+        .Drop => c.errands.drop_all(session, area)
+        .Also(text) => Page.order(c.errands.send(session, area, false), number, text)
+        .Instead(text) => Page.order(c.errands.send(session, area, true), number, text)
+    }
+}
+
+priv fn Canvas.composed(mut c: Canvas, taken: bool) needs { arterial.wasm.Host, arterial.wasm.Provider, Page } {
+    let at = c.place()
+    let t = std.hot.box_take<arterial.wasm.Tab>(c.tab)
+    c.places[at].talk.tell(t.shell, .Composed(taken))
+    std.hot.box_put<arterial.wasm.Tab>(c.tab, move t)
+    c.run_orders(at)
+}
+
+/// Whatever Chat asked for. What it does to its community only counts while that is on the canvas, where somebody
+/// pressed for it.
+priv fn Canvas.run_orders(mut c: Canvas, at: u64) needs { arterial.wasm.Host, arterial.wasm.Provider, Page } {
+    c.stale = true
+    let here = c.places[at].tab == c.tab
+    while c.places[at].talk.take_order() is .Some(ask) {
+        let o = match ask { .Also(o) | .Instead(o) => o, .Drop => { c.errands.drop_all(c.places[at].session, .Chat); continue } }
+        match o {
+            .Act { name, arg } => if here { c.send(name, arg) }
+            .Compose(words) => if here { c.composed(arterial.wasm.compose(c.tab, words.clone())) }
+            .Focus(spot) => if here { c.spot = .Some(spot) }
+            .Listen | .SendFile { .. } | .Forget(_) | .ChangeRoom { .. } | .Appoint { .. } => c.order(at, .Chat, .Also(std.json.encode(o)))
+        }
+    }
+}
+
+/// The scope that Chat was drawn in.
+priv fn Canvas.chat_pane(c: Canvas) -> ui.Id {
+    for id in c.surface.win.slab.v.decl.id { if c.surface.win.slab.v.decl.find(id.child("chat").child("conversation")) is .Some(_) { return id } }
+    ui.Id.none()
+}
+
+/// Where the gate wants the keyboard. Its node is looked up, since a scope has a name of its own.
+priv fn Canvas.door_spot(mut c: Canvas) -> Option<u64> {
+    let .Some(d) = std.mem.replace(mut c.door, .None) else { return .None }
+    let spot = d.take_spot()
+    c.door = .Some(move d)
+    let s = spot?
+    for id in c.surface.win.slab.v.decl.id {
+        let there = arterial.native.gate_spot(id, s)
+        if c.surface.controls.any({ n => n.id == there.bits }) { return .Some(there.bits) }
+    }
+    .None
+}
+
+/// Looks up under which node Files was drawn, if that is no longer known.
+priv fn Canvas.find_files(mut c: Canvas) {
+    if c.surface.win.slab.v.decl.find(c.under.child("files")) is .Some(_) { return }
+    for id in c.surface.win.slab.v.decl.id { if c.surface.win.slab.v.decl.find(id.child("files").child("work")) is .Some(_) { c.under = id; return } }
+}
+
+priv fn Canvas.files_moved(mut c: Canvas) -> bool {
+    if c.on() == 0 || c.under.is_none() { return false }
+    let now = std.hot.with_box<arterial.wasm.Tab, ui.Id>(c.tab, { t => arterial.native.files_scroll(t.shell, c.under) })
+    if c.surface.win.scroll_of(now) == c.scrolled { return false }
+    c.surface.win.invalidate()
+    true
+}
+
+/// What a pane or a dialog wants the keyboard on.
+priv fn Canvas.reach(mut c: Canvas) -> Option<u64> {
+    if c.door is .Some(_) { return c.door_spot() }
+    if std.mem.replace(mut c.topic, .None) is .Some(topic) && c.tab != 0 {
+        let chat = c.chat_pane()
+        let (at, under) = (c.place(), c.under)
+        let talk = c.places[at].talk.clone()
+        c.wants = std.hot.with_box<arterial.wasm.Tab, Vec<ui.Id>>(c.tab, { t => arterial.native.alert_focus(t.shell, talk, topic, chat, under) })
+    }
+    let wants = std.mem.replace(mut c.wants, [])
+    if std.mem.replace(mut c.spot, .None) is .Some(spot) && c.tab != 0 {
+        let id = arterial.native.chat_spot(c.places[c.place()].talk, c.peer, c.chat_pane(), ui.Id.root().child("all"), spot)
+        if c.surface.controls.any({ n => n.id == id.bits }) { return .Some(id.bits) }
+    }
+    for id in wants { if c.surface.controls.any({ n => n.id == id.bits }) { return .Some(id.bits) } }
+    .None
+}
+
+/// Draws one frame, after one event of the browser. What the event changed is already in it.
+@export("app_native_step")
+pub fn step(canvas: u64, now: u64, kind: u32, mods: u32, a: i32, b: i32, mut header: [u32]) -> u32
+    needs { arterial.wasm.Host, arterial.wasm.Provider, Page, Voice } {
+    let t = Turn { canvas: std.hot.box_take<Canvas>(canvas), now, kind, mods, a, b }
+    if kind == ui.engine.EV_RESIZE { t.canvas.size = ui.Size { w: a.to_f32() / 16.0, h: b.to_f32() / 16.0 } }
+    let due = arterial.native.turn<Turn>(mut t, draw_turn, { mut t, move m => t.canvas.act(move m) })
+    t.canvas.at_door({ mut _d => })
+    if t.canvas.on() != 0 {
+        let at = t.canvas.place()
+        t.canvas.run_orders(at)
+        if std.mem.replace(mut t.canvas.due, .None) is .Some(key) { t.canvas.order(at, .Files, .Also(std.json.encode(FileWish { name: "preview", key }))) }
+    }
+    t.canvas.find_files()
+    let next: Option<u64> = .None
+    if t.canvas.on() != 0 {
+        let at = t.canvas.place()
+        let shell = std.hot.box_take<arterial.wasm.Tab>(t.canvas.tab)
+        let to = t.canvas.places[at].desk.follow(shell.shell, t.canvas.surface.win, ui.Id.root().child("all"))
+        let apps_focus = t.canvas.places[at].apps.follow(shell.shell.workshop, t.canvas.surface.win)
+        std.hot.box_put<arterial.wasm.Tab>(t.canvas.tab, move shell)
+        if apps_focus is .Some(id) { next = .Some(id.bits) }
+        if to.focus is .Some(id) { next = .Some(id.bits) }
+        if to.front is .Some(m) { t.canvas.act(m.clone()); due = true }
+    }
+    // What a pane or a dialog wants the keyboard on goes before the desktop.
+    if t.canvas.reach() is .Some(id) { next = .Some(id) }
+    if next is .Some(id) {
+        t.kind = ui.engine.EV_A11Y_ACTION
+        t.mods = ui.engine.A11Y_ACT_FOCUS
+        t.a = id.to_u32().to_i32()
+        t.b = (id >> 32).to_u32().to_i32()
+        for m in draw_turn(mut t, true) { t.canvas.act(m.clone()) }
+        due = true
+    }
+    // Files only draws what is near the open part of a folder, so another part has to be drawn after it moved.
+    if t.canvas.files_moved() { due = true }
+    let Turn { canvas: c, seen, .. } = move t
+    // Only what the last drawing shows.
+    let news = arterial.native.look.news(c.surface.win.slab.v.decl)
+    let words = c.herald.hear_page(c.notices.page_words(), [])
+    if c.on() != 0 && c.herald.hear_message(c.places[c.place()].session, c.message) is .Some(m) { words.push(m) }
+    let said: Vec<str> = if c.door is .Some(d) { c.herald.hear(d.session, news, d.gate.secrets()) } else if c.tab == 0 { [] } else {
+        let standing = std.hot.with_box<arterial.wasm.Tab, str>(c.tab, { t => arterial.native.notice_words(t.shell) })
+        c.herald.hear(c.places[c.place()].session, news, [], [standing])
+    }
+    std.hot.box_put<Canvas>(canvas, move c)
+    for w in words { Voice.say(w) }
+    for w in said { Voice.say(w) }
+    let .Some(h) = seen else { return 0 }
+    if due && !h.quit { h.wakeup = .Now }
+    ui.web.write_header(h, mut header)
+}
+
+/// One change to a field with a single line. The browser asks for a step after it.
+@export("app_native_edit")
+pub fn edit(canvas: u64, id: u64, now: u64, basis: u64, command: u32, anchor: u32, caret: u32, text: [u8]) -> bool
+    needs { arterial.wasm.Host, arterial.wasm.Provider, Page } {
+    let c = std.hot.box_take<Canvas>(canvas)
+    let ok = false
+    let asked = c.lend({ mut c, mut f => ok = c.surface.edit_with(mut f, id, now, basis, command, anchor, caret, text, draw, hear) })
+    for m in asked { c.act(m.clone()) }
+    std.hot.box_put<Canvas>(canvas, move c)
+    ok
+}
+
+// What the last step drew. Each returns how much there is, and copies it only if all of it fits.
+
+@export("app_native_quads")
+pub fn quads(canvas: u64, mut out: [ui.engine.QuadInst]) -> u32 {
+    let c = std.hot.box_take<Canvas>(canvas)
+    let n = c.surface.copy_quads(mut out)
+    std.hot.box_put<Canvas>(canvas, move c)
+    n
+}
+
+@export("app_native_tris")
+pub fn tris(canvas: u64, mut out: [ui.engine.TriInst]) -> u32 {
+    let c = std.hot.box_take<Canvas>(canvas)
+    let n = c.surface.copy_tris(mut out)
+    std.hot.box_put<Canvas>(canvas, move c)
+    n
+}
+
+@export("app_native_icons")
+pub fn icons(canvas: u64, mut out: [ui.engine.IconRun]) -> u32 {
+    let c = std.hot.box_take<Canvas>(canvas)
+    let n = c.surface.copy_icons(mut out)
+    std.hot.box_put<Canvas>(canvas, move c)
+    n
+}
+
+@export("app_native_runs")
+pub fn runs(canvas: u64, mut out: [ui.engine.TextRun]) -> u32 {
+    let c = std.hot.box_take<Canvas>(canvas)
+    let n = c.surface.copy_runs(mut out)
+    std.hot.box_put<Canvas>(canvas, move c)
+    n
+}
+
+@export("app_native_glyphs")
+pub fn glyphs(canvas: u64, mut out: [ui.engine.GlyphInst]) -> u32 {
+    let c = std.hot.box_take<Canvas>(canvas)
+    let n = c.surface.copy_glyphs(mut out)
+    std.hot.box_put<Canvas>(canvas, move c)
+    n
+}
+
+@export("app_native_strokes")
+pub fn strokes(canvas: u64, mut out: [ui.engine.StrokeInst]) -> u32 {
+    let c = std.hot.box_take<Canvas>(canvas)
+    let n = c.surface.copy_strokes(mut out)
+    std.hot.box_put<Canvas>(canvas, move c)
+    n
+}
+
+@export("app_native_images")
+pub fn images(canvas: u64, mut out: [ui.engine.ImageInst]) -> u32 {
+    let c = std.hot.box_take<Canvas>(canvas)
+    let n = c.surface.copy_images(mut out)
+    std.hot.box_put<Canvas>(canvas, move c)
+    n
+}
+
+@export("app_native_clips")
+pub fn clips(canvas: u64, mut out: [ui.engine.ClipRect]) -> u32 {
+    let c = std.hot.box_take<Canvas>(canvas)
+    let n = c.surface.copy_clips(mut out)
+    std.hot.box_put<Canvas>(canvas, move c)
+    n
+}
+
+@export("app_native_text")
+pub fn text(canvas: u64, mut out: [u8]) -> u32 {
+    let c = std.hot.box_take<Canvas>(canvas)
+    let n = c.surface.copy_text(mut out)
+    std.hot.box_put<Canvas>(canvas, move c)
+    n
+}
+
+@export("app_native_controls")
+pub fn controls(canvas: u64, mut out: [ui.engine.A11yNode]) -> u32 {
+    let c = std.hot.box_take<Canvas>(canvas)
+    let n = c.surface.copy_controls(mut out)
+    std.hot.box_put<Canvas>(canvas, move c)
+    n
+}
+
+@export("app_native_names")
+pub fn names(canvas: u64, mut out: [u8]) -> u32 {
+    let c = std.hot.box_take<Canvas>(canvas)
+    let n = c.surface.copy_names(mut out)
+    std.hot.box_put<Canvas>(canvas, move c)
+    n
+}
+
+@export("app_native_surfaces")
+pub fn surfaces(canvas: u64, mut out: [ui.web.SurfaceWire]) -> u32 {
+    let c = std.hot.box_take<Canvas>(canvas)
+    let n = c.surface.copy_surfaces(mut out)
+    std.hot.box_put<Canvas>(canvas, move c)
+    n
+}

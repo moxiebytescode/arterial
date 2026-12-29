@@ -28,7 +28,28 @@ const zoneSeconds = ms => -60 * new Date(Number(ms)).getTimezoneOffset() || 0;
     answer({FileSaved:{file:id,ok}});
   }
 
+  // A changed member list counts in this tab first, and then also after a reload. A refusal comes before either.
+  async function change(turn,work,answer) {
+    let refused = false;
+    const saved = work.catch(error => { refused = true; answer({Refused:{turn,why:error.message}}); });
+    // `changed` in portal.js refuses before its first wait.
+    await Promise.resolve();
+    await Promise.resolve();
+    if (refused || stopped) return;
+    answer.more({Changed:{0:turn}});
+    await saved;
+    if (!refused) answer({Saved:{0:turn}});
+  }
+
   nativeOrders.chat = (order,answer) => {
+    if (order.ChangeRoom) {
+      const {turn,room,title,mask,mark} = order.ChangeRoom;
+      return change(turn,front.changeRoom(room,title,mask,mark),answer);
+    }
+    if (order.Appoint) {
+      const {turn,who,on} = order.Appoint;
+      return change(turn,front.appoint(who,on),answer);
+    }
     if (order === "Listen") {
       ears.set(tab,answer);
       return sweep();

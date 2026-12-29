@@ -9,8 +9,12 @@
 #   web/bundle updates URL KEY.pem [any of the above]
 # A page built like this asks URL for later releases of the conversation view, signed with the private half of KEY.pem.
 # Every other page asks nobody. docs/updates.md says how to publish.
+#   web/bundle native [any of the above]
+# The desktop that Blood draws on a canvas, see web/native/README.md. It goes to build/native.html by itself.
 set -eu
 cd "$(dirname "$0")/.."
+native=
+if [ "${1:-}" = native ]; then native=yes; shift; fi
 site=
 if [ "${1:-}" = updates ]; then
   [ $# -ge 3 ] || { echo "bundle: name the address and the public key" >&2; exit 2; }
@@ -33,9 +37,15 @@ fi
 network=${1:-}
 ./setup
 blood=.toolchain/blood-0.0.24/blood
-mkdir -p build/web
+# Each kind of page has its own parts, so that building one leaves the other alone.
+parts=build/web
+core=arterial.wasm
+view=arterial.view.first
+page=build/arterial.html
+if [ -n "$native" ]; then parts=build/native core=arterial.native.wasm view=arterial.view.native page=build/native.html; fi
+mkdir -p "$parts"
 "$blood" build arterial.embed.main -o build/embed
-out=${2:-build/arterial.html}
+out=${2:-$page}
 connect="'none'"
 # The apps that members write, and the clock of the Tor client. Both scripts are in the page.
 worker="blob:"
@@ -58,8 +68,19 @@ fi
 web/pq/build &
 provider_pid=$!
 runtime/build
-"$blood" build arterial.wasm --target wasm32-unknown-unknown --emit cdylib -o build/web/app.wasm
-"$blood" build arterial.view.first --target wasm32-unknown-unknown --emit cdylib -o build/web/view.wasm
+"$blood" build "$core" --target wasm32-unknown-unknown --emit cdylib -o "$parts/app.wasm"
+"$blood" build "$view" --target wasm32-unknown-unknown --emit cdylib -o "$parts/view.wasm"
+if [ -n "$native" ]; then
+  # From the commit that package.lock names. Git checks them against its hash, and downloads them once.
+  source=.toolchain/blood-source-0.0.24
+  commit=$(git -C "$source" rev-parse HEAD)
+  grep -q "$commit" package.lock || { echo "bundle: package.lock names another Blood commit" >&2; exit 1; }
+  for name in abi trap editor render window host; do git -C "$source" show "$commit:pkg/ui/web/js/$name.js" >"$parts/$name.js"; done
+  git -C "$source" show "$commit:pkg/ui/linux/shaders.wgsl.inc" >"$parts/ui.wgsl"
+  cp web/native/input/js/native.js web/native/input/js/adapter.json "$parts/"
+  "$blood" build arterial.native.adapter.main -o "$parts/adapter"
+  "$parts/adapter" "$parts" >"$parts/adapter.js"
+fi
 if [ -n "$network" ]; then
   "$blood" build tor.wasm --target wasm32-unknown-unknown --emit cdylib -o build/tor.wasm
 fi
@@ -69,12 +90,17 @@ wait "$provider_pid"
   echo
   printf 'const introductionBroker = "%s";\n' "$broker"
   if [ -n "$site" ]; then printf 'const releaseSite = {url:"%s",key:"%s"};\n' "$site" "$key"; else echo 'const releaseSite = null;'; fi
+  # Whether Blood draws the conversations, or the view's HTML is shown.
+  if [ -n "$native" ]; then echo 'const drawsScenes = true;'; else echo 'const drawsScenes = false;'; fi
   if [ -n "$broker" ]; then web/broker; fi
   web/qr
-  cat web/host/host.js web/static/embedded.js web/static/updates.js web/static/guest.js web/static/crypto.js web/static/rooms.js \
+  cat web/host/host.js
+  if [ -n "$native" ]; then cat "$parts/adapter.js" web/native/js/bridge.js; fi
+  cat web/static/embedded.js web/static/updates.js web/static/guest.js web/static/crypto.js web/static/rooms.js \
     web/static/passkey.js web/static/clock.js web/static/carrier.js web/static/tor.js web/static/peers.js web/static/introduction.js web/static/link.js web/static/files.js web/static/invites.js web/static/device.js web/static/friend.js web/static/portal.js
-} >build/web/page.js
-script=$(build/embed script build/web/page.js)
+  if [ -n "$native" ]; then cat web/native/js/chat.js web/native/js/files.js web/native/js/gate.js web/native/js/dialogs.js web/native/js/dialog_page.js; fi
+} >"$parts/page.js"
+script=$(build/embed script "$parts/page.js")
 # Written beside the page and moved there whole. A build that fails leaves the page of an earlier one, or none.
 part=$out.part.$$
 trap 'rm -f "$part"' EXIT
@@ -85,15 +111,21 @@ trap 'exit 1' HUP INT TERM
     "$also" "'$script' 'wasm-unsafe-eval'" "$connect" "$worker" "'none'"
   web/font-css
   cat web/host/style.css
+  if [ -n "$native" ]; then cat web/native/surface.css; fi
   printf '</style>\n'
   # Otherwise the browser asks the website for one, and the policy stops it.
   if [ -n "$site" ]; then printf '<link rel="icon" href="data:,">\n'; fi
-  sed -n '/^<body>/,$p' web/host/index.html
+  if [ -n "$native" ]; then
+    # Without a script, for a browser that cannot run ours.
+    sed -n '/^<body>/,$p' web/host/index.html | sed 's|^    <noscript>|    <p id="loadLate">Still opening. If nothing changes, <a href="">reload</a> or try a recent browser.</p>\n&|'
+  else sed -n '/^<body>/,$p' web/host/index.html; fi
+  if [ -n "$native" ]; then echo '<div id="surface"><canvas id="back"></canvas><canvas id="labels"></canvas><div id="access"></div></div>'; fi
   cat web/static/gate.html
   printf '<!-- PQ Code Package, mlkem-native and mldsa-native v2.1.0\n'
   sed -n '/^Copyright (c) The mldsa-native project authors$/,/^SOFTWARE\.$/p; /^SOFTWARE\.$/q' build/pq/mldsa-native-2.1.0/LICENSE
   printf '%s\n' '-->'
-  printf '<!-- Blood 0.0.24, in the evaluator for apps\n'
+  if [ -n "$native" ]; then printf '<!-- Blood 0.0.24, in the desktop and the evaluator for apps\n'
+  else printf '<!-- Blood 0.0.24, in the evaluator for apps\n'; fi
   cat .toolchain/blood-source-0.0.24/LICENSE .toolchain/blood-source-0.0.24/UNICODE-LICENSE.txt .toolchain/blood-source-0.0.24/THIRD-PARTY-NOTICES.md
   printf '%s\n' '-->'
   printf '<script type="application/octet-stream" id="pq">'
@@ -107,15 +139,15 @@ trap 'exit 1' HUP INT TERM
     printf '</script>\n'
   fi
   printf '<script type="application/octet-stream" id="view">'
-  build/embed build/web/view.wasm
+  build/embed "$parts/view.wasm"
   printf '</script>\n'
   printf '<script type="application/octet-stream" id="evaluator">'
   build/embed build/blood-evaluator.wasm
   printf '</script>\n'
   printf '<script type="application/octet-stream" id="binary">'
-  build/embed build/web/app.wasm
+  build/embed "$parts/app.wasm"
   printf '</script>\n<script type="module">'
-  cat build/web/page.js
+  cat "$parts/page.js"
   printf '</script></body></html>\n'
 } >"$part"
 mv -f "$part" "$out"
