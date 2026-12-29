@@ -37,43 +37,46 @@ fn Client.apart(c: Client, a: Relay, b: Relay) -> bool {
     // Private test networks have every relay on this computer. No public list has such an address.
     if a.addr[0..2] == b.addr[0..2] && a.addr[0] != 127 { return false }
     if a.family == 0 || b.family == 0 { return true }
-    let (one, two) = (c.families[a.family - 1].clone(), c.families[b.family - 1].clone())
+    separate_families(c.families[a.family - 1], c.families[b.family - 1], a, b)
+}
+
+fn separate_families(one: Family, two: Family, a: Relay, b: Relay) -> bool {
     !(one.listed.contains(b.rsa) && two.listed.contains(a.rsa)) && !one.ids.any({ id => two.ids.contains(id) })
 }
 
 /// A relay chosen by signed weight, apart from all in `path`. If none has the wanted flags, one without them has to
 /// do, as in standard Tor. A silent relay comes last.
 fn Client.pick(mut c: Client, path: Vec<Relay>, spot: Spot, not: Vec<[u8; 20]> = []) -> Option<Relay> {
-    let open: Vec<Relay> = []
-    for r in c.relays {
-        // Relays without a weight hold descriptors, but no path uses them.
-        if r.weight == 0 || spot is .End && r.middle_only || not.contains(r.rsa) { continue }
-        if path.all({ p => c.apart(p, r) }) { open.push(r) }
-    }
-    let heard = open.filter({ r => !c.silent.any({ x => x.0 == r.rsa }) })
-    for some in [heard, open] {
-        let fit = some.filter({ r => r.fast && (r.stable || spot is .Middle) })
-        if !fit.is_empty() { return .Some(c.draw(fit)) }
-        if !some.is_empty() { return .Some(c.draw(some)) }
-    }
-    .None
-}
-
-fn Client.draw(mut c: Client, open: Vec<Relay>) -> Relay requires !open.is_empty() {
+    // Keep only offsets in the best class seen so far, in directory order.
+    // A responsive relay always ranks above a silent one, even without the flags.
+    let open: Vec<u64> = []
+    let best = 0u64
     let weights: [u64; 4] = [10_000; 4]
     if c.consensus is .Some(d) { weights = d.weights }
     let total = 0u64
-    for r in open { total += r.weight * weights[r.position] }
+    for i in 0..c.relays.len() {
+        let r = c.relays[i]
+        // Relays without a weight hold descriptors, but no path uses them.
+        if r.weight == 0 || spot is .End && r.middle_only || not.contains(r.rsa) { continue }
+        let rank = if c.silent.any({ x => x.0 == r.rsa }) { 0u64 } else { 2 }
+        if r.fast && (r.stable || spot is .Middle) { rank += 1 }
+        if rank < best || !path.all({ p => c.apart(p, r) }) { continue }
+        if rank > best { open.clear(); total = 0; best = rank }
+        open.push(i)
+        total += r.weight * weights[r.position]
+    }
+    if open.is_empty() { return .None }
     let at = be64(c.random.next(), 0)
     // If only relays are left that should not stand here at all, each is as good as another.
-    if total == 0 { return open[at % open.len()] }
+    if total == 0 { return .Some(c.relays[open[at % open.len()]]) }
     at = at % total
-    for r in open {
+    for i in open {
+        let r = c.relays[i]
         let share = r.weight * weights[r.position]
-        if at < share { return r }
+        if at < share { return .Some(r) }
         at -= share
     }
-    open[open.len() - 1]
+    .None
 }
 
 /// Entry, middle, target. A relay will not extend back to where the circuit came from, so a target that is also

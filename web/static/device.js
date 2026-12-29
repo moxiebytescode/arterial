@@ -91,10 +91,16 @@ async function directPair(session,secret,desktop,open,receive) {
   },fail);
 }
 
-// The inviter hosts a disposable onion. The receiver signs an outgoing
-// call without publishing an address or allocating any introduction points.
-function onionPair(session,seed,remote,factor,desktop,open,receive) {
+// Called after consent. A Tor receiver can start finding a volunteer while
+// the browser prepares its key. Only a fully prepared receiver may call.
+async function pairTransport(session,tor,seed,remote,factor,desktop,open,receive,prepare) {
   const {control,active,note,fail} = session;
+  if (!active()) return;
+  if (!tor) {
+    if (!desktop) await prepare();
+    if (active()) return directPair(session,factor,desktop,open,receive);
+    return;
+  }
   if (!torKind() || (desktop && (!torLine || torLine.invite))) return fail();
   const route = desktop ? torLine : newTorLine(snowflake(torNetwork,globalThis.RTCPeerConnection));
   const {client} = route;
@@ -145,8 +151,8 @@ function onionPair(session,seed,remote,factor,desktop,open,receive) {
       retry = setTimeout(dial,3000);
     }
   }
-  route.changed.add(ready);
   if (desktop) {
+    route.changed.add(ready);
     const invite = route.invite = {
       address:0n, fail,
       receive(kind,id,data) {
@@ -170,6 +176,8 @@ function onionPair(session,seed,remote,factor,desktop,open,receive) {
   route.heard = heard;
   const stop = () => { clearTimeout(retry); client.end(); };
   control.signal.addEventListener("abort",stop,{once:true});
+  await prepare();
+  if (!active()) return;
   session.keepTor = ticket => {
     if (stopped || control.signal.aborted || !connected || !route.up || route.paused ||
         !client.finishPair(line)) return;
@@ -179,16 +187,22 @@ function onionPair(session,seed,remote,factor,desktop,open,receive) {
     route.heard = () => {};
     holdTor(route,ticket);
   };
+  route.changed.add(ready);
+  if (route.up) ready(true);
 }
 
 const rsaLink = {name:"RSA-OAEP",hash:"SHA-256"};
+async function requestKey() {
+  const keys = await crypto.subtle.generateKey({...rsaLink,modulusLength:3072,publicExponent:new Uint8Array([1,0,1])},false,["decrypt","encrypt"]);
+  return [keys.privateKey,new Uint8Array(await crypto.subtle.exportKey("spki",keys.publicKey))];
+}
 async function digits(bytes) {
   const hash = new Uint8Array(await crypto.subtle.digest("SHA-256",bytes));
   return hash.slice(0,6).toHex().toUpperCase().match(/..../g).join(" ");
 }
 async function pairChannel(session,desktop,tor,seed,remote,factor) {
   const {active,control,note,fail,age} = session;
-  let phase = 0, buffer = "", write, keys, expected = true;
+  let phase = 0, buffer = "", write, privateKey, expected = true;
   function transition(event) {
     phase = call("app_link_step",phase,event,Math.min(300000,age()),Number(active()));
     if (!active() || phase !== [0,1,2,4,5,0][event]) throw Error();
@@ -253,7 +267,7 @@ async function pairChannel(session,desktop,tor,seed,remote,factor) {
     const parts = value.split(".");
     if (parts.length !== 3 || !keys) throw Error();
     const [wrap,iv,sealed] = parts.map(x=>Uint8Array.fromBase64(x));
-    const raw = await crypto.subtle.decrypt(rsaLink,keys.privateKey,wrap);
+    const raw = await crypto.subtle.decrypt(rsaLink,privateKey,wrap);
     const aes = await crypto.subtle.importKey("raw",raw,"AES-GCM",false,["decrypt"]);
     const ticket = new Uint8Array(await crypto.subtle.decrypt({name:"AES-GCM",iv},aes,sealed));
     if (!active() || !call("app_device_preview",ticket,utf8.encode(torNetwork)) || JSON.parse(decoded(24)).onion !== tor) {
@@ -294,14 +308,10 @@ async function pairChannel(session,desktop,tor,seed,remote,factor) {
     }
   }
   let pub,code;
-  if (!desktop) {
-    keys = await crypto.subtle.generateKey({...rsaLink,modulusLength:3072,publicExponent:new Uint8Array([1,0,1])},false,["decrypt","encrypt"]);
-    pub = new Uint8Array(await crypto.subtle.exportKey("spki",keys.publicKey));
+  return pairTransport(session,tor,seed,remote,factor,desktop,open,receive,async () => {
+    [privateKey,pub] = await requestKey();
     code = await digits(pub);
-  }
-  if (!active()) return;
-  if (tor) onionPair(session,seed,remote,factor,desktop,open,receive);
-  else await directPair(session,factor,desktop,open,receive);
+  });
 }
 
 function drawPairQR(canvas,value) {

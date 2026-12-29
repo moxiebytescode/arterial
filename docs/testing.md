@@ -51,13 +51,24 @@ blood=.toolchain/blood-0.0.24/blood
 - **Tor invitation and profile handoff** in `tor/handoff_tests.blood`. The models catch keeping
   a temporary address after closing and handing an entry connection to the wrong ticket.
   They check both clocks, a lost volunteer, expiry of the signed directory, repeat attempts
-  and preservation of the other hosted addresses. The browser `linktest` retrieves an existing
+  and preservation of the other hosted addresses. A separate model checks the old circuit's
+  cleanup deadline and remote close, and catches tearing down alongside the receipt.
+  `tor/calls_tests.blood` lets a simulated relay discard queued data on circuit destruction.
+  Both clients run the real stream code. The host receives exactly the receipt before closure
+  and receives nothing with the old premature teardown.
+  The five-state model in `e2e/receiver.blood` covers the local key, Tor availability and
+  cancellation. Chrome and Firefox replay 32 startup sequences against the page with a
+  controlled client, including a deliberately premature key notification.
+  The browser `linktest` retrieves an existing
   guest ticket, compares the bytes and checks that changing the preview ends the connection.
   Run `web/check tor "handoff resend"` with the private Snowflake fixture for two independent
   browser profiles. Both scenarios require an actual chat delivery, a single Tor start per tab
   and no extra receiver service. The resend scenario also checks the roster and original ticket.
   The community driver accepts a loopback page URL in place of the page directory for these two
-  scenarios to exercise the hosted link option.
+  scenarios to exercise the hosted link option. Its test-only timestamps are relative to each
+  page's own clock. Subtract the guest's first `friendAction` from its first `directory` to
+  measure Request to Tor ready. Count offers and distinguish an explicit empty pool from
+  a broker error. The invitation and Save measurements use the driver's clock.
 
 - **Link a device** in `replay/membership_tests.blood`. The phone model checks a valid creator transfer,
   a wrong network, a volunteer ticket, roster updates, management attempts and reopening. It catches a
@@ -137,6 +148,10 @@ blood=.toolchain/blood-0.0.24/blood
   counts as a failed attempt, an interruption looks connected, another community’s members or the member’s own device
   count, and Tor alone counts as a member. Separate examples cover the clock and the words. That Tor and its volunteer
   report a loss in time is outside the model. Until then the onion can still say connected.
+- **A guest's first request** in `web/startup_tests.blood`. Two communities share one Tor
+  connection. A creator can answer locally. A guest waits for a complete greeting in its own
+  community. The model covers partial greetings, the other community, repeated greetings
+  and reconnects. It catches a guest incorrectly treated as the creator.
 - **Community updates** in `replay/membership_tests.blood`. One member joins at revision 2 and hears every later one, older
   ones, a forgery and another community's update in any order, closes and reopens, and can be cut off before saving. The
   model has 10 states and 80 steps, and says which members and rooms each revision shows. Broken cases: an unsigned update is
@@ -188,6 +203,9 @@ blood=.toolchain/blood-0.0.24/blood
   `web/snow_tests.blood` checks which addresses leave in an offer, deadlines, the pace of tries, what the broker
   is told about the router, and stale volunteer data. Broken cases: no address, home addresses, the address
   behind the router, a volunteer that cannot be reached changes nothing, and the broker is asked too often.
+  A separate model advances only the second offer for an explicit empty pool. It checks
+  both jitter endpoints, duplicate and late answers, malformed replies and the third-offer
+  deadline. A broken copy accidentally advances the third offer too.
   `web/link_tests.blood` catches a switch to a direct route. The startup regression in
   `tor/client.blood` also checks that rolling the clock back after timeout
   cannot revive the link. These checks cover neither anonymity nor public Tor.
@@ -366,8 +384,8 @@ These checks use browser emulation. Test Safari focus zoom and the keyboard on a
 
 `e2e/onion.blood`, part of both runs, drives the onion in the system bar. Only the Tor client is a stand-in, so two tabs meet through
 the page’s real connections. It checks each state, the elapsed time, the panel’s focus and Escape, and in Chrome the
-layout at 1280 and 360 pixels. One copy never refreshes, one repeats unchanged words to a screen reader and one ignores a lost
-volunteer. Each must fail at its own step. Headless Firefox never focuses its window, so real key presses are tried only in Chrome.
+layout at 1280 and 360 pixels. One copy never refreshes, one repeats unchanged words to a screen reader, one ignores a lost
+volunteer and one sends Join before a peer has answered. Each must fail at its own step. Headless Firefox never focuses its window, so real key presses are tried only in Chrome.
 
 `web/check peers` also plants an inline script and an `onerror` handler in the finished page. Neither may run, because the
 page's policy names one script by its hash. In a copy without that rule both run, so the rule is what stops them. The edited

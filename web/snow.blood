@@ -41,7 +41,7 @@ pub fn snow_answer(bytes: [u8]) -> str {
 /// The browser may wait long for a STUN server that does not answer. After this the offer has what is known by then.
 priv const GATHER_MS: u64 = 5_000
 priv const ASK_MS: u64 = 15_000
-/// As in the reference client: how long a volunteer has to connect, and the shortest time between two tries.
+/// As in the reference client: how long a volunteer has to connect, and the ordinary retry interval.
 priv const CONNECT_MS: u64 = 10_000
 priv const AGAIN_MS: u64 = 10_000
 
@@ -55,6 +55,8 @@ pub struct Snow {
     generation: u32 = 0
     priv deadline: u64 = 0
     priv dialed: u64 = 0
+    /// An early second offer borrows its slot. The third cannot move forward too.
+    priv third_ms: u64 = 0
     priv last_open: u64 = 0
     priv careful: bool = false
 }
@@ -95,19 +97,38 @@ pub fn Snow.step(mut s: Snow, event: u32, id: u32, now: u64) -> str {
     if s.phase is .Connecting { s.careful = true }
     if event == 7 { s.careful = false }
     s.phase = .Waiting
-    s.deadline = std.num.max(now + 1000, s.dialed + AGAIN_MS)
+    s.deadline = std.num.max(std.num.max(now + 1000, s.dialed + AGAIN_MS), s.third_ms)
     "close"
 }
 
 /// One event with its bytes. Returns the order and its text: the STUN servers for `dial`, the request for `poll` and the
 /// volunteer's description for `answer`. An answer that cannot be read is no volunteer.
-pub fn Snow.hear(mut s: Snow, event: u32, id: u32, now: u64, data: [u8], network: TorNetwork) -> (str, str) {
+pub fn Snow.hear(mut s: Snow, event: u32, id: u32, now: u64, data: [u8], network: TorNetwork, entropy: u32 = 0) -> (str, str) {
     let answer = if event == 2 { snow_answer(data) } else { "" }
     let order = s.step(match event { 1 if data.len == 0 => 4u32, 2 if answer.is_empty() => 7, _ => event }, id, now)
+    // Only an explicit empty pool on the first live poll gets another chance soon.
+    // Keep normal pacing on errors, timeouts, unreachable volunteers and every replacement.
+    if event == 2 && order == "close" && s.generation == 1 && empty_pool(data) {
+        s.third_ms = s.dialed + 2 * AGAIN_MS
+        s.deadline = std.num.min(s.deadline, now + 1000 + entropy.to_u64() % 1001)
+    }
     let text = if order.starts_with("dial") { network.stun_for(s.generation) }
         else if order == "poll" { snow_offer(std.text.from_utf8_lossy(data), network.bridge, s.nat()) }
         else if order == "answer" { answer } else { "" }
     (order, text)
+}
+
+priv fn empty_pool(bytes: [u8]) -> bool {
+    let .Ok(reply) = try std.json.Value.parse_bytes(bytes) else { return false }
+    let .Some(reason) = reply.get_view("error") else { return false }
+    reply.get_view("answer").is_none() && reason.as_str() == .Some("no snowflake proxies currently available")
+}
+
+/// Preserve the jitter instead of rounding all early retries to the next whole
+/// second. The regular worker tick still wakes a throttled tab.
+pub fn Snow.early_retry_ms(s: Snow, now: u64) -> u32 {
+    if s.generation != 1 || s.third_ms == 0 || !(s.phase is .Waiting) || now >= s.deadline { return 0 }
+    (s.deadline - now).to_u32()
 }
 
 pub fn Snow.open() -> Snow { Snow {} }

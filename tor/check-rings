@@ -1,0 +1,92 @@
+#!/bin/sh
+# Time real Wasm descriptor placement in Chrome without calling a relay.
+# Compile the test entry point only in disposable copies of the two packages.
+set -eu
+cd "$(dirname "$0")/.."
+: "${CHROME:?set CHROME to Chrome or Chromium}"
+blood=$PWD/.toolchain/blood-0.0.24/blood
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+for version in before after; do
+    work=$dir/$version
+    mkdir -p "$work/tor/wasm"
+    if [ "$version" = before ]; then
+        git archive 8a000e87d6c0 tor >"$dir/base.tar"
+        tar xf "$dir/base.tar" -C "$work"
+    else
+        cp tor/*.blood "$work/tor/"
+        cp tor/wasm/*.blood "$work/tor/wasm/"
+    fi
+    printf 'Workspace { toolchain: "0.0.24", members: ["tor","tor/wasm"] }\n' >"$work/workspace.blood"
+    probe=$work/tor/timing.blood
+    cat >"$probe" <<'BLOOD'
+namespace tor
+pub fn sample_places(n: u64, requests: u64) -> u64 {
+    let relays: Vec<Relay> = []
+    for i in 0..n {
+        let key = [0u8; 32]
+        std.bytes.store_u64_be_slice(mut key, 0, i)
+        relays.push(Relay { ed: key, ntor: key, rsa: array20(key[..20]), addr: [10,0,0,1], port: 9001, hsdir: true, weight: 1 })
+    }
+    let params: Map<str, u64> = Map.new()
+    let period = Period { number: 4717, minutes: 1440, random: [9; 32] }
+    let total = 0u64
+    let rings: Vec<RelayRing> = []
+    for q in 0..requests {
+        let name = [5u8; 32]
+        std.bytes.store_u64_be_slice(mut name, 0, q)
+        let i = ring_for(mut rings, relays, period)
+        for relay in rings[i].responsible(relays, name, params) { total += be64(relay.ed, 0) }
+    }
+    total
+}
+BLOOD
+    if [ "$version" = before ]; then
+        sed -i '/let rings:/d; /let i = ring_for/d; s/rings\[i\].responsible(relays, name, params)/responsible(relays, name, period, params)/' "$probe"
+    fi
+    cat >"$work/tor/wasm/timing.blood" <<'BLOOD'
+namespace tor.wasm
+@export("tor_locations")
+pub fn tor_locations(n: u64, requests: u64) -> u64 { tor.sample_places(n, requests) }
+BLOOD
+    (cd "$work" && "$blood" pkg lock && "$blood" build tor.wasm --target wasm32-unknown-unknown --emit cdylib -o timing.wasm)
+done
+{
+    echo '<body><script>'
+    for version in before after; do
+        printf 'const %s=new WebAssembly.Module(Uint8Array.fromBase64("' "$version"
+        base64 -w0 "$dir/$version/timing.wasm"
+        echo '"));'
+    done
+    cat <<'HTML'
+function start(module) {
+    const t=new WebAssembly.Instance(module,{env:{host_stamp(){return 0n},host_save_stamp(){},host_event(){},host_relay(){}}}).exports;
+    t.__wasm_call_ctors?.();
+    return t;
+}
+const rows=[];
+for (let run=0;run<5;run++) {
+    const a=start(before), b=start(after);
+    for(const count of [1,4,32,128]) {
+        const result=[];
+        for(const t of run%2?[b,a]:[a,b]) {
+            const from=performance.now(), sum=t.tor_locations(6000n,BigInt(count));
+            result.push([performance.now()-from,sum]);
+        }
+        if (result[0][1]!==result[1][1]) throw Error("Different relay totals");
+        if (run%2) result.reverse();
+        rows.push([count,result[0][0],result[1][0]]);
+    }
+}
+const median=xs=>xs.sort((a,b)=>a-b)[2].toFixed(1);
+document.body.textContent=[1,4,32,128].map(n=>{
+    const times=rows.filter(row=>row[0]===n);
+    return n+(n===1?" lookup":" lookups")+", median ms before "+median(times.map(x=>x[1]))+", after "+median(times.map(x=>x[2]));
+}).join("\n")+"\nPASS";
+</script>
+HTML
+} >"$dir/page.html"
+timeout 90 "$CHROME" --headless --no-first-run --no-sandbox --disable-background-networking \
+    --disable-gpu --user-data-dir="$dir/profile" --dump-dom "file://$dir/page.html" >"$dir/out" 2>"$dir/log" || { tail "$dir/log" >&2; exit 1; }
+grep -q '^PASS' "$dir/out" || { tail "$dir/log" >&2; exit 1; }
+sed 's/<[^>]*>//g' "$dir/out"

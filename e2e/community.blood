@@ -68,12 +68,18 @@ fn load(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock } fails { a
 
 const WATCH: str = r#"
 window.dialed=[]; window.other=[];
+window.stages=[];
+window.stage=name=>{ if(stages.length<48) stages.push([name,Math.round(performance.now()-first)]) };
+document.addEventListener("click",e=>{
+    if (["accept","friendAction","resume","create","send"].includes(e.target.id)) stage(e.target.id);
+},true);
 window.answers=new Set(); window.stuns=[]; window.peers=[]; window.starts=0; window.replaced=0; window.failures=[]; window.moved=0; window.first=performance.now();
 window.RTCPeerConnection=class extends RTCPeerConnection {
     constructor(config) {
         super(config);
         stuns.push(...config.iceServers.map(i=>i.urls).flat());
         peers.push(this);
+        stage("gather");
     }
     setRemoteDescription(desc) {
         if(desc.type!=='answer' || !answers.has(desc.sdp)) other.push('unmatched answer');
@@ -82,6 +88,7 @@ window.RTCPeerConnection=class extends RTCPeerConnection {
     createDataChannel(name,...args) {
         if(name!=='snowflake') other.push(name);
         const c=super.createDataChannel(name,...args), send=c.send.bind(c);
+        c.addEventListener('open',()=>stage("channel"));
         c.send=data=>{
             if(window.failWrite){window.failWrite=false;throw new DOMException("Write failed","OperationError")}
             send(data); moved+=data.byteLength;
@@ -95,10 +102,12 @@ for (const n of ['WebSocket','BroadcastChannel','EventSource','XMLHttpRequest'])
     const real=window.fetch;
     window.fetch=async(url,init)=>{
         dialed.push(url);
+        stage("broker");
         // Every address here is on this computer, and those must stay out. web/check-offer has a public one.
         if(init.body.includes('candidate:') || init.redirect!=='error') other.push('offer');
         const response=await real(url,init);
-        const answer=(await response.clone().json()).answer;
+        const {answer,error}=await response.clone().json();
+        stage(answer?"answer":error==="no snowflake proxies currently available"?"empty":"broker error");
         if(answer) answers.add(JSON.parse(answer).sdp);
         return response;
     };
@@ -110,6 +119,9 @@ window.hosted=0; window.mute=false; window.gap=0; window.given=0;
     WebAssembly.instantiate=async (...args) => {
         const env=args[1]?.env, event=env?.host_event;
         if (event) env.host_event=(kind,id,p,size)=>{
+            if (kind===0) stage("directory");
+            if (kind===1 || kind===5) stage("peer");
+            if (kind===6) stage(new Uint8Array(heap.buffer,p,1)[0]?"published":"withdrawn");
             if(kind===4 && !id) failures.push(new TextDecoder().decode(new Uint8Array(heap.buffer,p,size)));
             event(kind,id,p,size);
         };
@@ -117,9 +129,9 @@ window.hosted=0; window.mute=false; window.gap=0; window.given=0;
         const made=await real.apply(WebAssembly,args), tor=made.exports;
         if (!tor?.tor_host) return made;
         return {exports:{...tor,
-            tor_start:(...a) => { starts++; window.heap=tor.memory; return tor.tor_start(...a); },
+            tor_start:(...a) => { starts++; stage("start"); window.heap=tor.memory; return tor.tor_start(...a); },
             tor_replace:(...a) => { const ok=tor.tor_replace(...a); if (ok) replaced++; return ok; },
-            tor_host:(...a) => { const address=tor.tor_host(...a); if (address) hosted++; return address; },
+            tor_host:(...a) => { stage("host"); const address=tor.tor_host(...a); if (address) hosted++; return address; },
             tor_dial:(...a) => mute ? 0n : tor.tor_dial(...a),
             tor_send:(...a) => { given+=a[3]; return tor.tor_send(...a); },
             tor_receive:(...a) => {
@@ -767,6 +779,8 @@ fn handoff(s: Setup, resend: bool = false) needs { std.sys.Clock, std.sys.Stdio,
     say(mut grace, HELLO)?
     hears(mut ada, HELLO)?
     let end = std.sys.Clock.now()
+    std.sys.Stdio.eprintln("     guest stages (ms) ${grace.text("JSON.stringify(stages)")?}")
+    std.sys.Stdio.eprintln("     host stages (ms) ${ada.text("JSON.stringify(stages)")?}")
     std.sys.Stdio.eprintln("     invite to first delivery ${(end-start)/1_000_000} ms, save to ready ${(ready-save)/1_000_000} ms, save to delivery ${(end-save)/1_000_000} ms")
     std.sys.Stdio.eprintln("     guest ${grace.text("JSON.stringify({starts,hosted,offers:dialed.length,failures})")?}, $bytes bytes from save to ready")
     check("only Snowflake", only_tor(mut ada, s)? && only_tor(mut grace, s)?)?

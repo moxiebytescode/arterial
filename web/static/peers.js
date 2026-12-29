@@ -50,7 +50,7 @@ function openPeers() {
       const address = client.host(name,bytes.subarray(0,32),bytes.subarray(32),BigInt(joined.size),at);
       name.fill(0);
       step(11,address,empty,at);
-      if (home) { home.hosted = !!address; report(home); }
+      if (home && !address && !home.ready) home.changed(false,false);
     } else if (kind === 2) client.callers(about,bytes);
     else if (kind === 3) step(9,client.dial(about,bytes.subarray(0,32),bytes.subarray(32)),name,at);
     else if (kind === 4) {
@@ -67,17 +67,20 @@ function openPeers() {
       const work = home.receive(packet,answer => pass(at,about,!!answer.file,answer));
       if (ticket) Promise.resolve(work).then(() => step(10,ticket,empty,at));
     } else if (kind === 8) left(home,text.decode(name),true);
+    else if (kind === 11) { home.ready = true; report(home); }
     else home.told(kind === 9 ? 4 : 5,text.decode(name));
   }
   const route = ready => {
     step(8,ready ? 1n : 0n);
-    if (!ready) for (const home of joined.values()) home.changed(false,false);
+    if (!ready) for (const home of joined.values()) {
+      home.ready = false;
+      home.changed(false,false);
+    }
   };
   const tor = torOpen(route);
   tor.heard = step;
   function report(home) {
-    const available = home.hosted && !tor.paused;
-    home.changed(available,available);
+    if (home.ready) home.changed(!tor.paused,!tor.paused);
   }
   tor.onPause = () => joined.forEach(report);
   if (tor.up) step(8,1n);

@@ -1,0 +1,81 @@
+namespace arterial.e2e.baseline
+
+/// From consent until the first call. A cancelled request cannot start again.
+@derive(Copy, Eq, Hash, Show)
+priv enum WaitingFor { Both, Key, Route, Calling, Stopped }
+@derive(Copy, Eq, Show)
+priv enum Arrival { Key, Up, Down, Cancel }
+@derive(Copy)
+priv struct Receiver {}
+impl verify.Named<Arrival> for Receiver { fn action_name(_m: Self, a: Arrival) -> str { "$a" } }
+impl verify.Model<WaitingFor, Arrival> for Receiver {
+    fn init(_m: Self, mut out: Vec<WaitingFor>) { out.push(.Both) }
+    fn actions(_m: Self, s: WaitingFor, mut out: Vec<Arrival>) {
+        if s is .Calling { return }
+        for a in [Arrival.Key, .Up, .Down, .Cancel] { out.push(a) }
+    }
+    fn step(_m: Self, s: WaitingFor, a: Arrival) -> Option<WaitingFor> { .Some(arrival(s,a)) }
+}
+
+priv fn arrival(s: WaitingFor, a: Arrival) -> WaitingFor {
+    match (s,a) {
+        (.Stopped, _) | (_, .Cancel) => .Stopped
+        (.Both, .Up) => .Key
+        (.Both, .Key) => .Route
+        (.Key, .Key) | (.Route, .Up) => .Calling
+        (.Key, .Down) => .Both
+        _ => s
+    }
+}
+
+test "a receiver waits for both the local key and a current route" {
+    let spec = verify.spec<Receiver, WaitingFor, Arrival>(Receiver {})
+    let found = spec.try_explore(.{ name: "receiver startup", deadlock: false })
+    found.verdict.assert_proved()
+    assert found.space.states_len() == 5
+}
+
+/// Use the page's real receiver and Tor line, controlling only its two asynchronous inputs.
+const RECEIVER: str = r#"
+window.receiver = async (history,broken=false) => {
+    const original=torClient, control=new AbortController();
+    let ready, release, calls=0, ended=0, seen="";
+    const key=new Promise(resolve=>release=resolve);
+    torClient=(_,carrier,changed)=>{
+        ready=changed;
+        return {pair(){ calls++; return 1n; },end(){ ended++; }};
+    };
+    try {
+        const session={control,active:()=>!control.signal.aborted,note(){},fail(){throw Error("startup")}};
+        const run=pairTransport(session,true,null,null,null,false,null,null,()=>broken?Promise.resolve():key);
+        if (!ready) return "serial";
+        if (broken) await run;
+        for (const event of history) {
+            if (event==="K") { release(); await run; }
+            else if (event==="C") control.abort();
+            else ready(event==="U");
+            seen+=ended===1 && !calls?"x":String(calls);
+        }
+        return seen;
+    } finally { control.abort(); release(); torClient=original; }
+};
+"#
+
+fn check_receiver(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    // One prefix for each pre-call state and every outgoing edge, plus recovery.
+    for prefix in ["","U","K","C","UD","UC","KC","UDK"] {
+        for last in ["K","U","D","C"] {
+            let history = "$prefix$last"
+            let state = WaitingFor.Both
+            let expected = ""
+            for i in 0..history.len {
+                state = arrival(state, match history[i..i+1] { "K" => .Key, "U" => .Up, "D" => .Down, _ => .Cancel })
+                let mark = match state { .Calling => "1", .Stopped => "x", _ => "0" }
+                expected = "$expected$mark"
+            }
+            let got = b.text("receiver('$history')")?
+            if got != expected { fail arterial.e2e.Problem { what: "receiver $history expected $expected, got $got" } }
+        }
+    }
+    if b.text("receiver('U',true)")? != "1" { fail arterial.e2e.Problem { what: "missed a call before key generation" } }
+}

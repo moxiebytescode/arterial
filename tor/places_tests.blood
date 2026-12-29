@@ -186,8 +186,9 @@ test "no dates or parameters that a relay list may carry can stop the client" {
                 let _ = Period.pair(c)
                 for name in ["hsdir_n_replicas", "hsdir_spread_store", "hsdir_spread_fetch"] { c.params.insert(name.clone(), value) }
                 let relays: Vec<Relay> = [places_relay(0, [1; 32]), places_relay(1, [2; 32]), places_relay(2, [3; 32])]
-                assert holders(relays, [9; 32], Period.at(c), c.params).len() >= 1
-                assert responsible(relays, [9; 32], Period.at(c), c.params).len() >= 1
+                let ring = RelayRing.build(relays, Period.at(c))
+                assert ring.holders(relays, [9; 32], c.params).len() >= 1
+                assert ring.responsible(relays, [9; 32], c.params).len() >= 1
             }
         }
     }
@@ -314,7 +315,7 @@ impl verify.Model<PlacesFound, PlacesCase> for PlacesRing {
 }
 
 @derive(Copy, Eq, Show)
-enum PlacesFault { Healthy, TwoReplicas, Shrinks, SwappedFields, NoUnmeasured, StoresThree, StartsLate }
+enum PlacesFault { Healthy, TwoReplicas, Shrinks, SwappedFields, NoUnmeasured, StoresThree, StartsLate, StaleRing }
 
 struct PlacesStore { fault: PlacesFault, seen: PlacesFound }
 
@@ -334,22 +335,27 @@ impl verify.Sut<PlacesFound, PlacesCase> for PlacesStore {
             .StoresThree => if a.spread == PLACES_UNSAID { params.insert("hsdir_spread_store", 3) }
             _ => {}
         }
-        let kept = holders(relays, blinded, period, params)
+        let rings: Vec<RelayRing> = []
+        let previous = Period { random: [41; 32], ..period }
+        let old = ring_for(mut rings, relays, previous)
+        let fresh = ring_for(mut rings, relays, period)
+        assert old != fresh && ring_for(mut rings, relays, period) == fresh
+        let ring = rings[if t.fault is .StaleRing { old } else { fresh }].clone()
+        let kept = ring.holders(relays, blinded, params)
         if t.fault is .Shrinks | .StartsLate {
             kept = []
-            let ring = ring_of(relays, period)
             for replica in 1..std.num.clamp(params.lookup("hsdir_n_replicas") ?? 2, 1, 16) + 1 {
                 let place = descriptor_place(blinded, replica, period)
                 let spread = std.num.clamp(params.lookup("hsdir_spread_store") ?? 4, 1, 128)
                 if t.fault is .Shrinks {
-                    for relay in followers(ring, place, spread, []) { if !kept.contains(relay) { kept.push(relay) } }
+                    for relay in ring.followers(relays, place, spread, []) { if !kept.contains(relay) { kept.push(relay) } }
                 } else {
-                    let near = followers(ring, place, spread + 1, kept)
+                    let near = ring.followers(relays, place, spread + 1, kept)
                     for n in 1..near.len() { kept.push(near[n]) }
                 }
             }
         }
-        let asked = responsible(relays, blinded, period, params)
+        let asked = ring.responsible(relays, blinded, params)
         t.seen = PlacesFound {
             asked: .Some(a),
             holders: kept.map({ r => r.port.to_u64() - 1 }),
@@ -366,7 +372,7 @@ test "a descriptor is stored on the relays where Tor looks for it" {
     assert space.generated_edges() == 6 * 6 * 4 * 3
     let t = PlacesStore { fault: .Healthy, seen: PlacesFound { asked: .None, holders: [], fetched: [], covered: true } }
     spec.try_conform(space, mut t, .{ name: "ring" }).assert_proved()
-    for fault in [PlacesFault.TwoReplicas, .Shrinks, .SwappedFields, .NoUnmeasured, .StoresThree, .StartsLate] {
+    for fault in [PlacesFault.TwoReplicas, .Shrinks, .SwappedFields, .NoUnmeasured, .StoresThree, .StartsLate, .StaleRing] {
         t.fault = fault
         verify.breaks("$fault", spec.try_conform(space, mut t, .{ name: "ring" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
     }
