@@ -735,6 +735,10 @@ so there is no comparable full-suite baseline. Public Tor was outside this run.
 
 ### GitHub
 
+The job “Native preview” builds the native page with a made-up network, and runs its tests in Node
+and `web/native/check-pieces`, the pieces that have browser checks of their own.
+[native-ui-parity.md](native-ui-parity.md) says what the native page is checked for, and what not.
+
 Every run checks secrets, scripts, types, lint, both Blood test modes and both
 browsers. Blood verdict reuse is off. Main saves compiled artifacts, pull requests
 can restore them, and version tags start from scratch.
@@ -745,16 +749,19 @@ gate compares SHA-256 digests of sorted executed test names with the complete
 inventory. It requires zero cached verdicts, skips and refusals in each optimized
 job. The interpreter runs the tape tests separately.
 
-The build job runs the policy checks and packages the plain page with the three
-browser drivers. Each browser job verifies the archive digest before extracting
+The build job runs the policy checks and packages the plain page and the native one with
+the four browser drivers. Each browser job verifies the archive digest before extracting
 it and runs its scenarios in a separate encrypted mount. Each line of
 `.github/browser-plan` starts a job. Jobs that need the localhost origin start one
-loopback server for their scenarios. More jobs can reduce
+loopback server for their scenarios. The words that begin with `canvas` are the
+groups of `e2e/native/parts`, which `e2e/native-run` runs on the native page. `canvasupdates`
+runs last and alone, because it uses the port of `updates`. More jobs can reduce
 elapsed time at the cost of more runner minutes and possible queueing.
 
 `e2e/pipeline_tests.blood` checks all browser and scenario combinations
 against the plan. Every supported pair occurs exactly once. Only Chrome runs
-the passkey check. Copies missing or repeating the direct connection scenario
+`passkeys` and `canvaskeys`. `e2e/native_parts_tests.blood` checks that every native part is in
+exactly one group. Copies missing or repeating the direct connection scenario
 must fail. GitHub runs the generated matrix with fail-fast disabled. The
 required Chrome and Firefox checks both wait for the entire matrix.
 

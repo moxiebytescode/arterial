@@ -2,7 +2,7 @@
 
 What the desktop that Blood draws on a canvas ([`web/native`](../web/native/README.md)) must keep from the HTML page, and how each part is checked.
 
-**No surface is ported and checked yet.** On 29 December 2026 only the [harness](#the-harness) exists and has run, against a small page of its own. A row counts as done when its native check passes in Chrome and Firefox, and a broken copy fails it. The HTML page and [its checks](desktop-parity.md#the-gate) stay until every row is done.
+**Drawn, but only partly checked in a browser.** On 29 December 2026 the page that `web/native/bundle` makes draws the gate, the desktop, the apps and the dialogs on its canvas, as [its README](../web/native/README.md) says. Nobody has compared it with the lists below row by row. Which of the older checks have a native one is in [From the older checks to native ones](#from-the-older-checks-to-native-ones). The page that people use is still the HTML one. It and [its checks](desktop-parity.md#the-gate) stay until that table has no open entry.
 
 The inventory comes from reading `web/`, `view/`, `polls/` and `e2e/` at `c805f98`, and the changes for Tor introductions that were not committed then.
 
@@ -40,7 +40,7 @@ The first pages failed: `974d28f` hid every button label, showed the old wallpap
 
 ## Surfaces
 
-Checks in the third column are parts of `web/check` with HTML selectors. The last column is what the native check must do beyond the rules above.
+Checks in the third column are parts of `web/check` with HTML selectors. The last column is what a native check has to do beyond the rules above. It is the aim, and does not say that such a check exists.
 
 ### Desktop
 
@@ -67,7 +67,7 @@ Checks in the third column are parts of `web/check` with HTML selectors. The las
 | Keys | Passkey or security key to create and unlock | `passkeys`, Chrome only | Asked in the press itself |
 | Host a mailbox | The page of a volunteer | `direct`, `tabs`, `relay` | |
 
-The platform keeps the gate as HTML for now. That is an **open part** of the request to move everything.
+The whole gate is drawn on the canvas. `e2e/gate_canvas.blood`, `e2e/gate_links.blood` and `e2e/input_gate.blood` check it, see [below](#from-the-older-checks-to-native-ones). The HTML gate is still in the page behind it until the canvas is ready.
 
 ### Apps
 
@@ -101,24 +101,76 @@ The platform keeps the gate as HTML for now. That is an **open part** of the req
 
 Every dialog: the focus goes in, stays in, and returns to what opened it. **Escape** cancels unless it is saving. Nothing behind it can be pressed. That last one fails easily in `ui`, where a plain container lets presses through.
 
+## From the older checks to native ones
+
+Each row is one part of `web/check` on the HTML page. The Blood models and the code that decides are the same for both pages, so the rows are about what a person does in a browser. “Native check” names what runs on a finished native page today. Whatever is not named there has no native check.
+
+| Part | Native check | Open on the native page |
+| --- | --- | --- |
+| `tabs` | `page` (create), `page-directory` (invite by code, join, unlock again after a reload), `gate_canvas` `password` and `camera` | Two tabs that want one profile, the choice among several profiles, a moving QR code read from the picture |
+| `keyless` | None. `gate_canvas` `startup` has a native page that cannot start | A page that loses its post-quantum key has to stop, and to say so over the canvas |
+| `passkeys` | |
+| Add a community | `switching` | |
+| Create room, room members, make an admin | `rooms`, `admins`, `focus` | |
+| Connections: pairing codes, directories, backup mailbox, helper | `direct`, `relay`, `switching` | Reached from the canvas, with nothing left in HTML |
+| “Save without encryption?” | `files`, by a stand-in for `confirm` | The browser’s own question today. Drawn by Blood later, it must still stop the save |
+
+Every dialog: the focus goes in, stays in, and returns to what opened it. **Escape** cancels unless it is saving. Nothing behind it can be pressed. That last one fails easily in `ui`, where a plain container lets presses through.
+
+## From the older checks to native ones
+
+Each row is one part of `web/check` on the HTML page. The Blood models and the code that decides are the same for both pages, so the rows are about what a person does in a browser. “Native check” names what runs on a finished native page today. Whatever is not named there has no native check.
+
+| Part | Native check | Open on the native page |
+| --- | --- | --- |
+| `tabs` | `page` (create), `page-directory` (invite by code, join, unlock again after a reload), `gate_canvas` `password` and `camera` | Two tabs that want one profile, the choice among several profiles, a moving QR code read from the picture |
+| `keyless` | `gate_canvas` `startup`, for a page that cannot start | A page that stops later, and an expired session |
+| `passkeys` | `gate_canvas` `key`, and `entrance-check`, which opens a profile with a passkey. Chrome only, with a virtual key | A backup key added and used from **Unlock keys**. `entrance-check` only opens that dialog |
+| `rooms` | `page-chat` (a refused room), `page-text`, `page-enter`, `page-follow`, `page-side` | A room that is really made, private rooms and their members, offers, polls and votes, links, catch-up, the history in Pulse |
+| `admins` | `page-directory`: listing, making and undoing an admin, thinking again | An admin who invites, removal and what the removed person sees, an admin in three tabs |
+| `drafts` | `page-updates` keeps a draft in each of two rooms over an update | Drafts over a reload, and across communities |
+| `alerts` | `page-side` opens Notifications | Unread counts, a browser notification and what it opens, the drawer with two communities |
+| `switching`, `isolation` | `entrance-check` opens **Add a community** | A second community, and that drafts, windows, files and late answers stay in theirs. `native-files-check` has this for the script of Files only |
+| `windows` | `page-desk` (open, move, minimize, bring back, close), `page-size` | Sizing at the eight edges, by keys, saved places, half-saved and cut-off calls on this page, low and narrow windows |
+| `focus` | `input`: Tab, Shift+Tab, arrows, dialogs. `input_gate` at the real gate. `sound` after every Tab | The way of the focus through each window and back out of each dialog. Low windows and text direction in Apps are being written |
+| `updates` | `page-updates`, `page-updates-away` | A Tor profile that must not ask, a list for another page, the end of support |
+| `apps`, `programs` | `page-evaluator` with five broken copies | The other examples, and a program sent to somebody else |
+| `faults`, `guest` | None. The worker is the same file as in the HTML page | A program that loops or fails, seen on the canvas |
+| `devices` | `gate_links` `friend`, `phone`, `live`: the new person’s and the phone’s side, at the native gate | The other side. The inviter and the desktop use the HTML dialogs there, so no native dialog has taken part in a friend invite or a pairing. Three devices |
+| `direct` | None. `entrance-check` only opens **Connections** | Codes exchanged by hand, a direct connection, a file over it |
+| `relay` | None | Backup mailbox and helper |
+| `onion` | `gate_canvas` `tor` and `gate_links` `tor`, with a stand-in for the Tor client | Everything after the gate: the Tor chip’s panel is only opened |
+| `introduction`, `web/check tor` | **None**, see [Tor](#tor-on-the-native-page) | A Standard introduction and a full Tor community, with the stand-in and over the private Tor network |
+| `files` | `page-files` with four broken copies: a small text and a picture taken in, shown, saved both ways and deleted | 256 MB, one byte more, and a file that crosses to somebody else |
+| `scripts` | `web/native/check-build` and `check-preview` compare the page’s policy and parts | Text that reaches the page as HTML must not run, tried in a browser |
+| `signatures`, `durability`, `revision` | None. Signing and storing are the same code in both pages | A run on this page |
+
+### Tor on the native page
+
+- **By hand, on the public Tor network:** the owner of the Tor checks reports one run on `b625387` in Chrome. A full Tor community chatted both ways and came back after a reload, and a new Standard community contacted nobody by itself. It had no Standard introduction.
+- **Automated, on a private Tor network:** nothing yet. `web/check tor` builds the HTML page. Two native parts for it are being written.
+- **In CI:** no job runs `web/check tor`, for either page.
+
+All of this has run in Chrome’s headless shell and in headless Firefox on Linux. Nothing here has run in Safari, on a phone or with a screen reader.
+
 ## Input and accessibility
 
-Read in `ui.web` at `41b020d` (v0.0.24). “Open” means that no fix has passed a check.
+Read in `ui.web` at `41b020d` (v0.0.24). “Done” means that the named check passes, and “Open” that no fix has passed one.
 
 | Gap in the adapter | Affects | Owner | State |
 | --- | --- | --- | --- |
-| A module with imports is refused | Everything | Platform | Open |
-| Fonts are `system-ui`, and text is measured at a fixed width for each character | Every text | Platform, look | Open |
-| Fields of several lines are left out of the mirror, and edits to them are refused | Composer, invites, codes, editor | Apps, input | Open |
-| No password field | Gate, link key | Input | Open |
-| Only buttons, one-line fields and switches reach a screen reader | Messages, headings, errors, dialogs | Input | Open |
-| Nothing in Wasm reaches the announcer, so `status` in `look` is silent | Notices, new messages | Input, platform | Open |
-| `aria-pressed` needs `SELECTABLE`, and `look` sent only `SELECTED` | Tabs, lists, choices | Look | Reported by review of `fd8942b` |
-| A disabled button drawn as a plain box is not in the mirror | Every disabled button | Look | Reported by review of `fd8942b` |
-| Lines were broken by code point, inside flags and families of emoji | Messages, names | Look | Reported by review of `fd8942b` |
-| Arrows, Home, End and Delete, held keys, Ctrl, Alt and Meta are dropped | Windows, menus, editor | Input | Open |
-| No scrolling by touch | Phones | Input | Open |
-| A closed menu gets no `aria-expanded="false"` | Menus, disclosures | Look, input | `look` and `desktop.blood` send bit 64. The mirror of the bundled page must read it, which `page-menu` checks |
+| A module with imports is refused | Everything | Platform | Done. The page runs, and `check-build` compares the imports |
+| Fonts are `system-ui`, and text is measured at a fixed width for each character | Every text | Platform, look | Done. The page has its own fonts, and `paint-check` has a page with damaged ones |
+| Fields of several lines are left out of the mirror, and edits to them are refused | Composer, invites, codes, editor | Apps, input | Done. `input`, `page-enter` and `page-evaluator` type into them |
+| No password field | Gate, link key | Input | Done. `input_gate` also looks for the password in the picture, storage and what is announced |
+| Only buttons, one-line fields and switches reach a screen reader | Messages, headings, errors, dialogs | Input | Lists, choices and dialogs are checked in `input`. Headings and messages on the page are not |
+| Nothing in Wasm reaches the announcer, so `status` in `look` is silent | Notices, new messages | Input, platform | Done for notices, which `input_gate` and `page-chat` hear once. New messages are not checked |
+| `aria-pressed` needs `SELECTABLE`, and `look` sent only `SELECTED` | Tabs, lists, choices | Look | Done. `page-chat` reads it |
+| A disabled button drawn as a plain box is not in the mirror | Every disabled button | Look | The platform saw **Stop** and **Reset** in the mirror while they are off. No check on the page asserts it |
+| Lines were broken by code point, inside flags and families of emoji | Messages, names | Look | No check on the page has emoji |
+| Arrows, Home, End and Delete, held keys, Ctrl, Alt and Meta are dropped | Windows, menus, editor | Input | `input` has them for fields and rows. Not checked for windows |
+| No scrolling by touch | Phones | Input | Done in `input` with a simulated finger. Not checked on the page |
+| A closed menu gets no `aria-expanded="false"` | Menus, disclosures | Look, input | `look` and `desktop.blood` send bit 64. Done. `page-menu` reads it on the page |
 | No selecting or copying of drawn text | Messages, codes, fingerprints | None yet | Open |
 
 ## What stays with the browser
@@ -227,7 +279,7 @@ They run only when they are named, and never fall back to the small page. `page-
 
 [`e2e/native/parts`](../e2e/native/parts) puts every part in one group, and `e2e/native_parts_tests.blood` fails if one is missing, twice or unknown. `e2e/native-run` runs a part or a group in one browser.
 
-**In `web/check` and CI:** not yet. The groups become words of `.github/browser-plan` once the changes for Tor introductions in it and in `web/check` are committed. The page is built there from the same commit. A missing page or browser fails the check. No present part is replaced.
+**In `web/check` and CI:** every group is a word of [`.github/browser-plan`](../.github/browser-plan), so `./check` and the browser jobs run it in the browsers that `e2e/native/parts` names. `canvaskeys` is only for Chrome. The build job makes the native page and the one that takes updates from the same commit and checks both. `web/native/check-pieces` runs what has a script of its own: the file bridge of Chat, the script of Files, the shared fields, and with `e2e/gate-check` every part of `gate_canvas` and `gate_links` in Chrome. It is in `./check` and in the job “Native preview”, with the tests in Node, `surface-check`, `paint-check`, `fault-check`, `voice-check` and `entrance-check`. A missing page or browser fails. No older part was taken out or replaced.
 
 **Before the old markup goes:** `web/native/look/icons_tests.blood` compares every icon with `web/host/index.html`. First keep the 44 drawings of that page as data for tests only, and let the test read that. Otherwise it has nothing to compare with.
 
@@ -238,13 +290,10 @@ They run only when they are named, and never fall back to the small page. `page-
 - Clips other than rectangles are ignored, so the picture decides alone there.
 - Emoji have colours of their own, so for text with one any colour but the ground counts.
 - `direct` still accepts an `await` of something that is ready already.
-- The parts are not in `web/check` or `.github/browser-plan` yet, because those files are being changed for Tor. The probe has not run on a page drawn with WebGPU yet, only on the Canvas 2D that Chrome falls back to here.
+- The probe has only run on pages drawn with Canvas 2D. The page always draws with it since `1369476`.
 
-## Order
+## What comes next
 
-1. Platform: a page that runs. Then the harness runs on it, with `only_canvas`, `laid_out`, offline and policy.
-2. Input: every open row above that a pane depends on.
-3. Desktop shell and drawers, then Files, Directory, Settings, Pulse and Apps.
-4. Interface 2 for releases, then Chat.
-5. Dialogs, then the gate.
-6. The whole gate of [desktop-parity.md](desktop-parity.md#the-gate) on the native page. Only then the HTML goes.
+1. The open entries of [the table](#from-the-older-checks-to-native-ones). First what nobody has seen work on a native page: the dialogs of the inviting side, **Connections**, a second community, and Tor.
+2. A person’s look in Safari and on a phone.
+3. The whole gate of [desktop-parity.md](desktop-parity.md#the-gate) on the native page. Only then the HTML goes.
