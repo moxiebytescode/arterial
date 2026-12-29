@@ -1,0 +1,43 @@
+#!/bin/sh
+# Two isolated Chrome profiles, a local Snowflake volunteer and a private Tor
+# network. Same prerequisites as web/check tor. Nothing is published.
+set -eu
+cd "$(dirname "$0")/../.."
+: "${SNOWFLAKE_TOOLS:?Set SNOWFLAKE_TOOLS as in docs/tor.md}"
+export TESTNET_BASE=${TESTNET_BASE:-17000}
+dir=$(mktemp -d)
+dir=$(cd "$dir" && pwd)
+brokers=
+cleanup() {
+  for pid in $brokers ${ref:-} ${stun:-} ${proxy:-}; do kill "$pid" 2>/dev/null || true; done
+  if [ -d "$dir/net" ]; then tor/testnet stop "$dir/net"; fi
+  rm -rf "$dir"
+}
+trap cleanup EXIT
+./setup
+blood=$PWD/.toolchain/blood-0.0.24/blood
+mkdir "$dir/trial"
+cp -R workspace.blood package.lock polls core mailbox view web replay e2e tor "$dir/trial/"
+(
+  cd "$dir/trial"
+  # Start without the optional diagnostic. The real provider stays in the
+  # signed release. Only the test page uses this older interface.
+  sed -i '/^@export("tor_circuits")/d' tor/wasm/exports.blood
+  "$blood" build tor.wasm --target wasm32-unknown-unknown --emit cdylib -o old.wasm
+  # As in check-signed-generation, force a fresh layout and a visible change.
+  sed -i '/^pub struct Desktop {/a\    pub summary_version: u64 = 2' web/native/desktop_plan.blood
+  sed -i 's/"links", "Connections", .Peers/"links", "Connections, summary v${d.summary_version}", .Peers/' web/native/desktop.blood
+  node web/native/handoff-schema.cjs "$blood" summary.wasm
+)
+openssl genpkey -algorithm ed25519 -out "$dir/signing.pem"
+openssl pkey -in "$dir/signing.pem" -pubout -out "$dir/desktop.pub"
+openssl genpkey -algorithm ed25519 | openssl pkey -pubout >"$dir/view.pub"
+tor/testnet start "$dir/net" "$((TESTNET_BASE + 910))" >/dev/null
+. web/snow-net
+port=$((base + 810))
+start_broker "$port"
+{ cat "$net/snow.conf"; echo "broker 127.0.0.1:$port"; echo "stun 127.0.0.1:$((base + 803))"; } >"$dir/client.conf"
+TMPDIR="$dir" web/snow-proxy "$port" >"$dir/proxy.log" 2>&1 &
+proxy=$!
+web/native/bundle updates github "$dir/view.pub" desktop "$dir/desktop.pub" "$dir/client.conf" "$dir/after.html"
+node web/native/js/tor-generation.cjs "$dir"

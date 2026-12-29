@@ -52,3 +52,15 @@ peer acknowledgement. On a circuits build it removes the diagnostic from
 the starting module to exercise the additive ABI. No relay traffic leaves
 the fixture. This check starts after authentication and does not exercise the
 release transport or a complete Tor circuit.
+
+Run `web/native/check-tor-generation` for the private-network regression.
+It needs the Chrome driver, Tor, tor-gencert and Snowflake tools described in
+[the Tor guide](../../docs/tor.md). Set `TESTNET_BASE` to avoid other local
+networks. The check builds a page without the optional diagnostic, a changed
+desktop layout and a disposable signed release. Two separate Chrome profiles
+exchange chat over a private Snowflake bridge. The test seeds the local release
+cache, runs the automatic coordinator and checks fresh desktop memory, stable
+handle IDs and kinds, circuit replies, a draft sent during reconnect and chat
+in both directions afterwards. It exercises neither the file picker nor a
+public release service. The test needs a working local network and makes no
+claim about reconnect time outside the fixture.
