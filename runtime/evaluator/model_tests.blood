@@ -1,0 +1,281 @@
+/// What the evaluator promises, as finite models that know nothing about the compiler behind it.
+/// Every transition runs source text through the real `answer`.
+namespace evaluator
+
+fn conforms<M: verify.Model<S, A> + verify.Named<A>, T: verify.Sut<S, A>, S: std.Clone + std.Eq + std.Hash + std.Show, A: std.Clone>(spec: verify.Spec<M, S, A, verify.Exact<M, S>>, mut sut: T, name: str) -> verify.Proof<A> needs { std.test.Asserts } {
+    spec.try_conform(spec.explore(.{ name: name.clone(), deadlock: true }), mut sut, .{ name: name.clone() })
+}
+
+// One: a session. The caller holds the source and the state, and a call answers the next state and its frame.
+
+@derive(Copy, Eq, Hash, Show)
+enum App { Counter, Pair }
+
+@derive(Copy, Eq, Show)
+enum Act { Open(App), OpenBroken, Press(u64) }
+
+@derive(Eq, Hash, Show)
+struct Seen { app: App, state: u64, frame: str, status: u32 }
+
+/// The frame that each app draws for a state. The two differ in layout, controls and rules.
+fn drawn(app: App, n: u64) -> str {
+    match app {
+        .Counter => if n >= 2 { "# Counter row( $n [Add=1] [Take=2] ) [Reset=3]" } else { "# Counter row( $n [Add=1] [Take=2] )" }
+        .Pair => if n % 2 == 0 { "col( row( even $n ) [Two more=9] )" } else { "col( row( odd $n ) [Two more=9] )" }
+    }
+}
+
+@derive(Copy)
+struct Session {}
+
+impl verify.Named<Act> for Session { fn action_name(_m: Self, a: Act) -> str { "$a" } }
+
+impl verify.Model<Seen, Act> for Session {
+    fn init(_m: Self, mut out: Vec<Seen>) { out.push(Seen { app: .Counter, state: 0, frame: drawn(.Counter, 0), status: 0 }) }
+    fn actions(_m: Self, s: Seen, mut out: Vec<Act>) {
+        for a in [Act.Open(.Counter), .Open(.Pair), .OpenBroken] { out.push(a) }
+        for e in [1u64, 2, 3, 9, 77] { if s.state < 4 || e == 3 { out.push(.Press(e)) } }
+    }
+    fn step(_m: Self, s: Seen, a: Act) -> Option<Seen> {
+        match a {
+            .Open(app) => .Some(Seen { app, state: 0, frame: drawn(app, 0), status: 0 })
+            .OpenBroken => .Some(Seen { status: 1, ..s.clone() })
+            .Press(e) => {
+                let next: Option<u64> = match s.app {
+                    .Counter => match e { 1 => .Some(s.state + 1), 2 => if s.state == 0 { .None } else { .Some(s.state - 1) }, 3 => .Some(0), _ => .Some(s.state) }
+                    .Pair => .Some(if e == 9 { s.state + 2 } else { s.state })
+                }
+                match next {
+                    .Some(n) => .Some(Seen { app: s.app, state: n, frame: drawn(s.app, n), status: 0 })
+                    .None => .Some(Seen { status: 3, ..s.clone() })
+                }
+            }
+        }
+    }
+}
+
+const COUNTER_APP: str = """
+fn app(state: u64, event: u64) -> u64 {
+    let next = after(state, event)
+    ui.heading("Counter")
+    ui.row()
+    ui.number(next)
+    ui.button("Add", 1)
+    ui.button("Take", 2)
+    ui.end()
+    if next >= 2 { ui.button("Reset", 3) }
+    next
+}
+
+fn after(state: u64, event: u64) -> u64 {
+    if event == 1 { return state + 1 }
+    if event == 2 { return state - 1 }
+    if event == 3 { 0 } else { state }
+}
+"""
+
+const PAIR_APP: str = """
+fn parity(n: u64) -> str { if n % 2 == 0 { "even" } else { "odd" } }
+fn line(n: u64) {
+    ui.row()
+    ui.text(parity(n))
+    ui.number(n)
+    ui.end()
+}
+fn app(state: u64, event: u64) -> u64 {
+    let next = if event == 9 { state + 2 } else { state }
+    ui.col()
+    line(next)
+    ui.button("Two more", 9)
+    ui.end()
+    next
+}
+"""
+
+fn app_source(app: App) -> str { match app { .Counter => COUNTER_APP.clone(), .Pair => PAIR_APP.clone() } }
+
+@derive(Copy, Eq)
+enum Break { None, OneTemplate, DropsEvent, OldFrame, TakesFailure }
+
+struct Caller { source: str = "", seen: Seen, broken: Break = .None }
+
+fn Caller.call(mut c: Caller, source: str, state: u64, event: u64) -> bool {
+    let src = if c.broken is .OneTemplate { COUNTER_APP.clone() } else { source.clone() }
+    let a = answer(std.bytes.of_str(src), state, if c.broken is .DropsEvent { 0 } else { event })
+    c.seen.status = a.status.code()
+    if !(a.status is .Frame) {
+        if c.broken is .TakesFailure { c.seen.state = 0 }
+        return false
+    }
+    c.seen.state = a.state
+    if !(c.broken is .OldFrame) || event == 0 { c.seen.frame = plain(a.nodes) }
+    true
+}
+
+impl verify.Sut<Seen, Act> for Caller {
+    fn reset(mut c: Self) {
+        c.source = COUNTER_APP.clone()
+        c.seen = Seen { app: .Counter, state: 0, frame: "", status: 0 }
+        let _ = c.call(COUNTER_APP, 0, 0)
+    }
+    fn apply(mut c: Self, a: Act) fails { verify.Refused } {
+        match a {
+            .Open(app) => { let s = app_source(app); if c.call(s, 0, 0) { c.source = s; c.seen.app = app } }
+            .OpenBroken => { let _ = c.call("fn app(state: u64, event: u64) -> u64 { state", 0, 0) }
+            .Press(e) => { let s = c.source.clone(); let n = c.seen.state; let _ = c.call(s, n, e) }
+        }
+    }
+    fn observe(c: Self) -> Seen { c.seen.clone() }
+}
+
+test "a session follows its source, its state and its events, and a failure changes neither" {
+    let spec = verify.spec<Session, Seen, Act>(Session {})
+    let c = Caller { seen: Seen { app: .Counter, state: 0, frame: "", status: 0 } }
+    conforms(spec, mut c, "session").assert_proved()
+    for (name, b) in [("draws one template", Break.OneTemplate), ("drops the event", .DropsEvent), ("draws the frame before the press", .OldFrame), ("takes the state of a failure", .TakesFailure)] {
+        c.broken = b
+        verify.breaks(name, conforms(spec, mut c, "session"), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+// Two: groups. A frame is drawn only if every group that was opened is closed, and none before it was opened.
+
+@derive(Copy, Eq, Show)
+enum Call { Col, Row, End, Text, ZeroButton }
+
+/// `open` groups so far, and whether a call was already wrong. `drawn` is the promise.
+@derive(Copy, Eq, Hash, Show)
+struct Groups { open: u64, wrong: bool, drawn: bool }
+
+@derive(Copy)
+struct Layout {}
+
+impl verify.Named<Call> for Layout { fn action_name(_m: Self, a: Call) -> str { "$a" } }
+
+impl verify.Model<Groups, Call> for Layout {
+    fn init(_m: Self, mut out: Vec<Groups>) { out.push(Groups { open: 0, wrong: false, drawn: true }) }
+    fn actions(_m: Self, s: Groups, mut out: Vec<Call>) {
+        if s.open < 3 { out.push(.Col); out.push(.Row) }
+        for a in [Call.End, .Text, .ZeroButton] { out.push(a) }
+    }
+    fn step(_m: Self, s: Groups, a: Call) -> Option<Groups> {
+        let n = s
+        match a {
+            .Col | .Row => n.open += 1
+            .End => if s.open == 0 { n.wrong = true } else { n.open -= 1 }
+            .Text => ()
+            .ZeroButton => n.wrong = true
+        }
+        n.drawn = n.open == 0 && !n.wrong
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq)
+enum Judge { Real, Nobody, Counts }
+
+/// Writes the calls as source text and keeps the model's own bookkeeping, so only `drawn` comes from the evaluator.
+struct Writer { body: str = "", s: Groups, judge: Judge = .Real }
+
+impl verify.Sut<Groups, Call> for Writer {
+    fn reset(mut w: Self) { w.body = ""; w.s = Groups { open: 0, wrong: false, drawn: true } }
+    fn apply(mut w: Self, a: Call) fails { verify.Refused } {
+        w.body.push(match a { .Col => "ui.col()\n", .Row => "ui.row()\n", .End => "ui.end()\n", .Text => "ui.text(\"x\")\n", .ZeroButton => "ui.button(\"x\", 0)\n" })
+        match a {
+            .Col | .Row => w.s.open += 1
+            .End => if w.s.open == 0 { w.s.wrong = true } else { w.s.open -= 1 }
+            .Text => ()
+            .ZeroButton => w.s.wrong = true
+        }
+        let src = std.bytes.of_str("fn app(state: u64, event: u64) -> u64 {\n${w.body}state }")
+        w.s.drawn = match w.judge {
+            .Real => answer(src, 0, 0).status is .Frame
+            _ => match try run_once(src, 0, 0) {
+                .Ok(r) => {
+                    let opened = r.1.filter({ n => n.kind is .Col | .Row }).len()
+                    w.judge is .Nobody || (opened == r.1.filter({ n => n.kind is .End }).len() && !r.1.any({ n => n.kind is .Button }))
+                }
+                .Err(_) => false
+            }
+        }
+    }
+    fn observe(w: Self) -> Groups { w.s }
+}
+
+test "only frames with closed groups and usable buttons are drawn" {
+    let spec = verify.spec<Layout, Groups, Call>(Layout {})
+    let w = Writer { s: Groups { open: 0, wrong: false, drawn: true } }
+    conforms(spec, mut w, "layout").assert_proved()
+    for (name, j) in [("draws everything", Judge.Nobody), ("only counts the groups", .Counts)] {
+        w.judge = j
+        verify.breaks(name, conforms(spec, mut w, "layout"), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+// Three: calls between functions. Any order in the text works, and circles are refused.
+
+/// Bit `3 * from + to` is a call from one of three helpers to another one. A helper that calls itself has a test of its own. `result` is what `app` returns, or None if refused.
+@derive(Copy, Eq, Hash, Show)
+struct Calls { edges: u64, result: Option<u64> }
+
+fn has(edges: u64, from: u64, to: u64) -> bool { (edges >> (3 * from + to)) & 1 == 1 }
+
+/// By closing the relation: a helper on a circle reaches itself.
+fn promised(edges: u64) -> Option<u64> {
+    let reach = edges
+    for k in 0u64..3 { for i in 0u64..3 { for j in 0u64..3 {
+        if has(reach, i, k) && has(reach, k, j) { reach = reach | (1 << (3 * i + j)) }
+    } } }
+    for i in 0u64..3 { if has(reach, i, i) { return .None } }
+    // Every helper answers 1 and the answers of those it calls. Without circles no way is longer than two calls.
+    let sums = [1u64, 1, 1]
+    for _ in 0..3 {
+        let next = [1u64, 1, 1]
+        for i in 0u64..3 { for j in 0u64..3 { if has(edges, i, j) { next[i] += sums[j] } } }
+        sums = next
+    }
+    .Some(sums[0])
+}
+
+@derive(Copy)
+struct Graph {}
+
+impl verify.Named<u64> for Graph { fn action_name(_m: Self, a: u64) -> str { "call ${a / 3} to ${a % 3}" } }
+
+impl verify.Model<Calls, u64> for Graph {
+    fn init(_m: Self, mut out: Vec<Calls>) { out.push(Calls { edges: 0, result: .Some(1) }) }
+    fn actions(_m: Self, s: Calls, mut out: Vec<u64>) { for a in [1u64, 2, 3, 5, 6, 7] { if (s.edges >> a) & 1 == 0 { out.push(a) } } }
+    fn step(_m: Self, s: Calls, a: u64) -> Option<Calls> {
+        let edges = s.edges | (1 << a)
+        .Some(Calls { edges, result: promised(edges) })
+    }
+}
+
+struct Linker { s: Calls, one_pass: bool = false }
+
+impl verify.Sut<Calls, u64> for Linker {
+    fn reset(mut l: Self) { l.s = Calls { edges: 0, result: .Some(1) } }
+    fn apply(mut l: Self, a: u64) fails { verify.Refused } {
+        l.s.edges = l.s.edges | (1 << a)
+        let src = "fn app(state: u64, event: u64) -> u64 { f0() }\n"
+        for i in 0u64..3 {
+            src.push("fn f$i() -> u64 { 1")
+            for j in 0u64..3 { if has(l.s.edges, i, j) { src.push(" + f$j()") } }
+            src.push(" }\n")
+        }
+        let r = answer(std.bytes.of_str(src), 0, 0)
+        // The broken copy reads the text once, so a function can call only those above it.
+        let forward = has(l.s.edges, 0, 1) || has(l.s.edges, 0, 2) || has(l.s.edges, 1, 2)
+        l.s.result = if r.status is .Frame && !(l.one_pass && forward) { .Some(r.state) } else { .None }
+    }
+    fn observe(l: Self) -> Calls { l.s }
+}
+
+test "functions call each other in any order, and circles are refused" {
+    let spec = verify.spec<Graph, Calls, u64>(Graph {})
+    let space = spec.explore(.{ name: "calls" })
+    let l = Linker { s: Calls { edges: 0, result: .Some(1) } }
+    spec.try_conform(space, mut l, .{ name: "calls" }).assert_proved()
+    l.one_pass = true
+    verify.breaks("reads the text once", spec.try_conform(space, mut l, .{ name: "calls" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}

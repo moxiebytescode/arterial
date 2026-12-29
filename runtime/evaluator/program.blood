@@ -1,0 +1,220 @@
+/// Source text to a linked program, through the compiler's own stages: parse, resolve, check, ownership, plan and link.
+namespace evaluator
+
+/// The calls that a program can make besides its own functions. Their bodies never run: the interpreter records each call.
+/// Function `i` is `KINDS[i]`.
+const UI: str = "fn ui.col() {}\nfn ui.row() {}\nfn ui.end() {}\nfn ui.heading(label: str) {}\nfn ui.text(label: str) {}\nfn ui.number(value: u64) {}\nfn ui.button(label: str, action: u64) {}\n"
+
+/// Row `i` of `module.functions` was written at `places[i]`. A call to a row in `recorded` has no body to run.
+pub struct Program { module: compiler.BirModule, entry: u32, recorded: Map<u32, u8>, places: Vec<Place> }
+
+/// Everything compiled so far. Row `i` of `all` has its body's summary in `summaries`.
+struct Built {
+    names: blood.Names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude() }
+    all: blood.Sigs = blood.Sigs { slot: [], defs: [], sigs: [], edges: [] }
+    summaries: Vec<Option<blood.FactsSig>> = []
+    units: Vec<blood.link.LinkUnit> = []
+    places: Vec<Place> = []
+}
+
+/// Where the text of a diagnostic comes from.
+pub struct Place { source: str, presented: Option<blood.resolve.Presented> = .None, item: blood.TextSpan }
+
+pub fn Place.at(p: Place, site: blood.Site) -> (u32, u32) {
+    let offset: u64 = match site {
+        .Text { lo, .. } => lo.to_u64()
+        .Expr { id } => match p.presented {
+            .Some(v) if id.to_u64() < v.expr_offsets.len() => v.expr_offsets[id.to_u64()].to_u64()
+            _ => p.item.lo.to_u64()
+        }
+        _ => p.item.lo.to_u64()
+    }
+    if offset > p.source.len() { return (0, 0) }
+    let at = blood.drive_core.byte_to_line_col(p.source, offset)
+    (at.line.to_u32(), at.col.to_u32())
+}
+
+fn Place.fault(p: Place, status: Status, why: blood.drive.Why) -> Fault {
+    let names = blood.drive_core.slot_names_of(match p.presented { .Some(v) => .Some(v.presentation.clone()), .None => .None })
+    let row = blood.drive_core.diag_row(why, names)
+    let (line, column) = match row.site { .Some(s) => p.at(s), .None => p.at(.Whole) }
+    let text = blood.drive_core.diag_row_message(row)
+    if row.fix is .Some(fix) && !text.contains(fix) { text.push(". "); text.push(fix) }
+    if text.contains("unbound_name: std.") { text.push(". Apps run without the standard library. Use ui.number to show a number") }
+    Fault { status, messages: [Message { line, column, text }] }
+}
+
+fn Place.rejected(p: Place, diags: Vec<blood.Diag>) -> Fault {
+    let out = Fault { status: .Refused, messages: [] }
+    for d in diags {
+        if out.messages.len() == MOST_MESSAGES { break }
+        out.messages.append_cloned(p.fault(.Refused, .Rejected { diags: [d.clone()] }).messages)
+    }
+    if out.messages.len() == 0 { out.messages.push(Message { text: "Blood refuses this source." }) }
+    out
+}
+
+fn Place.unsupported(p: Place, gap: blood.Unsupported) -> Fault { p.fault(.Unsupported, .Unsupported { gap }) }
+
+fn Place.says(p: Place, status: Status, text: str) -> Fault {
+    let (line, column) = p.at(.Whole)
+    Fault { status, messages: [Message { line, column, text: text.clone() }] }
+}
+
+fn row_of(defs: Vec<blood.Hash>, target: blood.Hash) -> u32 {
+    for i in 0..defs.len() { if defs[i] == target { break i.to_u32() } } else { std.u32.MAX }
+}
+
+/// `all` with the slots of `d`.
+fn slots(all: blood.Sigs, d: blood.Def) -> blood.Sigs {
+    let env = all.clone()
+    env.slot = [row_of(all.defs, s.target) for s in d.slots]
+    env
+}
+
+/// Compiles item `i` of `surface` and adds it under `name`.
+fn Built.add(mut b: Built, name: str, presented: blood.resolve.Presented, place: Place) fails { Fault } {
+    try {
+        let draft = presented.draft.clone()
+        let before = slots(b.all, draft.def)
+        let sig = blood.check.sig_of(draft.def, before)?
+        let checked = blood.check.check_guest(draft, before, sig, name)?
+        let env = slots(b.all, checked.def)
+        for old in checked.closing { env.slot.push(if old.to_u64() < before.slot.len() { before.slot[old.to_u64()] } else { std.u32.MAX }) }
+        let callees: Vec<Option<blood.FactsSig>> = [if r.to_u64() < b.summaries.len() { b.summaries[r.to_u64()].clone() } else { Option<blood.FactsSig>.None } for r in env.slot]
+        let body = blood.own.check_guest(checked.cfg.clone(), env, callees)?
+        let planned = blood.link.plan_unit(body, [], env)?
+        // Nothing outlives this call, so a number tells definitions apart as well as a hash of their contents.
+        let id = blood.Hash { a: b.all.defs.len() + 1, b: 0, c: 0, d: 0 }
+        let unit = planned.unit.clone()
+        unit.hash = id
+        let scan = blood.link.instance_scan(unit, id, env)?
+        b.units.push(blood.link.LinkUnit { id, unit, refs: scan.refs, nominals: scan.nominals, symbol: .Some(compiler.public_symbol(name)) })
+        b.names.bind(name, id)
+        b.all.lineages.push(blood.DefSubject.Instance { id })
+        b.all.defs.push(id)
+        b.all.sigs.push(sig)
+        b.all.edges.push([if r == std.u32.MAX { Option<u32>.None } else { Option<u32>.Some(r) } for r in env.slot])
+        b.summaries.push(.Some(body.facts.sig.clone()))
+        b.places.push(place.clone())
+    } catch {
+        blood.Rejected { diags } => fail place.rejected(diags)
+        blood.Unsupported { feature, site, rule } => {
+            // Everything else that it calls is compiled, so only its own summary can be missing.
+            if feature is .Construct { what } && what is .CalleeFacts { fail place.says(.Unsupported, "$name calls itself, and that does not run here. Use a loop.") }
+            fail place.unsupported(blood.Unsupported { feature, site, rule })
+        }
+        compiler.InvalidBir { .. } => fail place.says(.Unsupported, "This function cannot run here.")
+        std.Malformed { .. } => fail place.says(.Unsupported, "This function cannot run here.")
+    }
+}
+
+/// The name in an `unbound_name` diagnostic.
+fn unbound(diags: Vec<blood.Diag>) -> Option<str> {
+    if diags.len() == 0 || !(diags[0].code is .UnboundName) { return .None }
+    for a in diags[0].args { if a is .Word { text } { return .Some(text.clone()) } }
+    .None
+}
+
+/// The names on a circle of calls that starts from `waits`, where every function waits for one that also waits.
+fn circle(waits: Map<str, str>, start: str) -> Vec<str> {
+    let at = start.clone()
+    // After as many steps as there are functions, the walk is on the circle.
+    for _ in 0..waits.len() { at = waits.get_cloned(at) ?? break }
+    let out: Vec<str> = []
+    while !out.contains(at) {
+        out.push(at.clone())
+        at = waits.get_cloned(at) ?? break
+    }
+    out
+}
+
+/// Compiles `source`, every function after the ones that it calls.
+fn Built.source(mut b: Built, source: str, guest: bool) fails { Fault } {
+    let surface = try { blood.parse(source)? } catch {
+        blood.Rejected { diags } => fail Place { source: source.clone(), item: blood.TextSpan { lo: 0, hi: 0 } }.rejected(diags)
+    }
+    if surface.items.len() > MOST_FUNCTIONS { fail Fault.of(.Limit, "An app has at most $MOST_FUNCTIONS functions.") }
+    let waiting: Vec<u64> = []
+    let names: Set<str> = Set.new()
+    for i in 0..surface.items.len() {
+        let item = surface.items[i]
+        let place = Place { source: source.clone(), item: item.span }
+        if guest {
+            if !(item.kind is .Fn { .. }) || item.intrinsic is .Some(_) || item.extern_binding is .Some(_) || item.ns != "" || item.name.contains(".") {
+                fail place.says(.Unsupported, "Only plain functions run here, without a namespace.")
+            }
+            if item.kind is .Fn { generics, .. } && generics.len() > 0 { fail place.says(.Unsupported, "Functions with type parameters do not run here.") }
+        }
+        if !names.insert(item.name.clone()) { fail place.says(.Refused, "There are two functions named ${item.name}.") }
+        waiting.push(i)
+    }
+    while waiting.len() > 0 {
+        let later: Vec<u64> = []
+        let waits: Map<str, str> = Map.new()
+        for i in waiting {
+            let item = surface.items[i]
+            let place = Place { source: source.clone(), item: item.span }
+            let presented = try { blood.resolve.resolve_presented_at(surface, i.to_u32(), b.names, "app.blood")? } catch {
+                blood.Rejected { diags } => {
+                    let missing = unbound(diags) ?? ""
+                    if !names.contains(missing) { fail place.rejected(diags) }
+                    waits.insert(item.name.clone(), missing)
+                    later.push(i)
+                    continue
+                }
+                blood.Unsupported { feature, site, rule } => fail place.unsupported(blood.Unsupported { feature, site, rule })
+            }
+            place.presented = .Some(presented.clone())
+            b.add(item.name, presented, place)?
+        }
+        if later.len() == waiting.len() {
+            let names = circle(waits, surface.items[later[0]].name)
+            let first = for i in later { if surface.items[i].name == names[0] { break i } } else { later[0] }
+            let place = Place { source: source.clone(), item: surface.items[first].span }
+            fail place.says(.Unsupported, "${std.text.join(names, ", ")} call each other in a circle, and that does not run here. Use a loop.")
+        }
+        waiting = later
+    }
+}
+
+/// `app(state: u64, event: u64) -> u64`, by its linked types.
+fn is_entry(m: compiler.BirModule, f: compiler.BirFunction) -> bool {
+    let word: fn(compiler.BirModule, u32) -> bool = { m, t => m.types[t.to_u64()] is .Scalar { scalar } && scalar is .U64 }
+    f.params.len() == 2 && word(m, f.params[0].ty) && word(m, f.params[1].ty) && word(m, f.return_type)
+}
+
+pub fn build(source: str) -> Program fails { Fault } {
+    let b = Built {}
+    b.source(UI, false)?
+    b.source(source, true)?
+    let .Some(entry) = b.names.bindings.get_cloned("app") else { fail Fault.of(.Refused, "There is no fn app(state: u64, event: u64) -> u64.") }
+    // The linker wants a library's units in the order of their hashes.
+    b.units.sort_by { x, y => if blood.hash_before(x.id, y.id) { .Less } else if x.id == y.id { .Equal } else { .Greater } }
+    let linked = try {
+        blood.link.link_bir_named(b.units, b.all, [], [], [], "wasm32-unknown-unknown", .Library, .Some(entry), .AllowWithProof, .Gap)?
+    } catch {
+        compiler.BodyGap { reason } => fail Fault.of(.Unsupported, "This app cannot run here: $reason")
+        blood.Unsupported { feature, .. } => fail Fault.of(.Unsupported, "This app cannot run here: ${blood.feature_name(feature)}")
+        blood.link.RtMissing { names, .. } => fail Fault.of(.Unsupported, "This app cannot run here: it needs ${std.text.join(names, ", ")}")
+        compiler.InvalidBir { .. } => fail Fault.of(.Unsupported, "This app cannot run here: invalid BIR")
+        std.Malformed { .. } => fail Fault.of(.Unsupported, "This app cannot run here: malformed unit")
+    }
+    if linked.gaps.len() > 0 { fail Fault.of(.Unsupported, "This app cannot run here: ${linked.gaps[0].what}") }
+    let m = linked.wire.module
+    if !is_entry(m, m.functions[0].function) { fail Fault.of(.Refused, "app must be fn app(state: u64, event: u64) -> u64.") }
+    let recorded: Map<u32, u8> = Map.new()
+    let kept: Vec<compiler.BirFunctionEntry> = []
+    let places: Vec<Place> = []
+    for f in m.functions {
+        let row = row_of(b.all.defs, linked.row_hashes[f.def.to_u64()]).to_u64()
+        if row < KINDS.len {
+            recorded.insert(f.def, row.to_u8())
+        } else {
+            kept.push(f.clone())
+            places.push(b.places[row].clone())
+        }
+    }
+    m.functions = kept
+    Program { module: m, entry: 0, recorded, places }
+}

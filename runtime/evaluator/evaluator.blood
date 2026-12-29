@@ -1,0 +1,71 @@
+namespace evaluator
+
+pub const KINDS: [Kind; 7] = [.Col, .Row, .End, .Heading, .Text, .Number, .Button]
+
+/// The bytes that a running program may hold.
+const MOST_MEMORY: u64 = 16777216
+
+fn node(kind: Kind, args: Vec<blood.eval.Val>) -> Node {
+    let n = Node { kind }
+    for a in args {
+        match a {
+            .Str { s, .. } => n.label = s.clone()
+            .Bits { bits } => n.value = bits
+            _ => ()
+        }
+    }
+    n
+}
+
+fn trap_text(kind: compiler.BirTrapKind, detail: str) -> str {
+    let why: str = match kind {
+        .IntegerOverflow => "a number became too large or went below 0"
+        .DivisionByZero => "a division by 0"
+        .BoundsCheck => "an index outside of its list"
+        .Utf8Boundary => "a text was cut inside a character"
+        .HostDepthLimit => "too many functions called each other"
+        .AssertionFailed => "an assertion failed"
+        _ => "a trap"
+    }
+    if detail == "" { "The app stopped: $why." } else { "The app stopped: $why ($detail)." }
+}
+
+/// Runs `src` once: the next state and the ui calls, not yet checked as a frame.
+fn run_once(src: [u8], state: u64, event: u64) -> (u64, Vec<Node>) fails { Fault } {
+    if src.len > MOST_SOURCE { fail Fault.of(.Limit, "The source has at most $MOST_SOURCE bytes.") }
+    let text = try { std.text.from_utf8_slice(src)? } catch { _ => fail Fault.of(.Refused, "The source is not UTF-8.") }
+    let p = build(text)?
+    let h = blood.eval.heap_new()
+    h.recorded = p.recorded.clone()
+    h.most_calls = MOST_NODES
+    h.most_recorded = MOST_LABELS
+    let budget = blood.eval.Budget { max_steps: MOST_STEPS, max_bytes: MOST_MEMORY }
+    let next = try {
+        let a = blood.eval.eval_run(p.module, p.entry, [.Bits { bits: state }, .Bits { bits: event }], mut h, blood.eval.EvalRun { budget, ptr_width: .B32 })?
+        blood.eval.eval_bits(a.value)?
+    } catch {
+        blood.eval.Trap { kind, detail, func, site, .. } => {
+            let (line, column) = if func.to_u64() < p.places.len() { p.places[func.to_u64()].at(blood.prove.origin_site(site)) } else { (0u32, 0u32) }
+            let long = kind is .StepBudgetExceeded
+            let text = if long { "The app took more than $MOST_STEPS steps." } else { trap_text(kind, detail) }
+            fail Fault { status: if long { .TooLong } else { .Trapped }, messages: [Message { line, column, text }] }
+        }
+        blood.eval.Gap { what } => {
+            if what == blood.eval.RECORDED_CALLS { fail Fault.of(.Limit, "A frame has at most $MOST_NODES ui calls.") }
+            if what == blood.eval.RECORDED_BYTES { fail Fault.of(.Limit, "All labels of a frame together have at most $MOST_LABELS bytes.") }
+            if what.starts_with("VM byte cap") || what.starts_with("VM allocation cap") { fail Fault.of(.Limit, "The app used too much memory.") }
+            fail Fault.of(.Unsupported, "This app cannot run here: $what")
+        }
+    }
+    (next, [node(KINDS[c.0.to_u64()], c.1) for c in h.calls])
+}
+
+pub fn answer(src: [u8], state: u64, event: u64) -> Answer {
+    try {
+        let (next, nodes) = run_once(src, state, event)?
+        check_frame(nodes)?
+        Answer { state: next, nodes }
+    } catch {
+        Fault { status, messages } => Answer { status, state, messages }
+    }
+}

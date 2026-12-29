@@ -1,0 +1,103 @@
+/// What one call answers, its limits and its bytes. ABI.md has the format.
+namespace evaluator
+
+pub const MOST_SOURCE: u64 = 65536
+pub const MOST_FUNCTIONS: u64 = 64
+pub const MOST_STEPS: u64 = 100000
+pub const MOST_NODES: u64 = 256
+pub const MOST_OPEN: u64 = 16
+pub const MOST_LABEL: u64 = 1024
+pub const MOST_LABELS: u64 = 32768
+pub const MOST_MESSAGES: u64 = 8
+pub const MOST_ANSWER: u64 = 65536
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Col, Row, End, Heading, Text, Number, Button }
+
+pub fn Kind.code(k: Kind) -> u8 {
+    match k { .Col => 1, .Row => 2, .End => 3, .Heading => 4, .Text => 5, .Number => 6, .Button => 7 }
+}
+
+@derive(Eq, Show)
+pub struct Node { kind: Kind, value: u64 = 0, label: str = "" }
+
+@derive(Copy, Eq, Show)
+pub enum Status { Frame, Refused, Unsupported, Trapped, TooLong, Limit, Layout }
+
+pub fn Status.code(s: Status) -> u32 {
+    match s { .Frame => 0, .Refused => 1, .Unsupported => 2, .Trapped => 3, .TooLong => 4, .Limit => 5, .Layout => 6 }
+}
+
+/// `line` and `column` count from 1, and are 0 if the place is unknown.
+@derive(Eq, Show)
+pub struct Message { line: u32 = 0, column: u32 = 0, text: str }
+
+pub struct Fault { status: Status, messages: Vec<Message> }
+
+pub fn Fault.of(status: Status, text: str) -> Fault { Fault { status, messages: [Message { text: text.clone() }] } }
+
+pub struct Answer { status: Status = .Frame, state: u64, nodes: Vec<Node> = [], messages: Vec<Message> = [] }
+
+/// Refuses calls that are no drawable frame.
+pub fn check_frame(nodes: Vec<Node>) fails { Fault } {
+    if nodes.len() > MOST_NODES { fail Fault.of(.Limit, "A frame has at most $MOST_NODES ui calls.") }
+    let open = 0u64
+    let labels = 0u64
+    for n in nodes {
+        labels += n.label.len()
+        if n.label.len() > MOST_LABEL { fail Fault.of(.Limit, "A label has at most $MOST_LABEL bytes.") }
+        if labels > MOST_LABELS { fail Fault.of(.Limit, "All labels of a frame together have at most $MOST_LABELS bytes.") }
+        match n.kind {
+            .Col | .Row => {
+                open += 1
+                if open > MOST_OPEN { fail Fault.of(.Limit, "At most $MOST_OPEN rows and columns can be open at once.") }
+            }
+            .End => {
+                if open == 0 { fail Fault.of(.Layout, "ui.end() has no ui.row() or ui.col() to close.") }
+                open -= 1
+            }
+            .Button => if n.value == 0 { fail Fault.of(.Layout, "A button's action must not be 0. The first frame has event 0.") }
+            _ => ()
+        }
+    }
+    if open != 0 { fail Fault.of(.Layout, "A ui.row() or ui.col() has no ui.end().") }
+}
+
+/// At most `most` bytes of `text`, cut between two characters.
+fn cut(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    text[0..text.floor_char_boundary(most)].clone()
+}
+
+pub fn Answer.encode(a: Answer) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    let count = 0u64
+    if a.status is .Frame {
+        for n in a.nodes {
+            body.push_byte(n.kind.code())
+            body.push_byte(0)
+            body.push_u16_le(n.label.len().to_u16())
+            body.push_u64_le(n.value)
+            body.push_str(n.label)
+        }
+        count = a.nodes.len()
+    } else {
+        for m in a.messages {
+            if count == MOST_MESSAGES { break }
+            let text = cut(m.text, MOST_LABEL)
+            body.push_u32_le(m.line)
+            body.push_u32_le(m.column)
+            body.push_u32_le(text.len().to_u32())
+            body.push_str(text)
+            count += 1
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(1)
+    out.push_u32_le(a.status.code())
+    out.push_u64_le(a.state)
+    out.push_u32_le(count.to_u32())
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}

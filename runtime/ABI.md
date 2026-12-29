@@ -1,0 +1,102 @@
+# Evaluator ABI, version 1
+
+`build/blood-evaluator.wasm` takes Blood source text and runs one frame of it. It is built from Blood's own compiler.
+`runtime/build` makes it after `./setup`, and does nothing if nothing changed. `runtime/check` tests it.
+
+## Imports
+
+None: `WebAssembly.instantiate(bytes, {})`. The source therefore reaches no clock, network, storage or page.
+The page's policy must allow `'wasm-unsafe-eval'`.
+
+## Exports
+
+| Export | Meaning |
+| --- | --- |
+| `memory` | Can grow in any call. Make new views after each one. |
+| `blood_alloc(size, align) -> ptr` | Use `16` for `align`, `>>> 0` on the result, and never a size of 0. |
+| `blood_free(ptr, size)` | Frees such a buffer. |
+| `evaluator_run(src, src_len, state, event, out, out_len) -> u32` | One frame. Returns the bytes written, at least 24, or 0 if `out_len` is less than 65536. |
+
+`state` and `event` are `u64`, so BigInt in JavaScript. All other parameters are 32-bit numbers. Ignore other exports.
+
+## The source
+
+```blood
+fn app(state: u64, event: u64) -> u64 { ... }
+```
+
+The entry is `app`. Any other plain functions may stand beside it, in any order. The result is the next state.
+
+Integers, `bool`, `str`, tuples and arrays run, with `if`, `match`, `for`, `while` and `loop`. Apps have no standard
+library, so there is no `"$n"` in a text, no `Option` and no `Vec`. Type parameters, structs, enums, constants, tests,
+namespaces, intrinsics, `extern`, and functions that call themselves or each other in a circle are refused as well.
+
+| Call | Kind | Value | Label |
+| --- | --- | --- | --- |
+| `ui.col()` | 1 | 0 | empty |
+| `ui.row()` | 2 | 0 | empty |
+| `ui.end()` | 3 | 0 | empty |
+| `ui.heading(label: str)` | 4 | 0 | the text |
+| `ui.text(label: str)` | 5 | 0 | the text |
+| `ui.number(value: u64)` | 6 | the number | empty |
+| `ui.button(label: str, action: u64)` | 7 | the action, never 0 | the text |
+
+`col` and `row` open a group and `end` closes the last one. The outermost level is a column.
+
+## The answer
+
+All integers are little-endian and nothing is padded or aligned.
+
+| Offset | Type | Meaning |
+| --- | --- | --- |
+| 0 | `u32` | Version, `1` |
+| 4 | `u32` | Status |
+| 8 | `u64` | Next state. With any status but 0, the state that was passed in. |
+| 16 | `u32` | Number of records |
+| 20 | `u32` | Bytes of all records. The answer is `24 +` this long. |
+
+With status 0 each record is a node, in the order of the calls:
+`u8` kind, `u8` 0, `u16` label length in bytes, `u64` value, then the label in UTF-8.
+Groups are always balanced.
+
+With any other status each record is a message, and there is at least one:
+`u32` line, `u32` column, `u32` text length in bytes, then the text in UTF-8.
+Line and column count from 1, the column in bytes. Both are 0 if the place is unknown.
+A trap names the place where the program was, and the step limit at least the function. Labels and messages contain what the author wrote. Show them as text, never as HTML.
+
+| Status | Meaning |
+| --- | --- |
+| 0 | A frame |
+| 1 | Blood refuses the source: syntax, names, types or ownership |
+| 2 | Valid Blood, but outside of what this evaluator runs |
+| 3 | The program trapped, for example by an overflow |
+| 4 | The program took too many steps |
+| 5 | A limit below was passed |
+| 6 | `ui.end()` without a group, a group left open, or a button with action 0 |
+
+## Limits
+
+| What | At most |
+| --- | --- |
+| Source | 65,536 bytes |
+| Functions | 64 |
+| Steps in one frame | 100,000 |
+| Memory of the running program | 16 MiB |
+| Nodes, `ui.end()` included | 256 |
+| Open groups | 16 |
+| One label | 1,024 bytes |
+| All labels | 32,768 bytes |
+| Messages | 8, of 1,024 bytes each |
+
+## State
+
+The evaluator keeps nothing between calls. The caller holds the source and the state.
+
+1. Open with state 0 and event 0.
+2. After a press, call with the current state and the button's action as the event. The answer has the next state and the frame.
+3. With status 0 keep the new state and draw the frame. Otherwise keep the old state and the old frame, and show the messages.
+4. To draw again without a press, use event 0. The caller decides if edited source starts at state 0 or keeps the state.
+
+The step limit covers only the running program, not the compiler. Run the module in a Worker, and end the Worker if an
+answer takes too long. The memory ends at 256 MiB: `blood_alloc` then answers 0, and a call that needs more throws. If a call
+throws, drop the instance and make a new one. Neither loses the source or the state.

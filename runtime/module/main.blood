@@ -1,0 +1,92 @@
+namespace evaluator_file
+
+struct Reader { bytes: Vec<u8>, at: u64 = 0 }
+
+/// An unsigned LEB128 number.
+fn Reader.number(mut r: Reader) -> u64 {
+    let out = 0u64
+    let shift = 0u64
+    loop {
+        let b = r.bytes[r.at].to_u64()
+        r.at += 1
+        out = out | ((b & 127) << shift)
+        shift += 7
+        if b < 128 { break out }
+    }
+}
+
+fn Reader.name(mut r: Reader) -> str {
+    let n = r.number()
+    let from = r.at
+    r.at += n
+    std.text.from_utf8_lossy(r.bytes[from..r.at])
+}
+
+/// 256 MiB in pages of 64 KiB.
+const PAGES: u64 = 4096
+
+/// What is wrong with a module, or nothing. ABI.md: no imports, these exports and a memory with a limit.
+fn wrong(bytes: Vec<u8>) -> Option<str> {
+    if bytes.len() < 8 || bytes[..4] != [0u8, 97, 115, 109][..] { return .Some("this is no Wasm module") }
+    let r = Reader { bytes: bytes.clone(), at: 8 }
+    let missing = ["memory", "blood_alloc", "blood_free", "evaluator_run"].to_vec()
+    let limited = false
+    while r.at < r.bytes.len() {
+        let id = r.bytes[r.at]
+        r.at += 1
+        let size = r.number()
+        let end = r.at + size
+        if id == 2 && r.number() > 0 { return .Some("it imports something") }
+        if id == 5 {
+            limited = r.number() == 1 && r.number() == 1
+            let _ = r.number()
+            limited = limited && r.number() <= PAGES
+        }
+        if id == 7 {
+            for _ in 0..r.number() {
+                let name = r.name()
+                r.at += 1
+                let _ = r.number()
+                missing = missing.filter({ m => m != name })
+            }
+        }
+        r.at = end
+    }
+    if !limited { return .Some("its memory has no limit of $PAGES pages") }
+    if missing.len() > 0 { return .Some("it has no export ${missing[0]}") }
+    .None
+}
+
+/// Eight bytes that open a module, a memory section, and the exports, with nothing in them.
+fn small(memory: Vec<u8>, exports: Vec<str>, more: Vec<u8>) -> Vec<u8> {
+    let out = [0u8, 97, 115, 109, 1, 0, 0, 0].to_vec()
+    out.append_copy(more)
+    out.append_copy([5u8, memory.len().to_u8()].to_vec())
+    out.append_copy(memory)
+    let body = [exports.len().to_u8()].to_vec()
+    for e in exports { body.push(e.len().to_u8()); body.append_copy(std.bytes.of_str(e)); body.push(0); body.push(0) }
+    out.append_copy([7u8, body.len().to_u8()].to_vec())
+    out.append_copy(body)
+    out
+}
+
+test "each promise about the module is checked" {
+    let all: Vec<str> = ["memory", "blood_alloc", "blood_free", "evaluator_run"].to_vec()
+    let limit = [1u8, 1, 17, 128, 32].to_vec()
+    assert wrong(small(limit, all, [])) == .None
+    // One import, memory without a limit, one page too many, a missing export.
+    assert wrong(small(limit, all, [2u8, 7, 1, 1, 97, 1, 98, 0, 0].to_vec())) == .Some("it imports something")
+    assert wrong(small([1u8, 0, 17].to_vec(), all, [])) == .Some("its memory has no limit of 4096 pages")
+    assert wrong(small([1u8, 1, 17, 129, 32].to_vec(), all, [])) == .Some("its memory has no limit of 4096 pages")
+    assert wrong(small(limit, ["memory", "blood_alloc", "blood_free"].to_vec(), [])) == .Some("it has no export evaluator_run")
+    assert wrong([1u8, 2].to_vec()) == .Some("this is no Wasm module")
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    try {
+        let path = std.os.args()[0]
+        let .Some(why) = wrong(std.sys.Fs.read(path)?) else { return 0 }
+        std.sys.Stdio.eprintln("$path: $why")
+        1
+    } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("the module cannot be read"); 1 } }
+}
