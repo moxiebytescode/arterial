@@ -97,7 +97,8 @@ pub fn Views.opened(mut v: Views, at: u64, order: u64, onion: bool) needs { Modu
     if v.older is .Some(o) { let _ = Modules.opened(o.slot, at, order) }
 }
 
-pub fn Views.asks(v: Views) -> bool { v.on && v.kind is .Standard }
+pub fn Views.local_desktop(v: Views) -> bool { v.on && v.kind is .Tor && !(v.desktop is .Off) }
+pub fn Views.asks(v: Views) -> bool { (v.on && v.kind is .Standard) || v.local_desktop() }
 
 /// The profile's own note, or nothing if there is none yet. A note that cannot be read is like none.
 pub fn Views.remember(mut v: Views, note: [u8]) {
@@ -116,7 +117,7 @@ priv fn Views.next(v: Views) -> Option<Offer> { v.list?.next(v.running.about, v.
 /// Check the desktop once the conversation release has settled, even when there was no scene list.
 /// Both checks share one GitHub release. With automatic updates off, applying needs a second press.
 @derive(Copy, Eq, Show)
-priv enum DesktopStep { Off, Idle, Waiting, Checking, Available, Requested, Applying }
+priv enum DesktopStep { Off, Idle, Waiting, Importing, Checking, Available, Requested, Applying }
 
 pub fn Views.sources(mut v: Views, github: bool, desktop: bool) {
     v.github = github
@@ -126,12 +127,12 @@ pub fn Views.sources(mut v: Views, github: bool, desktop: bool) {
 priv fn Views.desktop_busy(v: Views) -> bool { v.desktop is .Checking | .Applying }
 
 @derive(Copy, Eq, Show)
-pub enum DesktopIntent { Discover, Manual, Automatic }
+pub enum DesktopIntent { Discover, Manual, Automatic, Import }
 
 pub fn Views.desktop_request(mut v: Views) -> Option<DesktopIntent> {
-    if !v.asks() || !(v.doing is .Idle) || !(v.desktop is .Waiting | .Requested) { return .None }
-    let intent: DesktopIntent = if v.desktop is .Requested { DesktopIntent.Manual } else if v.kept.by_itself { .Automatic } else { .Discover }
-    let apply = !(intent is .Discover)
+    if !v.asks() || !(v.doing is .Idle) || !(v.desktop is .Waiting | .Requested | .Importing) { return .None }
+    let intent: DesktopIntent = if v.desktop is .Importing { DesktopIntent.Import } else if v.desktop is .Requested { DesktopIntent.Manual } else if v.kept.by_itself { .Automatic } else { .Discover }
+    let apply = !(intent is .Discover | .Import)
     v.desktop = if apply { .Applying } else { .Checking }
     v.desktop_status = if apply { "Checking for desktop updates and applying any that fit…" } else { "Checking for desktop updates…" }
     .Some(intent)
@@ -165,6 +166,8 @@ pub fn Views.desktop_answer(mut v: Views, status: str, release: u32, target: u32
     }
     v.desktop = if status == "available" { .Available } else { .Idle }
     v.desktop_status = match status {
+        "empty" => "No local desktop update. Import the three signed release files."
+        "cancelled" => "Import cancelled."
         "available" => "A desktop update is available."
         "updated" => "Updated the desktop to release $release."
         "current" => "The desktop is up to date at release $release."
@@ -185,6 +188,11 @@ pub fn Views.tick(mut v: Views, now: u64) -> Option<UpdateFetch> {
 pub fn Views.press(mut v: Views, name: str, now: u64) -> Option<UpdateFetch> {
     if !v.asks() { return .None }
     if v.desktop_busy() && name != "auto" { return .None }
+    if v.local_desktop() {
+        if name == "import" { v.desktop = .Importing; return .None }
+        if name == "auto" { v.kept.by_itself = !v.kept.by_itself; return .None }
+        if name != "desktop" && name != "check" { return .None }
+    }
     match name {
         "desktop" => { if v.desktop is .Available && v.doing is .Idle { v.desktop = .Requested }; .None }
         // A release that failed gets another chance when someone asks for it.
@@ -201,6 +209,11 @@ pub fn Views.press(mut v: Views, name: str, now: u64) -> Option<UpdateFetch> {
 priv fn Views.ask(mut v: Views, now: u64) -> Option<UpdateFetch> {
     if !(v.doing is .Idle) { return .None }
     if v.desktop_busy() { return .None }
+    if v.local_desktop() {
+        v.desktop = .Waiting
+        v.due_ms = now + CHECK_MS
+        return .None
+    }
     if now < v.retry_ms { v.said = .Limited; return .None }
     if v.github { v.retry_ms = now + 60000 }
     if !(v.desktop is .Off) { v.desktop = .Waiting }
@@ -380,8 +393,8 @@ pub fn Views.tell(mut v: Views) -> str { std.mem.replace(mut v.news, "") }
 pub struct Standing {
     pub release: u64, pub from: str
     pub reports: Vec<ReleaseReport> = []
-    /// Whether this page may ask the website. Without that, `why` says so and the rest is empty.
-    pub asks: bool, pub why: str = ""
+    /// Whether this page can check for updates. Without that, `why` says so and the rest is empty.
+    pub asks: bool, pub local_desktop: bool = false, pub why: str = ""
     /// Empty unless the running release has reached its end of support. `ended` says so, and `advice` what to do.
     pub ended: str = "", pub advice: str = ""
     /// Announce it when it changes.
@@ -411,7 +424,9 @@ pub fn Views.standing(v: Views) -> Standing {
         s.advice = "It still works, and nothing is deleted. $how"
     }
     s.reports = v.reports.clone()
-    s.source = if v.github { "Updates come from GitHub Releases. Automatic checks run on opening and every six hours." }
+    s.local_desktop = v.local_desktop()
+    s.source = if s.local_desktop { "Tor checks only this browser’s local desktop files on opening and every six hours when automatic updates are on. Select desktop.txt, desktop.wasm and desktop.assets together to import a release." }
+        else if v.github { "Updates come from GitHub Releases. Automatic checks run on opening and every six hours." }
         else { "Automatic checks run on opening and every six hours." }
     s.desktop = v.desktop_status.clone()
     s.install = v.desktop is .Available

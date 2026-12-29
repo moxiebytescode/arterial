@@ -73,7 +73,7 @@ Release 10 is built into the page that draws scenes. It says what release 3 says
 
 ## Privacy and trust
 
-- **Tor profiles never ask.** The website would see the person’s network address. A page with a Tor network and a website asks only for a Standard profile.
+- **Tor profiles never ask the website.** The website would see the person’s network address. A page with a Tor network and a website asks only for a Standard profile.
 - A check tells the website the network address and the time. It sends no cookie, account or referrer. A browser may add the address of the page’s own site.
 - The signer decides what conversations look like. A bad release can show wrong text or buttons. It cannot read keys or connect, and the page’s policy stops images, forms and requests in what it draws. In HTML it could still draw a link or a redirect that carries the open conversation to another site. A scene cannot. Protect the key like the page itself.
 - A release that loops forever freezes the page, because it runs in the page’s main thread. Opening the page again starts with the built-in release. The page may then load the bad one again, so publish a list without it at once.
@@ -138,6 +138,18 @@ web/bundle native updates github scene.pub.pem desktop desktop.pub.pem
 
 A Standard profile checks the latest stable GitHub Release in `moxiebytescode/arterial` four seconds after opening and then every six hours when automatic updates are on. **Settings → Updates → Check for updates** shares one discovery with the scene check. With automatic updates off, choose **Update desktop** to apply the offer. GitHub discovery is limited to once a minute and backs off on rate limits. Tor profiles skip requests. A check can reveal the IP address, time, browser origin and requested public filenames to GitHub. It sends no profile data, cookie, token or referrer. A configured HTTPS folder also works in place of `github`.
 
+### Offline desktop delivery for Tor profiles
+
+Use the same offline signing command below. Copy the three files from its output directory together to removable storage or another trusted offline channel. Keep the exact filenames and never transfer the signing key. No mirror or GitHub release is required for this path. Give recipients a page with the matching desktop pin and Tor configuration.
+
+In **Settings → Updates → Import desktop files**, select `desktop.txt`, `desktop.wasm` and `desktop.assets` together. The page verifies the signature, revision and both files before saving the public release in IndexedDB. **Update desktop** installs the offered release. Turn automatic updates off before importing if you want to approve each installation yourself.
+
+A Tor profile with a desktop pin checks only this local cache four seconds after opening and every six hours while automatic updates are enabled. **Check for updates** checks it immediately. Every read verifies the files again. An empty, unreadable or damaged cache never triggers a website request. Import a new set to make another release available. Conversation updates remain disabled for Tor.
+
+The cache is shared by pages with the same browser storage origin and desktop pin. Other profiles there can learn which public release was imported. No profile identifier is stored with the files. Clearing site data removes both the cache and the rollback history.
+
+### Verification and activation
+
 The signed text starts with `arterial desktop release 1`. It binds a monotonically increasing release number, host interface, and the byte count and SHA-256 of each required file. The envelope uses the same Ed25519 verification as scenes. The page accepts only the desktop pin for this domain. It remembers the highest authenticated manifest in local storage per origin and pin, even after a failed transfer. Web Locks serialize checks across tabs. Missing locks or unavailable storage stop the update. Clearing site data, moving to a different origin or changing pins removes that history. A fresh page trusts its built-in minimum. Raise `DESKTOP_BUILTIN` when shipping a new baseline.
 
 | Part | What happens during activation |
@@ -177,3 +189,5 @@ FIREFOX=/path/to/firefox web/check firefox
 ```
 
 To run only this part, build the pieces once with `e2e/updates-fixture` and the three `blood build` lines in [`checks.yml`](../.github/workflows/checks.yml), then use `web/check peers --prepared updates`. With `EARLIER=page.html` naming a page built from an earlier commit, the second member uses that page, and one of its profiles is opened here and there. [testing.md](testing.md) says what is covered.
+
+Run `CHROME=/path/to/chrome node web/native/check-local-desktop.cjs build/native-test.html` against the synthetic Tor preview from `web/native/check-preview` to exercise file import, cache corruption, rollback refusal and both installation modes with the network blocked.

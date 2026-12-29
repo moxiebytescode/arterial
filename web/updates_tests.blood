@@ -575,7 +575,7 @@ impl verify.Sut<CheckState, CheckStep> for CheckPage {
         }
         if t.v.desktop_request() is .Some(intent) {
             t.at = match intent {
-                .Discover => if t.broken { .Apply } else { .Read }
+                .Discover | .Import => if t.broken { .Apply } else { .Read }
                 .Manual => .Apply
                 .Automatic => if t.conflated && t.v.reports.any({ r => r.result is .Available }) { .Apply } else { .Automatic }
             }
@@ -651,4 +651,67 @@ test "a scheduled desktop check after opting back in can install the next releas
     assert t.views.desktop_request() == .Some(.Automatic)
     t.views.desktop_answer("updated", 3, 3)
     assert t.views.standing().reports[0].words() == "Desktop release 3 installed."
+}
+
+/// One completed local check per action. Time advances by a full interval
+/// between scheduled checks. The cache may disappear or fail verification.
+@derive(Copy, Eq, Hash, Show)
+priv struct LocalState { automatic: bool = true, offered: bool = false, network: bool = false, applied: bool = false }
+@derive(Copy)
+priv struct LocalUpdates {}
+impl verify.Named<str> for LocalUpdates { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<LocalState, str> for LocalUpdates {
+    fn init(_m: Self, mut out: Vec<LocalState>) { out.push(LocalState {}) }
+    fn actions(_m: Self, _s: LocalState, mut out: Vec<str>) {
+        for a in ["auto", "desktop", "check", "import", "due", "invalid"] { out.push(a.clone()) }
+    }
+    fn step(_m: Self, s: LocalState, a: str) -> Option<LocalState> {
+        let n = LocalState { applied: false, ..s }
+        match a {
+            "auto" => n.automatic = !s.automatic
+            "desktop" => { n.applied = s.offered; n.offered = false }
+            "invalid" => n.offered = false
+            "import" => n.offered = true
+            "due" => if s.automatic { n.applied = true; n.offered = false }
+            _ => { n.applied = s.automatic; n.offered = !s.automatic }
+        }
+        .Some(n)
+    }
+}
+priv struct LocalPage { v: Views, now: u64 = 1, network: bool = false, applied: bool = false, fallback: bool = false }
+impl verify.Sut<LocalState, str> for LocalPage {
+    fn reset(mut t: Self) {
+        t.v = UpdatePage.new(.Nothing, true).views
+        t.v.sources(true, true)
+        t.now = 1
+        t.network = t.v.tick(t.now).is_some()
+        t.applied = false
+    }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        t.now += CHECK_MS
+        t.applied = false
+        let request = if a == "due" { t.v.tick(t.now) } else { t.v.press(if a == "invalid" { "check" } else { a }, t.now) }
+        if request.is_some() { t.network = true }
+        if t.v.desktop_request() is .Some(intent) {
+            if a == "invalid" {
+                if t.fallback { t.network = true }
+                t.v.desktop_answer("failed", 1)
+            } else if intent is .Automatic | .Manual {
+                t.applied = true
+                t.v.desktop_answer("updated", 2, 2)
+            } else { t.v.desktop_answer("available", 1, 2) }
+        }
+    }
+    fn observe(t: Self) -> LocalState {
+        let u = t.v.standing()
+        LocalState { automatic: u.automatic, offered: u.install, network: t.network, applied: t.applied }
+    }
+}
+test "Tor desktop checks stay local on cache failure and respect consent" {
+    let spec = verify.spec<LocalUpdates, LocalState, str>(LocalUpdates {})
+    let space = spec.explore(.{ name: "local desktop" })
+    let page = LocalPage { v: UpdatePage.new(.Nothing, true).views }
+    spec.try_conform(space, mut page, .{ name: "Tor delivery" }).assert_proved()
+    page.fallback = true
+    verify.breaks("fallback after a bad cache", spec.try_conform(space, mut page, .{ name: "fallback" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
 }

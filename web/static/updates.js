@@ -44,8 +44,9 @@ Object.assign(env,{
   host_view_answer: (out, n) => view(out,n).set(viewAnswer),
   host_view_stop: slot => { running.delete(slot); },
   host_desktop_fetch(code) {
-    const intent = ["discover","manual","automatic"][code];
-    queueMicrotask(() => bringDesktop(intent).catch(crash));
+    const local = code >= 4;
+    const intent = ["discover","manual","automatic","import"][local ? code - 4 : code];
+    queueMicrotask(() => bringDesktop(intent,local).catch(crash));
   },
   host_view_fetch(attempt, name, n, size) {
     const file = string(name,n);
@@ -141,17 +142,21 @@ async function signedText(bytes,publicKey = releaseSite.key) {
 
 // Each list pins one reader. A failed discovery must never apply an earlier desktop offer.
 let desktopFile, sceneFile;
-async function bringDesktop(intent) {
+async function bringDesktop(intent,local) {
   let result = {status:"failed"};
   try {
-    requireStandard();
-    if (desktopFile && releaseSite.desktopKey) result = await checkDesktopUpdate(desktopFile,intent);
+    if (local) {
+      if (front?.tor === true && releaseSite?.desktopKey) result = await checkDesktopUpdate(null,intent);
+    } else {
+      requireStandard();
+      if (desktopFile && releaseSite.desktopKey) result = await checkDesktopUpdate(desktopFile,intent);
+    }
   } catch (error) { console.warn(error); }
   call("app_desktop_heard",tab,utf8.encode(result.status),result.release ?? 0,result.target ?? 0);
 }
 
 async function bringUpdate(attempt, name, most) {
-  // Blood asks nothing for a Tor profile. Neither does this.
+  // Conversation releases are Standard only.
   if (!releaseSite || front?.tor) return;
   const none = new Uint8Array();
   // Blood names the list of this kind of page. The signature comes before the text that it measures.

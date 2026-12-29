@@ -2,15 +2,69 @@
 // other tabs on this origin too. Keep the highest authenticated offer even on failure.
 let desktopRunning, desktopOffered;
 
+// Public release bytes only. One transaction replaces all three files. Nothing
+// about the importing profile is stored, and no cache hit is trusted.
+async function desktopCache(key, bundle) {
+  const db = await new Promise((resolve,reject) => {
+    const request = indexedDB.open("arterial.desktop",1);
+    request.onupgradeneeded = () => request.result.createObjectStore("releases");
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => resolve(request.result);
+  });
+  try {
+    return await new Promise((resolve,reject) => {
+      const tx = db.transaction("releases",bundle ? "readwrite" : "readonly");
+      const store = tx.objectStore("releases");
+      const request = bundle ? store.put(bundle,key) : store.get(key);
+      tx.oncomplete = () => resolve(request.result);
+      tx.onabort = () => reject(tx.error);
+    });
+  } finally { db.close(); }
+}
+
+// Open during the user gesture, before waiting for a cross-tab lock.
+function chooseDesktopFiles() {
+  return new Promise((resolve,reject) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.multiple = true;
+    input.oncancel = () => resolve(null);
+    input.onchange = () => {
+      const files = new Map(Array.from(input.files,file => [file.name,file]));
+      if (input.files.length !== 3 || files.size !== 3) return reject(Error("Select three desktop files"));
+      resolve(files);
+    };
+    input.showPicker();
+  });
+}
+
+async function localDesktopReader(files,key) {
+  const cached = files ? null : await desktopCache(key);
+  if (!files && !cached) return null;
+  return async (name,most) => {
+    if (files) {
+      const file = files.get(name);
+      if (!file || file.size > most) throw Error("Missing or oversized desktop file");
+      return new Uint8Array(await file.arrayBuffer());
+    }
+    const bytes = cached[name];
+    if (!(bytes instanceof Uint8Array) || bytes.length > most) throw Error("Invalid local desktop file");
+    return bytes;
+  };
+}
+
 async function checkDesktopUpdate(readFile, intent) {
+  const local = readFile === null;
   const home = front;
-  const allowed = () => home && home === front && home.tor === false && !stopped;
+  const allowed = () => home && home === front && home.tor === local && !stopped;
   let target = 0;
   const result = status => ({status,release:desktopRunning,target});
-  if (!["discover","manual","automatic"].includes(intent)) return result("failed");
+  if (!["discover","manual","automatic"].includes(intent) && !(local && intent === "import")) return result("failed");
   if (!allowed() || !releaseSite?.desktopKey || releaseSite.desktopKey === releaseSite.key) return result("failed");
   const key = "arterial.desktop.1." + releaseSite.desktopKey;
   try {
+    const files = intent === "import" ? await chooseDesktopFiles() : null;
+    if (intent === "import" && !files) return result("cancelled");
     return await navigator.locks.request(key,async () => {
       if (!allowed()) return result("failed");
       // A press consents to the exact signed body last offered in this page.
@@ -19,7 +73,10 @@ async function checkDesktopUpdate(readFile, intent) {
       desktopOffered = undefined;
       desktopRunning ??= call("app_native_builtin");
       if (!desktopRunning) return result("failed");
-      const body = await signedText(await readFile("desktop.txt",2048),releaseSite.desktopKey);
+      if (local) readFile = await localDesktopReader(files,key);
+      if (!readFile) return result("empty");
+      const envelope = await readFile("desktop.txt",2048);
+      const body = await signedText(envelope,releaseSite.desktopKey);
       if (!body || !allowed()) return result("failed");
       const seen = localStorage.getItem(key) ?? "";
       const offer = call("app_native_offer",body,utf8.encode(seen),desktopRunning);
@@ -28,8 +85,15 @@ async function checkDesktopUpdate(readFile, intent) {
       const manifest = text.decode(body);
       localStorage.setItem(key,manifest);
       if (offer < 0) return result("restart-required");
+      let binary, data;
+      if (local) {
+        binary = await part("desktop.wasm",0);
+        data = await part("desktop.assets",1);
+        if (files) await desktopCache(key,{"desktop.txt":envelope,"desktop.wasm":binary,"desktop.assets":data});
+        if (!allowed()) return result("failed");
+      }
       if (offer === desktopRunning) return result("current");
-      if (intent === "discover" || (intent === "manual" && accepted !== manifest)) {
+      if (files || intent === "discover" || (intent === "manual" && accepted !== manifest)) {
         desktopOffered = manifest;
         return result("available");
       }
@@ -41,8 +105,8 @@ async function checkDesktopUpdate(readFile, intent) {
         if (!allowed() || !call("app_native_part",body,assets,bytes.length,digest)) throw Error("Wrong desktop part");
         return bytes;
       }
-      const binary = await part("desktop.wasm",0);
-      const data = await part("desktop.assets",1);
+      binary ??= await part("desktop.wasm",0);
+      data ??= await part("desktop.assets",1);
       const assets = await stageDesktopAssets(data);
       if (assets.status !== "ready") return result("restart-required");
       let core, committed = false;
@@ -55,6 +119,9 @@ async function checkDesktopUpdate(readFile, intent) {
         if (!core.activate() || !assets.activate()) return result("restart-required");
         desktopRunning = offer;
         committed = true;
+        // Nonthrowing retirement hooks run only after both participants commit.
+        core.finalize?.();
+        assets.finalize?.();
         return result("updated");
       } finally {
         if (!committed) {
