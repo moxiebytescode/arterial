@@ -112,6 +112,15 @@ blood=.toolchain/blood-0.0.24/blood
 - Run `web/check files` separately to transfer 256 MiB between Chrome profiles, reject one byte more, lock and reload partway through, send chat and compare the saved plaintext byte for byte. It reports elapsed times, renderer peak resident memory and the browser’s storage estimate.
   In one run with other checks active, import took 131.1 seconds and the transfer including reload took 131.8 seconds. A chat message arrived in 207 ms. The highest renderer readings before export were 230,884 KiB for the owner and 233,276 KiB for the reader. These are process high-water marks sampled before reload and at completion, excluding browser services and the export. The plaintext matched the input. During the separate 4 MiB Tor check, chat arrived in 291 ms in Chrome and 168 ms in Firefox. These are single observations, not latency bounds.
 
+- **Notification drawer** in `web/alerts_tests.blood`. The model follows messages, file offers and polls from one direct
+  conversation and one room while the person reads, dismisses, opens, answers, locks and reopens. After each step it compares the drawn rows, their
+  state and the bell’s count with the real desktop. Broken copies accept an offer when its row is opened, bring Chat forward
+  by themselves, forget a dismissed question after a lock, open the wrong conversation, or count a conversation behind a
+  window as read. A second model tells of each ended download once, and catches one that is silent and one that repeats. Examples check
+  hostile names, a repeated letter, a removed room or member and a row that is out of date.
+- **Browser notifications** in `web/outside_tests.blood`. The model covers the choice, the browser’s permission, the tab in
+  front or behind, arrivals, reading, a click and a lock. Broken copies show one without permission, show one for each arrival,
+  show one for a conversation in front, leave one behind after reading, or do nothing when chosen.
 - **Delivery after recovery** in `replay/progress_tests.blood`. Before recovery,
   losses, restarts and route changes may repeat. Recovery eventually happens,
   the route stays up, the reader stays open, grants remain valid, and each
@@ -397,6 +406,12 @@ forgets the focus when it paints and one when a dialog closes. Each must fail at
 The same run shortens the conversation, as a phone’s keyboard does. The newest message must stay in view, also in a
 Chat opened again after scrolling up. A third copy never follows, and a fourth forgets it once Chat was closed. Both must
 hide the message.
+
+`e2e/alerts.blood` drives the drawer in both browsers with two communities. It opens an offer without accepting it, opens a
+finished download, dismisses a poll, returns the focus on Escape, and checks the drawer at five sizes. A stand-in for the
+browser’s `Notification` then records every permission request and notification. It checks the default, a refusal, a browser without
+them, the fixed words, a click, an old notification and a lock. One edited copy ignores a click on a notification and leaves it
+on screen after a lock. Both must be caught. The operating system’s own notifications are not covered.
 
 The window and community access models in `web/web_tests.blood` and the approval model in
 `web/device_link_tests.blood` still govern the mobile views. Chrome’s `switching` scenario in

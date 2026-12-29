@@ -429,6 +429,7 @@ function openProfile(ats, action) {
     endDevice();
     for (const home of homes.values()) home.close();
     stopped = true;
+    clearBanners();
     document.body.replaceChildren();
     await Promise.all([durable,Promise.allSettled(Array.from(preparing.keys(),eraseParts))]);
     location.reload();

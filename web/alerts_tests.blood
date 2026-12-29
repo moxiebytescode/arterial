@@ -1,0 +1,385 @@
+/// Notifications. The models know what a member should find in the drawer and nothing about how it is worked out.
+/// They run against real letters from Grace, the real Shell and the drawer as drawn.
+namespace arterial.web
+
+layer arterial.port.Transport.Kept(handle: u64): arterial.port.Transport {
+    fn send(tag: u64, _lane: arterial.port.Lane, _route: arterial.Route, move frame: Vec<u8>) {
+        std.hot.with_box_mut<Vec<(u64, Vec<u8>)>, ()>(handle, { mut v => v.push((tag, frame.clone())) })
+    }
+}
+
+/// Runs `event` and hands back what the shell sent.
+fn Bench.speak(b: Bench, mut s: Shell, event: Event) -> Vec<(u64, Vec<u8>)> {
+    let sent = std.hot.box_new<Vec<(u64, Vec<u8>)>>([])
+    provide {
+        arterial.port.Store.InMemory(b.store), arterial.port.Clock.At(1_800_000_000_000), arterial.port.Entropy.Counting(b.entropy),
+        arterial.port.Transport.Kept(sent), arterial.port.Sealer.Experimental(arterial.Key { raw: [42; 32] }),
+    } { assert (try s.handle(event)).is_ok() }
+    std.hot.box_into_inner<Vec<(u64, Vec<u8>)>>(sent)
+}
+
+/// Writes `events` as Grace. Returns the letters that Ada gets.
+fn letters(events: Vec<Event>) -> Vec<arterial.Letter> fails { arterial.port.Unavailable, std.Malformed } {
+    let b = Bench.new()
+    let s = b.start(invite("Grace").to_text())?
+    let _ = b.send(mut s, .Tick)?
+    b.reply(mut s, 1, .Joined { listed: false })?
+    b.enter(mut s, "general")
+    let out: Vec<arterial.Letter> = []
+    for event in events {
+        let waiting = b.speak(mut s, event)
+        while !waiting.is_empty() {
+            let (tag, frame) = waiting[0].clone()
+            let _ = (try waiting.remove(0)).ok()
+            let (to, id, sealed) = match arterial.Call.read_unverified(frame)?.op {
+                .Put { to, id, sealed, .. } => (to, id, sealed.clone())
+                .RoomPut { to, id, sealed, .. } => (to, id, sealed.clone())
+                _ => continue
+            }
+            if to == card("Ada").id { out.push(arterial.Letter { sender: card("Grace"), id, sealed }) }
+            waiting.append_move(b.speak(mut s, .Reply { tag, bytes: arterial.pack(arterial.Answer.Done) }))
+        }
+    }
+    out
+}
+
+/// A letter arrives with other news, as `tell` in web/wasm/exports.blood passes it on.
+fn Bench.arrives(b: Bench, mut s: Shell, letter: arterial.Letter) {
+    let .Some(c) = std.mem.replace(mut s.client, .None) else { assert false; return }
+    provide {
+        arterial.port.Store.InMemory(b.store), arterial.port.Clock.At(1_800_000_000_000), arterial.port.Entropy.Counting(b.entropy),
+        arterial.port.Transport.Discard, arterial.port.Sealer.Experimental(arterial.Key { raw: [42; 32] }),
+    } { assert (try c.offer(letter)).is_ok() }
+    s.client = .Some(c)
+    s.mark_seen()
+}
+
+fn grace_file(name: str) -> CopyFile {
+    let id = arterial.Id { raw: [7; 16] }
+    let copy = CopyFile { owner: card("Grace").id, place: id, key: secret("disk"), file: arterial.File { id, name: name.clone(), root: secret("root"), size: 5 } }
+    let _ = copy.append(b"hello")
+    assert copy.finish()
+    copy
+}
+
+/// Ada on a clear desktop, in a community with rooms.
+fn Bench.desktop(b: Bench) -> Shell fails { arterial.port.Unavailable, std.Malformed } {
+    let s = b.joined("Grace")?
+    b.enter(mut s, "alone")
+    let _ = b.send(mut s, act("home", ""))?
+    s
+}
+
+fn drawn(s: Shell, id: str) -> RowLook {
+    let html = s.render(.Alerts)
+    let found = html.split("data-alert='$id'").len() - 1
+    // One thing never takes two rows.
+    assert found < 2
+    if found == 0 { .Absent } else if html.contains("data-alert='$id' data-new='true'") { .New } else { .Read }
+}
+
+/// The number on the bell is the number of new rows.
+fn rung(s: Shell) -> bool {
+    let fresh = s.render(.Alerts).split("data-new='true'").len() - 1
+    let bell = s.render(.Bell)
+    if fresh == 0 { bell.contains("aria-label='Notifications'") && !bell.contains("<b ") }
+    else { bell.contains("aria-label='Notifications, $fresh new'") && bell.contains("<b aria-hidden='true'>$fresh</b>") }
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum RowLook { Absent, New, Read }
+
+/// A question that Grace asked: a file offer in a direct conversation or a poll in a room.
+@derive(Copy, Eq, Hash, Show)
+struct Drawer {
+    /// How many messages came, and how many of them the row calls new.
+    came: u64 = 0, fresh: u64 = 0, talk: RowLook = .Absent
+    asked: bool = false, ask: RowLook = .Absent, answered: bool = false
+    /// The conversation is the window in front, and this community is the one on screen.
+    there: bool = false, shown: bool = true
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum Bell { Message, Ask, OpenTalk, OpenAsk, DropTalk, DropAsk, ReadAll, Answer, Home, There, Away, Back, Reload }
+
+@derive(Copy)
+struct Attention {}
+impl verify.Named<Bell> for Attention { fn action_name(_m: Self, a: Bell) -> str { "$a" } }
+impl verify.Model<Drawer, Bell> for Attention {
+    fn init(_m: Self, mut out: Vec<Drawer>) { out.push(Drawer {}) }
+    fn actions(_m: Self, s: Drawer, mut out: Vec<Bell>) {
+        if s.came < 2 { out.push(.Message) }
+        if !s.asked { out.push(.Ask) }
+        out.push(.Reload)
+        if !s.shown { out.push(.Back); return }
+        // Rows that are gone can still be pressed: another device or window may have been quicker.
+        for a in [Bell.Away, .Home, .There, .OpenTalk, .OpenAsk, .DropTalk, .DropAsk, .ReadAll] { out.push(a) }
+        if s.there && s.asked && !s.answered { out.push(.Answer) }
+    }
+    fn step(_m: Self, s: Drawer, a: Bell) -> Option<Drawer> {
+        let n = s
+        match a {
+            .Message => { n.came += 1; n.fresh += 1; n.talk = .New }
+            .Ask => { n.asked = true; n.ask = .New }
+            .OpenTalk => if !(s.talk is .Absent) { n.there = true }
+            .OpenAsk => if !(s.ask is .Absent) { n.there = true }
+            .DropTalk => { n.talk = .Absent; n.fresh = 0 }
+            .DropAsk => n.ask = .Absent
+            .ReadAll => { if s.talk is .New { n.talk = .Read }; if s.ask is .New { n.ask = .Read }; n.fresh = 0 }
+            .Answer => { n.answered = true; n.ask = .Absent }
+            .Home => n.there = false
+            .There => n.there = true
+            .Away => n.shown = false
+            .Back => n.shown = true
+            // What was not answered is still asked. Messages count as seen, as they do in Chat.
+            .Reload => { n.there = false; n.shown = true; n.talk = .Absent; n.fresh = 0; if s.ask is .New { n.ask = .Read } }
+        }
+        // Whoever is looking at the conversation needs no word of it, only of what it still asks.
+        if n.there && n.shown { n.talk = .Absent; n.fresh = 0; if n.ask is .New { n.ask = .Read } }
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum Lapse { Nothing, Approves, Interrupts, Forgets, Misleads, SeenBehind }
+
+struct DrawerCheck { bench: Bench, shell: Shell, room: bool, post: Vec<arterial.Letter>, came: u64 = 0, asked: bool = false, slip: Lapse }
+
+fn DrawerCheck.peer(t: DrawerCheck) -> arterial.Id { if t.room { secret("general").to_id() } else { card("Grace").id } }
+/// The letter with the question comes last.
+fn DrawerCheck.item(t: DrawerCheck) -> str { arterial.ItemKey { from_id: card("Grace").id, id: t.post[2].id }.path() }
+fn DrawerCheck.press(mut t: DrawerCheck, name: str, arg: str) { assert (try t.bench.send(mut t.shell, act(name, arg))).is_ok() }
+fn DrawerCheck.reply(mut t: DrawerCheck) {
+    if t.room { t.press("vote", "${t.item()}/0") } else { t.press("files-take", "c${t.item()}") }
+}
+fn DrawerCheck.get(mut t: DrawerCheck, i: u64) {
+    let shown = t.shell.shown
+    if t.slip is .Interrupts { t.shell.shown = false }
+    t.bench.arrives(mut t.shell, t.post[i])
+    t.shell.shown = shown
+}
+
+impl verify.Sut<Drawer, Bell> for DrawerCheck {
+    fn reset(mut t: Self) {
+        t.bench = Bench.new()
+        t.came = 0
+        t.asked = false
+        if (try t.bench.desktop()).ok() is .Some(s) { t.shell = s } else { assert false }
+    }
+    fn apply(mut t: Self, a: Bell) fails { verify.Refused } {
+        let talk = "talk-${t.peer().hex()}"
+        let ask = "ask-${t.item()}"
+        match a {
+            .Message => { t.get(t.came); t.came += 1 }
+            .Ask => { t.get(2); t.asked = true }
+            .OpenTalk | .OpenAsk => {
+                let id = if a is .OpenTalk { talk } else { ask }
+                let here = !(drawn(t.shell, id) is .Absent)
+                t.press("alert-open", id)
+                // One that is gone says so and opens nothing.
+                assert t.shell.notice.is_empty() == here
+                if here && t.slip is .Misleads { t.press("talk", card("Dee").id.hex()) }
+                if here && t.slip is .Approves && a is .OpenAsk { t.reply() }
+            }
+            .DropTalk => t.press("alert-dismiss", talk)
+            .DropAsk => t.press("alert-dismiss", ask)
+            .ReadAll => t.press("alerts-read", "")
+            .Answer => t.reply()
+            .Home => t.press("home", "")
+            .There => t.press("talk", t.peer().hex())
+            .Away => t.shell.shown = t.slip is .SeenBehind
+            .Back => { t.shell.shown = true; t.shell.mark_seen() }
+            .Reload => {
+                if t.slip is .Forgets { provide { arterial.port.Store.InMemory(t.bench.store) } { assert (try arterial.port.Store.remove("alerts")).is_ok() } }
+                let .Some(s) = (try t.bench.start("")).ok() else { assert false; return }
+                t.shell = s
+                t.bench.enter(mut t.shell, "alone")
+                t.press("home", "")
+            }
+        }
+    }
+    fn observe(t: Self) -> Drawer {
+        assert rung(t.shell)
+        let html = t.shell.render(.Alerts)
+        let .Some(c) = t.shell.client else { assert false; return Drawer {} }
+        let answered = !t.shell.explorer.copies.is_empty() || c.items.any({ i => c.is_vote(i) })
+        Drawer {
+            came: t.came, asked: t.asked, answered
+            fresh: if html.contains("2 new messages") { 2 } else if html.contains("1 new message<") { 1 } else { 0 }
+            talk: drawn(t.shell, "talk-${t.peer().hex()}"), ask: drawn(t.shell, "ask-${t.item()}")
+            there: t.shell.front is .Chat && t.shell.peer == .Some(t.peer()), shown: t.shell.shown
+        }
+    }
+}
+
+test "the drawer tells once, leads to the right place and answers nothing by itself" {
+    let spec = verify.spec<Attention, Drawer, Bell>(Attention {})
+    let space = spec.explore(.{ name: "notifications", deadlock: true })
+    for room in [false, true] {
+        let bench = Bench.new()
+        let there = act("talk", if room { secret("general").to_id().hex() } else { card("Ada").id.hex() })
+        let ask: Event = if room { act("poll", "${secret("general").to_id().hex()}\u{1f}Tea?\u{1f}Yes\u{1f}No") } else {
+            .Prepared { target: .Chat { peer: card("Ada").id, words: "" }, copy: grace_file("plan.pdf"), reveal: false }
+        }
+        let post = letters([there, .Compose("first"), .Compose("second"), act("poll-open", ""), ask])?
+        assert post.len() == 3
+        let t = DrawerCheck { bench, shell: bench.desktop()?, room, post, slip: .Nothing }
+        spec.try_conform(space, mut t, .{ name: "notifications" }).assert_proved()
+        for (name, slip) in [("opening a question answers it", Lapse.Approves), ("a message in the open conversation still rings", .Interrupts),
+            ("a dismissed question returns after a reload", .Forgets), ("a row opens another conversation", .Misleads), ("a community behind counts as seen", .SeenBehind)] {
+            t.slip = slip
+            verify.breaks(name, spec.try_conform(space, mut t, .{ name: "notifications" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+        }
+    }
+}
+
+/// A download that Ada accepted.
+@derive(Copy, Eq, Hash, Show)
+enum Landed { Offered, Coming, Whole, Stopped }
+@derive(Copy, Eq, Hash, Show)
+enum Before { Desktop, Chat, File }
+@derive(Copy, Eq, Hash, Show)
+struct Fetch { phase: Landed = .Offered, row: RowLook = .Absent, at: Before = .Chat }
+@derive(Copy, Eq, Show)
+enum FetchAct { Take, Finish, Fail, Home, Chat, Open, Drop, ReadAll }
+
+@derive(Copy)
+struct Downloads {}
+impl verify.Named<FetchAct> for Downloads { fn action_name(_m: Self, a: FetchAct) -> str { "$a" } }
+impl verify.Model<Fetch, FetchAct> for Downloads {
+    fn init(_m: Self, mut out: Vec<Fetch>) { out.push(Fetch {}) }
+    fn actions(_m: Self, s: Fetch, mut out: Vec<FetchAct>) {
+        for a in [FetchAct.Home, .Chat, .Open, .Drop, .ReadAll] { out.push(a) }
+        if s.phase is .Coming { out.push(.Finish); out.push(.Fail) }
+        // Taking it again after it stopped is done where the file is, never in the drawer.
+        if s.phase is .Offered && s.at is .Chat || s.phase is .Stopped && !(s.at is .Desktop) { out.push(.Take) }
+    }
+    fn step(_m: Self, s: Fetch, a: FetchAct) -> Option<Fetch> {
+        let n = s
+        match a {
+            .Take => { n.phase = .Coming; n.row = .Absent }
+            .Finish | .Fail => { n.phase = if a is .Finish { .Whole } else { .Stopped }; if s.at is .Desktop { n.row = .New } }
+            .Home => n.at = .Desktop
+            .Chat => { n.at = .Chat; n.row = .Absent }
+            .Open => if !(s.row is .Absent) { n.at = .File; n.row = .Absent }
+            .Drop => n.row = .Absent
+            .ReadAll => if s.row is .New { n.row = .Read }
+        }
+        .Some(n)
+    }
+}
+
+struct FetchCheck { bench: Bench, shell: Shell, offer: arterial.Letter, slip: str }
+fn FetchCheck.id(t: FetchCheck) -> str { arterial.ItemKey { from_id: card("Grace").id, id: t.offer.id }.path() }
+fn FetchCheck.press(mut t: FetchCheck, name: str, arg: str) { assert (try t.bench.send(mut t.shell, act(name, arg))).is_ok() }
+
+impl verify.Sut<Fetch, FetchAct> for FetchCheck {
+    fn reset(mut t: Self) {
+        t.bench = Bench.new()
+        let .Some(s) = (try t.bench.desktop()).ok() else { assert false; return }
+        t.shell = s
+        t.press("talk", card("Grace").id.hex())
+        t.bench.arrives(mut t.shell, t.offer)
+    }
+    fn apply(mut t: Self, a: FetchAct) fails { verify.Refused } {
+        let id = "file-${t.id()}"
+        match a {
+            .Take => {
+                t.press("files-take", "c${t.id()}")
+                // The list of digests is here, and no part yet.
+                t.shell.explorer.copies[0].hashes = grace_file("plan.pdf").hashes
+            }
+            .Finish | .Fail => {
+                t.shell.explorer.copies[0].written(a is .Finish)
+                if t.slip == "silent" { t.shell.fetching = [] }
+                t.shell.mark_seen()
+                if t.slip == "twice" { t.shell.landed.push(Landing { key: t.shell.items_key(), order: 99 }) }
+            }
+            .Home => t.press("home", "")
+            .Chat => t.press("talk", card("Grace").id.hex())
+            .Open => t.press("alert-open", id)
+            .Drop => t.press("alert-dismiss", id)
+            .ReadAll => t.press("alerts-read", "")
+        }
+    }
+    fn observe(t: Self) -> Fetch {
+        let seen = Fetch { row: drawn(t.shell, "file-${t.id()}") }
+        assert rung(t.shell)
+        if !t.shell.explorer.copies.is_empty() {
+            let f = t.shell.explorer.copies[0]
+            seen.phase = if f.whole() { Landed.Whole } else if f.paused { .Stopped } else { .Coming }
+        }
+        seen.at = match t.shell.front { .Chat => .Chat, .Utility(.Files) => .File, _ => .Desktop }
+        if seen.at is .File {
+            // The next step is right there.
+            assert t.shell.render(.Dock).contains(if seen.phase is .Whole { "data-act='files-edit' data-arg='share'" } else if seen.phase is .Stopped { ">Try again<" } else { "Waiting for" })
+        }
+        seen
+    }
+}
+
+fn Shell.items_key(s: Shell) -> arterial.ItemKey {
+    let .Some(c) = s.client else { return arterial.ItemKey { from_id: card("Ada").id, id: card("Ada").id } }
+    c.items[0].key
+}
+
+test "a download that ends out of sight says so once and opens in Files" {
+    let there = act("talk", card("Ada").id.hex())
+    let offer = letters([there, .Prepared { target: .Chat { peer: card("Ada").id, words: "" }, copy: grace_file("plan.pdf"), reveal: false }])?[0].clone()
+    let bench = Bench.new()
+    let t = FetchCheck { bench, shell: bench.desktop()?, offer, slip: "" }
+    let spec = verify.spec<Downloads, Fetch, FetchAct>(Downloads {})
+    let space = spec.explore(.{ name: "downloads", deadlock: true })
+    spec.try_conform(space, mut t, .{ name: "downloads" }).assert_proved()
+    for slip in ["silent", "twice"] {
+        t.slip = slip.clone()
+        verify.breaks("a download told the wrong number of times: $slip", spec.try_conform(space, mut t, .{ name: "downloads" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "the drawer shows other people's words as text, and only in an open community" {
+    let ada = act("talk", card("Ada").id.hex())
+    let long = "é".clone()
+    for _ in 0..200 { long.push("é") }
+    let post = letters([ada, .Compose(HOSTILE), .Prepared { target: .Chat { peer: card("Ada").id, words: "" }, copy: grace_file("<b>.txt"), reveal: false }, .Compose(long.clone())])?
+    let b = Bench.new()
+    let s = b.desktop()?
+    assert s.render(.Alerts).contains("Nothing new")
+    b.arrives(mut s, post[0])
+    let page = s.render(.Alerts)
+    assert page.contains(ESCAPED) && !page.contains("<img")
+    b.arrives(mut s, post[1])
+    b.arrives(mut s, post[2])
+    page = s.render(.Alerts)
+    assert page.contains("&lt;b&gt;.txt · 5 B") && !page.contains("<b>.txt")
+    // A long message is cut between two letters.
+    assert page.contains("é…") && !page.contains(long)
+    // A letter that comes again adds nothing.
+    b.arrives(mut s, post[2])
+    assert s.render(.Alerts) == page
+    s.await_connection()
+    assert s.render(.Alerts).is_empty() && s.render(.Bell).is_empty()
+    assert b.start("")?.render(.Alerts).contains("Notifications")
+}
+
+test "a row for a room goes with the room, and nothing can be answered after removal" {
+    let general = secret("general").to_id().hex()
+    let post = letters([act("talk", general), .Compose("in the room"), act("poll-open", ""), act("poll", "$general\u{1f}Tea?\u{1f}Yes\u{1f}No")])?
+    let b = Bench.new()
+    let s = b.desktop()?
+    for letter in post { b.arrives(mut s, letter) }
+    let page = s.render(.Alerts)
+    assert page.contains("# general") && page.contains("Grace") && page.contains("Tea?") && page.contains("Vote")
+    if std.mem.replace(mut s.client, .None) is .Some(c) { c.link = .Removed; s.client = .Some(c) }
+    assert s.render(.Alerts).contains("in the room") && !s.render(.Alerts).contains("Tea?")
+    if std.mem.replace(mut s.client, .None) is .Some(c) {
+        c.link = .Online
+        let board = community()
+        board.rooms.clear()
+        c.board = .Some(board)
+        s.client = .Some(c)
+    }
+    assert s.render(.Alerts).contains("Nothing new")
+    let _ = b.send(mut s, act("alert-open", "talk-$general"))?
+    assert s.front is .Desktop && s.render(.Notice).contains("out of date")
+}
