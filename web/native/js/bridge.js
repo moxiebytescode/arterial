@@ -70,7 +70,7 @@ function runNativeOrders() {
     // The community that asked. It need not be on screen.
     answer.home = [...homes.values()].find(home => home.tab === call("app_native_whose",nativeUi.canvas,ticket));
     answer.over = () => stopped || !call("app_native_waits",nativeUi.canvas,ticket);
-    // Only for a file that Files wants to show.
+    // Only for a file that Files wants to show: its bytes, and then null if they are no picture. Null ends the errand.
     answer.preview = bytes => {
       if (stopped) return;
       nativeCall("preview",nativeUi.canvas,ticket,utf8.encode(JSON.parse(text).key),Number(!!bytes),bytes || new Uint8Array());
@@ -80,7 +80,8 @@ function runNativeOrders() {
     if (!carry) { console.warn("Not on the canvas yet: " + nativeAreas[area]); answer(); continue; }
     try {
       const done = carry(JSON.parse(text),answer);
-      done?.catch?.(crash);
+      // Nothing more comes of a file whose picture could be drawn, so that ends the errand too.
+      (nativeAreas[area] === "files" ? done?.then(() => { if (!answer.over()) answer(); }) : done)?.catch?.(crash);
     } catch (error) { crash(error); }
   }
 }

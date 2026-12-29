@@ -50,3 +50,29 @@ for (const [what,old,now] of [["WebGPU for ever","nativeUi.lost < 2","true"],["n
   ["a loss at the start ends it","if (stopped || !nativeMayRetry(error)) throw error;","throw error;"],["no end","++nativeUi.lost > 3","++nativeUi.lost > 99"],
   ["a trap that starts again","error instanceof WebAssembly.RuntimeError || ",""],["two canvases after one loss","    if (nativeUi.lost !== lost) return;\n    nativeUi.frames","    nativeUi.frames"]])
   test("caught: " + what,async () => { assert.equal(canvas.split(old).length,2); await assert.rejects(told(canvas.replace(old,now)),assert.AssertionError); });
+
+// Orders of Files, against the errands of web/native/errands.blood in short: one is open until its last answer.
+const orders = /const nativeQueue[^]*?(?=\nconst nativeDialogs)/.exec(text)[0];
+async function preview(source, picture) {
+  const open = new Set([7n]), heard = [];
+  const nativeCall = (name,_canvas,ticket,...rest) => {
+    const last = name === "answer" ? rest[0] === 1 : !rest[1];
+    if (!open.has(ticket)) return;
+    if (last) open.delete(ticket);
+    heard.push(name === "answer" ? "end" : rest[1] ? "bytes" : "none");
+  };
+  const nativeOrders = {files: async (_order,answer) => { answer.preview(new Uint8Array(3)); await null; if (!picture) answer.preview(null); }};
+  const {queue,run} = Function("nativeCall","call","nativeUi","nativeOrders","homes","utf8","crash","wakeNative","nativeSecond","let stopped = false;\n" + source + "\nreturn {queue:nativeQueue,run:runNativeOrders};")
+    (nativeCall,(_name,_canvas,ticket) => open.has(ticket),{canvas:1n},nativeOrders,new Map(),new TextEncoder(),error => { throw error; },() => {},() => {});
+  queue.push([7n,2,'{"name":"preview","key":"k"}']);
+  run();
+  for (let i = 0; i < 10; i++) await null;
+  return heard.join(" ") + (open.size ? " open" : "");
+}
+const previews = async source => {
+  assert.strictEqual(await preview(source,true),"bytes end");
+  assert.strictEqual(await preview(source,false),"bytes none");
+};
+test("a preview hears that its bytes are no picture, and ends either way",() => previews(orders));
+for (const [what,old,now] of [["an errand that never ends","if (!answer.over()) answer(); }","}"],["no word that it is no picture","Number(!!bytes)","1"]])
+  test("caught: " + what,async () => { assert.equal(orders.split(old).length,2); await assert.rejects(previews(orders.replace(old,now)),assert.AssertionError); });
