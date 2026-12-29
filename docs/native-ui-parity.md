@@ -13,7 +13,7 @@ The inventory comes from reading `web/`, `view/`, `polls/` and `e2e/` at `c805f9
 | 29 December 2026 | Safari | A preview that drew with WebGPU | As soon as a window opened, all words, the bar and many launchers were gone. Chrome showed them |
 | 29 December 2026 | Safari | `b2c659f8…`, the preview that draws with Canvas 2D | Words, bar and launchers are back |
 
-The second line speaks for that fault only, and for no other part of the page. No check here runs in Safari. The suspected cause is that `ui.web` copies its WebGPU canvas into the canvas of the words with `drawImage` when a window lies over earlier words. `web/native/js/paint-check` reproduces the loss in Chrome: with a working WebGPU all words are there, and when the first such copy is given again for the rest of the frame, the words, bar and dock are gone as in the person’s picture. That Safari does this is an inference. Pages from `1369476` on never draw with WebGPU, and nobody has seen one of those in Safari yet. `page-desk` counts such copies in any browser and allows none.
+The second line speaks for that fault only, and for no other part of the page. No check here runs in Safari. The suspected cause is that `ui.web` copies its WebGPU canvas into the canvas of the words with `drawImage` when a window lies over earlier words. `web/native/js/paint-check` reproduces the loss in Chrome: with a working WebGPU all words are there, and when the first such copy is given again for the rest of the frame, the words, bar and dock are gone as in the person’s picture. That Safari does this is an inference. Commit `1369476` disabled WebGPU. The adaptive renderer now tries two copies on a scratch canvas and uses Canvas 2D if the second repeats the first. The adaptive path still needs a Safari run.
 
 ## Seen by the harness
 
@@ -234,7 +234,7 @@ Two broken copies must fail it: one that loads the page again after an update, a
 | `press`, `keys`, `fill` | Real keys, with Shift and Control, and held down |
 | `check`, `usable` | Whether a control has its name, is enabled, on the screen, free of HTML over it, and in the picture |
 | `read`, `shows`, `reads`, `wait_text`, `labelled` | Words in the picture, also over several lines, or on one control |
-| `lit`, `gpu_copies` | How many bright pixels each control has, and how often the page copied out of a WebGPU canvas |
+| `lit`, `gpu_copies` | How many bright pixels each control has, and how often the page copied WebGPU layers before a successful trial |
 | `resize`, `hover`, `holds` | Another window size or pixel density, the mouse without a press, and what a field holds |
 | `laid_out` | No text cut at the side, none on another, and no line that ends inside an emoji |
 | `only_canvas`, `foreign` | Visible HTML in place of the canvas, also in shadow trees and style sheets |
@@ -265,7 +265,7 @@ These parts open the page that `web/native/bundle` made, as in `PAGE=build/nativ
 | `page-menu` | The member’s own menu says whether it is open, through open, closed and open again |
 | `page-chat` | What is chosen in Chat and Files, and that a refused room is said once |
 | `page-text` | The title of Chat, a room and a message, after redraws and at several sizes with one and two pixels to one. Fault: the canvas of the words is hidden or cut away while the controls are still there |
-| `page-desk` | The bar, every launcher and the titles, while five windows open, move, hide, lie on each other and close. No copy out of a WebGPU canvas. Fault: the canvas of the words is cut away |
+| `page-desk` | The bar, every launcher and the titles, while five windows open, move, hide, lie on each other and close. No WebGPU copies on the desktop before a successful trial. Fault: the canvas of the words is cut away |
 | `page-size` | The bar and the dock follow the window without another touch |
 | `page-side` | The member’s menu, Notifications, Help, Pulse and Settings open, are laid out and go away |
 
@@ -290,7 +290,7 @@ They run only when they are named, and never fall back to the small page. `page-
 - Clips other than rectangles are ignored, so the picture decides alone there.
 - Emoji have colours of their own, so for text with one any colour but the ground counts.
 - `direct` still accepts an `await` of something that is ready already.
-- The probe has only run on pages drawn with Canvas 2D. The page always draws with it since `1369476`.
+- The older desktop results above cover Canvas 2D. The separate `paint-check` exercises a working WebGPU device, its loss and repeated layers in Chrome.
 
 ## What comes next
 

@@ -264,15 +264,20 @@ The numbers are in `message.blood`: composer 1, source editor 2, picture 3, came
   `preview` replaces no file. `web/native/check-handoff PAGE CONF public` checks a page that is already there.
   `web/native/check-preview OUT.html` does all this with a made-up network on this computer, also in CI, which can never build
   for the public one.
-- The page always draws with Canvas 2D, in every browser. With WebGPU a person lost all words in Safari as soon as a window
-  opened, and with Canvas 2D they saw everything there. The likely cause: for WebGPU, `ui.web` copies its canvas into that
-  of the words several times in one picture, and Safari gives the first copy each time. `web/native/check-drawing PAGE`
-  refuses a page that may ask for WebGPU. `check-build` and `check-handoff` call it, so neither a build nor a page to hand
-  out gets past it. `CHROME=... web/native/js/paint-check [PAGE]` counts the pixels of words in a picture of the page, also
-  in a Chrome that is made to do what Safari does, and catches a copy of the page that draws with WebGPU.
+- The page tries Blood’s WebGPU renderer first. Before it draws the desktop, it copies two layers from the
+  same texture in one task. Blood checks that the first was opaque and the second transparent. Repeating the
+  first layer would hide the words underneath, as seen in Safari. An unavailable device, a failed trial or
+  a setup operation taking over three seconds selects Canvas 2D. After a drawing failure the page restarts
+  on Canvas 2D with the same Blood state. Reloading allows another trial.
+  `drawing_tests.blood` checks the choice against a finite model and catches trusting the first layer alone.
+  `check-drawing` checks the guards in builds and handoffs. `CHROME=... web/native/js/paint-check [PAGE]`
+  counts pixels in Chat on both paths, destroys a working device and simulates repeated copies. Skipping
+  the trial in the simulation must make the words disappear.
 - A browser may refuse the fonts of the page. It then draws in its own, and `nativeNarrow` in `bridge.js` makes that as
   narrow as `Type.pitch` counts, or titles lose their ends. WebKit refused the three files of `web/fonts` until they were
-  packed again with fontTools, with the same letters and widths. `paint-check` damages the fonts to see this.
+  packed again with fontTools, with the same letters and widths. The ellipsis can still come from a wider font,
+  so the renderer measures lines containing one against the width Blood reserved. `paint-check` simulates a wide
+  ellipsis and damages the fonts to exercise both cases.
 - `CHROME=... web/native/js/entrance-check PREVIEW` presses each way into a dialog or panel, in a Standard community that
   opens with a passkey and in one on Tor. PREVIEW comes from `check-preview`. Blood opens no dialog before the page said
   what it knows of the community. It says so while the gate is still there, and `Canvas.known` keeps it until the gate is

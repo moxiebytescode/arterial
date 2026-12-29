@@ -58,11 +58,21 @@
     Object.defineProperty(HTMLCanvasElement.prototype, name, {...own, set(n) { own.set.call(this, n); const ctx = drawn.get(this); if (ctx) kept.delete(ctx); }});
   }
   const drawn = new WeakMap();
-  // Safari loses what a page copies out of a WebGPU canvas with drawImage: on 29 December 2026 a person saw a desktop
-  // without words, bar and launchers as soon as a window opened. Other browsers show it right, so the copy is counted.
-  const gpu = new WeakSet();
-  let copies = 0;
-  watch("drawImage", (ctx, [from]) => { if (gpu.has(from)) copies++; });
+  // A desktop may copy GPU layers only after two separate samples reached a scratch canvas in order.
+  const gpu = new WeakSet(), samples = new WeakMap();
+  let copies = 0, fresh = false;
+  watch("drawImage", (ctx, [from]) => {
+    if (!gpu.has(from)) return;
+    if (!from.isConnected && from.width === 1 && from.height === 1 && ctx.canvas.width === 2 && ctx.canvas.height === 1) {
+      samples.set(ctx,(samples.get(ctx) ?? 0) + 1);
+    } else if (!fresh) copies++;
+  });
+  const readPixels = proto.getImageData;
+  proto.getImageData = function (...args) {
+    const result = readPixels.apply(this,args);
+    if (samples.get(this) === 2) fresh = result.data[3] === 255 && result.data[7] === 0;
+    return result;
+  };
   const getContext = HTMLCanvasElement.prototype.getContext;
   HTMLCanvasElement.prototype.getContext = function (kind, ...rest) {
     const ctx = getContext.call(this, kind, ...rest);
@@ -306,7 +316,7 @@
     /** The texts that are in the picture too. Call `look` first. */
     inked:() => texts().filter(inked),
     drawnIn, light,
-    /** How often the page copied from a WebGPU canvas. */
+    /** Copies from WebGPU before the browser proved it can copy successive layers. */
     copies:() => copies,
     focus() { const el = document.activeElement; return el && mirrors().some(m => m.contains(el)) ? {kind:kindOf(el), name:nameOf(el), value:el.value ?? ""} : null; },
     said:() => said,

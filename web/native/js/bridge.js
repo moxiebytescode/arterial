@@ -247,14 +247,49 @@ function nativePainted(frame, ink) {
   ink.restore();
 }
 
+// Blood's renderer submits successive bands to the same texture, copying each over the text
+// below it in the same task. Check that exact operation before attaching a device to the page.
+function nativeLayers(device, format, target) {
+  const make = width => Object.assign(document.createElement("canvas"),{width,height:1});
+  const source = make(1), gpu = source.getContext("webgpu"), ink = make(2).getContext("2d");
+  gpu.configure({device,format,viewFormats:[target],alphaMode:"premultiplied"});
+  try {
+    const view = gpu.getCurrentTexture().createView({format:target});
+    for (const x of [0,1]) {
+      const commands = device.createCommandEncoder();
+      commands.beginRenderPass({colorAttachments:[{view,loadOp:"clear",storeOp:"store",clearValue:[0,0,0,1-x]}]}).end();
+      device.queue.submit([commands.finish()]);
+      ink.drawImage(source,x,0);
+    }
+    const pixels = ink.getImageData(0,0,2,1).data;
+    return call("app_native_composite",pixels[3],pixels[7],nativeUi.lost !== 0);
+  } finally { gpu.unconfigure(); }
+}
+
+// A driver that never answers must not keep the gate from opening.
+async function nativeGraphics(pending, discard) {
+  let timer, expired = false;
+  const timeout = new Promise((_,reject) => {
+    timer = setTimeout(() => { expired = true; reject(Error("Graphics setup timed out")); },3000);
+  });
+  try {
+    return await Promise.race([pending.then(value => {
+      if (expired) discard?.(value);
+      return value;
+    }),timeout]);
+  } finally { clearTimeout(timer); }
+}
+
 const NATIVE_FONTS = ['400 14px "OpenMono Kinky"','700 14px "OpenMono Kinky"','500 14px "OpenMono Cond"'];
 // How much narrower to draw this font, so that a letter is as wide as Blood counts in `Type.pitch` of web/native/look.
 // That is 1 for the fonts of the page. All fonts are here or refused before the first picture.
 const nativeWidths = new Map();
-function nativeNarrow(ink, face, size) {
+function nativeNarrow(ink, face, size, text, width) {
   let wide = nativeWidths.get(ink.font);
   if (wide === undefined) nativeWidths.set(ink.font,wide = ink.measureText("M").width);
-  const narrow = (face === 16 ? .53 : .6) * size / wide;
+  let narrow = (face === 16 ? .53 : .6) * size / wide;
+  // The fallback glyph for an ellipsis can occupy two columns even in a monospace font.
+  if (text.includes("…")) narrow = Math.min(narrow,width / ink.measureText(text).width);
   return narrow < .995 ? narrow : 1;
 }
 async function startNative() {
