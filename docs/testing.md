@@ -337,6 +337,14 @@ The same run shortens the conversation, as a phone’s keyboard does. The newest
 Chat opened again after scrolling up. A third copy never follows, and a fourth forgets it once Chat was closed. Both must
 hide the message.
 
+The window and community access models in `web/web_tests.blood` and the approval model in
+`web/device_link_tests.blood` still govern the mobile views. Chrome’s `switching` scenario in
+`e2e/communities.blood` checks a focused composer at 320, 360 and 393 pixels wide and in 844 × 390
+landscape. It checks the newest message, dock, Send and bottom sheet placement. A simulated keyboard
+changes the visual viewport height and top offset. Forcing the page back to full height must put Send
+outside the visible area. The linking scenario checks full-page profile setup at 375 × 667.
+These checks use browser emulation. Test Safari focus zoom and the keyboard on a physical iPhone separately.
+
 `e2e/onion.blood`, part of both runs, drives the onion in the system bar. Only the Tor client is a stand-in, so two tabs meet through
 the page’s real connections. It checks each state, the elapsed time, the panel’s focus and Escape, and in Chrome the
 layout at 1280 and 360 pixels. One copy never refreshes, one repeats unchanged words to a screen reader and one ignores a lost

@@ -235,6 +235,21 @@ function showTime() {
 }
 showTime();
 setInterval(showTime, 15000);
+// Some mobile keyboards shrink only the visual viewport. Leave pinch zoom alone.
+const mobileView = matchMedia("(max-width: 720px), (pointer: coarse) and (max-height: 500px)");
+function fitPhone() {
+  const view = window.visualViewport, root = document.documentElement;
+  if (!view || !mobileView.matches || Math.abs(view.scale - 1) > .01) return;
+  const covered = innerHeight - view.height;
+  root.style.setProperty("--visible-height",view.height+"px");
+  root.style.setProperty("--visible-top",Math.max(0,view.offsetTop)+"px");
+  root.style.setProperty("--visible-bottom",Math.max(0,covered-view.offsetTop)+"px");
+  root.toggleAttribute("data-short",view.height < 520);
+}
+window.visualViewport?.addEventListener("resize",fitPhone);
+window.visualViewport?.addEventListener("scroll",fitPhone);
+mobileView.addEventListener("change",fitPhone);
+fitPhone();
 function centerWindow() {
   frame.style.removeProperty("transform");
 }
@@ -247,7 +262,7 @@ new ResizeObserver((_, observer) => {
 let drag;
 titlebar.addEventListener("pointerdown", event => {
   if (event.button || event.target.closest("button") || !titlebar.querySelector("[data-wide=false]") ||
-      matchMedia("(max-width: 720px)").matches) return;
+      mobileView.matches) return;
   const rect = frame.getBoundingClientRect();
   const transform = getComputedStyle(frame).transform;
   const offset = transform === "none" ? new DOMMatrix() : new DOMMatrix(transform);
@@ -378,17 +393,19 @@ function keepDrafts(el) {
 
 // A phone’s keyboard shortens the conversation. The newest message stays in view if it was there.
 // A scroll that comes with a new height is the browser’s, not the person’s.
-let atNewest = true, threadHeight = 0;
+let atNewest = true, threadHeight = 0, threadWidth = 0;
 const nearEnd = el => el.scrollHeight - el.scrollTop - el.clientHeight < 80;
 function toNewest() {
   atNewest = true;
   $("thread").scrollTop = $("thread").scrollHeight;
 }
 $("thread").addEventListener("scroll", ({target:el}) => {
-  if (el.clientHeight === threadHeight) atNewest = nearEnd(el);
+  if (el.clientHeight === threadHeight && el.clientWidth === threadWidth) atNewest = nearEnd(el);
 });
 new ResizeObserver(([{target:el}]) => {
   threadHeight = el.clientHeight;
+  threadWidth = el.clientWidth;
+  if (mobileView.matches && threadHeight && nearEnd(el)) atNewest = true;
   if (atNewest) el.scrollTop = el.scrollHeight;
 }).observe($("thread"));
 
