@@ -52,6 +52,25 @@ or drops the bytes. An order never calls into Blood while Blood is running.
 
 Areas: `Gate`, `Chat`, `Files`, `Dialog`, `Shell`.
 
+## The desktop around the panes
+
+`desktop.blood` draws the wallpaper, bar, communities, windows and dock. `desktop_plan.blood` holds the `Desktop` of the
+tab: where the parts lie, the window under the hand and the member's menu. Each step:
+
+1. `d.fit(mut s, window, vp, facts)`, before drawing.
+2. `desktop(d, s, window, facts, mut v) { mut v, app, size => … }`, which draws each pane. Whatever lies over the windows
+   comes after it.
+3. A message whose name starts with `desk-` goes to `d.act`. What that returns is routed like any other message, but
+   `desk-save` asks for `Shell.save_windows`.
+4. Before a message from inside a pane, `d.front_first(s, app)` brings its window forward.
+5. If anything changed, `invalidate` the scene. A step without an event draws nothing new by itself.
+
+`desktop_tests.blood` replays a model of two overlapping windows and a hand, in 132 states, through the pinned `ui.web`,
+and reads places and order from the controls that the browser gets. Broken copies keep a canceled drag, or leave a window
+behind after a press or a drag. Other tests cover the layout, names and reach at six sizes, keys, edges, the menu,
+communities, a phone, which window is painted on top and the outline of the wallpaper.
+`web/window_places_tests.blood` holds the places to the models of `web/windows_tests.blood`.
+
 ## What screen readers hear
 
 `ui.web` makes elements of buttons, checkboxes and fields, with their state. Everything else is silent, also a text
