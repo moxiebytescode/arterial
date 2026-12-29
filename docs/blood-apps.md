@@ -105,10 +105,10 @@ They do not run the evaluator or a browser. The worker is a stand-in that answer
 
 ### The native window
 
-[`web/native/apps`](../web/native/apps) draws the same window with Blood's own `ui`, for the desktop on a canvas. No
-page uses it yet. It shares the workshop, the checks of a frame and the evaluator with the page above, and replaces the
-two panes: `pane.blood` is the window, and `frame.blood` breaks the rows of a frame into lines and draws them, which `ui`
-does not do by itself.
+[`web/native/apps`](../web/native/apps) draws the same window with Blood's own `ui`, for the desktop on a canvas. The
+canvas page that uses it is not on this branch yet. It shares the workshop, the checks of a frame and the evaluator with
+the page above, and replaces the two panes: `pane.blood` is the window, and `frame.blood` breaks the rows of a frame into
+lines and draws them, which `ui` does not do by itself.
 
 `Pane.hear` takes what somebody did and returns the act that the page uses for the same thing, such as `apps-run`.
 `Shell.handle` carries it out, so the worker gets its orders and the answers come back on the same way as on the page, and
@@ -139,5 +139,31 @@ does not count.
 
 #### Programs in the window
 
-No check runs a program behind the canvas yet. That the page above runs real programs, with the same worker and the same
-evaluator, is what `e2e/apps.blood` checks. It says nothing about this window.
+[`e2e/native_apps.blood`](../e2e/native_apps.blood) is the only check here in which the real evaluator runs a program
+behind the canvas. It writes a new program with numbers that only this run knows: two columns in a row, one with a row
+inside. Its model `Running` has every edit, run, press, reset, stop and reopening with the right and a wrong version,
+up to two presses. After each step the check reads the picture for the numbers, for the places of the columns, and
+after the wrong version for the reason and its line. Chrome is cut off from every network, and in both browsers
+nothing may be requested.
+
+It also requires, after every step, what a person needs for this: the words on every button of the window that works,
+and a source field that fills its place. Both are HTML over the canvas, so styles of the page can cover or shorten
+them.
+
+Each part of `e2e/native-check` opens the page that `PAGE` names. `page-evaluator` changes only the policy for
+scripts, so that the harness can run its own. The others also break something, and pass only when the check ends at
+that mistake:
+
+| Part | The copy |
+| --- | --- |
+| `page-evaluator-forgetful` | loses the state of the program |
+| `page-evaluator-deaf` | keeps the first source |
+| `page-evaluator-chatty` | asks an address on the network |
+| `page-evaluator-covered` | paints over the words of the buttons |
+| `page-evaluator-short` | keeps the source field low |
+
+This check has not passed yet, and only a pass on a page as built, without other changes, counts. On 29 December 2026
+the page as built stopped it in Chrome before Apps opened, because the buttons of the gate could not be seen. In a
+copy where they were made transparent, `page-evaluator` ran to its end in Chrome, without the rules for the buttons
+and the field, which came later. That run only shows that the evaluator answers behind the canvas. The broken copies
+and Firefox have not run, and `web/check` does not start this check yet.
