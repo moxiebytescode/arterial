@@ -24,7 +24,9 @@ The first pages failed: `974d28f` hid every button label, showed the old wallpap
 | Page | Passed |
 | --- | --- |
 | `fc09884` (SHA-256 `aa9526a6…`) | `canvas`, `canvasdesk`, `canvasframe` and `canvaspeople` of [`e2e/native/parts`](../e2e/native/parts), and `canvaskeys` in Chrome |
-| `a16ca12` (SHA-256 `06f632e6…`), in Chrome only | `canvasdesk`, `canvasframe`, `canvaskeys`, `canvasapps` and `canvasfaults`. `page-directory` failed once and passed three times: Invite did nothing just after the community opened |
+| `a16ca12` (SHA-256 `06f632e6…`), in Chrome only | `canvasdesk`, `canvasframe`, `canvaskeys`, `canvasapps` and `canvasfaults`. `page-directory` failed once and passed three times: Invite did nothing just after the community opened, which `c371c43` fixes |
+| `1369476`, in Chrome only, run by the platform | `page-desk` |
+| `c008a3b` (SHA-256 `67342cf6…`), run by the platform | `page-enter` and `page-directory` in Chrome, and `page-desk` in Firefox. One pass says little about the dead Invite. `web/native/js/entrance-check` shows that fault every time on an older page |
 | `dbe57c4`, built to take updates | `page-updates` in Chrome and Firefox. `page-updates-away` and both broken copies in Chrome only |
 
 ## Rules for every surface
