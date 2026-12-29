@@ -125,14 +125,20 @@ async function automatic(path,site) {
     globalThis.testRelease = () => desktopRunning;
     globalThis.testRequests = [];
     const now = Date.now;
-    let next = false;
+    let next = false, offline = false, elapsed = 0;
+    Date.now = () => now() + elapsed;
+    globalThis.testReconnect = connected => {
+      elapsed += 61000;
+      offline = !connected;
+    };
     globalThis.testSixHoursLater = () => {
       next = true;
-      Date.now = () => now() + 21610000;
+      elapsed += 21610000;
       testFiles[0] = Uint8Array.fromBase64(document.getElementById("next.txt").textContent);
     };
     globalThis.fetch = async url => {
       testRequests.push(url);
+      if (offline) throw new TypeError("Failed to fetch");
       const start = next ? 30 : 20;
       if (url === releasesAPI + "latest") return Response.json({id:start,draft:false,prerelease:false,
         assets:testNames.map((name,i) => ({id:start+i,name,state:"uploaded",size:testFiles[i].length}))});
@@ -193,10 +199,25 @@ async function automatic(path,site) {
     assert.equal(await b.ask("testRequests.length"),6);
     assert.equal(await b.ask("testRelease()"),2);
     await readNotice(/^New: Desktop release 3 available/);
+    // An offline discovery drops the reader. Neither Settings nor the drawer may
+    // invite installation until a fresh check authenticates an offer again.
+    await b.ask("testReconnect(false)");
+    await press("Check for updates");
+    assert.equal(await b.ask("testRequests.length"),7);
+    const buttons = '[...document.querySelectorAll("#surface button")].map(e => e.ariaLabel)';
+    assert(!(await b.ask(buttons)).includes("Update desktop"));
+    await press("Notifications");
+    await b.place("Close notifications");
+    assert(!(await b.ask(buttons)).some(label => label?.includes("Desktop release 3 available")), "stale desktop offer");
+    await press("Close notifications");
+    await b.ask("testReconnect(true)");
+    await press("Check for updates");
+    await readNotice(/^New: Desktop release 3 available/);
+    assert.equal(await b.ask("testRelease()"),2);
     await press("Update desktop");
     await installed(3);
     await readNotice(/^New: Desktop release 3 installed/);
-    assert.equal(await b.ask("testRequests.length"),9);
+    assert.equal(await b.ask("testRequests.length"),12);
     await press("Update automatically: off");
     await b.place("Update automatically: on");
     assert.deepEqual(b.errors,[]);

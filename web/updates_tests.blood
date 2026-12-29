@@ -524,7 +524,7 @@ priv enum CheckStep { Press, Minute, Toggle, NoScenes, Offer, Fail, Install }
 @derive(Copy, Eq, Hash, Show)
 priv enum Checking { Free, List, Read, Apply, Ready }
 @derive(Copy, Eq, Hash, Show)
-priv struct CheckState { at: Checking = .Free, automatic: bool = true, limited: bool = false }
+priv struct CheckState { at: Checking = .Free, automatic: bool = true, limited: bool = false, advertised: bool = false }
 @derive(Copy)
 priv struct Checks {}
 impl verify.Named<CheckStep> for Checks { fn action_name(_m: Self, a: CheckStep) -> str { "$a" } }
@@ -543,15 +543,15 @@ impl verify.Model<CheckState, CheckStep> for Checks {
             .Toggle => n.automatic = !s.automatic
             .Minute => n.limited = false
             .NoScenes => n.at = if s.automatic { .Apply } else { .Read }
-            .Offer => n.at = .Ready
-            .Fail => n.at = .Free
+            .Offer => { n.at = .Ready; n.advertised = true }
+            .Fail => { n.at = .Free; n.advertised = false }
             .Install => if s.at is .Ready { n.at = .Apply }
         }
         .Some(n)
     }
 }
 
-priv struct CheckPage { v: Views, now: u64 = 1, at: Checking = .Free, broken: bool = false }
+priv struct CheckPage { v: Views, now: u64 = 1, at: Checking = .Free, broken: bool = false, stale: bool = false }
 impl verify.Sut<CheckState, CheckStep> for CheckPage {
     fn reset(mut t: Self) {
         t.v = UpdatePage.new(.Nothing).views
@@ -566,7 +566,9 @@ impl verify.Sut<CheckState, CheckStep> for CheckPage {
             .Minute => t.now += 60000
             .NoScenes => { let _ = t.v.heard(t.v.attempt, .Nothing, ""); t.at = .Free }
             .Offer | .Fail => {
-                t.v.desktop_answer(if a is .Offer { "available" } else { "failed" }, 1)
+                let before = t.v.standing().reports
+                t.v.desktop_answer(if a is .Offer { "available" } else { "failed" }, 1, if a is .Offer { 2 } else { 0 })
+                if t.stale && a is .Fail { t.v.reports = before }
                 t.at = if t.v.standing().install { .Ready } else { .Free }
             }
             .Install => { let _ = t.v.press("desktop", t.now) }
@@ -574,16 +576,20 @@ impl verify.Sut<CheckState, CheckStep> for CheckPage {
         if t.v.desktop_request() is .Some(apply) { t.at = if apply || t.broken { .Apply } else { .Read } }
     }
     fn observe(t: Self) -> CheckState {
-        CheckState { at: t.at, automatic: t.v.standing().automatic, limited: t.now < t.v.retry_ms }
+        CheckState { at: t.at, automatic: t.v.standing().automatic, limited: t.now < t.v.retry_ms,
+            advertised: t.v.standing().reports.any({ r => r.part is .Desktop && r.result is .Available }) }
     }
 }
 
 test "only automatic consent or an explicit install can apply a GitHub desktop offer" {
     let spec = verify.spec<Checks, CheckState, CheckStep>(Checks {})
     let space = spec.explore(.{ name: "desktop checks" })
-    assert space.states_len() == 20
+    assert space.states_len() == 32
     let page = CheckPage { v: UpdatePage.new(.Nothing).views }
     spec.try_conform(space, mut page, .{ name: "desktop" }).assert_proved()
+    page.stale = true
+    verify.breaks("offline check leaves an unusable offer in the bell", spec.try_conform(space, mut page, .{ name: "desktop" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    page.stale = false
     page.broken = true
     verify.breaks("check installs despite opt-out", spec.try_conform(space, mut page, .{ name: "desktop" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
 }
