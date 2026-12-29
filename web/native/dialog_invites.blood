@@ -36,6 +36,11 @@ pub struct Invites {
     pub live: LiveLink = .Off
     /// Each live link is an attempt of its own.
     pub live_run: u32 = 0
+    /// About the live link alone: what was said about its copy, which copy that waits for, and whether people can reach
+    /// this page for it now.
+    pub live_note: str = ""
+    pub live_copying: u32 = 0
+    pub live_up: bool = true
     pub live_since: Moment = Moment {}
     pub live_link: str = ""
     /// When it last answered somebody.
@@ -87,8 +92,7 @@ fn Dialogs.stop_invites(mut d: Dialogs) {
     if d.invite.playing { d.ask(DialogOrder { act: "play", run: d.invite.run, on: false }) }
     if d.invite.live is .Starting | .On { d.ask(DialogOrder { act: "live-stop", run: d.invite.live_run }) }
     d.invite.playing = false
-    d.invite.live = .Off
-    d.invite.live_link = ""
+    d.drop_live(.Off)
     d.invite.qr = QrCode {}
     d.invite.code = ""
     d.invite.copying = 0
@@ -103,8 +107,16 @@ fn Dialogs.check_invites(mut d: Dialogs) {
 fn Dialogs.check_live(mut d: Dialogs) {
     if !(d.invite.live is .Starting | .On) || arterial.web.invite_left(d.now.since(d.invite.live_since)) > 0 { return }
     d.ask(DialogOrder { act: "live-stop", run: d.invite.live_run })
-    d.invite.live = .Ended
+    d.drop_live(.Ended)
+}
+
+/// The live link is gone, with all that was said about it.
+fn Dialogs.drop_live(mut d: Dialogs, to: LiveLink) {
+    d.invite.live = to
     d.invite.live_link = ""
+    d.invite.live_note = ""
+    d.invite.live_copying = 0
+    d.invite.live_up = true
 }
 
 fn Dialogs.draw_frame(mut d: Dialogs) {
@@ -115,8 +127,7 @@ fn Dialogs.set_format(mut d: Dialogs, format: InviteFormat) {
     if d.invite.code.is_empty() || (format is .Link && d.invite.level == 0) { return }
     if d.invite.playing { d.ask(DialogOrder { act: "play", run: d.invite.run, on: false }) }
     if d.invite.live is .Starting | .On { d.ask(DialogOrder { act: "live-stop", run: d.invite.live_run }) }
-    d.invite.live = .Off
-    d.invite.live_link = ""
+    d.drop_live(.Off)
     d.invite.format = format
     d.invite.said = ""
     d.invite.copying = 0
@@ -162,14 +173,12 @@ fn Dialogs.invite_act(mut d: Dialogs, what: str, arg: str) {
             d.next_frame()
         }
         "invite-live" => if d.invite.level == 2 && !d.place.onion && d.invite.format is .Link && !(d.invite.live is .Starting | .On) {
-            d.invite.live = .Starting
-            // What was copied before is not this link.
-            d.invite.copying = 0
+            d.drop_live(.Starting)
             d.invite.live_since = d.now
             d.invite.live_run = d.new_run()
             d.ask(DialogOrder { act: "live", run: d.invite.live_run, text: d.invite.code.clone() })
         }
-        "invite-copy-live" => if d.invite.live is .On { let link = d.invite.live_link.clone(); let run = d.to_clipboard("invite-live", link); d.invite.copying = run }
+        "invite-copy-live" => if d.invite.live is .On { let link = d.invite.live_link.clone(); let run = d.to_clipboard("invite-live", link); d.invite.live_copying = run }
         // Both tabs then share their addresses, which the words beside the button say.
         "invite-dial" => if d.invite.sharing && !d.place.onion && !d.place.introducing.by.is_empty() { d.dial(d.invite.slot) }
         _ => {}
@@ -197,8 +206,8 @@ fn Dialogs.next_frame(mut d: Dialogs) {
 }
 
 fn Dialogs.invite_news(mut d: Dialogs, news: DialogNews) {
-    let live = news.what == "live" || news.what == "live-lost" || news.what == "live-asked"
-    let wanted = if live { d.invite.live_run } else if news.what == "copied" { d.invite.copying } else { d.invite.run }
+    let live = news.what == "live" || news.what == "live-lost" || news.what == "live-asked" || news.what == "live-reach"
+    let wanted = if live { d.invite.live_run } else if news.what != "copied" { d.invite.run } else if news.tag == "invite-live" { d.invite.live_copying } else { d.invite.copying }
     if news.run == 0 || news.run != wanted { return }
     match news.what {
         "added" => if d.invite.busy {
@@ -221,13 +230,15 @@ fn Dialogs.invite_news(mut d: Dialogs, news: DialogNews) {
         "beat" => if d.page is .Invite && d.invite.playing { d.next_frame() }
         "live" => if d.invite.live is .Starting { d.invite.live = .On; d.invite.live_link = "${d.place.page}#live=${news.text}" }
         "live-asked" => d.answer_live(news.text)
-        "live-lost" => if d.invite.live is .Starting | .On { d.invite.live = .Ended; d.invite.live_link = "" }
+        "live-lost" => if d.invite.live is .Starting | .On { d.drop_live(.Ended) }
+        // The page's own Tor connection went away or came back. The link stays the same.
+        "live-reach" => if d.invite.live is .Starting | .On { d.invite.live_up = news.on; d.invite.live_note = "" }
         "copied" => {
-            d.invite.copying = 0
+            if news.tag == "invite-live" { d.invite.live_copying = 0 } else { d.invite.copying = 0 }
             match news.tag {
                 "invite" => { d.invite.said = if news.on { "Copied. Now send it privately." } else { "Select the text below and copy it." }; d.invite.shown = d.invite.shown || !news.on }
                 "invite-page" => d.invite.said = if news.on { "Join page copied. Send it, then copy the private code." } else { "Send this page address, then the private code separately: ${d.place.page}#join" }
-                "invite-live" => if d.invite.live is .On { d.invite.said = if news.on { "Copied. Keep this invite open until they receive it." } else { "Select the live link and copy it." } }
+                "invite-live" => d.invite.live_note = if news.on { "Copied. Keep this invite open until they receive it." } else { "Select the live link and copy it." }
                 _ => {}
             }
         }
@@ -325,11 +336,12 @@ priv fn shared_invite(d: Dialogs, mut v: ui.View<Msg>, wide: f32) {
         dialog_say(mut v, "live-note", d.place.introducing.live, wide, .Small, .Soft)
         match i.live {
             .Off | .Ended => dialog_button(mut v, "live", "Make 15-minute link", .Plain, dialog_act("${DIALOG}invite-live"))
-            .Starting => dialog_state(mut v, "starting", "Starting…", wide)
+            .Starting => dialog_state(mut v, "starting", if d.place.introducing.by == "onion" { "Connecting to Tor…" } else { "Starting…" }, wide)
             .On => {
                 shown_code(mut v, d.touch, "live-link", "Live link", i.live_link, wide)
                 dialog_button(mut v, "copy-live", "Copy short link", .Plain, dialog_act("${DIALOG}invite-copy-live"))
-                dialog_say(mut v, "live-time", "${clock_text(arterial.web.invite_left(d.now.since(i.live_since)))} left on this link. Keep this invite open.", wide, .Small, .Soft)
+                dialog_state(mut v, "live-state", if !i.live_up { "Tor disconnected. Keep this invite open while it reconnects." } else if i.live_note.is_empty() { "Keep this invite open." } else { i.live_note.clone() }, wide)
+                dialog_say(mut v, "live-time", "${clock_text(arterial.web.invite_left(d.now.since(i.live_since)))} left on this link", wide, .Small, .Soft)
             }
         }
         if i.live is .Ended { dialog_state(mut v, "ended", "Live link ended. Make another or copy the full link.", wide) }

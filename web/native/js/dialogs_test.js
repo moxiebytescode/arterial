@@ -98,6 +98,40 @@ test("an address waits for what Blood sealed, and never leaves plain", async () 
   await assert.rejects(late);
 });
 
+test("the words are said to be on screen before the agreement, and only a reason in words is passed on", async () => {
+  for (const [why,text] of [["No direct way.","No direct way."],[Error("secret"),""],[undefined,""]]) {
+    let session;
+    const said = [], act = dialogOrders({transport(own) {
+      session = own;
+      own.shown = () => said.push("shown");
+      own.direct = () => { said.push("agreed"); return new Promise(() => {}); };
+    }}), m = errand();
+    act({act:"meet",run:3,name:"friend",tag:"standard",slot:900000,text:"..AAAA"},m.answer);
+    await rest();
+    act({act:"meet-shown",run:3},errand().answer);
+    act({act:"meet-direct",run:3},errand().answer);
+    assert.deepEqual(said,["shown","agreed"]);
+    session.fail(why);
+    assert.deepEqual(m.heard.at(-2),{what:"meet-lost",text,run:3});
+    assert.equal(session.active(),false);
+  }
+});
+
+test("a live link says when its Tor connection goes and comes back, until it ends", async () => {
+  let tell;
+  const act = dialogOrders({box: async (_secret,_scope,_side,_signal,_hear,_failed,{reach}) => { tell = reach; reach(true); return async () => {}; }}), a = errand();
+  act({act:"live",run:5,text:"code"},a.answer);
+  await rest();
+  tell(false);
+  tell(true);
+  assert.deepEqual(a.heard.filter(x => x.what === "live-reach").map(x => x.on),[true,false,true]);
+  const count = a.heard.length;
+  act({act:"live-stop",run:5},errand().answer);
+  tell(false);
+  assert.equal(a.heard.length,count+1);
+  assert.ok(!a.heard.late);
+});
+
 test("moving QR codes stop when they are told to, or when nobody listens", async t => {
   t.mock.timers.enable({apis:["setInterval"]});
   const act = dialogOrders({}), a = errand(), b = errand();
@@ -152,7 +186,7 @@ function device(over = {}) {
   const page = {
     workspace:"w", stopped: () => false, stun: () => "stun:x", receive: packet => got.push(packet), relayAction: () => 1,
     introduction: slot => ({key:new Uint8Array(32),identity:new Uint8Array(32).fill(slot),first:true,wait:1000}),
-    introduce(key, label, first, control, io) { const m = {io,control,agree() {}, connected() {}}; met.push(m); return m; },
+    introduce(key, label, first, control, io) { const m = {io,known:io.known,control,agree() {}, connected() {}}; met.push(m); return m; },
     remembered: () => kept, remember(bytes) { kept = bytes; }, forget() { kept = null; }, ...over,
   };
   return {links:directLinks(page),got,met,kept: () => kept};
@@ -181,6 +215,14 @@ test("a direct connection reports itself, and after its end nothing more is said
   assert.equal(dc.readyState,"closed");
   assert.equal(d.got.length,1);
   assert.equal(e.heard.length,count);
+});
+
+test("two members have nothing to compare, and one may start over as often as it likes", () => {
+  const d = device();
+  d.links.order({act:"link-reach",run:1,slot:2},errand().answer);
+  const {io,known} = d.met[0];
+  assert.equal(known,true);
+  for (let i=0;i<9;i++) io.make(() => {});
 });
 
 test("a pasted code that fails after Disconnect says nothing, not to the next attempt either", async () => {

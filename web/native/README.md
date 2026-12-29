@@ -134,6 +134,23 @@ notice again at each redraw, show it twice after a switch, clear two with one pr
 hear a late answer and beat while paused. Controls that are scrolled out of view are pressed in a tall frame only. Tab in a
 pane that scrolls belongs to `web/native/input`.
 
+## Two approvals before a direct connection
+
+In a Standard community an address leaves only after both people approved what both could read.
+
+1. Once the words or the code are on screen, `Dialogs` orders `meet-shown`, and `js/dialogs.js` calls `session.shown()`.
+   A dialog that waits behind another one is not on screen.
+2. The button orders `meet-direct`, which calls `session.direct()`. The dialog then shows what `session.note` says.
+3. `session.fail(why)` ends it. The person reads `why` if it is a text of `web/introduction.blood`.
+
+`take_orders` needs 32 fresh random bytes on every call, because `HostTalk` makes its secrets from them.
+
+`host_consent_tests.blood` replays a model of both people through the real dialogs and a real `Introduction` on each
+side. Its broken copies agree alone, agree before the words are on screen, never say that they are, or say it too soon,
+leave a cancelled talk running and lose the reason. For the browser part run
+`QR=qrcode.js:jsQR.js node --test web/native/js/dialogs_test.js`, with the two unpacked QR libraries, and then
+`web/native/js/dialogs_broken.sh`, whose faulty copies the tests must all catch. `web/check` runs neither yet.
+
 ## What screen readers hear
 
 `ui.web` makes elements of buttons, checkboxes and fields, with their state. A button that opens something sets

@@ -1,0 +1,224 @@
+/// Two people agree to a direct connection. The member's side is the real dialogs and `HostTalk`, the guest's is the
+/// real `GuestTalk`, and each has a real `Introduction`. Only the browsers between them are made up. The model knows no
+/// messages: an address leaves only after both approved what both could read.
+namespace arterial.native
+
+@derive(Copy, Eq, Hash, Show)
+priv enum PactEnd {
+    None
+    /// This person stopped, or the other did.
+    Stopped, Left
+    /// No direct way exists, and the person reads so.
+    Apart
+}
+/// `told`: the page's introduction knows that the words are on screen.
+@derive(Copy, Eq, Hash, Show)
+priv struct PactSide { shown: bool = false, told: bool = false, agreed: bool = false, sent: bool = false, end: PactEnd = .None }
+@derive(Copy, Eq, Hash, Show)
+priv struct Pact { host: PactSide = PactSide {}, guest: PactSide = PactSide {}, joined: bool = false, given: u64 = 0 }
+/// The flag says whose it is: false for the member, true for the guest.
+@derive(Copy, Eq, Hash, Show)
+priv enum PactDeed { Show(bool), Approve(bool), Cancel(bool), Apart(bool), Link }
+
+@derive(Copy)
+priv struct PactRules {}
+priv fn PactSide.over(s: PactSide, end: PactEnd) -> PactSide { PactSide { sent: s.sent, end } }
+impl verify.Named<PactDeed> for PactRules { fn action_name(_m: Self, a: PactDeed) -> str { "$a" } }
+impl verify.Model<Pact, PactDeed> for PactRules {
+    fn init(_m: Self, mut out: Vec<Pact>) { out.push(Pact {}) }
+    fn actions(_m: Self, _s: Pact, mut out: Vec<PactDeed>) {
+        for x in [false, true] { for a in [PactDeed.Show(x), .Approve(x), .Cancel(x), .Apart(x)] { out.push(a) } }
+        out.push(.Link)
+    }
+    fn step(_m: Self, s: Pact, a: PactDeed) -> Option<Pact> {
+        if s.joined || !(s.host.end is .None) { return .Some(s) }
+        let n = s
+        let met = s.host.sent && s.guest.sent
+        match a {
+            .Show(x) => if x { n.guest.shown = true; n.guest.told = true } else { n.host.shown = true; n.host.told = true }
+            .Approve(x) => if x { n.guest.agreed = s.guest.shown } else { n.host.agreed = s.host.shown }
+            // The member's dialog is not there to cancel before it is shown.
+            .Cancel(x) => if x { n.host = s.host.over(.Left); n.guest = s.guest.over(.Stopped) }
+                else if s.host.shown { n.host = s.host.over(.Stopped); n.guest = s.guest.over(.Left) }
+            .Apart(_) => if met { n.host = s.host.over(.Apart); n.guest = s.guest.over(.Apart) }
+            // Only now somebody is added, or a profile read.
+            .Link => if met { n.joined = true; n.given = 1; n.host = PactSide { sent: true }; n.guest = PactSide { sent: true } }
+        }
+        if n.host.agreed && n.guest.agreed { n.host.sent = true; n.guest.sent = true }
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum PactSlip {
+    None
+    /// A page agrees for its person as soon as the words are there.
+    HostAlone, GuestAlone
+    /// The page agrees and only then says that the words are on screen, or never says it.
+    AgreesFirst, SkipsShown
+    /// It says so while another dialog is in front.
+    TooSoon
+    /// Cancel closes the dialog and leaves the introduction running.
+    LeavesRunning
+    /// Nobody reads why it ended.
+    NoReason
+}
+priv struct PactDesk { phone: bool, slip: PactSlip, p: Pages, talks: Vec<arterial.web.Introduction>, sent: [bool; 2], told: bool, read: bool, joined: bool }
+
+priv fn pact_desk(phone: bool, slip: PactSlip) -> PactDesk {
+    let t = PactDesk { phone, slip, p: pages(false, phone, false, .None, true), talks: [], sent: [false; 2], told: false, read: false, joined: false }
+    t.begin()
+    t
+}
+priv fn PactDesk.begin(mut t: PactDesk) {
+    t.talks = [arterial.web.Introduction.open(true, .Compare, "one"), arterial.web.Introduction.open(false, .Compare, "two")]
+    t.sent = [false; 2]
+    t.read = false
+    t.told = false
+    t.joined = false
+    t.run(0, .Tick)
+}
+priv fn PactDesk.tell(mut t: PactDesk) { t.told = true; t.run(0, .Shown) }
+/// One input for the introduction of one side, and all that follows on both, with the goodbyes.
+priv fn PactDesk.run(mut t: PactDesk, side: u64, move input: arterial.web.IntroInput) {
+    t.deliver(side, move input)
+    for _ in 0..4u64 { t.deliver(0, .Tick); t.deliver(1, .Tick) }
+}
+priv fn PactDesk.deliver(mut t: PactDesk, side: u64, move input: arterial.web.IntroInput) {
+    let todo: Vec<(u64, arterial.web.IntroInput)> = [(side, move input)]
+    while todo.try_remove(0) is .Some((at, next)) {
+        let own = next is .Described(_)
+        for o in t.talks[at].step(next, 300_000) {
+            match o {
+                .Say(text) => { if own { t.sent[at] = true }; todo.push((1 - at, .Heard(text.clone()))) }
+                .Offer => {
+                    // Blood seals the address for the guest whose words were compared.
+                    t.p.covered = ""
+                    t.p.news("meet-cover", "address of the member", "offer")
+                    t.p.member()
+                    assert !t.p.covered.contains("address")
+                    // It refuses before the person approved, and then the page stops.
+                    todo.push((at, if t.p.covered.is_empty() { .Stop } else { .Described(t.p.covered.clone()) }))
+                }
+                .Answer(offer) => {
+                    let sealed = ""
+                    if t.p.guest.clone() is .Some(g) && g.uncover("offer", offer) is .Some(plain) {
+                        assert plain == "address of the member"
+                        sealed = g.cover("answer", "address of the guest", Vec.filled<u8>(12, 8)) ?? ""
+                    }
+                    todo.push((at, if sealed.is_empty() { .Stop } else { .Described(sealed) }))
+                }
+                .Accept(answer) => {
+                    t.p.covered = ""
+                    t.p.news("meet-uncover", answer, "answer")
+                    t.p.member()
+                    assert t.p.covered == "address of the guest"
+                }
+                .Fail(how) => if at == 1 { t.p.visitor(.Lost(if how is .Unreachable { how.words() } else { "" })) } else {
+                    // As web/wasm/exports.blood does: only this end has a reason that helps.
+                    t.p.news("meet-lost", if how is .Unreachable && !(t.slip is .NoReason) { how.words() } else { "" })
+                    t.p.member()
+                }
+                _ => {}
+            }
+        }
+    }
+}
+/// What the dialogs ordered for the introduction.
+priv fn PactDesk.obey(mut t: PactDesk) {
+    t.p.member()
+    while t.p.signals.try_remove(0) is .Some(act) {
+        match act {
+            "meet-shown" => {
+                if !(t.slip is .SkipsShown | .AgreesFirst | .TooSoon) { t.tell() }
+                if t.slip is .HostAlone { t.run(0, .Agree) }
+            }
+            "meet-direct" => { t.run(0, .Agree); if t.slip is .AgreesFirst { t.tell() } }
+            _ => if !(t.slip is .LeavesRunning) { t.run(0, .Stop) }
+        }
+        t.p.member()
+    }
+}
+/// The guest's page carries out what its talk ordered.
+priv fn PactDesk.guest(mut t: PactDesk, move input: GuestInput) {
+    t.p.visitor(move input)
+    while t.p.guest_signals.try_remove(0) is .Some(act) { if act == "agree" { t.run(1, .Agree) } else if act == "end" { t.run(1, .Stop) } }
+}
+priv fn PactDesk.press(mut t: PactDesk, name: str) {
+    let now = t.p.now
+    t.p.d.act("$DIALOG${if t.phone { "pair" } else { "friend" }}-$name", "", now)
+}
+priv fn pact_end(ended: bool, why: str) -> PactEnd { if !ended { .None } else if why.contains("cannot reach each other") { .Apart } else { .Left } }
+impl verify.Sut<Pact, PactDeed> for PactDesk {
+    fn reset(mut t: Self) { t.p = pages(false, t.phone, false, .None, true); t.begin() }
+    fn apply(mut t: Self, a: PactDeed) fails { verify.Refused } {
+        if t.joined { return }
+        match a {
+            // What was in front is done, and the words come on screen.
+            .Show(false) => { let (run, now) = (t.p.d.invite.run, t.p.now); t.p.d.tell(DialogNews { what: "refused", run, text: "No." }, now) }
+            // The talk orders this as soon as there is something to compare, and not once it is over.
+            .Show(true) => if !t.read && t.p.guest_signals.contains("shown") {
+                t.p.guest_signals = []
+                if t.slip is .TooSoon && !t.told { t.tell() }
+                t.read = true
+                t.run(1, .Shown); if t.slip is .GuestAlone { t.run(1, .Agree) } }
+            .Approve(false) => t.press("approve")
+            .Approve(true) => if t.read { t.guest(.Agree) }
+            // After the end this button only closes the dialog, and what it said goes with it.
+            .Cancel(false) => if t.observe().host.end is .None { t.press("cancel") }
+            .Cancel(true) => t.guest(.Stop)
+            .Apart(x) => t.run(if x { 1 } else { 0 }, .Broken)
+            .Link => if t.sent[0] && t.sent[1] && t.talks[0].state() is .Connecting {
+                t.run(0, .Connected)
+                t.run(1, .Connected)
+                t.joined = true
+                t.p.news("meet-direct")
+            }
+        }
+        t.obey()
+    }
+    fn observe(t: Self) -> Pact {
+        if t.joined { return Pact { host: PactSide { sent: t.sent[0] }, guest: PactSide { sent: t.sent[1] }, joined: true, given: t.p.given } }
+        let d = t.p.d
+        let host = PactSide { sent: t.sent[0], end: .Stopped }
+        if d.friend.clone() is .Some(f) && !t.phone {
+            let ended = f.part is .Over
+            host = PactSide { sent: t.sent[0], shown: !ended && d.page is .Friend, told: !ended && t.told, agreed: f.part is .Connecting, end: pact_end(ended, f.why) }
+        }
+        if d.pairing.clone() is .Some(p) && t.phone {
+            let ended = p.part is .Lost
+            host = PactSide { sent: t.sent[0], shown: !ended && d.page is .Devices, told: !ended && t.told, agreed: p.part is .Connecting, end: pact_end(ended, p.why) }
+        }
+        let end: PactEnd = match t.talks[1].state() { .Left => .Left, .Unreachable => if t.p.parted.contains("cannot reach each other") { .Apart } else { .Left }, .Failed | .Expired => .Stopped, _ => .None }
+        let guest = PactSide { sent: t.sent[1], end, shown: end is .None && t.read, told: end is .None && t.read, agreed: t.talks[1].state() is .Agreed | .Connecting }
+        Pact { host, guest, joined: false, given: t.p.given }
+    }
+}
+priv fn pact_proof(phone: bool, slip: PactSlip) -> verify.Proof<PactDeed> needs { std.test.Asserts } {
+    let spec = verify.spec<PactRules, Pact, PactDeed>(PactRules {})
+    let space = spec.explore(.{ name: "two approvals", deadlock: false })
+    let t = pact_desk(phone, slip)
+    spec.try_conform(space, mut t, .{ name: "two approvals" })
+}
+
+test "no address leaves and nobody is added until both approved what both could read" {
+    for phone in [false, true] { pact_proof(phone, .None).assert_proved() }
+}
+
+test "the approval model notices a page that agrees alone" {
+    for phone in [false, true] { for slip in [PactSlip.HostAlone, .GuestAlone] {
+        verify.breaks("$slip", pact_proof(phone, slip), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    } }
+}
+
+test "the approval model notices words that are said to be on screen late, never or too soon" {
+    for slip in [PactSlip.AgreesFirst, .SkipsShown, .TooSoon] {
+        verify.breaks("$slip", pact_proof(false, slip), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "the approval model notices a cancelled talk that goes on and a reason that nobody reads" {
+    for phone in [false, true] { for slip in [PactSlip.LeavesRunning, .NoReason] {
+        verify.breaks("$slip", pact_proof(phone, slip), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    } }
+}

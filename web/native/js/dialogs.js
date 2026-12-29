@@ -11,8 +11,9 @@
 //   preview(code)                            {community, name}. Throws words for the person.
 //   add(tag, text, name)                     Promise. `tag` is create or accept.
 //   addKey(), removeKey()                    Promises of how many keys open the profile now.
-//   transport(session,tor,seed,remote,factor,open,receive)   `pairTransport` for the member's side.
-//   box(secret,scope,side,signal,hear,failed)                `signalBox`.
+//   transport(session,tor,seed,remote,factor,open,receive)   `pairTransport` for the member's side. Without Tor it
+//                                            gives the session `shown()` and `direct()`.
+//   box(secret,scope,side,signal,hear,failed,{reach})        `signalBox`.
 //   links                                    `directLinks` below, or null in a Tor community.
 //   listings()                               The saved public listings, as text.
 //   saveListing(key,text), forgetListing(key)
@@ -42,7 +43,8 @@ function dialogOrders(page) {
       // Sleep can stop one clock, and the person can turn back the other.
       left: () => Math.max(0,Math.ceil(order.slot-Math.max(performance.now()-start,Date.now()-wall))),
       note: words => more("meet-note",{text:words}),
-      fail() { more("meet-lost"); control.abort(); },
+      // A reason is words of web/introduction.blood. Anything else that was thrown is none.
+      fail(why) { more("meet-lost",{text:typeof why === "string" ? why : ""}); control.abort(); },
       // The addresses in a description leave only as Blood sealed them.
       cover: {seal: (kind, words) => ask("meet-cover",kind,words), open: (kind, words) => ask("meet-uncover",kind,words)},
     };
@@ -65,6 +67,10 @@ function dialogOrders(page) {
           const sealed = await crypto.subtle.encrypt({name:"RSA-OAEP",label:new TextEncoder().encode(name)},key,raw);
           more("meet-wrapped",{text:new Uint8Array(sealed).toBase64()});
         } catch { session.fail(); } finally { raw.fill(0); }
+      },
+      // Blood says when the words or the code are on screen. An agreement before that counts for nothing.
+      shown() {
+        try { session.shown(); } catch { session.fail(); }
       },
       async direct() {
         try {
@@ -102,7 +108,7 @@ function dialogOrders(page) {
     lives.set(order.run,line);
     page.box(capability,"live-invite",1,signal,request => {
       if (!signal.aborted) answer.more({what:"live-asked",text:String(request?.challenge ?? "").slice(0,64)});
-    },() => end("live-lost")).then(send => {
+    },() => end("live-lost"),{reach:on => { if (!signal.aborted) answer.more({what:"live-reach",on}); }}).then(send => {
       if (signal.aborted) return;
       line.say = text => send(JSON.parse(text)).catch(() => end("live-lost"));
       answer.more({what:"live",text:capability.toHex()});
@@ -153,6 +159,7 @@ function dialogOrders(page) {
     meet,
     "meet-say"(order, answer) { meetings.get(order.run)?.say(order.text); answer({what:"said"}); },
     "meet-wrap"(order, answer) { meetings.get(order.run)?.wrap(order); answer({what:"said"}); },
+    "meet-shown"(order, answer) { meetings.get(order.run)?.shown(); answer({what:"said"}); },
     "meet-direct"(order, answer) { meetings.get(order.run)?.direct(); answer({what:"said"}); },
     "meet-covered"(order, answer) { meetings.get(order.run)?.covered(order); answer({what:"said"}); },
     "meet-stop"(order, answer) { meetings.get(order.run)?.stop(order.on); answer({what:"said"}); },
@@ -337,10 +344,14 @@ function directLinks(page) {
     };
     attempts.set(slot,() => { control.abort(); attempts.delete(slot); drop(pc); });
     const meeting = page.introduce(found.key,page.workspace,found.first,control,{
+      // Two members have a key that only they know, so there is nothing to compare first.
+      known: true,
       left: () => Math.max(0,Math.ceil(found.wait-Math.max(performance.now()-start,Date.now()-wall))),
       fail: finish,
       note(words) { if (words !== last) own({what:"link-said",text:last = words}); },
       make(ready) {
+        // The other member started over, and the first connection is closed.
+        peers.delete(pc);
         return pc = connection(2,ready,() => {
           if (control.signal.aborted) return drop(pc);
           meeting.connected();

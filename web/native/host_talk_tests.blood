@@ -12,22 +12,27 @@ priv fn pages_unwrap(key: str, label: str, sealed: Vec<u8>) -> Option<Vec<u8>> {
 }
 
 @derive(Copy, Eq, Show)
-priv enum Tamper { None, Words, Name }
+enum Tamper { None, Words, Name }
 /// What the guest got, and whether the member's page learned that it came.
 @derive(Eq, Show)
-priv struct Met { compared: str, shown: str, got: str, done: bool, orders: u64 }
+struct Met { compared: str, shown: str, got: str, done: bool, orders: u64 }
 
-priv struct Pages { d: Dialogs, now: Moment, run: u32, guest: Option<GuestTalk>, tamper: Tamper, fill: u8, met: Met, covered: str }
+/// `held`: the page only writes down what it should tell its introduction, for a test that has a real one.
+struct Pages { d: Dialogs, now: Moment, run: u32, guest: Option<GuestTalk>, tamper: Tamper, fill: u8, met: Met, covered: str, held: bool = false, signals: Vec<str> = []
+    /// What the guest's talk said for its own introduction, and what the guest read at the end.
+    guest_signals: Vec<str> = [], parted: str = "", given: u64 = 0 }
 priv fn Pages.random(mut p: Pages) -> Vec<u8> { p.fill += 1; Vec.filled<u8>(32, p.fill) }
 
 /// The browser of the member's page: it carries, wraps and reads what Blood asks for, and decides nothing.
-priv fn Pages.member(mut p: Pages) {
+fn Pages.member(mut p: Pages) {
     for _ in 0..40u64 {
         let random = p.random()
         let orders = p.d.take_orders(random)
         if orders.is_empty() { return }
         for ask in orders {
             let .Also(o) = ask else { continue }
+            if o.act == "goods" && o.tag == "device" || o.act == "member" && o.tag == "friend" { p.given += 1 }
+            if p.held && (o.act == "meet-shown" || o.act == "meet-direct" || o.act == "meet-stop") { p.signals.push(o.act.clone()); continue }
             match o.act {
                 "meet" => p.run = o.run
                 "meet-say" => {
@@ -46,11 +51,11 @@ priv fn Pages.member(mut p: Pages) {
         }
     }
 }
-priv fn Pages.news(mut p: Pages, what: str, text: str = "", tag: str = "") {
+fn Pages.news(mut p: Pages, what: str, text: str = "", tag: str = "") {
     p.d.tell(DialogNews { what: what.clone(), run: p.run, text: text.clone(), tag: tag.clone() }, p.now)
 }
 /// The guest's page takes one step, and its browser does what it orders.
-priv fn Pages.visitor(mut p: Pages, move input: GuestInput) {
+fn Pages.visitor(mut p: Pages, move input: GuestInput) {
     let todo: Vec<GuestInput> = [move input]
     while todo.try_remove(0) is .Some(next) {
         let .Some(g) = p.guest.clone() else { return }
@@ -67,6 +72,10 @@ priv fn Pages.visitor(mut p: Pages, move input: GuestInput) {
             match o {
                 .Say(text) => p.news("meet-heard", if p.tamper is .Name { text.replace("Cleo", "Cleo ") } else { text })
                 .Unwrap { sealed, label } => todo.push(.Unwrapped(pages_unwrap(pages_key(), label, sealed)))
+                .Shown => p.guest_signals.push("shown")
+                .Agree => p.guest_signals.push("agree")
+                .End => p.guest_signals.push("end")
+                .Tell(.Parted { words, .. }) => p.parted = words.clone()
                 .Tell(.Compare(words)) => p.met.compared = std.text.join(words, " ")
                 _ => {}
             }
@@ -74,8 +83,8 @@ priv fn Pages.visitor(mut p: Pages, move input: GuestInput) {
     }
 }
 
-priv fn pages(onion: bool, phone: bool, again: bool, tamper: Tamper = .None) -> Pages {
-    let p = Pages { d: Dialogs {}, now: Moment { mono: 5, wall: 1_000_000 }, run: 0, guest: .None, tamper, fill: 0, met: Met { compared: "", shown: "", got: "", done: false, orders: 0 }, covered: "" }
+fn pages(onion: bool, phone: bool, again: bool, tamper: Tamper = .None, held: bool = false) -> Pages {
+    let p = Pages { d: Dialogs {}, now: Moment { mono: 5, wall: 1_000_000 }, run: 0, guest: .None, tamper, fill: 0, met: Met { compared: "", shown: "", got: "", done: false, orders: 0 }, covered: "", held }
     p.d.show(place_of(onion), p.now)
     let link = ""
     if phone { p.d.act("dialog-devices", "", p.now); p.d.act("dialog-pair-live", "", p.now) }
@@ -85,6 +94,13 @@ priv fn pages(onion: bool, phone: bool, again: bool, tamper: Tamper = .None) -> 
         let .Also(o) = ask else { continue }
         if o.act == "meet" { p.run = o.run }
         if o.act == "matrix" { link = o.text.clone() }
+    }
+    if held {
+        // The link waits in the background, and the member's page is busy with something else on screen.
+        p.d.act(if phone { "dialog-pair-hide" } else { "dialog-friend-hide" }, "", p.now)
+        p.d.act("dialog-invite", "", p.now)
+        p.d.act("dialog-invite-name", "Dora", p.now)
+        p.d.act("dialog-invite-make", "", p.now)
     }
     let .Some(read) = GuestLink.read(link) else { return p }
     let guest = GuestTalk.open(read, if again { "" } else { "Cleo" }, GuestClock { now: 0, wall: 0 }, Vec.filled<u8>(16, 3))
@@ -100,6 +116,7 @@ priv fn pages(onion: bool, phone: bool, again: bool, tamper: Tamper = .None) -> 
     p
 }
 priv fn Pages.approve(mut p: Pages) {
+    p.visitor(.Agree)
     p.d.act(if p.d.page is .Devices { "dialog-pair-approve" } else { "dialog-friend-approve" }, "", p.now)
     p.member()
     // The page adds a new member, and the roster has them.
@@ -158,16 +175,16 @@ test "an offline code opens with its key alone" {
 @derive(Copy, Eq, Hash, Show)
 priv enum Post { Alone, Met, Wrapping, Proving, Asking, Covering, Joining, Joined, Reading, Sealing, Sent, Shut }
 @derive(Copy, Eq, Hash, Show)
-priv struct Guard { at: Post, sent: u64 }
+priv struct Guard { at: Post, seen: bool, sent: u64 }
 @derive(Copy, Eq, Show)
-priv enum Push { Open, Request, Garbage, Wrapped, Proof, Approve, Direct, Release, Goods, NoGoods, Receipt, Lost }
+priv enum Push { Shown, Open, Request, Garbage, Wrapped, Proof, Approve, Direct, Release, Goods, NoGoods, Receipt, Lost }
 @derive(Copy)
 priv struct GuardRules { phone: bool, onion: bool }
 impl verify.Named<Push> for GuardRules { fn action_name(_m: Self, a: Push) -> str { "$a" } }
 impl verify.Model<Guard, Push> for GuardRules {
-    fn init(_m: Self, mut out: Vec<Guard>) { out.push(Guard { at: .Alone, sent: 0 }) }
+    fn init(_m: Self, mut out: Vec<Guard>) { out.push(Guard { at: .Alone, seen: false, sent: 0 }) }
     fn actions(_m: Self, _s: Guard, mut out: Vec<Push>) {
-        for a in [Push.Open, .Request, .Garbage, .Wrapped, .Proof, .Approve, .Direct, .Release, .Goods, .NoGoods, .Receipt, .Lost] { out.push(a) }
+        for a in [Push.Shown, .Open, .Request, .Garbage, .Wrapped, .Proof, .Approve, .Direct, .Release, .Goods, .NoGoods, .Receipt, .Lost] { out.push(a) }
     }
     fn step(m: Self, s: Guard, a: Push) -> Option<Guard> {
         let to: Post = match (s.at, a) {
@@ -175,7 +192,8 @@ impl verify.Model<Guard, Push> for GuardRules {
             (.Met, .Request) => if m.phone { .Asking } else { .Wrapping }
             (.Wrapping, .Wrapped) => .Proving
             (.Proving, .Proof) => .Asking
-            (.Asking, .Approve) => if m.onion { .Shut } else if m.phone { .Covering } else { .Joining }
+            (.Asking, .Shown) => if m.onion || s.seen { .Shut } else { .Asking }
+            (.Asking, .Approve) => if m.onion || !s.seen { .Shut } else if m.phone { .Covering } else { .Joining }
             (.Covering, .Wrapped) => .Joining
             (.Joining, .Direct) => .Joined
             (.Joined, .Release) => .Reading
@@ -184,11 +202,11 @@ impl verify.Model<Guard, Push> for GuardRules {
             (.Sealing, .Wrapped) => .Sent
             _ => .Shut
         }
-        .Some(Guard { at: to, sent: if to is .Sent { s.sent + 1 } else { s.sent } })
+        .Some(Guard { at: to, seen: s.at is .Asking && to is .Asking, sent: if to is .Sent { s.sent + 1 } else { s.sent } })
     }
 }
 @derive(Copy, Eq, Show)
-priv enum GuardSlip { None, Forgives, NoApproval, Twice, AnyKey }
+priv enum GuardSlip { None, Forgives, NoApproval, Twice, AnyKey, Unseen }
 priv struct GuardDesk { phone: bool, onion: bool, slip: GuardSlip, t: HostTalk, sent: u64 }
 priv fn guard_talk(phone: bool, onion: bool) -> HostTalk { HostTalk.open(1, phone, onion, false, Vec.filled<u8>(32, 4)) }
 priv fn GuardDesk.request(g: GuardDesk) -> str { if g.phone { "${pages_key()}\n" } else { "${host_json(["Cleo", pages_key()])}\n" } }
@@ -206,6 +224,7 @@ impl verify.Sut<Guard, Push> for GuardDesk {
             .Garbage => .Heard("{}\n")
             .Wrapped => .Wrapped("c2VhbGVk")
             .Proof => .Heard(g.sealed("proof", "ready"))
+            .Shown => .Shown
             .Approve => .Approve
             .Direct => .Direct
             .Release => .Release
@@ -214,6 +233,7 @@ impl verify.Sut<Guard, Push> for GuardDesk {
             .Receipt => .Heard(if g.slip is .AnyKey && g.t.at is .Greeting { g.request() } else if g.phone { "received\n" } else { g.sealed("ack", "received") })
             .Lost => .Lost
         }
+        if g.slip is .Unseen && a is .Approve && g.t.at is .Comparing { g.t.seen = true }
         let before = g.t.clone()
         let was = before.at
         if g.slip is .NoApproval && a is .Release && g.t.at is .Comparing { g.t.at = .Linked }
@@ -225,7 +245,7 @@ impl verify.Sut<Guard, Push> for GuardDesk {
         if !fetched && g.t.at is .Sent && !(was is .Sent) && orders.any({ o => o is .Say(_) }) { g.sent += 1 }
     }
     fn observe(g: Self) -> Guard {
-        Guard { sent: g.sent, at: match g.t.at {
+        Guard { sent: g.sent, seen: g.t.seen && g.t.at is .Comparing, at: match g.t.at {
             .Waiting => .Alone, .Greeting => .Met, .Wrapping => .Wrapping, .Proving => .Proving, .Comparing => .Asking, .Covering => .Covering
             .Linking => .Joining, .Linked => .Joined, .Fetching => .Reading, .Sealing => .Sealing, .Sent => .Sent, .Over => .Shut
         } }
@@ -246,6 +266,6 @@ test "the host model notices a page that takes any text for a phone's key" {
     verify.breaks("AnyKey", guard_proof(true, false, .AnyKey), .{ kind: .Some(.ConformDrift) }).assert_caught()
 }
 
-test "the host model notices a page that forgives, releases without approval or listens after the receipt" {
-    for slip in [GuardSlip.Forgives, .NoApproval, .Twice] { verify.breaks("$slip", guard_proof(false, false, slip), .{ kind: .Some(.ConformDrift) }).assert_caught() }
+test "the host model notices a page that forgives, releases without approval, takes an approval of what nobody saw or listens after the receipt" {
+    for slip in [GuardSlip.Forgives, .NoApproval, .Twice, .Unseen] { verify.breaks("$slip", guard_proof(false, false, slip), .{ kind: .Some(.ConformDrift) }).assert_caught() }
 }
