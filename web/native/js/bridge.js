@@ -318,6 +318,18 @@ function nativeAnnounce(words) {
   else nativeSaid.push(words);
 }
 
+// Open the row before focus makes the community mark its messages seen.
+openNativeBanner = (home,id) => {
+  if (!nativeUi.canvas || !home?.tab) return;
+  if (!nativeCall("banner_ready",nativeUi.canvas,home.tab)) return window.focus();
+  showHome(home);
+  if (stopped || tab !== home.tab) return;
+  nativeCall("banner",nativeUi.canvas,tab,utf8.encode(id));
+  window.focus();
+  presence(tab);
+  wakeNative();
+};
+
 // Until every pane is drawn by Blood, the page behind the canvas goes on as before, out of sight and out of reach.
 {
   const behind = showHome;

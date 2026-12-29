@@ -552,6 +552,7 @@ function reach(spot) {
 
 // Browser notifications, one for each community. Blood decides when, and what they say. They exist only in this tab.
 const banners = new Map();
+let openNativeBanner;
 let pageRefused = false;
 const canNotify = () => !pageRefused && isSecureContext && !!globalThis.Notification;
 function presence(tab) {
@@ -579,6 +580,7 @@ function banner(at, id, words) {
     event.preventDefault();
     if (!current()) return;
     const home = homes.get(at);
+    if (openNativeBanner) return openNativeBanner(home,id);
     // Otherwise the bell still has the row.
     if (!clearDialogs()) return window.focus();
     showHome(home);
