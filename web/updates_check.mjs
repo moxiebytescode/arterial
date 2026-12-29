@@ -76,7 +76,7 @@ try { await run(source.replace('front?.tor !== false','false')); throw Error("mi
 catch (error) { if (error.message !== "accepted forbidden request") throw error; }
 console.log("updates transport passed");
 
-// Both scheduled and manual checks enter through host_view_fetch. Blood controls when,
+// Standard scheduled and manual checks enter through host_view_fetch. Blood controls when,
 // and whether an offer should be applied. Exercise the host with actual Ed25519 envelopes.
 async function signedChecks() {
   const utf8 = new TextEncoder(), text = new TextDecoder(), front = {tor:false}, env = {};
@@ -99,6 +99,7 @@ async function signedChecks() {
   let received;
   const check = async (read,intent) => {
     received = intent;
+    if (read === null) return {status:"empty",release:1};
     assert(text.decode(await read("desktop.txt",2048)) === "abc","desktop reader");
     return {status:intent === "discover" ? "available" : "updated",release:2};
   };
@@ -122,6 +123,22 @@ async function signedChecks() {
     assert(desktop[0] === "app_desktop_heard" && text.decode(desktop[2]) === (intent === "discover" ? "available" : "updated") && received === intent,"consent");
     assert(requests.join() === ["latest","assets/71","assets/72"].map(path=>api+path).join(),"one release");
   }
+  // A pinned Standard reader exists. Neither a Tor check nor a profile
+  // change between the Wasm import and its microtask may use that reader.
+  requests = [];
+  front.tor = true;
+  for (const [i,intent] of ["discover","manual","automatic","import"].entries()) {
+    const local = await wait(()=>env.host_desktop_fetch(4+i));
+    assert(text.decode(local[2]) === "empty" && received === intent,"local intent");
+  }
+  const queued = wait(()=>env.host_desktop_fetch(6));
+  front.tor = false;
+  assert(text.decode((await queued)[2]) === "failed","local route changed");
+  const remote = wait(()=>env.host_desktop_fetch(2));
+  front.tor = true;
+  assert(text.decode((await remote)[2]) === "failed","Standard route changed");
+  assert(!requests.length,"a stale reader fetched over the network");
+  front.tor = false;
   now += 60000;
   scene = envelope.slice();
   scene[scene.length-1] ^= 1;
