@@ -6,7 +6,13 @@ const [GUEST_ANSWERED, GUEST_TRAPPED, GUEST_LATE, GUEST_BROKEN] = [0,2,3,4];
 const guests = new Map();
 
 // The worker's whole script. Every run gets a new instance, so nothing of one run is left for the next.
+// A worker may connect wherever its page may, and a page for Tor or for updates has a server to ask. The evaluator could
+// not use that. The worker gives it up anyway, with all storage and further workers, and does not start if it cannot.
 const GUEST_WORKER = `
+  const unused = ["fetch","XMLHttpRequest","WebSocket","WebSocketStream","WebTransport","EventSource","importScripts","FontFace","fonts",
+    "Worker","SharedWorker","BroadcastChannel","Notification","indexedDB","caches","cookieStore","navigator"];
+  for (let o = self; o; o = Object.getPrototypeOf(o)) for (const name of unused) delete o[name];
+  if (unused.some(name => name in self)) throw Error("This browser keeps " + unused.filter(name => name in self));
   let module;
   onmessage = async ({data}) => {
     if (!module) { module = data; return postMessage("ready"); }

@@ -9,21 +9,23 @@ enum Phase { Off, Fetching, Starting, Idle, Busy }
 
 /// Runs are numbered from 1. `open` is the one that Blood still waits for. `heard` lists what Blood was told, two digits
 /// for each: the run and the outcome. `old` is what the last thing that was ended was doing, and `old_run` its run.
-/// `alive` counts the workers.
+/// `alive` counts the workers. `over`: the page has stopped or was left, and nothing may run for it any more.
 @derive(Copy, Eq, Hash, Show)
-struct Guest { phase: Phase, asked: u8, open: u8, heard: u64, old: Phase, old_run: u8, alive: u8 }
+struct Guest { phase: Phase, asked: u8, open: u8, heard: u64, old: Phase, old_run: u8, alive: u8, over: bool }
 
 /// `Hang` is a moment in which nothing comes. `Late` is what the ended one still says. `Break` is a worker that fails as a whole, `Trap` one run.
+/// `Crash` is the page stopping after a failure. It is left for good with `Leave`. With `Keep` the browser freezes it, may
+/// show it again later, and the app goes on.
 @derive(Copy, Eq, Show)
-enum Act { Run, Stop, Loaded, Damaged, Ready, Answer, Trap, Break, Deadline, Late, Hang }
-const ACTS: [Act; 11] = [.Run, .Stop, .Loaded, .Damaged, .Ready, .Answer, .Trap, .Break, .Deadline, .Late, .Hang]
+enum Act { Run, Stop, Loaded, Damaged, Ready, Answer, Trap, Break, Deadline, Late, Hang, Crash, Leave, Keep }
+const ACTS: [Act; 14] = [.Run, .Stop, .Loaded, .Damaged, .Ready, .Answer, .Trap, .Break, .Deadline, .Late, .Hang, .Crash, .Leave, .Keep]
 
-/// `Kept` is the page's rule. The others are mistakes: an ended worker lives on, it is still listened to, and a worker
-/// that never answers is waited for.
+/// `Kept` is the page's rule. The others are mistakes: an ended worker lives on, it is still listened to, a worker
+/// that never answers is waited for, and a page that is over forgets its worker.
 @derive(Copy, Eq, Show)
-enum Rule { Kept, Unended, Stale, Patient }
+enum Rule { Kept, Unended, Stale, Patient, Orphan }
 
-const NONE: Guest = Guest { phase: .Off, asked: 0, open: 0, heard: 0, old: .Off, old_run: 0, alive: 0 }
+const NONE: Guest = Guest { phase: .Off, asked: 0, open: 0, heard: 0, old: .Off, old_run: 0, alive: 0, over: false }
 const MOST_RUNS: u8 = 3
 
 fn Guest.end(mut s: Guest, rule: Rule) {
@@ -36,6 +38,7 @@ fn Guest.tell(mut s: Guest, outcome: u64) { s.heard = s.heard * 100 + s.open.to_
 
 fn lived(rule: Rule, s: Guest, a: Act) -> Option<Guest> {
     let n = s
+    if s.over && !(a is .Late) { return .None }
     match a {
         .Run => {
             if s.asked == MOST_RUNS { return .None }
@@ -68,6 +71,12 @@ fn lived(rule: Rule, s: Guest, a: Act) -> Option<Guest> {
             n.old_run = 0
         }
         .Hang => if s.open == 0 { return .None }
+        .Crash | .Leave => {
+            if !(rule is .Orphan) && !(s.phase is .Off) { n.end(rule) }
+            n.open = 0
+            n.over = true
+        }
+        .Keep => {}
     }
     .Some(n)
 }
@@ -80,7 +89,7 @@ impl verify.Model<Guest, Act> for Worker {
     fn actions(m: Self, s: Guest, mut out: Vec<Act>) { for a in ACTS { if lived(m.rule, s, a).is_some() { out.push(a) } } }
     fn step(m: Self, s: Guest, a: Act) -> Option<Guest> { lived(m.rule, s, a) }
     fn check(_m: Self, s: Guest, mut broken: Vec<verify.FailureId>) {
-        if s.alive > 1 || (s.phase is .Off && s.alive > 0) { broken.push(verify.FailureId.invariant("an ended worker lives on", .Custom("broken"))) }
+        if s.alive > 1 || ((s.phase is .Off || s.over) && s.alive > 0) { broken.push(verify.FailureId.invariant("an ended worker lives on", .Custom("broken"))) }
         // The last two digits are the newest answer. Its run may not be older than one before it, or be heard twice.
         let (last, before) = (s.heard % 100 / 10, s.heard / 100 % 100 / 10)
         if last != 0 && last <= before { broken.push(verify.FailureId.invariant("an old run is heard", .Custom("broken"))) }
@@ -102,7 +111,7 @@ impl verify.Temporal<Guest, Act, Goal, u8> for Worker {
 }
 
 test "each run is answered once, unless it was stopped or replaced, and no ended worker is heard" {
-    for (rule, broken) in [(Rule.Kept, ""), (.Unended, "an ended worker lives on"), (.Stale, "an old run is heard"), (.Patient, "")] {
+    for (rule, broken) in [(Rule.Kept, ""), (.Unended, "an ended worker lives on"), (.Stale, "an old run is heard"), (.Orphan, "an ended worker lives on"), (.Patient, "")] {
         let spec = verify.spec<Worker, Guest, Act>(Worker { rule })
         let found = spec.try_explore(.{ name: "guest", deadlock: false })
         if broken != "" { verify.breaks("$rule", found.verdict, .{ op: .Some(broken.clone()) }).assert_caught(); continue }
@@ -169,9 +178,25 @@ const LAB: str = r#"
     wasm.blood_free(at,bytes.length || 1);
   };
   lab.stop = () => env.host_guest_stop(7n);
+  lab.leave = persisted => dispatchEvent(new PageTransitionEvent("pagehide",{persisted}));
+  lab.crash = () => crash(Error("made up"));
+  // A worker in a loop without an end can still say that it is there.
+  lab.beats = 0;
+  window.Worker = class extends real.Worker {
+    constructor(url) {
+      super(url);
+      this.addEventListener("message", event => {
+        if (event.data !== "beat") return;
+        lab.beats++;
+        event.stopImmediatePropagation();
+      });
+    }
+  };
+  real.Worker = window.Worker;
   lab.unpacked = () => modules.has("evaluator");
   lab.imports = async () => WebAssembly.Module.imports(await real.embeddedModule("evaluator")).length;
   lab.walk = async way => {
+    const body = [...document.body.childNodes];
     const loads = [], workers = [], clocks = new Map(), module = {};
     let asked = 0, heard = 0;
     made = {heard(id,outcome,data) {
@@ -204,7 +229,8 @@ const LAB: str = r#"
       Break: () => now().onerror(new Event("error")),
       Deadline() { const [id,f] = [...clocks].at(-1); clocks.delete(id); f(); },
       LateLoad: () => loads.splice(-1,1)[0].resolve(), LateLoadBefore: () => loads.splice(-2,1)[0].resolve(),
-      Late: () => ended().answer(), Hang() {}
+      Late: () => ended().answer(), Hang() {},
+      Crash: () => stop("Made up","for the check"), Leave: () => lab.leave(false), Keep: () => lab.leave(true)
     };
     try {
       for (const step of way.split(" ")) {
@@ -215,7 +241,9 @@ const LAB: str = r#"
       return [alive.length,alive.at(-1)?.run ?? 0,clocks.size,heard].join(" ");
     } catch (error) { return String(error); }
     finally {
-      lab.stop();
+      stopped = false;
+      document.body.replaceChildren(...body);
+      endGuests();
       made = undefined;
       embeddedModule = real.embeddedModule;
       Object.assign(window,{Worker:real.Worker,setTimeout:real.setTimeout,clearTimeout:real.clearTimeout});
@@ -227,6 +255,8 @@ const LAB: str = r#"
   homes.get = at => at === 7n ? {tab:70n} : listed(at);
 }
 boot().catch(crash);"#
+
+const LEFT: str = "addEventListener(\"pagehide\", event => { if (!event.persisted) endGuests(); });\n"
 
 fn words(w: Way) -> str {
     let s = NONE
@@ -245,11 +275,18 @@ fn listed(parts: Vec<str>, between: str) -> str {
     all
 }
 
-/// The first way that does not end as the model says, or nothing.
-fn walk(mut b: arterial.e2e.Browser, source: str, dir: str, name: str) -> str
+/// The first way that does not end as the model says, or nothing. A broken copy needs only the ways up to `last`, where it
+/// should fail.
+fn walk(mut b: arterial.e2e.Browser, source: str, dir: str, name: str, last: str = "") -> str
     needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
     open(mut b, source, dir, name)?
     let all = ways()
+    if last != "" {
+        let end = 0u64
+        while end < all.len() && words(all[end]) != last { end += 1 }
+        if end == all.len() { fail arterial.e2e.Problem { what: "the model has no way $last" } }
+        all = all[..end + 1].to_vec()
+    }
     let seen = b.text("lab.walks([${listed(all.map({ w => arterial.e2e.quote(words(w)) }), ",")}])")?.split("\n")
     if seen.len() != all.len() { fail arterial.e2e.Problem { what: "the page took ${seen.len()} of ${all.len()} ways" } }
     for i in 0..all.len() {
@@ -287,17 +324,27 @@ fn answer(mut b: arterial.e2e.Browser, id: u64, source: str, state: u64, event: 
     })()"#)?
 }
 
-/// Stands in front of the evaluator in the worker's script. `!` never ends. `?` tries what a worker can do and says what
-/// the policy refused. Nothing listens at the address.
+/// The lines of the worker's script that give up what it does not need.
+const DROP: str = r#"  for (let o = self; o; o = Object.getPrototypeOf(o)) for (const name of unused) delete o[name];
+  if (unused.some(name => name in self)) throw Error("This browser keeps " + unused.filter(name => name in self));
+"#
+
+/// Stands in front of the evaluator in the worker's script. `!` never ends, and `~` says so all the time. `?` tries what a
+/// worker can do and says what is missing and what the policy refused. Nothing listens at the address.
 const STRONG: str = r#"      if (source[0] === 33) for (;;);
+      if (source[0] === 126) for (let next = 0;;) if (performance.now() > next) { postMessage("beat"); next = performance.now() + 40; }
       if (source[0] === 63) {
         const refused = [], said = [], there = "127.0.0.1:9/";
         addEventListener("securitypolicyviolation",event => refused.push(event.effectiveDirective));
-        for (const [name,go] of [
-          ["fetch",() => fetch("http://" + there)],
-          ["socket",() => new Promise(done => { const s = new WebSocket("ws://" + there); s.onerror = s.onopen = done; })],
-          ["script",() => importScripts("data:text/javascript,0")], ["eval",() => (0,self["ev" + "al"])("1")]
+        for (const [name,needs,go] of [
+          ["fetch","fetch",() => fetch("http://" + there)],
+          ["request","XMLHttpRequest",() => new Promise(done => { const r = new XMLHttpRequest(); r.onloadend = done; r.open("GET","http://" + there); r.send(); })],
+          ["socket","WebSocket",() => new Promise(done => { const s = new WebSocket("ws://" + there); s.onerror = s.onopen = done; })],
+          ["script","importScripts",() => importScripts("data:text/javascript,0")],
+          ["store","indexedDB",() => indexedDB.open("made-up")],
+          ["eval","self",() => (0,self["ev" + "al"])("1")]
         ]) {
+          if (!(needs in self)) { said.push(name + " missing"); continue; }
           // A script needs no network here, so if one fails, the policy did it. Firefox sends no event for it.
           const before = refused.length;
           try { await go(); } catch { if (name === "script" || name === "eval") refused.push(name); }
@@ -349,12 +396,15 @@ pub fn run(browser: str, page: str, dir: str) needs { std.sys.Clock, std.sys.Std
         ("slow-start", "  guest.timer = setTimeout(() => guestDone(guest,GUEST_BROKEN),GUEST_START_MS);\n", "", "Run")
         ("shared", "source:view(source,n).slice()", "source:view(source,n)", "Run Loaded Ready")
         ("idle", "      if (!guest.job) return endGuest(guest.at);\n", "      if (!guest.job) return;\n", "Run Loaded Ready Answer Break")
+        ("crashed", "  clearBanners();\n  endGuests();\n  const box", "  clearBanners();\n  const box", "Run Crash")
+        ("left", LEFT, "", "Run Leave")
+        ("thawed", LEFT, "addEventListener(\"pagehide\", endGuests);\n", "Run Keep")
         ("queued", "    if (guests.get(at)?.busy) endGuest(at);\n", "", "Run Loaded Ready Run")
     ] {
-        let got = walk(mut b, arterial.e2e.rules.swap(source, old, new)?, dir, name)?
+        let got = walk(mut b, arterial.e2e.rules.swap(source, old, new)?, dir, name, step)?
         if !got.starts_with("$step: ") { fail arterial.e2e.Problem { what: "the copy $name should fail at “$step” and got “$got”" } }
     }
-    std.sys.Stdio.eprintln("ok   eight broken copies are caught")
+    std.sys.Stdio.eprintln("ok   eleven broken copies are caught")
 
     // From here on nothing is made up but an app that never ends and one that is as strong as the worker itself.
     let real = arterial.e2e.rules.swap(source, "      const size = evaluator_run(", "$STRONG      const size = evaluator_run(")?
@@ -376,17 +426,61 @@ pub fn run(browser: str, page: str, dir: str) needs { std.sys.Clock, std.sys.Std
     let _ = b.eval("lab.run(10,'!'); 0")?
     b.idle(500)?
     expect("a newer run", answer(mut b, 11, COUNTER, 3, 1)?, "0 0 4 6,7")?
-    // The evaluator has no way out. Even the worker around it may only do what the page may, and that is no request.
-    expect("the worker's own requests", reached(mut b, 12)?, "fetch refused, socket refused, script refused, eval refused")?
+    // The evaluator imports nothing. The worker around it has given up what could reach further.
+    expect("the worker's own means", reached(mut b, 12)?, GONE)?
     // Longer than the limit, so an answer to a run that was ended would have come.
     b.idle(6000)?
     if b.count("lab.told.length")? != 10 { fail arterial.e2e.Problem { what: "a stopped run was heard" } }
     // The browser reports what the policy refused.
     let said = b.errors.clone().filter({ e => !e.contains("127.0.0.1:9/") && !e.contains("Content-Security-Policy") && !e.contains("Content Security Policy") })
     if !said.is_empty() { fail arterial.e2e.Problem { what: "a page reported an error: ${said[0]}" } }
-    let loose = arterial.e2e.rules.swap(real, "connect-src 'none'", "connect-src http://127.0.0.1:9 ws://127.0.0.1:9")?
-    loose = arterial.e2e.rules.swap(loose, " 'wasm-unsafe-eval'; ", " 'wasm-unsafe-eval' 'unsafe-eval' data:; ")?
-    open(mut b, loose, dir, "loose")?
-    expect("a page with a loose policy", reached(mut b, 1)?, "fetch tried, socket tried, script tried, eval tried")?
     std.sys.Stdio.eprintln("ok   real apps run in a worker, and one that never ends is ended by the clock, Stop and a newer run")
+    busy(mut b, real, dir)?
+    policies(mut b, real, dir)?
+}
+
+/// A page that is over ends a worker in the middle of an endless loop, and copies without that rule do not.
+fn busy(mut b: arterial.e2e.Browser, real: str, dir: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    for (name, old, new, act, ends) in [
+        ("busy-crash", LEFT, LEFT, "lab.crash()", true), ("busy-leave", LEFT, LEFT, "lab.leave(false)", true), ("busy-keep", LEFT, LEFT, "lab.leave(true)", false)
+        ("orphan-crash", "  clearBanners();\n  endGuests();\n  const box", "  clearBanners();\n  const box", "lab.crash()", false)
+        ("orphan-leave", LEFT, "", "lab.leave(false)", false)
+    ] {
+        open(mut b, arterial.e2e.rules.swap(real, old, new)?, dir, name)?
+        let _ = b.eval("lab.run(1,'~'); 0")?
+        b.wait_for("a busy worker", "lab.beats > 3", 65000)?
+        let _ = b.eval("$act; 0")?
+        // What it said before may still arrive.
+        b.idle(400)?
+        let before = b.count("lab.beats")?
+        b.idle(600)?
+        if (b.count("lab.beats")? == before) != ends { fail arterial.e2e.Problem { what: "$name: the busy worker ${if ends { "goes on" } else { "was ended" }}" } }
+        if b.count("lab.told.length")? != 0 { fail arterial.e2e.Problem { what: "$name: Blood heard of a run that was over" } }
+    }
+    std.sys.Stdio.eprintln("ok   a busy worker ends with a page that stops or is left, and in two broken copies it does not")
+}
+
+const GONE: str = "fetch missing, request missing, socket missing, script missing, store missing, eval refused"
+
+/// What a worker can do depends on its page: it inherits `connect-src`. So a page that may ask a server for something gives
+/// that to its workers as well. The evaluator still cannot use it, and the worker drops the functions before it starts.
+fn policies(mut b: arterial.e2e.Browser, real: str, dir: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let online = allows(real, "http://127.0.0.1:9 ws://127.0.0.1:9")?
+    open(mut b, online, dir, "online")?
+    expect("a page with a network", reached(mut b, 1)?, GONE)?
+    // Copies whose worker keeps everything show what the policy alone does, and that the attempts are real ones.
+    let whole = arterial.e2e.rules.swap(real, DROP, "")?
+    open(mut b, allows(whole, "'none'")?, dir, "kept-offline")?
+    expect("a worker that keeps its functions, offline", reached(mut b, 1)?, "fetch refused, request refused, socket refused, script refused, store tried, eval refused")?
+    open(mut b, allows(whole, "http://127.0.0.1:9 ws://127.0.0.1:9")?, dir, "kept-online")?
+    expect("a worker that keeps its functions, with a network", reached(mut b, 1)?, "fetch tried, request tried, socket tried, script refused, store tried, eval refused")?
+    std.sys.Stdio.eprintln("ok   the worker has no network, storage or further script, also in a page that may connect")
+}
+
+/// The page with another `connect-src`.
+fn allows(source: str, whom: str) -> str fails { arterial.e2e.Problem } {
+    let parts = source.split("; connect-src ")
+    if parts.len() != 2 { fail arterial.e2e.Problem { what: "the page does not say where it may connect" } }
+    let end = parts[1].find(";") ?? fail arterial.e2e.Problem { what: "the page's rule for connections has an unknown shape" }
+    "${parts[0]}; connect-src $whom${parts[1][end..]}"
 }
