@@ -26,6 +26,10 @@ external effects cannot be undone. The trial cannot guarantee every path in a tr
 
 After `web/native/check-preview build/native-test.html`, run `web/native/check-generation build/native-test.html`
 with `CHROME` set. It compiles a changed desktop and an incompatible one in temporary files.
+The signed Connections test uses disposable keys, a mock GitHub release and a fresh Standard profile.
+It keeps the header code linked in both images and hides the X in the first by changing a width check.
+The automatic update must restore the X in the open dialog and preserve an unfinished Apps edit.
+Give the check a second argument naming an output directory to keep before, after and closed screenshots.
 
 ## Views
 
