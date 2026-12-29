@@ -452,3 +452,6 @@ rm web/local-bundle
 # Serve build/index.html at http://127.0.0.1:8791/ in the lab.
 build/baseline "$CHROME" "$PWD/build/index.html" "$(mktemp -d)" introductions
 ```
+Run the same scenario with `short` instead of `introductions` to verify live delivery, size and exact recovery before pairing.
+
+Use the browser driver scenario `build/baseline "$CHROME" "$PWD/build/arterial.html" "$(mktemp -d)" relay` to test two unpaired endpoints and a third volunteer browser. The test checks opt-in, delivery, forwarding counters and stopping. It does not emulate NAT.

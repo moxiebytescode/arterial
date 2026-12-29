@@ -7,7 +7,7 @@ async function signalBox(secret, scope, side, signal, receive, failed) {
   const key = await crypto.subtle.importKey("raw",await derive("messages"),"AES-GCM",false,["encrypt","decrypt"]);
   const topic = "arterial/v1/" + (await derive("address")).toHex() + "/";
   const from = topic + side, to = topic + (3-side);
-  if (signal.aborted || !introductionBroker || torNetwork || stopped) throw Error();
+  if (signal.aborted || !introductionBroker || torLine || front?.tor || stopped) throw Error();
   const client = new Paho.Client(introductionBroker,crypto.randomUUID().slice(0,22));
   const close = () => { try { client.disconnect(); } catch {} };
   signal.addEventListener("abort",close,{once:true});

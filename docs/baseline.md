@@ -527,8 +527,20 @@ During launcher testing, an interrupt left a decrypted mount accessible. Explici
 
 ## Experimental automatic pairing
 
-Build with `web/bundle online` to allow a temporary WebSocket to [EMQX's public test broker](https://www.emqx.com/en/mqtt/public-mqtt5-broker). Use synthetic data only. The ordinary offline bundle and Tor builds exclude the broker. Neither the operator nor the network promises availability. The broker can correlate IP addresses, timing and repeated pair topics. Cloudflare STUN sees each address, and each peer learns the other's address.
+Build with `web/bundle online` to allow a temporary WebSocket to [EMQX's public test broker](https://www.emqx.com/en/mqtt/public-mqtt5-broker). Use synthetic data only. The ordinary offline bundle and standalone Tor builds exclude the broker. For the combined Pages build, use `web/bundle online public CLIENT_CONF index.html`. Only Standard can use introductions. Selecting Tor cancels an outstanding live invite retrieval. The site itself is served over HTTPS by GitHub. Neither the operator nor the network promises availability. The broker can correlate IP addresses, timing and repeated pair topics. Cloudflare STUN sees each address, and each peer learns the other's address.
 
 The creator chooses **Connect to guest** and keeps the tab open. Within two minutes the guest checks **Join and connect to the creator** before joining. Already joined or invited by an admin? Both people open **Pair trusted devices**, check both permissions, select each other, then choose **Connect automatically**. The waiting screen links to this panel. Disconnect clears permission and cancels pending introductions.
 
 Each pair derives a separate signaling key from its existing shared key. Each side authenticates encrypted, direction-bound setup messages, requiring its fresh random challenge before accepting SDP. The broker subscription ends on connection, timeout or cancellation. Chat and file packets never use MQTT. If discovery fails, retry or exchange codes manually.
+
+**Make 2-minute link** is available under Link in the hosted online build. Keep the invitation open while the guest opens the short URL and chooses **Retrieve private invite**. Both browsers contact the test broker. The random secret stays in the fragment and the response is encrypted for its holder. Closing the dialog, switching formats or expiry stops new replies. Anyone with the link during that time can take the invite. Expiry cannot revoke a code already received. Use the full link or code for asynchronous delivery.
+
+### Remember a Standard connection
+
+After a successful automatic pairing, both people select each other in **Pair trusted devices** and choose **Remember selected member**. Each encrypted profile remembers one peer per community and checks a pairing fingerprint before reconnecting. Unlocking that community starts a new introduction. A lost channel retries after 2, 8 and 30 seconds, with up to two minutes per attempt. Keep both tabs open. **Forget automatic reconnect** cancels future attempts. **Disconnect devices** also closes live connections and clears consent. A person who never chooses Remember still needs to opt in after reload.
+
+### Experimental relay for Standard chat
+
+If two devices cannot pair directly but each can pair with a trusted third browser, use **Pair trusted devices → Browser relay**. The helper can use the community’s volunteer mailbox profile. Pair each endpoint with just the helper. Each endpoint chooses **Use helper** and the helper chooses **Forward between two devices**. Keep all three tabs open. The helper sees both network addresses, message sizes, timing and routing metadata. A member acting as helper retains their normal access to rooms.
+
+This is one hop. The helper forwards up to 256 packets and 8 MiB of payload per minute in fixed windows, with a 256 KiB packet limit. Use chat for testing. Large transfers may stall. **Stop relay**, a change in direct links, switching communities or locking stops forwarding. No automatic helper discovery or guarantee of connectivity across arbitrary NATs.
