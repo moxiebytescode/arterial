@@ -127,6 +127,7 @@ milliseconds. A browser was not measured.
 
 `chat_place_tests.blood` has a model of that, turned with a real wheel event, and `chat_time_tests.blood` one of a clock on the
 wall while the clocks change in New York, on Lord Howe Island and in Berlin. Each has broken copies that must fail.
+`js/check` runs `js/chat.js` in Chrome with the page's `writeFile` and storage, and seven broken copies of it.
 
 ## Panes that only tell
 
