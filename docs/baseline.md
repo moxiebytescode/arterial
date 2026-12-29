@@ -241,15 +241,15 @@ reconnect. The network configuration keeps its original encoding.
 
 Every page also carries the [evaluator](../runtime/ABI.md) for [Blood apps](blood-apps.md), packed the same way.
 `web/bundle` builds it with `runtime/build`. A page unpacks and compiles it only when the first app runs, so opening Arterial costs no more than reading a longer
-file. It is most of the file, as measured on 29 December 2026 at commit `41807ad`:
+file. It is most of the file, as measured on 29 December 2026 at commit `ad4a64c`:
 
 | Part | Bytes |
 | --- | --- |
 | `arterial.html` before the evaluator | 1,927,918 |
-| `arterial.html` | 8,215,898 |
-| The evaluator in it, as gzip and base64 | 6,229,120 |
-| The evaluator, unpacked | 13,583,891 |
-| A page that asks a website for updates | 8,216,178 |
+| `arterial.html` | 8,525,306 |
+| The evaluator in it, as gzip and base64 | 6,538,880 |
+| The evaluator, unpacked | 14,274,385 |
+| A page that asks a website for updates | 8,525,586 |
 
 [`guest.js`](../web/static/guest.js) runs it in a worker, one for each community that uses it. The page's policy
 allows `worker-src blob:` for the worker's script, which is a constant in the page. The worker inherits the rest of the
