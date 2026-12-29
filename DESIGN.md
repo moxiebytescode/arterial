@@ -25,12 +25,12 @@ typography:
     letterSpacing: "-0.025em"
   body:
     fontFamily: '"OpenMono Kinky", ui-monospace, Menlo, Consolas, monospace'
-    fontSize: "15px"
+    fontSize: "14px"
     fontWeight: 400
     lineHeight: 1.48
   control:
     fontFamily: '"OpenMono Kinky", ui-monospace, Menlo, Consolas, monospace'
-    fontSize: "15px"
+    fontSize: "14px"
     fontWeight: 400
     lineHeight: 1.48
   dialog-title:

@@ -1,92 +1,229 @@
-/// Buttons as people meet them: what a press sends, what a screen reader says and what the surface draws.
+/// Controls as a browser gets them from `ui.web`: what a press sends, what each control is called and which state it has,
+/// and what the surface draws.
 namespace arterial.native.look
 
 @derive(Copy, Eq, Show)
 priv enum Note { Sent }
 
-priv struct Bench { label: str, press: Press, sent: u64 = 0, slip: bool = false, lines: str = "", square: Option<Icon> = .None }
+/// Ways to get a control wrong.
+@derive(Copy, Eq, Show)
+priv enum Slip { None, StillSends, NotAButton, OnlySaysCurrent, NeverTicked, OneLineOfNews }
+
+@derive(Copy)
+priv enum Kind { Button, Square(Icon), Check(bool), Status, Boxes }
+priv struct Bench { label: str, press: Press, kind: Kind = .Button, sent: u64 = 0, slip: Slip = .None, lines: str = "" }
 priv fn bench_draw(b: Bench, mut v: ui.View<Note>) {
     v.col("root", ui.Box { gap: 4.0 }) { mut v =>
-        // The slip is a control that looks disabled and still sends.
-        let p = b.press.clone()
-        if b.slip { p.disabled = false }
-        match b.square {
-            .Some(name) => icon_button(mut v, "b", b.label, name, 32.0, p, .Sent)
-            .None => button(mut v, "b", b.label, p, .Sent)
+        match b.kind {
+            .Button if b.slip is .NotAButton && b.press.disabled => {
+                // As it was: a text with the state of a button.
+                v.stack("b", ui.Box.hug()) { mut v => v.text("action", b.label, ui.StyleId.none()); v.describe(ui.DISABLED, "") }
+            }
+            .Button if b.slip is .OnlySaysCurrent => {
+                v.stack("b", ui.Box.hug()) { mut v =>
+                    v.button("action", b.label, .Sent)
+                    v.describe((if b.press.chosen { ui.SELECTED } else { ui.SELECTABLE }) | (if b.press.disabled { ui.DISABLED } else { 0 }) | (if b.press.expanded { ui.EXPANDED } else { 0 }), "")
+                }
+            }
+            .Button => {
+                button(mut v, "b", b.label, b.press, .Sent)
+                // Says that it is disabled, and what is under it still sends.
+                if b.slip is .StillSends && b.press.disabled { v.on_click(.Sent) }
+            }
+            .Square(name) => icon_button(mut v, "b", b.label, name, 32.0, b.press, .Sent)
+            .Check(on) => check(mut v, "b", b.label, on && !(b.slip is .NeverTicked), 160.0, .Sent)
+            .Status => status(mut v, "b", if b.slip is .OneLineOfNews { broken(b.label, 10)[0] } else { b.label }, .Error, 84.0)
+            .Boxes => error_panel(mut v, "b") { mut v => badge(mut v, "n", b.label) }
         }
         if b.lines != "" { para(mut v, "p", b.lines, .Body, .Ink, 84.0) }
     }
 }
-priv fn bench_on(mut b: Bench, move _m: Note, move cmds: ui.Cmds<Note>) -> ui.Cmds<Note> { b.sent += 1; cmds }
+priv fn bench_on(mut b: Bench, move _m: Note, move cmds: ui.Cmds<Note>) -> ui.Cmds<Note> {
+    b.sent += 1
+    if b.kind is .Check(on) { b.kind = .Check(!on) }
+    cmds
+}
 
-priv struct Seen { bench: Bench, scene: ui.Scene<Note>, shell: ui.Window }
+priv struct Seen { bench: Bench, page: ui.web.Surface<Note>, now: u64 = 0 }
 priv fn seen(move bench: Bench) -> Seen {
-    let s = Seen { bench: move bench, scene: ui.Scene.open<Note>(64, 400.0, 300.0), shell: ui.Window.headless(.Dark) }
-    s.draw()
+    let s = Seen { bench: move bench, page: ui.web.Surface.open<Note>(400.0, 300.0, true) }
+    s.give(0, 0, 0, 0)
     s
 }
-priv fn Seen.draw(mut s: Seen) { s.scene.invalidate(); let _ = s.scene.step_with(s.bench, mut s.shell, ui.OutlineText {}, bench_draw) }
-priv fn Seen.give(mut s: Seen, i: ui.Input) { s.scene.input_with(mut s.bench, i, bench_draw, bench_on) }
-priv fn control() -> ui.Id { ui.key("root").child("b") }
-priv fn Seen.at(s: Seen, id: ui.Id) -> ui.Rect { s.scene.rect_of(id) ?? ui.Rect.zero() }
-priv fn Seen.click(mut s: Seen) {
-    let r = s.at(control().child("action"))
-    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
-    s.give(.Down { x, y })
-    s.give(.Up { x, y })
+/// One event of the browser, as its adapter sends it.
+priv fn Seen.give(mut s: Seen, kind: u32, mods: u32, a: i32, b: i32) {
+    s.now += 1_000_000
+    s.page.win.invalidate()
+    let _ = s.page.step_with(mut s.bench, s.now, kind, mods, a, b, bench_draw, bench_on)
 }
+priv fn control() -> ui.Id { ui.key("root").child("b") }
+priv fn action() -> ui.Id { control().child("action") }
+priv fn Seen.at(s: Seen, id: ui.Id) -> ui.Rect { s.page.win.rect_of(id) ?? ui.Rect.zero() }
+priv fn Seen.click(mut s: Seen) {
+    let r = s.at(action())
+    let (x, y) = (((r.x + r.w / 2.0) * 16.0).to_i32(), ((r.y + r.h / 2.0) * 16.0).to_i32())
+    s.give(ui.engine.EV_DOWN, 0, x, y)
+    s.give(ui.engine.EV_UP, 0, x, y)
+}
+priv fn Seen.reach(mut s: Seen, how: u32) {
+    let id = action().bits
+    s.give(ui.engine.EV_A11Y_ACTION, how, id.to_u32().to_i32(), (id >> 32).to_u32().to_i32())
+}
+priv fn Seen.key(mut s: Seen, key: i32) { s.reach(ui.engine.A11Y_ACT_FOCUS); s.give(ui.engine.EV_KEY, 0, key, 0) }
 
-// A button and the person at it. A press counts unless the button is disabled at that moment.
+/// What the browser makes an element of for the control, if it does.
+priv fn Seen.element(s: Seen) -> Option<ui.engine.A11yNode> {
+    for c in s.page.controls { if c.id == action().bits { return .Some(c) } }
+    .None
+}
+priv fn Seen.name(s: Seen) -> str {
+    let names = Vec.filled<u8>(4096, 0)
+    let n = s.page.copy_names(mut names.items.slice_mut(0, 4096)).to_u64()
+    let .Some(c) = s.element() else { return "" }
+    let from = c.label_at.to_u64()
+    if n == 0 { "" } else { std.text.from_utf8_lossy(names.view_of()[from..from + c.label_len.to_u64()]) }
+}
+priv fn Seen.has(s: Seen, flag: u8) -> bool { if s.element() is .Some(c) { c.flags & flag != 0 } else { false } }
+
+// A button and the person at it. A press counts unless the button is disabled at that moment, and the page is told of
+// every state, also of not being the current one.
 @derive(Copy, Eq, Hash, Show)
-priv struct Desk { disabled: bool, chosen: bool, sent: u64 }
+priv struct Desk { there: bool, choice: bool, disabled: bool, chosen: bool, open: bool, sent: u64 }
 @derive(Copy, Eq, Show)
-priv enum Hand { Click, Activate, Disable, Choose }
+priv enum Hand { Click, Activate, Enter, Space, Disable, Choose, Open }
 @derive(Copy)
 priv struct Pressing {}
 impl verify.Named<Hand> for Pressing { fn action_name(_m: Self, a: Hand) -> str { "$a" } }
 impl verify.Model<Desk, Hand> for Pressing {
-    fn init(_m: Self, mut out: Vec<Desk>) { out.push(Desk { disabled: false, chosen: false, sent: 0 }) }
-    fn actions(_m: Self, s: Desk, mut out: Vec<Hand>) { if s.sent < 3 { for a in [Hand.Click, .Activate, .Disable, .Choose] { out.push(a) } } }
+    fn init(_m: Self, mut out: Vec<Desk>) { out.push(Desk { there: true, choice: true, disabled: false, chosen: false, open: false, sent: 0 }) }
+    fn actions(_m: Self, s: Desk, mut out: Vec<Hand>) { if s.sent < 2 { for a in [Hand.Click, .Activate, .Enter, .Space, .Disable, .Choose, .Open] { out.push(a) } } }
     fn step(_m: Self, s: Desk, a: Hand) -> Option<Desk> {
         .Some(match a {
-            .Click | .Activate => Desk { sent: if s.disabled { s.sent } else { s.sent + 1 }, ..s }
+            .Click | .Activate | .Enter | .Space => Desk { sent: if s.disabled { s.sent } else { s.sent + 1 }, ..s }
             .Disable => Desk { disabled: !s.disabled, ..s }
             .Choose => Desk { chosen: !s.chosen, ..s }
+            .Open => Desk { open: !s.open, ..s }
         })
     }
 }
-priv struct Real { slip: bool, seen: Seen }
-priv fn real(slip: bool) -> Real { Real { slip, seen: seen(Bench { label: "Run", press: Press {}, slip }) } }
+priv struct Real { slip: Slip, seen: Seen }
+priv fn run(slip: Slip) -> Bench { Bench { label: "Run", press: Press { choice: true }, slip } }
+priv fn real(slip: Slip) -> Real { Real { slip, seen: seen(run(slip)) } }
 impl verify.Sut<Desk, Hand> for Real {
-    fn reset(mut r: Self) { r.seen = seen(Bench { label: "Run", press: Press {}, slip: r.slip }) }
+    fn reset(mut r: Self) { r.seen = seen(run(r.slip)) }
     fn apply(mut r: Self, a: Hand) fails { verify.Refused } {
         match a {
             .Click => r.seen.click()
-            .Activate => r.seen.give(.Activate { id: control().child("action") })
+            .Activate => r.seen.reach(ui.engine.A11Y_ACT_PRESS)
+            .Enter => r.seen.key(13)
+            .Space => r.seen.key(32)
             .Disable => r.seen.bench.press.disabled = !r.seen.bench.press.disabled
             .Choose => r.seen.bench.press.chosen = !r.seen.bench.press.chosen
+            .Open => r.seen.bench.press.expanded = !r.seen.bench.press.expanded
         }
-        r.seen.draw()
+        r.seen.give(0, 0, 0, 0)
     }
     fn observe(r: Self) -> Desk {
-        let said = r.seen.scene.a11y.speak(control().child("action"))
-        Desk { disabled: said.contains("dimmed"), chosen: said.contains("selected"), sent: r.seen.bench.sent }
+        let s = r.seen
+        Desk { there: s.name() == "Run", choice: s.has(ui.SELECTABLE), disabled: s.has(ui.DISABLED), chosen: s.has(ui.SELECTED), open: s.has(ui.EXPANDED), sent: s.bench.sent }
     }
 }
 
-test "a press counts once, by pointer or by name, and never while the button is disabled" {
+test "a button counts each press once unless it is disabled, and the browser is told every state" {
     let spec = verify.spec<Pressing, Desk, Hand>(Pressing {})
     let space = spec.explore(.{ name: "presses", deadlock: false })
-    let fine = real(false)
+    let fine = real(.None)
     spec.try_conform(space, mut fine, .{ name: "button" }).assert_proved()
-    let slip = real(true)
-    verify.breaks("a disabled button still sends", spec.try_conform(space, mut slip, .{ name: "eager button" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    for (what, slip) in [("it says disabled and still sends", Slip.StillSends), ("the browser loses it when it is disabled", .NotAButton), ("the current one says so without the flag that browsers need", .OnlySaysCurrent)] {
+        let wrong = real(slip)
+        verify.breaks(what, spec.try_conform(space, mut wrong, .{ name: "button" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "tabs always say whether they are current, and a plain button says nothing about it" {
+    let tab = seen(Bench { label: "Join", press: Press { role: .Tab } })
+    assert tab.has(ui.SELECTABLE) && !tab.has(ui.SELECTED)
+    let current = seen(Bench { label: "Join", press: Press { role: .Tab, chosen: true } })
+    assert current.has(ui.SELECTABLE) && current.has(ui.SELECTED)
+    let plain = seen(Bench { label: "Join", press: Press {} })
+    assert !plain.has(ui.SELECTABLE) && !plain.has(ui.SELECTED)
+}
+
+// A checkbox is on or off, and every press turns it over.
+@derive(Copy, Eq, Hash, Show)
+priv struct Box { there: bool, on: bool, turns: u64 }
+@derive(Copy, Eq, Show)
+priv enum Finger { Click, Activate, Space }
+@derive(Copy)
+priv struct Ticking {}
+impl verify.Named<Finger> for Ticking { fn action_name(_m: Self, a: Finger) -> str { "$a" } }
+impl verify.Model<Box, Finger> for Ticking {
+    fn init(_m: Self, mut out: Vec<Box>) { out.push(Box { there: true, on: false, turns: 0 }) }
+    fn actions(_m: Self, s: Box, mut out: Vec<Finger>) { if s.turns < 3 { for a in [Finger.Click, .Activate, .Space] { out.push(a) } } }
+    fn step(_m: Self, s: Box, _a: Finger) -> Option<Box> { .Some(Box { on: !s.on, turns: s.turns + 1, ..s }) }
+}
+priv struct Ticked { slip: Slip, seen: Seen }
+priv fn ticked(slip: Slip) -> Seen { seen(Bench { label: "Keep a copy on this device", press: Press {}, kind: .Check(false), slip }) }
+impl verify.Sut<Box, Finger> for Ticked {
+    fn reset(mut r: Self) { r.seen = ticked(r.slip) }
+    fn apply(mut r: Self, a: Finger) fails { verify.Refused } {
+        match a { .Click => r.seen.click(), .Activate => r.seen.reach(ui.engine.A11Y_ACT_PRESS), .Space => r.seen.key(32) }
+        r.seen.give(0, 0, 0, 0)
+    }
+    fn observe(r: Self) -> Box {
+        let s = r.seen
+        let there = s.name() == "Keep a copy on this device" && s.element() is .Some(c) && c.role == 9
+        Box { there, on: s.has(ui.CHECKED), turns: s.bench.sent }
+    }
+}
+
+test "a checkbox is a switch for the browser, and every press turns it over" {
+    let spec = verify.spec<Ticking, Box, Finger>(Ticking {})
+    let space = spec.explore(.{ name: "ticks", deadlock: false })
+    let fine = Ticked { slip: .None, seen: ticked(.None) }
+    spec.try_conform(space, mut fine, .{ name: "check" }).assert_proved()
+    let wrong = Ticked { slip: .NeverTicked, seen: ticked(.NeverTicked) }
+    verify.breaks("it never says that it is on", spec.try_conform(space, mut wrong, .{ name: "check" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "a checkbox is as tall as its label, and nothing of the label is outside" {
+    let s = ticked(.None)
+    // 134 points hold 15 characters.
+    assert s.drawn() == ["Keep a copy on", "this device"]
+    let r = s.at(action())
+    assert r.w == 160.0 && r.h == 2.0 * Type.Body.leading() + 8.0
+    let label = s.at(control().child("face").child("label"))
+    assert label.x + label.w <= r.x + r.w && label.y + label.h <= r.y + r.h
+}
+
+test "a status declares its whole text as news, on as many lines as it takes" {
+    let s = seen(Bench { label: "Could not reach the relay", press: Press {}, kind: .Status })
+    let told = news(s.page.win.slab.v.decl)
+    assert told.len() == 1 && told[0].text == "Could not reach the relay" && told[0].id == control()
+    assert s.drawn().len() == 3
+    s.bench.label = "Connected"
+    s.give(0, 0, 0, 0)
+    assert news(s.page.win.slab.v.decl)[0].text == "Connected"
+    // Upstream makes no element of it, which is why the loop has to say it.
+    assert s.page.controls.is_empty()
+    let part = seen(Bench { label: "Could not reach the relay", press: Press {}, kind: .Status, slip: .OneLineOfNews })
+    assert news(part.page.win.slab.v.decl)[0].text != "Could not reach the relay"
+    assert news(seen(Bench { label: "Run", press: Press {}, lines: "one" }).page.win.slab.v.decl).is_empty()
+}
+
+test "a failure has a box around it, and a count is at least a square" {
+    let s = seen(Bench { label: "7", press: Press {}, kind: .Boxes })
+    let (outer, count) = (s.at(control()), s.at(control().child("n")))
+    assert outer.w == 400.0 && count.x >= outer.x + TOOLS && count.y + count.h <= outer.y + outer.h - TOOLS
+    assert count.w == 20.0 && count.h == 20.0 && s.drawn() == ["7"]
+    let long = seen(Bench { label: "1234", press: Press {}, kind: .Boxes })
+    assert long.at(control().child("n")).w > 20.0
 }
 
 test "a stamp draws capitals and speaks the plain label" {
     let s = seen(Bench { label: "Create community", press: Press { role: .Stamp } })
-    assert s.scene.a11y.speak(control().child("action")) == "Create community, button"
-    assert s.scene.a11y.node(control().child("face").child("label")) is .None
+    assert s.name() == "Create community"
+    assert s.page.win.a11y.node(control().child("face").child("label")) is .None
     assert s.drawn() == ["CREATE COMMUNITY"]
 }
 
@@ -94,14 +231,14 @@ test "a long name is shortened on the button and spoken whole" {
     let s = seen(Bench { label: "Message Grace Hopper", press: Press { width: 100.0, spoken: "Message Grace Hopper" } })
     assert s.drawn() == ["Message…"]
     assert s.at(control().child("action")).w <= 100.0
-    assert s.scene.a11y.speak(control().child("action")) == "Message Grace Hopper, button"
+    assert s.name() == "Message Grace Hopper"
 }
 
 /// The text the surface draws, in order.
 priv fn Seen.drawn(s: Seen) -> Vec<str> {
     let out: Vec<str> = []
-    let bytes = s.scene.slab.v.decl.bytes.view_of()
-    for r in s.shell.core.fb.runs {
+    let bytes = s.page.win.slab.v.decl.bytes.view_of()
+    for r in s.page.shell.core.fb.runs {
         let (from, to) = (r.byte_off.to_u64(), (r.byte_off + r.byte_len).to_u64())
         if r.size_milli > 0 { out.push(std.text.from_utf8_lossy(bytes[from..to])) }
     }
@@ -131,10 +268,10 @@ test "a wrapping label goes on below and makes the button taller" {
 }
 
 test "a button with a drawing alone is square, speaks its label and draws no text" {
-    let s = seen(Bench { label: "Close Files", press: Press { role: .Quiet, chosen: true }, square: .Some(.Close) })
+    let s = seen(Bench { label: "Close Files", press: Press { role: .Quiet, chosen: true }, kind: .Square(.Close) })
     let r = s.at(control().child("action"))
-    assert r.w == 32.0 && r.h == 32.0 && s.drawn().is_empty() && s.shell.core.fb.strokes.len() == 2
-    assert s.scene.a11y.speak(control().child("action")) == "Close Files, button, selected"
+    assert r.w == 32.0 && r.h == 32.0 && s.drawn().is_empty() && s.page.shell.core.fb.strokes.len() == 2
+    assert s.name() == "Close Files" && s.has(ui.SELECTED)
     s.click()
     assert s.bench.sent == 1
 }

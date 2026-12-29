@@ -51,6 +51,13 @@ or drops the bytes. An order never calls into Blood while Blood is running.
 
 Areas: `Gate`, `Chat`, `Files`, `Dialog`, `Shell`.
 
+## What screen readers hear
+
+`ui.web` makes elements of buttons, checkboxes and fields, with their state. Everything else is silent, also a text
+that a pane marks as live. So a pane shows what just happened with `look.status`, and after each step the loop compares
+`look.news(decl)` with that of the step before. It gives a text that is new or has changed to the page's `announce`, and
+leaves out empty ones.
+
 ## Places that the browser fills
 
 The numbers are in `message.blood`: composer 1, source editor 2, picture 3, camera 4. Declare them with `v.surface`.
