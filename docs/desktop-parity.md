@@ -91,10 +91,10 @@ Write these against the present page first, so that they describe the baseline a
 | | Check | Broken copy that must fail |
 | --- | --- | --- |
 | G1 | Drag to each edge: the window stays between the community list, bar, dock and right edge. A window resize, another app and a community switch recenter it. A maximized window and a phone do not drag. Wide to phone to wide leaves no offset. Both browsers, real pointer input | No limit. An offset kept on a phone |
-| G2 | Minimize and Close from each app: Close forgets a utility window after a reload, Minimize keeps it. Focus returns to the launcher. Double click maximizes and restores | Close that acts as Minimize |
+| G2 | Minimize and Close from each app: both show the desktop. For Files and Settings, Close empties `#dock` and Minimize leaves its content there. A reload cannot tell them apart, because every unlock starts at the desktop. Focus returns to the launcher. Double click maximizes and restores | Close that acts as Minimize |
 | G3 | In Chat, 1280 to 360 pixels with a room open, Back, choose a room, and wide again, with a draft and a filter set. Also at 720 and 721 pixels | Both panes hidden. The draft lost |
 | G4 | A browser notification for a message that the filter **Links** hides, in a community that is not on screen | `Reveal` ignored |
-| G5 | The `phone` and panel checks in Firefox, where the driver can set the size but not touch | The bottom sheet used today |
+| G5 | The `phone` and panel checks in Firefox, where the driver can set the size but not touch | The forced bottom sheet that the Chrome check already uses |
 
 G1 and G2 need a Blood model of position and size with the shell replayed against it, as [CONTRIBUTING.md](../CONTRIBUTING.md#model-verification-is-required) asks. G5 would be new coverage, not parity.
 
