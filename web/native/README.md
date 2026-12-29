@@ -81,8 +81,8 @@ While nobody of the community has answered, the dock stays and every app opens. 
 Settings and Apps, which are about this browser alone, and Chat for somebody who was let in before, with the messages
 saved here and nothing to press that would reach the community. The window of any other app says why it is empty.
 `Shell.may_do` names what can be done until then, and refuses the rest. `Client.joined` is an answer in this session, and
-`Client.kept` that there was one before and no refusal since. Somebody who is refused before they came in has no dock, and
-reads nothing after the next unlock either. Models: `waiting_tests.blood` and `desktop_rooms_tests.blood`.
+`Client.kept` that there was one before and no refusal since. A refusal ends both at once and is saved: the dock and
+every window go, late answers count for nothing, and nothing can be read after the next unlock either. Models: `waiting_tests.blood` and `desktop_rooms_tests.blood`.
 
 `desktop_over` closes with Escape or a press beside it, and the menu with any choice.
 
