@@ -109,10 +109,20 @@ async function automatic(path,site) {
     const testNames = ["desktop.txt","desktop.wasm","desktop.assets"];
     const testFiles = testNames.map(name => Uint8Array.fromBase64(document.getElementById(name).textContent));
     globalThis.testRelease = () => desktopRunning;
+    globalThis.testRequests = [];
+    const now = Date.now;
+    let next = false;
+    globalThis.testSixHoursLater = () => {
+      next = true;
+      Date.now = () => now() + 21610000;
+      testFiles[0] = Uint8Array.fromBase64(document.getElementById("next.txt").textContent);
+    };
     globalThis.fetch = async url => {
-      if (url === releasesAPI + "latest") return Response.json({id:1,draft:false,prerelease:false,
-        assets:testNames.map((name,i) => ({id:i+1,name,state:"uploaded",size:testFiles[i].length}))});
-      const index = testNames.findIndex((_,i) => url === releasesAPI + "assets/" + (i+1));
+      testRequests.push(url);
+      const start = next ? 30 : 20;
+      if (url === releasesAPI + "latest") return Response.json({id:start,draft:false,prerelease:false,
+        assets:testNames.map((name,i) => ({id:start+i,name,state:"uploaded",size:testFiles[i].length}))});
+      const index = testNames.findIndex((_,i) => url === releasesAPI + "assets/" + (start+i));
       if (index < 0) throw Error("Unexpected request");
       return new Response(testFiles[index]);
     };
@@ -122,21 +132,52 @@ async function automatic(path,site) {
   const page = file("auto.html");
   writeFileSync(page,copy);
   execFileSync("web/release-desktop",[page,file("key"),"2",file("auto")]);
-  const tags = ["desktop.txt","desktop.wasm","desktop.assets"].map(name =>
-    '<script type="application/octet-stream" id="' + name + '">' + readFileSync(file("auto/" + name)).toString("base64") + '</script>').join("");
+  // Same compatible image, two separately signed offers. An opted-out check only reads the manifest.
+  execFileSync("web/release-desktop",[page,file("key"),"3",file("manual")]);
+  const tags = ["desktop.txt","desktop.wasm","desktop.assets","next.txt"].map(name => {
+    const data = readFileSync(file(name === "next.txt" ? "manual/desktop.txt" : "auto/" + name));
+    return '<script type="application/octet-stream" id="' + name + '">' + data.toString("base64") + '</script>';
+  }).join("");
   writeFileSync(page,copy.replace('<script type="module">',() => tags + '<script type="module">'));
-  await drive("signed desktop on opening",async b => {
+  await drive("scheduled and manual signed desktop installs",async b => {
+    async function installed(release) {
+      for (let i = 0; i < 200 && await b.ask("testRelease()") !== release; i++) await pause(100);
+      assert.equal(await b.ask("testRelease()"),release);
+    }
+    // ui.web inserts a positioning stylesheet before the application's. Replacing it
+    // leaves the buttons in the document, but far outside the visible viewport.
+    async function press(name) {
+      const {x,y,width,height} = await b.place(name);
+      assert(await b.ask(`innerWidth > ${x+width/2} && innerHeight > ${y+height/2}`) && x >= 0 && y >= 0,
+        name + " outside the viewport after activation");
+      await b.press(name);
+    }
     await b.call("Page.navigate",{url:require("node:url").pathToFileURL(page).href});
     await b.fill("Community name","Lab");
     await b.fill("Your display name","Ada");
     await b.fill("Choose a password","synthetic look pass");
     await b.press("Create community");
     await b.place("Your profile");
-    for (let i = 0; i < 200 && await b.ask("testRelease()") !== 2; i++) await pause(100);
+    await installed(2);
+    await press("Settings");
+    await b.place("Update automatically: on");
+    await b.call("Input.dispatchMouseEvent",{type:"mouseWheel",x:600,y:550,deltaX:0,deltaY:1000});
+    await pause(400);
+    await press("Update automatically: on");
+    await b.place("Update automatically: off");
+    await b.ask("testSixHoursLater()");
+    await pause(1500);
+    assert.equal(await b.ask("testRequests.length"),4);
+    await press("Check for updates");
+    await b.place("Update desktop");
+    assert.equal(await b.ask("testRequests.length"),6);
     assert.equal(await b.ask("testRelease()"),2);
-    await b.press("Your profile");
-    await b.place("Settings");
+    await press("Update desktop");
+    await installed(3);
+    assert.equal(await b.ask("testRequests.length"),9);
+    await press("Update automatically: off");
+    await b.place("Update automatically: on");
     assert.deepEqual(b.errors,[]);
-  });
+  },{size:"1200,1400",dense:1});
 }
 check().finally(() => rmSync(dir,{recursive:true,force:true})).catch(error => { console.error(error); process.exitCode = 1; });
