@@ -212,93 +212,131 @@ async function check() {
     assert.equal((await first).status,stopAt === "desktop.txt" ? "failed" : "cancelled");
     assert.equal([...history.values()][0],body.replace("release 2","release 3"));
   }
-  // The onion reader must use the active Tor client even when GitHub and
-  // a local cache exist. A disconnect invalidates even the same line object.
+  // GitHub requests must only use the active Tor client. A disconnect invalidates even the same line object.
   history.clear();
   active.clear();
   late = false;
   home.tor = true;
-  site.onion = "a".repeat(56) + ".onion";
+  site.url = "github";
+  const api = "https://api.github.com/repos/moxiebytescode/arterial/releases/";
+  const raw = "https://raw.githubusercontent.com/moxiebytescode/arterial/refs/tags/arterial-assets-17/";
+  const assets = [...publicFiles].map(([name,data],i) => ({name,id:i+1,state:"uploaded",size:data.length,url:"https://invalid.example/"}));
+  const latest = {id:17,draft:false,prerelease:false,assets};
+  let listings = 0, redirect = false, status = 200, fallback = [];
   const calls = [];
   let interrupt, parts = {}, disconnect = false, optOut = false, aborted = false;
   const ready = up => { line.up = up; for (const changed of line.changed) changed(up); };
-  line.client = {async readRelease(address,name,most,signal) {
-    assert.equal(address,site.onion);
-    assert.equal(most,name === "desktop.txt" ? 2048 : 64 << 20);
+  line.client = {async readRelease(url,most,signal) {
     assert(!signal.aborted);
+    if (url === api+"latest") {
+      assert.equal(most,1 << 20);
+      listings++;
+      return {status:200,bytes:Buffer.from(JSON.stringify(latest))};
+    }
+    const file = assets.find(f => url === api+"assets/"+f.id || url === raw+f.name);
+    assert(file && file.size === most);
+    const {name} = file;
+    if (url === raw+name) fallback.push(name);
+    else if (redirect) {
+      if (optOut) run.cancel();
+      return {status:302,bytes:new Uint8Array()};
+    }
     calls.push(name);
     if (interrupt?.(name)) throw new DOMException("stream ended","NetworkError");
     if (disconnect) { ready(false); ready(true); }
     if (optOut) { run.cancel(); aborted = signal.aborted; }
-    return new Uint8Array(parts[name] ?? publicFiles.get(name));
+    return {status,bytes:new Uint8Array(parts[name] ?? publicFiles.get(name))};
   }};
   run = page();
-  const onion = async (intent,status,names) => {
+  const github = async (intent,status,names) => {
     calls.length = 0;
     assert.equal((await run(null,intent)).status,status);
     assert.deepEqual(calls,names);
   };
-  await onion("automatic","connecting",[]);
+  await github("automatic","connecting",[]);
   run.cancel();
   ready(true);
   await Promise.resolve();
   assert.equal(reconnects,0);
   ready(false);
-  await onion("automatic","connecting",[]);
+  await github("automatic","connecting",[]);
   ready(true);
   ready(true);
   await Promise.resolve();
   assert.equal(reconnects,1);
   const list = ["desktop.txt"], all = [...list,"desktop.wasm","desktop.assets"];
   optOut = true;
-  await onion("automatic","cancelled",list);
+  await github("automatic","cancelled",list);
   assert(aborted);
   optOut = false;
   parts = signed(body,scene.privateKey);
-  await onion("automatic","invalid",list);
+  await github("automatic","invalid",list);
   parts = {};
-  await onion("discover","available",list);
+  await github("discover","available",list);
   ready(false); ready(true);
-  await onion("manual","cancelled",[]);
+  await github("manual","cancelled",[]);
   disconnect = true;
-  await onion("automatic","failed",list);
+  await github("automatic","cancelled",list);
   disconnect = false;
-  await onion("discover","available",list);
+  await github("discover","available",list);
   parts = newer;
-  await onion("manual","available",list);
+  await github("manual","available",list);
   parts["desktop.assets"] = Buffer.from("different generation");
-  await onion("manual","invalid",all);
+  await github("manual","invalid",all);
   assert.equal(active.size,0);
   delete parts["desktop.assets"];
-  await onion("discover","available",list);
-  await onion("manual","updated",all);
+  await github("discover","available",list);
+  const pinned = listings;
+  await github("manual","updated",all);
+  assert.equal(listings,pinned);
+  redirect = true;
+  run = page();
+  await github("automatic","updated",all);
+  assert.deepEqual(fallback,all);
+  run = page();
+  optOut = true;
+  await github("automatic","cancelled",[]);
+  optOut = false;
+  assert.deepEqual(fallback,all);
+  status = 302;
+  await github("automatic","interrupted",list);
+  assert.deepEqual(fallback,[...all,...list]);
+  fallback = [];
+  redirect = false;
+  status = 404;
+  await github("automatic","interrupted",list);
+  assert.deepEqual(fallback,[]);
+  status = 200;
+  latest.draft = true;
+  await github("automatic","invalid",[]);
+  latest.draft = false;
   history.clear();
   run = page();
-  await onion("automatic","updated",all);
+  await github("automatic","updated",all);
   assert.equal(line.changed.size,0);
   for (const part of all) {
     run = page();
     const twice = all.slice();
     twice.splice(all.indexOf(part),0,part);
     interrupt = name => name === part && calls.filter(n => n === part).length === 1;
-    await onion("automatic","updated",twice);
+    await github("automatic","updated",twice);
     run = page();
     interrupt = name => name === part;
-    await onion("automatic","interrupted",twice.slice(0,all.indexOf(part)+2));
+    await github("automatic","interrupted",twice.slice(0,all.indexOf(part)+2));
   }
   interrupt = name => name !== "desktop.txt";
-  await onion("automatic","interrupted",[...list,"desktop.wasm","desktop.wasm"]);
+  await github("automatic","interrupted",[...list,"desktop.wasm","desktop.wasm"]);
   onWait = () => run.cancel();
-  await onion("automatic","cancelled",[...list,"desktop.wasm"]);
+  await github("automatic","cancelled",[...list,"desktop.wasm"]);
   onWait = () => history.set([...history.keys()][0],body.replace("release 2","release 4"));
-  await onion("automatic","cancelled",[...list,"desktop.wasm"]);
+  await github("automatic","cancelled",[...list,"desktop.wasm"]);
   history.clear();
   onWait = () => {};
   interrupt = null;
   reject = "throw";
-  await onion("automatic","activation",all);
+  await github("automatic","activation",all);
   reject = false;
-  delete site.onion;
+  delete site.url;
   home.tor = false;
   if (process.argv[2]) await automatic(process.argv[2],site);
   console.log("desktop release checks passed");

@@ -101,26 +101,26 @@ async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
   const prior = desktopOffered;
   desktopOffered = undefined;
   prior?.close();
-  const local = tor && (!releaseSite.onion || intent === "import" || (intent === "manual" && prior?.local));
-  const onion = tor && !local;
-  const line = onion ? torLine : null, client = line?.client, address = releaseSite.onion;
+  const local = tor && (releaseSite.url !== "github" || intent === "import" || (intent === "manual" && prior?.local));
+  const remote = tor && !local;
+  const line = remote ? torLine : null, client = line?.client;
   const controller = new AbortController();
   const abort = () => controller.abort();
   let unwatch;
-  const valid = () => allowed() && !controller.signal.aborted &&
-    (!onion || (line === torLine && client === line?.client && address === releaseSite.onion));
-  const ready = () => valid() && (!onion || desktopLineReady(line));
+  const pin = releaseSite.desktopKey;
+  const valid = () => allowed() && releaseSite.desktopKey === pin && !controller.signal.aborted &&
+    (!remote || (line === torLine && client === line?.client && releaseSite.url === "github"));
+  const ready = () => valid() && (!remote || desktopLineReady(line));
   const cancelled = () => !ready() || (intent === "automatic" && consent !== desktopOptOut);
   const close = () => {
     unwatch?.();
     if (cancelDesktopAutomatic === abort) cancelDesktopAutomatic = undefined;
   };
-  const pin = releaseSite.desktopKey;
   const key = "arterial.desktop.1." + pin;
-  let failure = "failed";
+  let failure = "failed", listing;
   try {
     if (intent === "manual" && prior && !prior.ready()) return result("cancelled");
-    if (onion) {
+    if (remote) {
       if (!ready()) {
         if (intent !== "automatic" || !line || consent !== desktopOptOut) return result("offline");
         retryDesktopOnConnect(line,valid);
@@ -130,21 +130,20 @@ async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
       // One additional stream for the entire check. A failed part is
       // read from byte zero against the original authenticated manifest.
       let retried = false;
-      readFile = async (name,most,expected) => {
-        if (!["desktop.txt","desktop.wasm","desktop.assets"].includes(name)) throw Error("Invalid onion request");
+      async function request(expected,url,most,asset = false) {
         for (;;) {
-          if (cancelled() || releaseSite.desktopKey !== pin ||
+          if (cancelled() ||
               (expected && localStorage.getItem(key) !== expected)) {
             failure = "cancelled";
             throw Error("Offer withdrawn");
           }
-          let bytes;
+          let response;
           try {
-            bytes = await client.readRelease(address,name,most,controller.signal);
+            response = await client.readRelease(url,most,controller.signal);
           } catch (error) {
-            if (error.name === "DataError") failure = "invalid";
+            if (cancelled() || error.name === "AbortError") { failure = "cancelled"; throw error; }
             if (error.name !== "NetworkError") throw error;
-            if (retried || cancelled()) {
+            if (retried) {
               failure = "interrupted";
               throw error;
             }
@@ -152,13 +151,26 @@ async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
             await new Promise(resolve => setTimeout(resolve,1000));
             continue;
           }
-          if (cancelled()) throw Error("Profile changed");
-          if (!(bytes instanceof Uint8Array) || bytes.length > most) {
-            failure = "invalid";
-            throw Error("Invalid onion response");
+          if (cancelled()) { failure = "cancelled"; throw Error("Profile changed"); }
+          const {status,bytes} = response;
+          if (status === 302 && asset) return null;
+          if (status !== 200) {
+            failure = "interrupted";
+            throw Error("GitHub release unavailable");
           }
+          if (!(bytes instanceof Uint8Array) || bytes.length > most) throw Error("Invalid GitHub response");
           return bytes;
         }
+      }
+      if (intent === "manual") listing = prior?.listing;
+      readFile = async (name,most,manifest) => {
+        if (!["desktop.txt","desktop.wasm","desktop.assets"].includes(name)) throw Error("Invalid desktop request");
+        const read = request.bind(null,manifest);
+        failure = "invalid";
+        listing ??= githubRelease(await read(releasesAPI + "latest",1 << 20));
+        const bytes = await listing(name,most,read);
+        failure = "failed";
+        return bytes;
       };
     }
     const files = intent === "import" ? await chooseDesktopFiles() : null;
@@ -166,7 +178,7 @@ async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
     if (cancelled()) return result("cancelled");
     if (intent === "automatic") cancelDesktopAutomatic = abort;
     // Wait for any earlier publisher before starting traffic. A queued check
-    // can still be withdrawn without contacting the mirror.
+    // can still be withdrawn without contacting GitHub.
     const exclusive = fn => navigator.locks.request(key,{signal:controller.signal},fn);
     const floor = await exclusive(() => localStorage.getItem(key));
     if (cancelled()) return result("cancelled");
@@ -175,7 +187,7 @@ async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
     if (local) readFile = await localDesktopReader(files,key);
     if (!readFile) return result("empty");
     const envelope = await readFile("desktop.txt",2048);
-    if (onion) failure = "invalid";
+    if (remote) failure = "invalid";
     const body = await signedText(envelope,pin);
     if (!body || cancelled()) return result(failure);
     failure = "failed";
@@ -190,7 +202,7 @@ async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
       return next;
     });
     if (cancelled()) return result("cancelled");
-    if (!offer) return result(onion ? "invalid" : "failed");
+    if (!offer) return result(remote ? "invalid" : "failed");
     target = Math.abs(offer);
     if (offer < 0) return result("restart-required");
     const current = offer === desktopRunning;
@@ -201,7 +213,7 @@ async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
       const digest = new Uint8Array(await crypto.subtle.digest("SHA-256",bytes));
       if (cancelled()) throw Error("Profile changed");
       if (!call("app_native_part",body,assets,bytes.length,digest)) {
-        if (onion) failure = "invalid";
+        if (remote) failure = "invalid";
         throw Error("Wrong desktop part");
       }
       return bytes;
@@ -225,12 +237,12 @@ async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
     }
     if (current) return result("current");
     if (discover) {
-      desktopOffered = {manifest,local,ready,close};
+      desktopOffered = {manifest,local,listing,ready,close};
       return result("available");
     }
 
     // Stage the verified bytes once and recheck the floor at commit.
-    if (onion) failure = "activation";
+    if (remote) failure = "activation";
     const assets = await stageDesktopAssets(data);
     if (assets.status !== "ready") return result("restart-required");
     let core, settled = false;

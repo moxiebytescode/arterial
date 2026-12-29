@@ -53,7 +53,7 @@ Object.assign(env,{
     }
     const consent = desktopOptOut;
     const tor = code >= 4, home = front, session = vault;
-    const line = tor && releaseSite?.onion ? torLine : null;
+    const line = tor && releaseSite?.url === "github" ? torLine : null;
     const intent = ["discover","manual","automatic","import"][tor ? code - 4 : code];
     queueMicrotask(() => bringDesktop(intent,tor,consent,home,session,line).catch(crash));
   },
@@ -120,17 +120,27 @@ async function openRelease() {
   if (Date.now() < nextDiscovery) throw Error("Please wait a minute before checking again");
   nextDiscovery = Date.now() + 60000;
   const bytes = await boundedRelease(await releaseRequest(releasesAPI + "latest"),1 << 20);
+  const read = githubRelease(bytes);
+  return checked((name,most) => read(name,most,async (url,limit,asset) => {
+    const answer = await releaseRequest(url,asset);
+    return answer && boundedRelease(answer,limit);
+  }));
+}
+
+// One stable listing per check. The transport belongs to the current profile,
+// including when an earlier signed offer is accepted with a fresh abort signal.
+function githubRelease(bytes) {
   const latest = JSON.parse(text.decode(bytes));
   const positive = n => Number.isSafeInteger(n) && n > 0;
   if (!positive(latest.id) || latest.draft !== false || latest.prerelease !== false || !Array.isArray(latest.assets))
     throw Error("No stable release");
-  return checked(async (name,most) => {
+  return async (name,most,request) => {
     const matches = latest.assets.filter(a => a.name === name), [file] = matches;
     if (matches.length !== 1 || file.state !== "uploaded" || !positive(file.id) || !positive(file.size) || file.size > most)
       throw Error("Missing or invalid release asset");
     // GitHub's asset endpoint can return bytes or redirect to a CDN without CORS.
-    const direct = await releaseRequest(releasesAPI + "assets/" + file.id,true);
-    const bytes = await boundedRelease(direct ?? await releaseRequest(releasesMirror + latest.id + "/" + name),file.size);
+    const direct = await request(releasesAPI + "assets/" + file.id,file.size,true);
+    const bytes = direct ?? await request(releasesMirror + latest.id + "/" + name,file.size,false);
     if (bytes.length !== file.size) throw Error("Incomplete release asset");
     if (file.digest != null) {
       const digest = new Uint8Array(await crypto.subtle.digest("SHA-256",bytes));
@@ -138,7 +148,7 @@ async function openRelease() {
       if (file.digest !== "sha256:" + hex) throw Error("Wrong release asset");
     }
     return bytes;
-  });
+  };
 }
 
 // The list is `signature BASE64`, a line break, and the text that the signature is for.
@@ -154,7 +164,7 @@ let desktopFile, sceneFile;
 async function bringDesktop(intent,tor,consent,home,session,line) {
   let result = {status:"failed"};
   try {
-    if (session !== vault || home !== front || (tor && releaseSite?.onion && line !== torLine))
+    if (session !== vault || home !== front || (tor && releaseSite?.url === "github" && line !== torLine))
       throw Error("Community changed");
     if (tor) {
       if (front?.tor === true && releaseSite?.desktopKey) result = await checkDesktopUpdate(null,intent,consent);

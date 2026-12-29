@@ -20,7 +20,7 @@ async function check() {
   const pin = key => key.export({type:"spki",format:"der"}).toString("base64");
   writeFileSync(file("key"),pair.privateKey.export({type:"pkcs8",format:"pem"}),{mode:0o600});
   const script = original.replace("const releaseSite = null;",
-    'const releaseSite = {url:"github",key:"' + pin(generateKeyPairSync("ed25519").publicKey) +
+    'const releaseSite = {url:"offline",key:"' + pin(generateKeyPairSync("ed25519").publicKey) +
     '",desktopKey:"' + pin(pair.publicKey) + '"};') + read("web/native/js/desktop_release.js") + `
     globalThis.requests = [];
     globalThis.fetch = async url => { if (url !== "http://127.0.0.1:9002/client") requests.push(String(url)); throw Error("unexpected fetch"); };
@@ -61,7 +61,7 @@ async function check() {
     let elapsed = 0;
     Date.now = () => actual() + elapsed;
     globalThis.advance = () => { elapsed += 21610000; };
-    // A controlled onion endpoint. Keep a good copy outside the cache,
+    // A controlled GitHub endpoint. Keep a good copy outside the cache,
     // then damage the cache so a silent local fallback cannot pass.
     globalThis.mirrorReads = [];
     const lockKey = "arterial.desktop.1." + releaseSite.desktopKey;
@@ -76,21 +76,33 @@ async function check() {
       return [held,pending].map(list => list.filter(lock => lock.name === lockKey).length);
     };
     globalThis.hasWriter = busy;
+    function githubFixture(files,read) {
+      const names = ["desktop.txt","desktop.wasm","desktop.assets"];
+      torLine.client.readRelease = async (url,most,signal) => {
+        if (url === releasesAPI + "latest") {
+          const assets = names.map((name,i) => ({name,id:i+1,state:"uploaded",size:files[name].length}));
+          return {status:200,bytes:utf8.encode(JSON.stringify({id:17,draft:false,prerelease:false,assets}))};
+        }
+        const name = names.find((_,i) => url === releasesAPI + "assets/" + (i+1));
+        if (!name || most !== files[name].length) throw Error("unexpected GitHub request");
+        mirrorReads.push(name);
+        return {status:200,bytes:await read(name,signal)};
+      };
+    }
     globalThis.stallMirror = async envelope => {
       const files = await desktopCache(lockKey);
       files["desktop.assets"][0] ^= 1; // Undo fixture damage in this reader only.
-      releaseSite.onion = "a".repeat(56) + ".onion";
+      releaseSite.url = "github";
       torLine.up = true;
       torLine.paused = false;
-      torLine.client.readRelease = async (_address,name,_most,signal) => {
-        mirrorReads.push(name);
-        if (name === "desktop.txt") return Uint8Array.fromBase64(envelope);
+      files["desktop.txt"] = Uint8Array.fromBase64(envelope);
+      githubFixture(files,(name,signal) => {
         if (mirrorReads.length !== 2) return files[name];
         return new Promise((_,reject) => {
           globalThis.interrupt = () => reject(new DOMException("stream ended","NetworkError"));
           signal.addEventListener("abort",() => reject(signal.reason));
         });
-      };
+      });
       advance();
     };
     globalThis.mirror = async (envelope,input) => {
@@ -103,16 +115,12 @@ async function check() {
         await damage();
       }
       globalThis.stopMirror = () => {
-        delete releaseSite.onion;
+        releaseSite.url = "offline";
         mirrorReads.length = 0;
       };
-      releaseSite.onion = "a".repeat(56) + ".onion";
+      releaseSite.url = "github";
       torLine.up = false;
-      torLine.client.readRelease = async (address,name) => {
-        mirrorReads.push(name);
-        if (address !== releaseSite.onion) throw Error("wrong onion");
-        return files[name];
-      };
+      githubFixture(files,name => files[name]);
       globalThis.connectMirror = () => {
         torLine.up = true;
         torLine.paused = false;
