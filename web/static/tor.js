@@ -107,7 +107,7 @@ function torClient(config, carrier, changed, heard, paused) {
     }
   }
   function attempt(n) {
-    let tor, handle, gone = false;
+    let tor, handle, snapshot, gone = false;
     const profile = vault;
     // Disk and the volunteer race. Deliver the result once both the client and
     // the read are ready. Blood ignores it once directory requests are decided.
@@ -160,6 +160,8 @@ function torClient(config, carrier, changed, heard, paused) {
         },
         host_relay: (p,size) => { link.send(bytes(p,size).slice()); },
         host_event: (k,i,p,size) => {
+          // Only tor_circuits replies synchronously. Never forward it to a peer or storage.
+          if (k === 9) { snapshot = JSON.parse(text.decode(bytes(p,size))); return; }
           const data = bytes(p,size).slice();
           queueMicrotask(() => event(k,i,data));
         }
@@ -193,6 +195,13 @@ function torClient(config, carrier, changed, heard, paused) {
         if (current === self) current = null;
         link.close();
       },
+      circuits() {
+        if (!usable()) return [];
+        // A missing or unreadable diagnostic must never tell the dialer the link failed.
+        try { tor.tor_circuits?.(handle); return snapshot ?? []; }
+        catch { return []; }
+        finally { snapshot = undefined; }
+      },
       ask: (name, ...args) => usable() ? invoke(name,handle,...args) : 0
     };
     return self;
@@ -206,6 +215,7 @@ function torClient(config, carrier, changed, heard, paused) {
   });
   const ask = (...args) => current?.ask(...args) || 0;
   return {
+    circuits: () => current?.circuits() ?? [],
     get stage() {
       if (ended || current) return "";
       if (stage === "drop") return "Waiting before the next attempt";

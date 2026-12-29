@@ -1,0 +1,85 @@
+/// One three-relay circuit. The last handshake is with the onion service.
+/// Closing at any step removes the row. A new attempt starts from scratch.
+namespace tor
+
+@derive(Copy, Eq, Hash, Show)
+enum RouteView { Hidden, Entry, Middle, Complete }
+@derive(Copy, Eq, Show)
+enum RouteStep { Confirm, Close }
+@derive(Copy)
+struct RouteModel {}
+impl verify.Named<RouteStep> for RouteModel { fn action_name(_m: Self, a: RouteStep) -> str { "$a" } }
+impl verify.Model<RouteView, RouteStep> for RouteModel {
+    fn init(_m: Self, mut out: Vec<RouteView>) { out.push(.Hidden) }
+    fn actions(_m: Self, s: RouteView, mut out: Vec<RouteStep>) {
+        out.push(.Confirm)
+        if s != .Hidden { out.push(.Close) }
+    }
+    fn step(_m: Self, s: RouteView, a: RouteStep) -> Option<RouteView> {
+        if a is .Close { return if s == .Hidden { .None } else { .Some(.Hidden) } }
+        .Some(match s { .Hidden => .Entry, .Entry => .Middle, .Middle | .Complete => .Complete })
+    }
+}
+
+struct RouteClient { c: Client, stale: bool }
+fn RouteClient.new(stale: bool) -> RouteClient {
+    let config = Config { authorities: [[1; 20]], entry: [1; 32], entry_addr: [127, 0, 0, 1], entry_port: 1, bridge: .Some([1; 20]) }
+    let c = Client.start(config, [9; 32], 0)
+    c.tls.stage = .Open
+    c.link = .Open
+    c.open_circuit(.Meeting(42), [places_relay(1, [1; 32]), places_relay(2, [2; 32]), places_relay(3, [3; 32])])
+    RouteClient { c, stale }
+}
+impl verify.Sut<RouteView, RouteStep> for RouteClient {
+    fn reset(mut p: Self) { p = RouteClient.new(p.stale) }
+    fn apply(mut p: Self, a: RouteStep) fails { verify.Refused } {
+        if a is .Close {
+            if p.c.circuits[0].hops.is_empty() { fail verify.Refused {} }
+            if !p.stale { p.c.circuits[0].dead = true }
+        } else {
+            if p.c.circuits[0].dead { p = RouteClient.new(p.stale) }
+            p.c.circuits[0].hops.push(Hop.relay(std.rand.stream_bytes(1, 72)))
+        }
+    }
+    fn observe(p: Self) -> RouteView {
+        let rows = p.c.circuit_snapshot()
+        if rows.is_empty() { return .Hidden }
+        assert rows.len() == 1 && rows[0].purpose == "Rendezvous"
+        let hops = rows[0].hops
+        assert hops[0].role == "Bridge" && hops[0].relay == ""
+        if hops.len() == 1 { assert rows[0].building; return .Entry }
+        assert hops[1].role == "Middle" && hops[1].relay == "02020202"
+        if hops.len() == 2 { assert rows[0].building; return .Middle }
+        assert !rows[0].building && hops.len() == 3 && hops[2].role == "Rendezvous" && hops[2].relay == "03030303"
+        .Complete
+    }
+}
+
+test "circuit snapshot shows confirmed local hops and forgets closed circuits" {
+    let spec = verify.spec<RouteModel, RouteView, RouteStep>(RouteModel {})
+    let space = spec.explore(.{ name: "circuit snapshot" })
+    let p = RouteClient.new(false)
+    spec.try_conform(space, mut p, .{ name: "circuit snapshot" }).assert_proved()
+    p = RouteClient.new(true)
+    verify.breaks("kept a closed circuit", spec.try_conform(space, mut p, .{ name: "circuit snapshot" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "circuit snapshot bounds directory rows and hides them while the bridge is down" {
+    let p = RouteClient.new(false)
+    for i in 1..30u64 {
+        p.c.load_directory()
+        p.c.circuits[i].hops.push(Hop.relay(std.rand.stream_bytes(i, 72)))
+    }
+    let rows = p.c.circuit_snapshot()
+    assert rows.len() == 24
+    for row in rows {
+        assert row.purpose == "Directory" && !row.building
+        assert row.hops.len() == 1 && row.hops[0].role == "Bridge" && row.hops[0].relay == ""
+    }
+    p.c.lose_volunteer()
+    assert p.c.circuit_snapshot().is_empty()
+    assert p.c.replace_volunteer()
+    assert p.c.circuit_snapshot().len() == 24
+    p.c.broken = true
+    assert p.c.circuit_snapshot().is_empty()
+}

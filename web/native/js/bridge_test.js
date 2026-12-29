@@ -83,3 +83,19 @@ test("caught: a refused font that ends the page",async () => {
   assert.equal(canvas.split(".catch(console.warn)").length,2);
   assert.notStrictEqual(await look(canvas.replace(".catch(console.warn)",""),[],refused),"draw shows");
 });
+
+test("the open Tor panel reads current hops and drops them on loss, pause or community switch",() => {
+  let open = false, reads = 0;
+  const read = Function("nativeUi","call","return " + /function nativeCircuits[^]*?\n}/.exec(text)[0])({tab:1n},() => open);
+  const home = {tab:1n,tor:true}, line = {up:true,client:{circuits:() => [++reads]}};
+  assert.deepEqual(read(home,line),[]);
+  open = true;
+  assert.deepEqual(read(home,line),[1]);
+  assert.deepEqual(read(home,line),[2]);
+  assert.deepEqual(read(home,{...line,paused:true}),[]);
+  assert.deepEqual(read(home,{...line,up:false}),[]);
+  assert.deepEqual(read({...home,tab:2n},line),[]);
+  assert.deepEqual(read({...home,tor:false},line),[]);
+  assert.deepEqual(read(null,line),[]);
+  assert.equal(reads,2);
+});

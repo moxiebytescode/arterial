@@ -133,13 +133,19 @@ function nativeSeasons() {
   return found;
 }
 
+// One Tor client serves the profile. Read it afresh for the visible Tor community only.
+function nativeCircuits(home,line) {
+  if (!home?.tor || home.tab !== nativeUi.tab || !line?.up || line.paused) return [];
+  return call("app_native_wants_circuits",nativeUi.canvas,home.tab) ? line.client?.circuits?.() ?? [] : [];
+}
+
 // What the desktop shows and only the page knows. Compared as text, so that nothing is drawn again for the same facts.
 function nativeFacts() {
   if (stopped || !nativeUi.canvas) return;
   const typing = document.documentElement.hasAttribute("data-short") && document.activeElement?.matches("#access textarea, #access-overlay textarea");
   const facts = [clock.textContent, matchMedia("(pointer: coarse)").matches, !!typing, JSON.stringify(front?.onion() || ""),
     JSON.stringify({mark:String(front?.auth.rev ?? ""),has_invites:!!front?.auth.invites?.length,
-      seasons:nativeSeasons(),keys:!!vault?.used,tor:nativeUi.tor,by:introduction().by ?? "",...nativeAttempt(front?.tor && torLine)})];
+      seasons:nativeSeasons(),keys:!!vault?.used,tor:nativeUi.tor,by:introduction().by ?? "",circuits:nativeCircuits(front,torLine),...nativeAttempt(front?.tor && torLine)})];
   if (JSON.stringify(facts) === nativeUi.facts) return;
   nativeUi.facts = JSON.stringify(facts);
   const [time,coarse,short,onion,about] = facts;
@@ -336,6 +342,7 @@ openNativeBanner = (home,id) => {
   showHome = home => {
     behind(home);
     if (stopped || !tab) return;
+    if (nativeUi.tab !== tab) nativeUi.facts = "";
     nativeUi.tab = tab;
     nativeCall("show",nativeUi.canvas,tab);
     nativeSecond();
