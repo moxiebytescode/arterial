@@ -287,7 +287,7 @@ test "functions call each other in any order, and circles are refused" {
 enum Limit { Source, Memory, Labels, Steps }
 
 /// Of the source's length and the labels: 0 little, 1 all that ABI.md allows, 2 one byte more. Of the memory and the steps: 0 little,
-/// 1 without an end. `status` is the promise.
+/// 1 about twice what ABI.md allows. `status` is the promise.
 @derive(Copy, Eq, Hash, Show)
 struct Use { source: u64, memory: u64, labels: u64, steps: u64, status: u32 }
 
@@ -305,14 +305,16 @@ fn more(u: Use, a: Limit) -> Use {
 }
 
 @derive(Copy)
-struct Limits {}
+struct Appetite {}
 
-impl verify.Named<Limit> for Limits { fn action_name(_m: Self, a: Limit) -> str { "$a" } }
+impl verify.Named<Limit> for Appetite { fn action_name(_m: Self, a: Limit) -> str { "$a" } }
 
-impl verify.Model<Use, Limit> for Limits {
+impl verify.Model<Use, Limit> for Appetite {
     fn init(_m: Self, mut out: Vec<Use>) { out.push(LITTLE) }
-    fn actions(_m: Self, _s: Use, mut out: Vec<Limit>) {
-        for a in [Limit.Source, .Memory, .Labels, .Steps] { out.push(a) }
+    fn actions(_m: Self, s: Use, mut out: Vec<Limit>) {
+        // An app that has everything already can only stay as it is.
+        for a in [Limit.Source, .Memory, .Labels, .Steps] { if more(s, a) != s { out.push(a) } }
+        if out.len() == 0 { out.push(.Steps) }
     }
     fn step(_m: Self, s: Use, a: Limit) -> Option<Use> {
         let n = more(s, a)
@@ -322,16 +324,15 @@ impl verify.Model<Use, Limit> for Limits {
     }
 }
 
-/// `forgets` stands for an evaluator without that limit: it never gets to see that the app passes it.
-@derive(Copy)
-struct Glutton { s: Use, forgets: Option<Limit> = .None }
+/// Runs the same apps with every set of limits. A broken copy is the real evaluator with one limit set wrong.
+struct Glutton { s: Use, most: Limits = Limits {} }
 
 fn hungry(u: Use) -> str {
     let app = "fn app(state: u64, event: u64) -> u64 {\n"
-    if u.memory == 1 { app.push("let i = 0u64\nwhile i < 1000 { let x = [event; 60000]; i += x[1] + 1 }\n") }
+    if u.memory == 1 { app.push("let x = [event; 800000]\nlet y = [event; 800000]\nlet z = [event; 800000]\nui.number(x[1] + y[1] + z[1])\n") }
     if u.labels > 0 { app.push("for i in 0..32 { ui.text(\"${std.text.repeat("x", 1024)}\") }\n") }
     if u.labels == 2 { app.push("ui.text(\"x\")\n") }
-    if u.steps == 1 { app.push("while true {}\n") }
+    if u.steps == 1 { app.push("let i = 0u64\nwhile i < 40000 { i += 1 }\n") }
     app.push("state }")
     if u.source > 0 { app.push(std.text.repeat(" ", 65535 + u.source - app.len())) }
     app
@@ -341,25 +342,134 @@ impl verify.Sut<Use, Limit> for Glutton {
     fn reset(mut g: Self) { g.s = LITTLE }
     fn apply(mut g: Self, a: Limit) fails { verify.Refused } {
         g.s = more(g.s, a)
-        let seen = g.s
-        match g.forgets {
-            .Some(.Source) => seen.source = std.num.min(seen.source, 1)
-            .Some(.Memory) => seen.memory = 0
-            .Some(.Labels) => seen.labels = std.num.min(seen.labels, 1)
-            .Some(.Steps) => seen.steps = 0
-            .None => ()
-        }
-        g.s.status = answer(std.bytes.of_str(hungry(seen)), 0, 0).status.code()
+        g.s.status = answer_within(std.bytes.of_str(hungry(g.s)), 0, 0, g.most).status.code()
     }
     fn observe(g: Self) -> Use { g.s }
 }
 
 test "every limit may be reached and none passed" {
-    let spec = verify.spec<Limits, Use, Limit>(Limits {})
+    let spec = verify.spec<Appetite, Use, Limit>(Appetite {})
     let g = Glutton { s: LITTLE }
     conforms(spec, mut g, "limits").assert_proved()
-    for forgets in [Limit.Source, .Memory, .Labels, .Steps] {
-        g.forgets = .Some(forgets)
-        verify.breaks("forgets $forgets", conforms(spec, mut g, "limits"), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    for (name, most) in [
+        ("a source one byte longer", Limits { source: 65537 })
+        ("twice the memory", Limits { memory: 33554432 })
+        ("a byte more of labels", Limits { labels: 32769 })
+        ("ten times the steps", Limits { steps: 1000000 })
+    ] {
+        g.most = most
+        verify.breaks(name, conforms(spec, mut g, "limits"), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+// Five: the size of functions. The loops and branches count in each function and in the whole source, the length only
+// in each function. A source that is refused stays refused, whatever follows.
+
+/// `Half` writes half of the branches that a function may have, `Long` over half of its words. The next four write one
+/// branch each, and `Words` only the names of some.
+@derive(Copy, Eq, Show)
+enum Write { Half, Long, If, Is, LetElse, BlockElse, Words, Next }
+
+/// `branches` and `long` in the last function, `all` in the source.
+@derive(Copy, Eq, Hash, Show)
+struct Written { functions: u64, branches: u64, long: u64, all: u64, longs: u64, refused: bool }
+
+const EMPTY: Written = Written { functions: 1, branches: 0, long: 0, all: 0, longs: 0, refused: false }
+
+@derive(Copy)
+struct Sizes {}
+
+impl verify.Named<Write> for Sizes { fn action_name(_m: Self, a: Write) -> str { "$a" } }
+
+impl verify.Model<Written, Write> for Sizes {
+    fn init(_m: Self, mut out: Vec<Written>) { out.push(EMPTY) }
+    fn actions(_m: Self, s: Written, mut out: Vec<Write>) {
+        // One step into a refusal is enough, and single branches matter only where they tip it.
+        if s.refused || s.branches == 256 { out.push(.Words) }
+        if s.refused { return }
+        out.push(.Half)
+        if s.all == 0 && s.longs < 2 { out.push(.Long) }
+        if s.branches == 256 || s.all == 1024 { for a in [Write.If, .Is, .LetElse, .BlockElse] { out.push(a) } }
+        if s.functions < 5 && s.branches != 128 { out.push(.Next) }
+    }
+    fn step(_m: Self, s: Written, a: Write) -> Option<Written> { .Some(wrote(s, a)) }
+}
+
+fn wrote(s: Written, a: Write) -> Written {
+    let n = s
+    match a {
+        .Half => { n.branches += 128; n.all += 128 }
+        .Long => { n.long += 1; n.longs += 1 }
+        .If | .Is | .LetElse | .BlockElse => { n.branches += 1; n.all += 1 }
+        .Words => ()
+        .Next => { n.functions += 1; n.branches = 0; n.long = 0 }
+    }
+    n.refused = s.refused || n.branches > 256 || n.all > 1024 || n.long > 1
+    n
+}
+
+/// Mistakes in the counting itself. The others are wrong limits.
+@derive(Copy, Eq)
+enum Miscount { No, MissesIs, MissesLetElse, NeverStartsAgain, StartsAllAgain }
+
+/// Writes the source and lets the real count judge it. Only `refused` comes from there.
+struct Author { src: str = "", s: Written, most: Limits = Limits {}, miscount: Miscount = .No }
+
+const HEAD: str = "fn f(event: u64) {\nlet b = false\n"
+
+/// `check_size` with a mistake, around the real count of each token.
+fn miscounted(src: str, most: Limits, miscount: Miscount) -> bool {
+    let size = Size {}
+    for t in (try blood.parse_lex_for_parse(src)).ok() ?? [] {
+        if miscount is .MissesIs && t.kind is .Context { k: .Is } { continue }
+        if miscount is .MissesLetElse && t.kind is .Keyword { k: .Else } { continue }
+        let before = size.branches
+        size.take(t)
+        if t.kind is .Keyword { k: .Fn } {
+            if miscount is .NeverStartsAgain { size.branches = before }
+            if miscount is .StartsAllAgain { size.all_branches = 0 }
+        }
+        if size.wrong(most) is .Some(_) { return true }
+    }
+    false
+}
+
+impl verify.Sut<Written, Write> for Author {
+    fn reset(mut w: Self) { w.src = HEAD.clone(); w.s = EMPTY }
+    fn apply(mut w: Self, a: Write) fails { verify.Refused } {
+        w.s = wrote(w.s, a)
+        w.src.push(match a {
+            .Half => std.text.repeat("if b {} else {}\n", 128)
+            .Long => std.text.repeat("b = b\n", 1500)
+            .If => "if b {}\n"
+            .Is => "b = event is 3\n"
+            .LetElse => "let 1 = event else { return }\n"
+            .BlockElse => "let 1 = { event } else { return }\n"
+            .Words => "let s = \"if is else for\" // if is else for\n"
+            .Next => "}\n$HEAD"
+        })
+        w.s.refused = if w.miscount is .No { (try check_size(w.src, w.most)).ok() is .None } else { miscounted(w.src, w.most, w.miscount) }
+    }
+    fn observe(w: Self) -> Written { w.s }
+}
+
+test "a function and a source are refused at their size, and each function starts again" {
+    let spec = verify.spec<Sizes, Written, Write>(Sizes {})
+    let w = Author { s: EMPTY }
+    conforms(spec, mut w, "sizes").assert_proved()
+    for (name, most, miscount) in [
+        ("no limit for a function", Limits { branches: 1000000 }, Miscount.No)
+        ("one more in a function", Limits { branches: 257 }, .No)
+        ("no limit for the source", Limits { all_branches: 1000000 }, .No)
+        ("one more in the source", Limits { all_branches: 1025 }, .No)
+        ("no limit for the length", Limits { words: 1000000 }, .No)
+        ("does not count is", Limits {}, .MissesIs)
+        ("does not count let else", Limits {}, .MissesLetElse)
+        ("a new function goes on counting", Limits {}, .NeverStartsAgain)
+        ("a new function forgets the source", Limits {}, .StartsAllAgain)
+    ] {
+        w.most = most
+        w.miscount = miscount
+        verify.breaks(name, conforms(spec, mut w, "sizes"), .{ kind: .Some(.ConformDrift) }).assert_caught()
     }
 }

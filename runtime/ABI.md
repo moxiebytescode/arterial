@@ -62,7 +62,8 @@ Groups are always balanced.
 With any other status each record is a message, and there is at least one:
 `u32` line, `u32` column, `u32` text length in bytes, then the text in UTF-8.
 Line and column count from 1, the column in bytes. Both are 0 if the place is unknown.
-A trap names the place where the program was, and the step limit at least the function. Labels and messages contain what the author wrote. Show them as text, never as HTML.
+A trap names the place where the program was. So does the step limit, or the beginning of the function if the last step
+was a jump. Labels and messages contain what the author wrote. Show them as text, never as HTML.
 
 | Status | Meaning |
 | --- | --- |
@@ -80,6 +81,7 @@ A trap names the place where the program was, and the step limit at least the fu
 | --- | --- |
 | Source | 65,536 bytes |
 | Functions | 64 |
+| Words and signs in one function | 8,192 |
 | Loops and branches in one function | 256 |
 | Loops and branches in the source | 1,024 |
 | Steps in one frame | 100,000 |
@@ -90,8 +92,9 @@ A trap names the place where the program was, and the step limit at least the fu
 | All labels | 32,768 bytes |
 | Messages | 8, of 1,024 bytes each |
 
-Loops and branches are `if`, `match`, `for`, `while`, `loop`, `&&`, `||`, `?` and `??`. The compiler's work on a function
-grows with the square of them. A function can lower its own number of steps with `@budget`, not raise it.
+Loops and branches are `if`, `match`, `for`, `while`, `loop`, `is`, `&&`, `||`, `?`, `??` and the `else` of a `let`. Words and
+signs are the tokens of Blood's lexer, so `+=` is two. The compiler's work on a function grows with the square of these.
+A function can lower its own number of steps with `@budget`, not raise it.
 
 ## State
 
@@ -103,8 +106,8 @@ The evaluator keeps nothing between calls. The caller holds the source and the s
 4. To draw again without a press, use event 0. The caller decides if edited source starts at state 0 or keeps the state.
 
 The step limit covers only the running program, not the compiler. The largest sources in `runtime/check` take up to about
-2 seconds and 128 MiB in Chrome on a busy machine, and there may be slower ones. Run the module in a Worker, and end the
-Worker if an answer takes too long.
+1.3 seconds and 110 MiB in Chrome, longer on a busy machine, and there may be slower ones. Run the module in a Worker, and
+end the Worker if an answer takes too long.
 
 The stack has 16 MiB below all other memory, so a call that needs more throws and overwrites nothing. The memory ends at
 256 MiB: `blood_alloc` then answers 0, and a call that needs more throws. If a call throws, drop the instance and make a
