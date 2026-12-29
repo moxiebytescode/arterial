@@ -53,32 +53,85 @@ async function localDesktopReader(files,key) {
   };
 }
 
+// A cold automatic check leaves no lock or download pending. Only the
+// original session may request another decision from Blood on first connect.
+let stopDesktopRetry;
+function retryDesktopOnConnect(line,valid) {
+  const stop = () => {
+    line.changed.delete(ready);
+    if (stopDesktopRetry === stop) stopDesktopRetry = undefined;
+    if (cancelDesktopAutomatic === stop) cancelDesktopAutomatic = undefined;
+  };
+  function ready(up) {
+    if (!up || line.paused || line.invite) return;
+    line.changed.delete(ready);
+    queueMicrotask(() => {
+      if (stopDesktopRetry !== stop) return;
+      stop();
+      if (valid() && line.up && !line.paused && !line.invite) act("update-connected","");
+    });
+  }
+  stopDesktopRetry = cancelDesktopAutomatic = stop;
+  line.changed.add(ready);
+}
+
 async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
-  const local = readFile === null;
-  const home = front;
-  const allowed = () => home && home === front && home.tor === local && !stopped;
-  const cancelled = () => !allowed() || (intent === "automatic" && consent !== desktopOptOut);
+  const tor = readFile === null, home = front, session = vault;
+  const allowed = () => home && home === front && session === vault && home.tor === tor && !stopped;
   let target = 0;
   const result = status => ({status,release:desktopRunning,target});
-  if (!["discover","manual","automatic"].includes(intent) && !(local && intent === "import")) return result("failed");
+  if (!["discover","manual","automatic"].includes(intent) && !(tor && intent === "import")) return result("failed");
   if (!allowed() || !releaseSite?.desktopKey || releaseSite.desktopKey === releaseSite.key) return result("failed");
+  stopDesktopRetry?.();
+  const prior = desktopOffered;
+  desktopOffered = undefined;
+  prior?.close();
+  const local = tor && (!releaseSite.onion || intent === "import" || (intent === "manual" && prior?.local));
+  const onion = tor && !local;
+  const line = onion ? torLine : null, client = line?.client, address = releaseSite.onion;
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  const changed = up => { if (!up) abort(); };
+  const valid = () => allowed() && !controller.signal.aborted &&
+    (!onion || (line === torLine && client === line?.client && address === releaseSite.onion));
+  const ready = () => valid() && (!onion || (line?.up && !line.paused && !line.invite));
+  const cancelled = () => !ready() || (intent === "automatic" && consent !== desktopOptOut);
+  const close = () => {
+    line?.changed.delete(changed);
+    if (cancelDesktopAutomatic === abort) cancelDesktopAutomatic = undefined;
+  };
   const key = "arterial.desktop.1." + releaseSite.desktopKey;
   try {
+    if (intent === "manual" && prior && !prior.ready()) return result("cancelled");
+    if (onion) {
+      if (!ready()) {
+        if (intent !== "automatic" || !line || consent !== desktopOptOut) return result("offline");
+        retryDesktopOnConnect(line,valid);
+        return result("connecting");
+      }
+      line.changed.add(changed);
+      if (intent === "automatic") cancelDesktopAutomatic = abort;
+      readFile = async (name,most) => {
+        if (cancelled() || !["desktop.txt","desktop.wasm","desktop.assets"].includes(name)) throw Error("Invalid onion request");
+        const bytes = await client.readRelease(address,name,most,controller.signal);
+        if (cancelled() || !(bytes instanceof Uint8Array) || bytes.length > most) throw Error("Invalid onion response");
+        return bytes;
+      };
+    }
     const files = intent === "import" ? await chooseDesktopFiles() : null;
     if (intent === "import" && !files) return result("cancelled");
     const checked = await navigator.locks.request(key,async () => {
       if (cancelled()) return result("cancelled");
       // A press consents to the exact signed body last offered in this page.
       // The shared high-water mark can advance independently in another tab.
-      const accepted = desktopOffered;
-      desktopOffered = undefined;
+      const accepted = prior?.manifest;
       desktopRunning ??= call("app_native_builtin");
       if (!desktopRunning) return result("failed");
       if (local) readFile = await localDesktopReader(files,key);
       if (!readFile) return result("empty");
       const envelope = await readFile("desktop.txt",2048);
       const body = await signedText(envelope,releaseSite.desktopKey);
-      if (!body || !allowed()) return result("failed");
+      if (!body || cancelled()) return result("failed");
       const seen = localStorage.getItem(key) ?? "";
       const offer = call("app_native_offer",body,utf8.encode(seen),desktopRunning);
       if (!offer) return result("failed");
@@ -95,15 +148,15 @@ async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
       }
       if (offer === desktopRunning) return result("current");
       if (files || intent === "discover" || (intent === "manual" && accepted !== manifest)) {
-        desktopOffered = manifest;
+        desktopOffered = {manifest,local,ready,close};
         return result("available");
       }
 
       async function part(name,assets) {
-        if (!allowed()) throw Error("Profile changed");
+        if (cancelled()) throw Error("Profile changed");
         const bytes = await readFile(name,64 << 20);
         const digest = new Uint8Array(await crypto.subtle.digest("SHA-256",bytes));
-        if (!allowed() || !call("app_native_part",body,assets,bytes.length,digest)) throw Error("Wrong desktop part");
+        if (cancelled() || !call("app_native_part",body,assets,bytes.length,digest)) throw Error("Wrong desktop part");
         return bytes;
       }
       binary ??= await part("desktop.wasm",0);
@@ -157,5 +210,10 @@ async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
         await new Promise(resolve => setTimeout(resolve,250));
       }
     } finally { rollback(); }
-  } catch { return result("failed"); }
+  } catch {
+    return result(intent === "automatic" && consent !== desktopOptOut ? "cancelled" : "failed");
+  } finally {
+    // Keep observing the connection only while a manual offer is visible.
+    if (desktopOffered?.close !== close) close();
+  }
 }

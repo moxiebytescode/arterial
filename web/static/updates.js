@@ -2,7 +2,7 @@
 // A release is a Wasm module that imports nothing. It sees only the bytes lent to it here and answers with bytes,
 // so it can reach neither the profile, the keys, the network nor the page.
 const running = new Map();
-let desktopOptOut = 0;
+let desktopOptOut = 0, cancelDesktopAutomatic;
 let slots = 0, viewAnswer;
 
 // Throws if the module is no release. Nothing of it is on screen before Blood says so.
@@ -46,11 +46,16 @@ Object.assign(env,{
   host_view_stop: slot => { running.delete(slot); },
   host_desktop_fetch(code) {
     // Invalidate even a queued automatic check if the preference changes.
-    if (code === 8) { desktopOptOut++; return; }
+    if (code === 8) {
+      desktopOptOut++;
+      cancelDesktopAutomatic?.();
+      return;
+    }
     const consent = desktopOptOut;
-    const local = code >= 4;
-    const intent = ["discover","manual","automatic","import"][local ? code - 4 : code];
-    queueMicrotask(() => bringDesktop(intent,local,consent).catch(crash));
+    const tor = code >= 4, home = front, session = vault;
+    const line = tor && releaseSite?.onion ? torLine : null;
+    const intent = ["discover","manual","automatic","import"][tor ? code - 4 : code];
+    queueMicrotask(() => bringDesktop(intent,tor,consent,home,session,line).catch(crash));
   },
   host_view_fetch(attempt, name, n, size) {
     const file = string(name,n);
@@ -146,17 +151,19 @@ async function signedText(bytes,publicKey = releaseSite.key) {
 
 // Each list pins one reader. A failed discovery must never apply an earlier desktop offer.
 let desktopFile, sceneFile;
-async function bringDesktop(intent,local,consent) {
+async function bringDesktop(intent,tor,consent,home,session,line) {
   let result = {status:"failed"};
   try {
-    if (local) {
+    if (session !== vault || home !== front || (tor && releaseSite?.onion && line !== torLine))
+      throw Error("Community changed");
+    if (tor) {
       if (front?.tor === true && releaseSite?.desktopKey) result = await checkDesktopUpdate(null,intent,consent);
     } else {
       requireStandard();
       if (desktopFile && releaseSite.desktopKey) result = await checkDesktopUpdate(desktopFile,intent,consent);
     }
   } catch (error) { console.warn(error); }
-  call("app_desktop_heard",tab,utf8.encode(result.status),result.release ?? 0,result.target ?? 0);
+  if (session === vault) call("app_desktop_heard",tab,utf8.encode(result.status),result.release ?? 0,result.target ?? 0);
 }
 
 async function bringUpdate(attempt, name, most) {

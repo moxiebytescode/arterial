@@ -50,6 +50,26 @@ async function check() {
     let elapsed = 0;
     Date.now = () => actual() + elapsed;
     globalThis.advance = () => { elapsed += 21610000; };
+    // A controlled onion endpoint. Keep a good copy outside the cache,
+    // then damage the cache so a silent local fallback cannot pass.
+    globalThis.mirrorReads = [];
+    globalThis.mirror = async envelope => {
+      const files = await desktopCache("arterial.desktop.1." + releaseSite.desktopKey);
+      files["desktop.txt"] = Uint8Array.fromBase64(envelope);
+      await damage();
+      releaseSite.onion = "a".repeat(56) + ".onion";
+      torLine.up = false;
+      torLine.client.readRelease = async (address,name) => {
+        mirrorReads.push(name);
+        if (address !== releaseSite.onion) throw Error("wrong onion");
+        return files[name];
+      };
+      globalThis.connectMirror = () => {
+        torLine.up = true;
+        torLine.paused = false;
+        for (const changed of torLine.changed) changed(true);
+      };
+    };
     globalThis.damage = async () => {
       const key = "arterial.desktop.1." + releaseSite.desktopKey;
       const files = await desktopCache(key);
@@ -58,7 +78,7 @@ async function check() {
     };
   `;
   writeFileSync(file("page.html"),html.replace(original,() => script).replace(hash(original),hash(script)));
-  for (const version of ["2","3"]) execFileSync("web/release-desktop",[file("page.html"),file("key"),version,file(version)]);
+  for (const version of ["2","3","4"]) execFileSync("web/release-desktop",[file("page.html"),file("key"),version,file(version)]);
   await drive("local desktop",async b => {
     await b.call("Page.setInterceptFileChooserDialog",{enabled:true});
     await b.call("Page.navigate",{url:pathToFileURL(file("page.html")).href});
@@ -121,6 +141,14 @@ async function check() {
     await result("automatic","updated",3);
     await pick(2);
     await result("import","failed",3);
+    const signed = readFileSync(file("4/desktop.txt")).toString("base64");
+    await b.ask('mirror("' + signed + '")');
+    await b.ask("advance()");
+    await result("automatic","connecting",3);
+    assert.deepEqual(await b.ask("mirrorReads"),[]);
+    await b.ask("connectMirror()");
+    await result("automatic","updated",4);
+    assert.deepEqual(await b.ask("mirrorReads"),["desktop.txt","desktop.wasm","desktop.assets"]);
     assert.deepEqual(b.errors,[]);
   },{size:"1200,1600",dense:1});
   console.log("Tor desktop import, revalidation, manual and automatic activation passed without fetch");

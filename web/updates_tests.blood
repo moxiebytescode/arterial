@@ -730,3 +730,68 @@ test "a busy desktop release leaves Settings ready to retry without a restart no
     t.views.desktop_answer("cancelled", 1, 2)
     assert !t.views.standing().busy && t.views.standing().reports.is_empty()
 }
+
+/// A due automatic wake with a cold line arms one retry. A press or a
+/// preference change supersedes it. A successful read represents the full
+/// authenticated release. No public list request is permitted in any state.
+@derive(Copy, Eq, Hash, Show)
+priv struct MirrorState { automatic: bool = true, waiting: bool = false, applied: bool = false, public_request: bool = false }
+@derive(Copy)
+priv struct MirrorSchedule {}
+impl verify.Named<str> for MirrorSchedule { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<MirrorState, str> for MirrorSchedule {
+    fn init(_m: Self, mut out: Vec<MirrorState>) { out.push(MirrorState {}) }
+    fn actions(_m: Self, _s: MirrorState, mut out: Vec<str>) {
+        for a in ["cold", "connected", "auto", "check", "due"] { out.push(a.clone()) }
+    }
+    fn step(_m: Self, s: MirrorState, a: str) -> Option<MirrorState> {
+        let n = MirrorState { automatic: s.automatic }
+        match a {
+            "auto" => n.automatic = !s.automatic
+            "cold" => n.waiting = s.automatic
+            "connected" => n.applied = s.waiting
+            _ => n.applied = s.automatic
+        }
+        .Some(n)
+    }
+}
+priv struct MirrorPage { v: Views, now: u64 = 1, state: MirrorState = MirrorState {}, fallback: bool = false }
+impl verify.Sut<MirrorState, str> for MirrorPage {
+    fn reset(mut t: Self) {
+        t.v = UpdatePage.new(.Nothing, true).views
+        t.v.sources(true, true)
+        t.now = 1
+        t.state = MirrorState { public_request: t.v.tick(t.now).is_some() }
+    }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        t.state.applied = false
+        if a == "connected" && !t.state.waiting { return }
+        t.state.waiting = false
+        let request = if a == "cold" || a == "due" {
+            t.now += CHECK_MS
+            t.v.tick(t.now)
+        } else { t.v.press(a, t.now) }
+        if request.is_some() { t.state.public_request = true }
+        if t.v.desktop_request() is .Some(intent) {
+            if a == "cold" {
+                t.v.desktop_answer("connecting", 1)
+                t.state.waiting = true
+                if t.fallback { t.state.public_request = true }
+            } else if intent is .Automatic {
+                t.v.desktop_answer("updated", 2, 2)
+                t.state.applied = true
+            } else { t.v.desktop_answer("available", 1, 2) }
+        }
+        t.state.automatic = t.v.standing().automatic
+    }
+    fn observe(t: Self) -> MirrorState { t.state }
+}
+test "onion desktop scheduling retries cold checks once and respects opt-out" {
+    let spec = verify.spec<MirrorSchedule, MirrorState, str>(MirrorSchedule {})
+    let space = spec.explore(.{ name: "onion desktop" })
+    let page = MirrorPage { v: UpdatePage.new(.Nothing, true).views }
+    spec.try_conform(space, mut page, .{ name: "onion schedule" }).assert_proved()
+    page.fallback = true
+    verify.breaks("cold Tor leaks a public check", spec.try_conform(space, mut page, .{ name: "public fallback" }),
+        .{ kind: .Some(.ConformDrift) }).assert_caught()
+}

@@ -84,13 +84,14 @@ async function check() {
       }
     };
   };
-  const page = () => Function("env","releaseSite","front","navigator","localStorage","wasm","stageNativeGeneration","stageDesktopAssets","nativeWriterBusy","setTimeout","performance",`
-    const text = new TextDecoder(), utf8 = new TextEncoder(), stopped = false;
+  let line = {up:false,changed:new Set()}, reconnects = 0;
+  const page = () => Function("torLine","act","env","releaseSite","front","navigator","localStorage","wasm","stageNativeGeneration","stageDesktopAssets","nativeWriterBusy","setTimeout","performance",`
+    const text = new TextDecoder(), utf8 = new TextEncoder(), stopped = false, vault = {};
     ${lend}
     const call = (name,...args) => lend(wasm,name,args);
     ${source}
     return Object.assign(checkDesktopUpdate,{cancel:() => env.host_desktop_fetch(8)});
-  `)({},site,home,{locks},storage,wasm,stage("core"),stage("assets"),() => writer,delay,{now:() => waits*1000});
+  `)(line,name => { assert.equal(name,"update-connected"); reconnects++; },{},site,home,{locks},storage,wasm,stage("core"),stage("assets"),() => writer,delay,{now:() => waits*1000});
   let run = page(), reads = [];
   const ask = async (status,changes = {},intent = "automatic",target = 2) => {
     reads = [];
@@ -186,6 +187,71 @@ async function check() {
   assert.equal(waits,before + 2);
   assert.deepEqual(reads,["desktop.txt","desktop.wasm","desktop.assets"]);
   assert.deepEqual(active,new Set(["core","assets"]));
+  // The onion reader must use the active Tor client even when GitHub and
+  // a local cache exist. A disconnect invalidates even the same line object.
+  history.clear();
+  active.clear();
+  late = false;
+  home.tor = true;
+  site.onion = "a".repeat(56) + ".onion";
+  const calls = [];
+  let parts = {}, disconnect = false, optOut = false, aborted = false;
+  const ready = up => { line.up = up; for (const changed of line.changed) changed(up); };
+  line.client = {async readRelease(address,name,most,signal) {
+    assert.equal(address,site.onion);
+    assert.equal(most,name === "desktop.txt" ? 2048 : 64 << 20);
+    assert(!signal.aborted);
+    calls.push(name);
+    if (disconnect) { ready(false); ready(true); }
+    if (optOut) { run.cancel(); aborted = signal.aborted; }
+    return new Uint8Array(parts[name] ?? publicFiles.get(name));
+  }};
+  run = page();
+  const onion = async (intent,status,names) => {
+    calls.length = 0;
+    assert.equal((await run(null,intent)).status,status);
+    assert.deepEqual(calls,names);
+  };
+  await onion("automatic","connecting",[]);
+  run.cancel();
+  ready(true);
+  await Promise.resolve();
+  assert.equal(reconnects,0);
+  ready(false);
+  await onion("automatic","connecting",[]);
+  ready(true);
+  ready(true);
+  await Promise.resolve();
+  assert.equal(reconnects,1);
+  const list = ["desktop.txt"], all = [...list,"desktop.wasm","desktop.assets"];
+  optOut = true;
+  await onion("automatic","cancelled",list);
+  assert(aborted);
+  optOut = false;
+  parts = signed(body,scene.privateKey);
+  await onion("automatic","failed",list);
+  parts = {};
+  await onion("discover","available",list);
+  ready(false); ready(true);
+  await onion("manual","cancelled",[]);
+  disconnect = true;
+  await onion("automatic","failed",list);
+  disconnect = false;
+  await onion("discover","available",list);
+  parts = newer;
+  await onion("manual","available",list);
+  parts["desktop.assets"] = Buffer.from("different generation");
+  await onion("manual","failed",all);
+  assert.equal(active.size,0);
+  delete parts["desktop.assets"];
+  await onion("discover","available",list);
+  await onion("manual","updated",all);
+  history.clear();
+  run = page();
+  await onion("automatic","updated",all);
+  assert.equal(line.changed.size,0);
+  delete site.onion;
+  home.tor = false;
   if (process.argv[2]) await automatic(process.argv[2],site);
   console.log("desktop release checks passed");
 }

@@ -22,7 +22,7 @@ An invite fixes the policy to `Standard` or `TorOnly`. `Policy.route` gates mail
 
 - **Only the conversation view is replaced in an open page.** It is a separate Wasm module without imports. The core keeps live connections, keys and unsaved work in its own memory, and nothing can move those safely between two builds yet.
 - **Updates are a choice of the build.** An ordinary page has no website and its policy allows none. The key in the page decides, not the website.
-- **Tor profiles do not ask**, because the request would show their address. Fetching over Tor is not built.
+- **Tor profiles never ask the public website.** Desktop checks use a pinned onion mirror through the community Tor client when configured. Offline import is also available. Conversation updates stay disabled.
 - **End of support is signed by a person.** It informs and never locks a page. [updates.md](updates.md) has the rules.
 - **Not decided:** a second signer, a way to notice a website that holds back lists, and replacing the core.
 

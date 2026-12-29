@@ -105,8 +105,8 @@ async function signedChecks() {
   };
   const site = {url:"github",key,desktopKey:"separate"};
   const call = (...args) => { reply(args); return args[3] === 2; };
-  new Function("env","releaseSite","front","fetch","Date","text","utf8","tab","string","call","checkDesktopUpdate","crash",source)(
-    env,site,front,fetch,{now:()=>now},text,utf8,1n,()=>"scenes.txt",call,check,e=>{ throw e; });
+  new Function("env","releaseSite","front","fetch","Date","text","utf8","tab","string","call","checkDesktopUpdate","crash","vault",source)(
+    env,site,front,fetch,{now:()=>now},text,utf8,1n,()=>"scenes.txt",call,check,e=>{ throw e; },{});
   const wait = start => new Promise(resolve=>{ reply = resolve; start(); });
   const list = () => env.host_view_fetch(1n,0,10,16384n);
   front.tor = true;
