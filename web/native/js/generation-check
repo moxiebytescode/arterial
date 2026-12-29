@@ -1,0 +1,58 @@
+#!/usr/bin/env node
+// Exercise the packaged Blood image, including a canvas and a dial in progress.
+const fs = require("node:fs"), assert = require("node:assert/strict"), {gzipSync} = require("node:zlib");
+Uint8Array.fromBase64 ??= text => Buffer.from(text,"base64");
+const [bytes,changed,incompatible] = process.argv.slice(2).map(file => new Uint8Array(fs.readFileSync(file)));
+const bridge = fs.readFileSync(__dirname + "/bridge.js","utf8");
+const source = bridge.slice(bridge.indexOf("// Live generations"));
+const module0 = new WebAssembly.Module(bytes);
+const orders = [];
+const env = Object.fromEntries(WebAssembly.Module.imports(module0).map(({name}) => [name, (...args) => {
+  if (args[0] === 30) orders.push(new TextDecoder().decode(new Uint8Array(first.memory.buffer,args[1],args[2])));
+}]));
+const first = new WebAssembly.Instance(module0,{env}).exports;
+first.__wasm_call_ctors();
+const host = Function("wasm","env","$","embeddedModule",`
+  const nativeUi = {}, wakeNative = () => {};
+  let stopped = false, inside = false;
+  ${source}
+  return {stageNativeGeneration, get live() {return wasm}, busy(value) {inside = value}};
+`)(first,env,() => ({textContent:gzipSync(bytes).toString("base64")}),async () => module0);
+
+(async () => {
+  const canvas = first.app_native_open(800,600,0), dial = first.app_dialer_open();
+  first.app_dialer(dial,0,0,0n,0);
+  assert.equal(orders.pop(),"dial 1");
+  const wrongData = bytes.slice();
+  wrongData[wrongData.length - 1] ^= 1;
+  for (const bad of [bytes.slice(0,100),wrongData,incompatible]) {
+    assert.equal((await host.stageNativeGeneration(bad)).status,"restart-required");
+    assert.equal(host.live,first);
+  }
+  const undo = await host.stageNativeGeneration(changed);
+  assert(undo.activate());
+  undo.rollback();
+  assert.equal(host.live,first);
+  assert(!undo.activate());
+  const stale = await host.stageNativeGeneration(changed);
+  const stage = await host.stageNativeGeneration(changed);
+  host.busy(true);
+  assert(!stage.activate());
+  host.busy(false);
+  assert.equal(stage.status,"ready");
+  assert.equal(host.live,first);
+  assert(stage.activate());
+  assert(!stale.activate());
+  stale.rollback();
+  assert.notEqual(host.live,first);
+  assert.equal(host.live.memory,first.memory);
+  host.live.app_native_changed(canvas);
+  assert.equal(host.live.app_dialer(dial,1,1,10n,0),606000);
+  assert.equal(orders.pop(),"start 1");
+  await Promise.resolve();
+  stage.rollback();
+  assert.notEqual(host.live,first);
+  assert.equal(host.live.app_dialer(dial,2,1,11n,0),-1);
+  assert.equal(orders.pop(),"up 1");
+  console.log("native generation passed");
+})().catch(error => { console.error(error); process.exitCode = 1; });

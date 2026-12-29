@@ -6,6 +6,26 @@ Blood draws the whole desktop on a canvas with its own `ui`, through the `ui.web
 **Status:** `web/native/bundle` builds a page of its own. The gate, Chat, Files, Directory, Pulse, Settings, Apps, what
 lies over the windows and the dialogs are drawn in it. The page that people use is still the other one.
 
+## Changing the running code
+
+The [signed desktop release](../../docs/updates.md) can change function bodies in the main Wasm image.
+This includes the shell, window manager, apps host and network state machines. The page, its sockets and
+the original linear memory stay in place. A later event uses the new code with the existing handles.
+No workspace snapshot, key export or profile write is needed for the handoff.
+
+Keep the same pinned Blood runtime, static data, signatures, table slots, stack layout and handle types.
+Add any new host-held state root to `WorkspaceRoots` or the native generation type. Rename the generation
+type for a runtime change or a change in what existing state means, even if its field types stay the same.
+A different image layout or incompatible state requires opening a new page.
+
+Before activation the host tries both images on disposable memory. Blood checks the structural ABI in
+both directions through `std.hot`. The candidate also draws a frame and starts a dial with host effects
+discarded. The coordinator can reverse the swap synchronously if another part refuses. Once calls resume,
+external effects cannot be undone. The trial cannot guarantee every path in a trusted release works.
+
+After `web/native/check-preview build/native-test.html`, run `web/native/check-generation build/native-test.html`
+with `CHROME` set. It compiles a changed desktop and an incompatible one in temporary files.
+
 ## Views
 
 - A pane is `fn(s: arterial.web.Shell, mut v: ui.View<Msg>, …)`, with its own state and the inside `size: ui.Size` of

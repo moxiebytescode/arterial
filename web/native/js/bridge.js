@@ -8,8 +8,8 @@ const nativeExports = () => {
   const reads = ["quads","tris","icons","runs","glyphs","strokes","images","clips","text","controls","names","surfaces"];
   return {
     get memory() { return wasm.memory; },
-    blood_alloc: wasm.blood_alloc,
-    blood_free: wasm.blood_free,
+    blood_alloc: (...args) => wasm.blood_alloc(...args),
+    blood_free: (...args) => wasm.blood_free(...args),
     open_surface(...size) {
       // After a fault, what was on the canvas goes on.
       if (nativeUi.canvas) call("app_native_again",nativeUi.canvas,...size);
@@ -378,4 +378,117 @@ function nativeAnnounce(words) {
   env.host_native_say = (words, n) => nativeAnnounce(string(words,n));
   const painted = env.host_paint;
   env.host_paint = (...pane) => { painted(...pane); wakeNative(); };
+}
+
+// Live generations. Only the signed release host supplies bytes. A wasm32 Blood
+// cdylib owns one memory, a private function table and one stack pointer. Bind
+// the new code to that same memory at a call boundary. Never copy the heap,
+// rerun constructors or replay initializers over a running workspace.
+function nativeUint(bytes, cursor) {
+  let n = 0;
+  for (let shift = 0; shift <= 28; shift += 7) {
+    const b = bytes[cursor.at++];
+    if (b === undefined || (shift === 28 && b > 15)) break;
+    n += (b & 127) * 2 ** shift;
+    if (b < 128) return n;
+  }
+  throw Error("Invalid Wasm length");
+}
+
+function nativeSections(bytes) {
+  const sections = new Map(), cursor = {at:8};
+  while (cursor.at < bytes.length) {
+    const id = bytes[cursor.at++], size = nativeUint(bytes,cursor);
+    if (cursor.at + size > bytes.length || sections.has(id)) throw Error("Invalid Wasm section");
+    if (id) sections.set(id,bytes.subarray(cursor.at,cursor.at + size));
+    cursor.at += size;
+  }
+  return sections;
+}
+
+function nativeSame(a,b) {
+  return a === b || !!a && !!b && a.length === b.length && a.every((byte,i) => byte === b[i]);
+}
+
+function nativeLength(n) {
+  const out = [];
+  while (n > 127) { out.push((n & 127) | 128); n >>>= 7; }
+  return [...out,n];
+}
+
+// Only accept this linker's image shape. In particular there can be no start
+// function, imported table, extra mutable global or passive data segment.
+// The table's slots, all function signatures and static bytes are identical.
+async function nativeReplacement(original, bytes) {
+  const old = nativeSections(original), next = nativeSections(bytes);
+  if (!WebAssembly.validate(bytes) || [...next.keys()].join() !== "1,2,3,4,5,6,7,9,10,11" ||
+      old.size !== next.size || !nativeSame(next.get(6),[1,127,1,65,128,128,192,0,11]) ||
+      next.get(5)[0] !== 1 || next.get(5)[1] !== 0 ||
+      [...next].some(([id,data]) => id !== 10 && !nativeSame(data,old.get(id)))) throw Error("Different image layout");
+  const imports = next.get(2), cursor = {at:0}, count = nativeUint(imports,cursor);
+  // Append the memory import after the functions so their indices stay put.
+  const bound = Uint8Array.from([...nativeLength(count + 1),...imports.subarray(cursor.at),
+    4,108,105,118,101, 6,109,101,109,111,114,121, 2,...next.get(5).subarray(1)]); // live.memory
+  next.set(2,bound);
+  next.delete(5);
+  next.delete(11);
+  const parts = [bytes.subarray(0,8)];
+  for (const [id,data] of next) parts.push(Uint8Array.of(id,...nativeLength(data.length)),data);
+  return WebAssembly.compile(await new Blob(parts).arrayBuffer());
+}
+
+async function nativeEmbeddedBytes(id, packed = $(id).textContent) {
+  const stream = new Response(Uint8Array.fromBase64(packed)).body.pipeThrough(new DecompressionStream("gzip"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+async function stageNativeGeneration(bytes) {
+  const previous = wasm, restart = {status:"restart-required"};
+  try {
+    const copy = new Uint8Array(bytes);
+    const original = await nativeEmbeddedBytes("binary");
+    const module = await nativeReplacement(original,copy);
+    // Run both generations on a fresh workspace with no host capabilities.
+    const base = await embeddedModule("binary");
+    const isolated = Object.fromEntries(WebAssembly.Module.imports(base).map(({name}) =>
+      [name,() => { throw Error("Unexpected trial effect"); }]));
+    // The first frame requests gate facts. A dial emits its first carrier
+    // order. Neither leaves the disposable image.
+    isolated.host_native_order = () => {};
+    isolated.host_emit = () => {};
+    const trial = new WebAssembly.Instance(base,{env:isolated}).exports;
+    trial.__wasm_call_ctors();
+    const probe = trial.app_native_layout();
+    const canvas = trial.app_native_open(800,600,0);
+    const candidate = new WebAssembly.Instance(module,{env:isolated,live:trial}).exports;
+    if (!candidate.app_native_accept_layout(probe)) return restart;
+    candidate.app_native_changed(canvas);
+    const header = candidate.blood_alloc(32 * 4,16);
+    if (!header || !candidate.app_native_step(canvas,0n,0,0,0,0,header,32)) return restart;
+    const dial = candidate.app_dialer_open();
+    if (!dial || candidate.app_dialer(dial,0,0,0n,0) <= 0 || !trial.app_native_accept_layout(candidate.app_native_layout())) return restart;
+    // Instantiation cannot touch live memory. There are no data or start sections.
+    const replacement = new WebAssembly.Instance(module,{env,live:previous}).exports;
+    let pending = true, reversible = false;
+    return {
+      status:"ready",
+      activate() {
+        if (!pending || stopped || inside || nativeUi.stepping || wasm !== previous) return false;
+        pending = false;
+        wasm = replacement;
+        // Only the rest of this synchronous activation may roll back. Once
+        // events resume we cannot undo calls or their external effects.
+        reversible = true;
+        queueMicrotask(() => {
+          reversible = false;
+          if (wasm === replacement) wakeNative();
+        });
+        return true;
+      },
+      rollback() {
+        pending = false;
+        if (reversible && wasm === replacement) wasm = previous;
+      },
+    };
+  } catch { return restart; }
 }
