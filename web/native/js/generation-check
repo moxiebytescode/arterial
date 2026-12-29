@@ -8,33 +8,51 @@ const source = bridge.slice(bridge.indexOf("// Live generations"));
 const module0 = new WebAssembly.Module(bytes);
 const orders = [];
 const env = Object.fromEntries(WebAssembly.Module.imports(module0).map(({name}) => [name, (...args) => {
-  if (args[0] === 30) orders.push(new TextDecoder().decode(new Uint8Array(first.memory.buffer,args[1],args[2])));
+  if (args[0] === 30) orders.push(new TextDecoder().decode(new Uint8Array(host.live.memory.buffer,args[1],args[2])));
 }]));
-const first = new WebAssembly.Instance(module0,{env}).exports;
-first.__wasm_call_ctors();
-const start = source => Function("wasm","env","$","embeddedModule",`
+
+const start = source => Function("module0","env","$","embeddedModule",`
   const nativeUi = {}, wakeNative = () => {};
   let stopped = false, inside = false;
   ${source}
-  return {stageNativeGeneration, get live() {return wasm}, busy(value) {inside = value}};
-`)(first,env,() => ({textContent:gzipSync(bytes).toString("base64")}),async () => module0);
+  const wasm0 = new WebAssembly.Instance(module0,{env}).exports;
+  let wasm = wasm0;
+  wasm.__wasm_call_ctors();
+  return {stageNativeGeneration, nativeUi, get live() {return wasm}, busy(value) {inside = value}};
+`)(module0,{...env},() => ({textContent:gzipSync(bytes).toString("base64")}),async () => module0);
 
+const host = start(source), first = host.live;
 (async () => {
-  const host = start(source);
   const canvas = first.app_native_open(800,600,0), dial = first.app_dialer_open();
+  host.nativeUi.canvas = canvas;
   first.app_dialer(dial,0,0,0n,0);
   assert.equal(orders.pop(),"dial 1");
-  const wrongData = bytes.slice();
-  wrongData[wrongData.length - 1] ^= 1;
-  for (const bad of [bytes.slice(0,100),wrongData,incompatible]) {
+  const migrated = bytes.slice();
+  const offset = Buffer.from(bytes).indexOf("Opening Arterial");
+  assert(offset > 0);
+  migrated[offset] = 111;
+  for (const bad of [bytes.slice(0,100),incompatible]) {
     assert.equal((await host.stageNativeGeneration(bad)).status,"restart-required");
     assert.equal(host.live,first);
   }
-  // Both directions matter. Without the tag checks the renamed field would
-  // pass the linker checks and even the drawing and dialing trials.
-  const unchecked = start(source.replace("candidate.app_native_accept_layout(probe)","true")
-    .replace("trial.app_native_accept_layout(candidate.app_native_layout())","true"));
-  assert.equal((await unchecked.stageNativeGeneration(incompatible)).status,"ready");
+  // A truncated typed root must leave both handles usable.
+  const broken = start(source.replace("app_native_load_root(kind,ptr,n)", "app_native_load_root(kind,ptr,n-1)"));
+  const before = broken.live, drawing = before.app_native_open(800,600,0);
+  assert.equal((await broken.stageNativeGeneration(migrated)).activate(),false);
+  assert.equal(broken.live,before);
+  before.app_native_changed(drawing);
+  const failing = start(source.replace("nativeSmoke(test.core,nativeUi.canvas)", "throw Error('failed drawing')"));
+  const working = failing.live;
+  failing.nativeUi.canvas = working.app_native_open(800,600,0);
+  assert.equal((await failing.stageNativeGeneration(migrated)).activate(),false);
+  assert.equal(failing.live,working);
+  working.app_native_changed(failing.nativeUi.canvas);
+  const moved = await host.stageNativeGeneration(migrated);
+  assert(moved.activate());
+  assert.notEqual(host.live.memory,first.memory);
+  moved.rollback();
+  assert.equal(host.live,first);
+  first.app_native_changed(canvas);
   const undo = await host.stageNativeGeneration(changed);
   assert.equal(undo.status,"ready","rebuild the preview from the same sources before checking live replacement");
   assert(undo.activate());
@@ -59,7 +77,15 @@ const start = source => Function("wasm","env","$","embeddedModule",`
   await Promise.resolve();
   stage.rollback();
   assert.notEqual(host.live,first);
+  const across = await host.stageNativeGeneration(migrated);
+  assert(across.activate());
+  across.finalize();
+  assert.notEqual(host.live.memory,first.memory);
+  host.live.app_native_changed(canvas);
   assert.equal(host.live.app_dialer(dial,2,1,11n,0),-1);
   assert.equal(orders.pop(),"up 1");
   console.log("native generation passed");
 })().catch(error => { console.error(error); process.exitCode = 1; });
+
+// Both images must speak the same logical handoff before any live export.
+assert.equal(first.app_native_handoff_version(),1);

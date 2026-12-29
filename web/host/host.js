@@ -764,6 +764,7 @@ function quantum(name, inputs, results = []) {
 const peerOrders = [];
 
 const env = {
+  host_root: (_kind, handle) => handle,
   host_peer(kind, at, about, flag, rev, rn, ticket, bytes, n, name, nn) {
     peerOrders.push({kind,at,about,flag:!!flag,rev:view(rev,rn).slice(),ticket,bytes:view(bytes,n).slice(),name:view(name,nn).slice()});
   },

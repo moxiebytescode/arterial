@@ -8,6 +8,7 @@ const nativeExports = () => {
   const reads = ["quads","tris","icons","runs","glyphs","strokes","images","clips","text","controls","names","surfaces"];
   return {
     get memory() { return wasm.memory; },
+    onGeneration(rebind) { nativeUi.rebind = rebind; },
     blood_alloc: (...args) => wasm.blood_alloc(...args),
     blood_free: (...args) => wasm.blood_free(...args),
     open_surface(...size) {
@@ -393,10 +394,9 @@ openNativeBanner = (home,id) => {
   env.host_paint = (...pane) => { painted(...pane); wakeNative(); };
 }
 
-// Live generations. Only the signed release host supplies bytes. A wasm32 Blood
-// cdylib owns one memory, a private function table and one stack pointer. Bind
-// the new code to that same memory at a call boundary. Never copy the heap,
-// rerun constructors or replay initializers over a running workspace.
+// Live generations. Only the signed release host supplies bytes. Body-only
+// updates can bind to the same heap after both structural checks. All other
+// supported updates rebuild the workspace from typed values in fresh memory.
 function nativeUint(bytes, cursor) {
   let n = 0;
   for (let shift = 0; shift <= 28; shift += 7) {
@@ -455,52 +455,182 @@ async function nativeEmbeddedBytes(id, packed = $(id).textContent) {
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
+// Browser closures, in-flight requests and Blood models all reference the same
+// page ids. Only this directory ever sees instance-local std.hot handles.
+function nativeDirectory(next = 1n) {
+  const entries = new Map();
+  return {
+    entries, next,
+    root(kind, handle) {
+      if (kind === 0 || kind === 255) {
+        const item = entries.get(handle);
+        if (!item) throw Error("Unknown workspace");
+        if (kind === 255) entries.delete(handle);
+        return item.raw;
+      }
+      const id = this.next++;
+      entries.set(id,{kind,raw:handle});
+      return id;
+    },
+  };
+}
+
+let nativeRoots = nativeDirectory(), nativeImage, nativeTransfer;
+env.host_root = (kind,handle) => nativeRoots.root(kind,handle);
+env.host_handoff = (ptr,n) => nativeTransfer?.(ptr,n) ?? false;
+
+// Constructors and the trial run with no browser capabilities. The imports
+// start forwarding only once both the workspace and its directory are live.
+function nativeSandbox(module, roots) {
+  const trial = {live:false, roots};
+  const imports = {};
+  for (const {module:origin,name,kind} of WebAssembly.Module.imports(module)) {
+    if (origin !== "env" || kind !== "function" || typeof env[name] !== "function") throw Error("Unsupported import");
+    imports[name] = (...args) => {
+      if (trial.live) return env[name](...args);
+      switch (name) {
+        case "host_root": return roots.root(...args);
+        case "host_handoff": return trial.compare?.(...args) ?? false;
+        case "host_emit": case "host_native_order": case "host_native_say": return;
+        case "host_now_ms": case "host_native_zone": return 0n;
+        default: throw Error("Unexpected trial effect");
+      }
+    };
+  }
+  trial.env = imports;
+  return trial;
+}
+
+function nativeFresh(module, roots) {
+  const trial = nativeSandbox(module,roots);
+  trial.core = new WebAssembly.Instance(module,{env:trial.env}).exports;
+  trial.core.__wasm_call_ctors();
+  return trial;
+}
+
+function nativeSmoke(core, canvas) {
+  const header = core.blood_alloc(128,16);
+  if (!canvas || !header || !core.app_native_step(canvas,0n,0,0,0,0,header,32)) throw Error("No trial frame");
+  core.blood_free(header,128);
+}
+
+// Lend one encoding at a time. Never persist, log, or retain a JS copy. Catch
+// candidate traps *inside* the import so Blood can wipe and release its loan.
+function nativeMigrate(previous, target) {
+  const {core,roots} = target;
+  for (const [id,{kind,raw}] of nativeRoots.entries) {
+    let received = false;
+    nativeTransfer = (at,n) => {
+      if (received || !n) return false;
+      let ptr;
+      try {
+        const source = new Uint8Array(previous.memory.buffer,at >>> 0,n);
+        ptr = core.blood_alloc(n,16) >>> 0;
+        if (!ptr) return false;
+        new Uint8Array(core.memory.buffer,ptr,n).set(source);
+        const fresh = core.app_native_load_root(kind,ptr,n);
+        if (!fresh) return false;
+        target.compare = (out,size) => nativeSame(source,new Uint8Array(core.memory.buffer,out >>> 0,size));
+        if (!core.app_native_save_root(kind,fresh)) return false;
+        roots.entries.set(id,{kind,raw:fresh});
+        return received = true;
+      } catch { return false; }
+      finally {
+        target.compare = null;
+        if (ptr) {
+          try {
+            new Uint8Array(core.memory.buffer,ptr,n).fill(0);
+            core.blood_free(ptr,n);
+          } catch { received = false; }
+        }
+      }
+    };
+    try {
+      if (!previous.app_native_save_root(kind,raw) || !received) throw Error("Unsupported handoff");
+    } finally { nativeTransfer = null; }
+  }
+}
+
 async function stageNativeGeneration(bytes) {
   const previous = wasm, restart = {status:"restart-required"};
   try {
     const copy = new Uint8Array(bytes);
-    const original = await nativeEmbeddedBytes("binary");
-    const module = await nativeReplacement(original,copy);
-    // Run both generations on a fresh workspace with no host capabilities.
-    const base = await embeddedModule("binary");
-    const isolated = Object.fromEntries(WebAssembly.Module.imports(base).map(({name}) =>
-      [name,() => { throw Error("Unexpected trial effect"); }]));
-    // The first frame requests gate facts. A dial emits its first carrier
-    // order. Neither leaves the disposable image.
-    isolated.host_native_order = () => {};
-    isolated.host_emit = () => {};
-    const trial = new WebAssembly.Instance(base,{env:isolated}).exports;
-    trial.__wasm_call_ctors();
-    const probe = trial.app_native_layout();
+    const original = nativeImage ?? await nativeEmbeddedBytes("binary");
+    const module = await WebAssembly.compile(copy);
+    const base = await WebAssembly.compile(original);
+    const exports = new Map(WebAssembly.Module.exports(module).map(({name,kind}) => [name,kind]));
+    if (WebAssembly.Module.exports(base).some(({name,kind}) => exports.get(name) !== kind)) return restart;
+    const layout = await nativeReplacement(original,copy).catch(() => null);
+    const test = nativeFresh(layout ? base : module,nativeDirectory());
+    const trial = test.core;
     const canvas = trial.app_native_open(800,600,0);
-    const candidate = new WebAssembly.Instance(module,{env:isolated,live:trial}).exports;
-    if (!candidate.app_native_accept_layout(probe)) return restart;
+    const candidate = layout ? new WebAssembly.Instance(layout,{env:test.env,live:trial}).exports : trial;
+    if (!candidate.app_native_handoff_version() ||
+        candidate.app_native_handoff_version() !== previous.app_native_handoff_version()) return restart;
+    if (layout && !candidate.app_native_accept_layout(trial.app_native_layout())) return restart;
     candidate.app_native_changed(canvas);
-    const header = candidate.blood_alloc(32 * 4,16);
-    if (!header || !candidate.app_native_step(canvas,0n,0,0,0,0,header,32)) return restart;
+    nativeSmoke(candidate,canvas);
     const dial = candidate.app_dialer_open();
-    if (!dial || candidate.app_dialer(dial,0,0,0n,0) <= 0 || !trial.app_native_accept_layout(candidate.app_native_layout())) return restart;
-    // Instantiation cannot touch live memory. There are no data or start sections.
-    const replacement = new WebAssembly.Instance(module,{env,live:previous}).exports;
-    let pending = true, reversible = false;
+    if (!dial || candidate.app_dialer(dial,0,0,0n,0) <= 0 ||
+        layout && !trial.app_native_accept_layout(candidate.app_native_layout())) return restart;
+    const oldRoots = nativeRoots, oldImage = nativeImage;
+    let pending = true, reversible = false, replacement, restore;
+    function finalize() {
+      if (!reversible || wasm !== replacement) return;
+      reversible = false;
+      if (!layout) new Uint8Array(previous.memory.buffer).fill(0);
+    }
     return {
       status:"ready",
       activate() {
         if (!pending || stopped || inside || nativeUi.stepping || wasm !== previous) return false;
         pending = false;
+        if (layout) {
+          replacement = new WebAssembly.Instance(layout,{env,live:previous}).exports;
+        } else {
+          if (nativeRoots.entries.size === 0 || nativeUi.frames && !nativeUi.rebind) return false;
+          let target;
+          try {
+            // Exercise the actual unlocked drawing too. Nothing it requests
+            // can escape or consume a pending order in the selected instance.
+            if (nativeUi.canvas) {
+              test.roots.entries.clear();
+              test.roots.next = oldRoots.next;
+              try {
+                nativeMigrate(previous,test);
+                nativeSmoke(test.core,nativeUi.canvas);
+              } finally { new Uint8Array(test.core.memory.buffer).fill(0); }
+            }
+            target = nativeFresh(module,nativeDirectory(oldRoots.next));
+            nativeMigrate(previous,target);
+            replacement = target.core;
+            restore = nativeUi.rebind?.(replacement);
+            target.live = true;
+            nativeRoots = target.roots;
+          } catch {
+            if (target) new Uint8Array(target.core.memory.buffer).fill(0);
+            return false;
+          }
+        }
         wasm = replacement;
-        // Only the rest of this synchronous activation may roll back. Once
-        // events resume we cannot undo calls or their external effects.
+        nativeImage = copy;
         reversible = true;
         queueMicrotask(() => {
-          reversible = false;
+          finalize();
           if (wasm === replacement) wakeNative();
         });
         return true;
       },
+      finalize,
       rollback() {
         pending = false;
-        if (reversible && wasm === replacement) wasm = previous;
+        if (!reversible || wasm !== replacement) return;
+        reversible = false;
+        wasm = previous;
+        nativeRoots = oldRoots;
+        nativeImage = oldImage;
+        restore?.();
+        if (!layout) new Uint8Array(replacement.memory.buffer).fill(0);
       },
     };
   } catch { return restart; }
