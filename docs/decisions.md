@@ -41,8 +41,8 @@ the first 12 hex digits of the public key’s SHA-256 digest. The user must comp
 The desktop then encrypts the membership with a new AES-256-GCM key and wraps that key for the phone.
 The five-minute limit applies to the session. Keep the QR private and reject any unexpected request.
 
-The offline QR sequence carries an AES-GCM ciphertext with a fresh 128-bit key and 96-bit IV from Web Crypto.
-The sender reveals the key separately after clearing the QR canvas. A captured pair remains reusable.
+The offline code carries an AES-GCM ciphertext with a fresh 128-bit key and 96-bit IV from Web Crypto.
+The sender reveals the key separately after hiding the encrypted code. A captured pair remains reusable.
 The membership includes the same signing and decryption secrets. A modified client with those secrets can act as the original identity,
 including signing changes. The local single-writer rule prevents accidental conflict only. Independent device keys and revocation remain open work.
 Each device keeps a random number for this community and proves it with the invite seed. When devices check

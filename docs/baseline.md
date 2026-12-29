@@ -30,12 +30,12 @@ Use up to three devices for the same identity, including the creator. A member o
 
 Live links expire after five minutes. Tor communities need both devices connected through Tor.
 Standard uses a direct WebRTC connection and shares your IP with the other device, EMQX and Cloudflare STUN.
-If the connection fails, reopen **Link a device → Use offline transfer**. Paste the encrypted code into Join
-or scan the entire animated sequence. Choose **Show link key** and type it separately on the phone.
+If the connection fails, reopen **Link a device → Use offline transfer**. Paste the encrypted code into Join on the phone.
+Choose **Show link key** on the original device and type the key into the phone.
 Never send the key alongside the encrypted code.
 
 This makes a separate profile for this one community. Manage rooms, invitations and admins on the original device.
-Only link a fully trusted device. Anyone who gets the QR sequence and link key can reuse your identity.
+Only link a fully trusted device. Anyone who gets the encrypted code and link key can reuse your identity.
 Closing the screen after five minutes does not invalidate a saved copy. There is no remote revocation.
 
 Tor devices look for each other automatically. In Standard, pair the devices through Connections.

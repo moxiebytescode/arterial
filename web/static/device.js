@@ -235,7 +235,6 @@ $("liveDevice").onclick = () => {
     ctx.fillStyle = "black";
     for (let y=0;y<n;y++) for (let x=0;x<n;x++) if (qr.isDark(y,x)) ctx.fillRect(24+x*6,24+y*6,6,6);
     $("deviceFrames").hidden = false;
-    $("pauseDevice").parentElement.hidden = true;
     session.note("On your phone choose Join → Scan QR Code. This code lasts five minutes."+(tor?" Connecting to Tor…":""));
     pairChannel(session,desktop,tor,seed,tor ? pairingKey(caller) : null,factor).catch(session.fail);
   } catch { session.fail(); }

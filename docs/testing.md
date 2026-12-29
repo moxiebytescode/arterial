@@ -48,7 +48,7 @@ blood=.toolchain/blood-0.0.24/blood
   against the Blood transitions and catches a version that skips approval.
   The browser scenario feeds QR pixels through a synthetic camera, compares the codes, checks that
   preview waits for approval and imports the profile. Standard uses local WebRTC with simulated signaling.
-  The simulated Tor case also checks reopening and message delivery. Offline coverage includes a wrong key.
+  The simulated Tor case also checks reopening and message delivery. Offline coverage checks that no QR appears, pastes the encrypted code and rejects a wrong key.
   Run the scenario alone with
   `build/baseline "$browser" "$PWD/build/arterial.html" "$dir" linktest` after building the browser fixtures.
 

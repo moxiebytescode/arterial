@@ -91,17 +91,16 @@ function stopFrames() {
   $("qrCount").textContent = "";
 }
 
-async function showFrames(code, device = false) {
-  const pause = $(device ? "pauseDevice" : "pauseQR"), next = $(device ? "nextDevice" : "nextQR");
-  const counter = $(device ? "deviceCount" : "qrCount");
-  const help = $(device ? "deviceHelp" : "formatHelp");
+async function showFrames(code) {
+  const pause = $("pauseQR"), next = $("nextQR");
+  const counter = $("qrCount");
+  const help = $("formatHelp");
   const count = Math.ceil(code.length / 400);
   const state = animation = {timer:null};
-  const canvas = $(device ? "deviceQR" : "inviteQR");
+  const canvas = $("inviteQR");
   pause.disabled = next.disabled = true;
   if (count > 512) {
-    if (device) $("deviceFrames").hidden = true;
-    help.textContent = device ? "Unable to display this device link." : "This invite is too large for the scanner. Choose Code.";
+    help.textContent = "This invite is too large for the scanner. Choose Code.";
     return;
   }
   try {
@@ -135,8 +134,7 @@ async function showFrames(code, device = false) {
     draw();
     play(true);
   } catch {
-    if (device && animation === state) $("deviceFrames").hidden = true;
-    if (animation === state) help.textContent = device ? "Unable to display this device link." : "QR unavailable. Choose Code.";
+    if (animation === state) help.textContent = "QR unavailable. Choose Code.";
   }
 }
 
@@ -348,7 +346,7 @@ $("readDevice").onclick = async () => {
     inspectInvite(true);
   } catch {
     if (code === pendingDevice) {
-      $("scanProgress").textContent = "Could not unlock. Check the link key or scan again.";
+      $("scanProgress").textContent = "Could not unlock. Check the link key or paste the code again.";
       $("deviceKey").focus();
       $("deviceKey").select();
     }
@@ -362,11 +360,9 @@ function endDevice() {
   $("desktopDigits").textContent = "";
   $("approveDevice").onclick = null;
   sendingDevice = null;
-  stopFrames();
-  $("pauseDevice").onclick = $("nextDevice").onclick = null;
   if (!$("deviceQR")) return;
   $("deviceQR").width = 0;
-  $("linkSecret").textContent = $("deviceCount").textContent = "";
+  $("linkSecret").textContent = $("offlineCode").value = "";
   $("devicesDialog").close();
 }
 $("linkDevice").onclick = () => {
@@ -379,7 +375,6 @@ $("linkDevice").onclick = () => {
   $("copyDevice").textContent = "Copy encrypted code";
   $("liveDevice").hidden = !front.tor && !introductionBroker;
   $("deviceQR").hidden = false;
-  $("pauseDevice").parentElement.hidden = false;
   $("deviceHelp").textContent = front.tor ? "Live linking uses Tor on both devices. If Tor is slow, use offline transfer." : "Live linking shares your IP with the other device, EMQX and Cloudflare STUN.";
   sendingDevice = {at:auth.at};
   $("devicesDialog").showModal();
@@ -399,9 +394,9 @@ $("makeDevice").onclick = async () => {
     state.secret = raw.toHex().match(/.{4}/g).join(" ");
     state.timeout = setTimeout(endDevice,300000);
     state.code = devicePrefix + bytes.toBase64();
-    $("deviceOptions").hidden = $("deviceFrames").hidden = false;
-    $("deviceHelp").textContent = "Use Join → Scan QR Code in Arterial and keep scanning until the phone asks for a key. Or paste the encrypted code into Join. This screen closes after five minutes.";
-    await showFrames(state.code,true);
+    $("offlineCode").value = state.code;
+    $("deviceOptions").hidden = false;
+    $("deviceHelp").textContent = "Paste the encrypted code into Join on the phone. Then show the key and type it separately. This window closes in five minutes.";
   } catch {
     if (state === sendingDevice) $("deviceHelp").textContent = "Could not prepare the link. Close and try again.";
   } finally { ticket.fill(0); }
@@ -413,15 +408,16 @@ $("copyDevice").onclick = async () => {
     await navigator.clipboard.writeText(state.code);
     if (state === sendingDevice) $("copyDevice").textContent = "Copied · Paste into Join";
   } catch {
-    if (state === sendingDevice) $("deviceHelp").textContent = "Clipboard unavailable. Use the QR scanner in Arterial.";
+    if (state === sendingDevice) {
+      $("offlineCode").select();
+      $("deviceHelp").textContent = "Copy the selected code manually and paste it into Join on the phone.";
+    }
   }
 };
 $("showDeviceKey").onclick = () => {
   if (!sendingDevice?.secret) return;
-  $("pauseDevice").onclick = $("nextDevice").onclick = null;
-  stopFrames();
-  $("deviceQR").width = 0;
-  $("deviceOptions").hidden = $("deviceFrames").hidden = true;
+  $("offlineCode").value = "";
+  $("deviceOptions").hidden = true;
   $("deviceHelp").textContent = "Enter this key on your phone, then close this window.";
   $("linkSecret").textContent = sendingDevice.secret;
 };
