@@ -1,0 +1,154 @@
+/// Tab through a pane that is longer than its window, as somebody without a mouse does.
+namespace arterial.native.input
+
+const STOPS: u64 = 9
+
+/// Three buttons, a pane of its own with three more, a field and two buttons, all in a window that shows about three.
+struct Long { note: Area, pressed: Vec<u64>, off: bool = false, over: str = "" }
+enum Tap { Press(u64), Note(ui.FieldChange) }
+
+fn stop(mut v: ui.View<Tap>, n: u64) { v.button_box("stop-$n", "Stop $n", .Fixed { pt: 120.0 }, .Fixed { pt: 30.0 }, v.style(ui.Style {}), .Press(n)) }
+
+fn draw_long(s: Long, mut v: ui.View<Tap>) {
+    v.stack("desk", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.scroll("long", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 100.0 } }) { mut v =>
+                for n in 0..3u64 { stop(mut v, n) }
+                v.scroll("inner", ui.Box { w: .Fixed { pt: 180.0 }, h: .Fixed { pt: 50.0 } }) { mut v => for n in 3..6u64 { stop(mut v, n) } }
+                s.note.view(mut v, "note", "Stop 6", How { spec: ui.FieldSpec { h: .Fixed { pt: 40.0 } } }) { move c => .Note(move c) }
+                for n in 7..STOPS { stop(mut v, n); if s.off { v.describe(ui.DISABLED, "") } }
+            }
+        }
+        if s.over != "" {
+            let dialog = s.over == "dialog"
+            let bg = v.style(ui.Style { overlay: dialog, blocks_input: true, bg: .Some(ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }) })
+            v.col("front", ui.Box { w: .Fixed { pt: 400.0 }, h: .Fixed { pt: 300.0 }, style: bg }) { mut v =>
+                if dialog { v.describe_dialog() }
+                v.text("in front", "In front", v.style(ui.Style { overlay: dialog }))
+            }
+        }
+    }
+}
+fn take_long(mut s: Long, move m: Tap, move c: ui.Cmds<Tap>) -> ui.Cmds<Tap> {
+    match move m { .Press(n) => s.pressed[n] += 1, .Note(x) => { let _ = s.note.apply(x) } }
+    c
+}
+
+/// Where the keyboard is, whether all of that is on the screen, and how often the current stop was pressed, up to twice.
+@derive(Copy, Eq, Hash, Show)
+struct Place { at: u64, whole: bool, pressed: u64 }
+@derive(Copy, Eq, Show)
+enum Go { Tab, Back, First, Last, Press }
+
+@derive(Copy)
+struct Walk {}
+impl verify.Named<Go> for Walk { fn action_name(_m: Self, a: Go) -> str { "$a" } }
+impl verify.Model<Place, Go> for Walk {
+    fn init(_m: Self, mut out: Vec<Place>) { out.push(Place { at: 0, whole: true, pressed: 0 }) }
+    fn actions(_m: Self, s: Place, mut out: Vec<Go>) {
+        if s.at + 1 < STOPS { out.push(.Tab); out.push(.Last) }
+        if s.at > 0 { out.push(.Back); out.push(.First) }
+        if s.at != 6 && s.pressed < 2 { out.push(.Press) }
+    }
+    fn step(_m: Self, s: Place, a: Go) -> Option<Place> {
+        .Some(match a {
+            .Tab => Place { at: s.at + 1, whole: true, pressed: 0 }
+            .Back => Place { at: s.at - 1, whole: true, pressed: 0 }
+            .First => Place { at: 0, whole: true, pressed: 0 }
+            .Last => Place { at: STOPS - 1, whole: true, pressed: 0 }
+            .Press => Place { pressed: s.pressed + 1, ..s }
+        })
+    }
+}
+
+struct Walker { ui: ui.web.Surface<Tap>, app: Long, now: u64, slip: str }
+fn Walker.new(slip: str) -> Walker {
+    let w = Walker { ui: ui.web.Surface.open<Tap>(400.0, 300.0, true), app: Long { note: Area.new("x"), pressed: Vec.filled<u64>(STOPS, 0) }, now: 0, slip: slip.clone() }
+    w.draw(0, 0, 0, 0)
+    w.go(0)
+    w
+}
+fn Walker.draw(mut w: Walker, kind: u32, mods: u32, a: i32, b: i32) {
+    w.now += 20000000
+    let h = w.ui.step_with(mut w.app, w.now, kind, mods, a, b, { s, mut v => draw_long(s, mut v) }, { mut s, move m, move c => take_long(mut s, move m, move c) })
+    if w.slip != "only what is seen" { semantics(mut w.ui, mut h) }
+}
+fn Walker.act(mut w: Walker, what: u32, id: u64) {
+    let (a, b) = ((id & 4294967295).to_u32().to_i32(), (id >> 32).to_u32().to_i32())
+    if w.slip != "stays where it is" && before(mut w.ui, ui.engine.EV_A11Y_ACTION, what, a, b) { w.draw(0, 0, 0, 0) }
+    w.draw(ui.engine.EV_A11Y_ACTION, what, a, b)
+}
+/// Which of the stops this is, 99 for none.
+fn Walker.place(w: Walker, id: u64) -> u64 {
+    let all = w.stops()
+    for i in 0..all.len() { if all[i] == id { return i } }
+    99
+}
+/// What the page has to offer to Tab, in its order.
+fn Walker.stops(w: Walker) -> Vec<u64> { w.ui.controls.filter({ c => c.role == 7 || c.role == 8 }).map({ c => c.id }) }
+/// The focus of the page, as a browser would move it: to an element that is there, or not at all.
+fn Walker.go(mut w: Walker, to: u64) {
+    let all = w.stops()
+    if to < all.len() { w.act(ui.engine.A11Y_ACT_FOCUS, all[to]) }
+}
+impl verify.Sut<Place, Go> for Walker {
+    fn reset(mut w: Self) { w = Walker.new(w.slip) }
+    fn apply(mut w: Self, a: Go) fails { verify.Refused } {
+        let at = w.place(w.ui.win.eph.focus.bits)
+        w.app.pressed = Vec.filled<u64>(STOPS, if a is .Press && at < STOPS { w.app.pressed[at] } else { 0 })
+        match a {
+            .Tab => w.go(at + 1)
+            .Back => w.go(if at > 0 { at - 1 } else { 0 })
+            .First => w.go(0)
+            .Last => w.go(STOPS - 1)
+            .Press => w.act(ui.engine.A11Y_ACT_PRESS, w.ui.win.eph.focus.bits)
+        }
+    }
+    fn observe(w: Self) -> Place {
+        let id = w.ui.win.eph.focus
+        let at = w.place(id.bits)
+        let whole = false
+        if w.ui.win.slab.v.decl.find(id) is .Some(n) {
+            let i = n.to_u64()
+            let r = w.ui.win.slab.shown.presented[i]
+            whole = ui.engine.clip_to(w.ui.win.slab.shown.clip[i], r) == r
+        }
+        Place { at, whole, pressed: if at < STOPS { w.app.pressed[at] } else { 0 } }
+    }
+}
+
+test "every control of a long pane can be reached and pressed without a mouse, and is on the screen when it has the focus" {
+    let spec = verify.spec<Walk, Place, Go>(Walk {})
+    let space = spec.explore(.{ name: "long pane", deadlock: true })
+    let w = Walker.new("")
+    assert w.stops().len() == STOPS
+    // Nothing is put where a browser would have to move the surface to show it.
+    for c in w.ui.controls { if c.role < STATE { assert c.x >= 0.0 && c.y >= 0.0 && c.x + c.w <= 200.0 && c.y + c.h <= 100.0 } }
+    spec.try_conform(space, mut w, .{ name: "long pane" }).assert_proved()
+    for slip in ["only what is seen", "stays where it is"] {
+        let wrong = Walker.new(slip)
+        verify.breaks(slip, spec.try_conform(space, mut wrong, .{ name: "long pane" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "a press on what is scrolled away arrives, as a screen reader may send it" {
+    let w = Walker.new("")
+    w.act(ui.engine.A11Y_ACT_PRESS, w.stops()[8])
+    assert w.app.pressed[8] == 1
+}
+
+test "a dialog keeps the whole pane from the keyboard, a window in front does not, and what is off says so" {
+    let w = Walker.new("")
+    w.app.off = true
+    w.ui.win.invalidate()
+    w.draw(0, 0, 0, 0)
+    let buttons = w.ui.controls.filter({ c => c.role == 7 })
+    assert (buttons[buttons.len() - 1].flags.to_u32() & ui.DISABLED.to_u32()) != 0
+    // Blood leaves the controls of a window behind another one in the list, so those further down stay there too.
+    for (over, stops) in [("window", STOPS), ("dialog", 0)] {
+        w.app.over = over.clone()
+        w.ui.win.invalidate()
+        w.draw(0, 0, 0, 0)
+        assert w.stops().len() == stops
+    }
+}
