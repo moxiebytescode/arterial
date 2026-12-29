@@ -526,6 +526,11 @@ requires that the five walks on the page take every action at every number of ma
 Standard community and a synthetic peer on its channel. A request may still carry the number of a change that is
 being saved. That number is only a hint, and the list itself stays back.
 
+The `tabs` part compares the dock with its own list of the five apps: name, order, state and description of each button, before
+unlock, after it, after Lock and after the next unlock. A copy of the page whose locked dock leaves out Apps must fail. So must a dock,
+locked or open, where Apps is missing, in another place, in the wrong state, or has a wrong or no description. What the dock opens
+is in the model of the app in front in `web/web_tests.blood`.
+
 `e2e/focus.blood`, also part of `web/check peers`, walks the page by the control that has the focus. After each step the focus
 must be on a named control: the one that replaced it, the one that opened a dialog, or the first field still empty. One copy
 forgets the focus when it paints and one when a dialog closes. Each must fail at its own step.
