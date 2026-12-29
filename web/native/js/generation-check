@@ -7,22 +7,34 @@ const bridge = fs.readFileSync(__dirname + "/bridge.js","utf8");
 const source = bridge.slice(bridge.indexOf("// Live generations"));
 const module0 = new WebAssembly.Module(bytes);
 const orders = [];
+const viewModule = new WebAssembly.Module(fs.readFileSync("build/native/view.wasm"));
+const lend = fs.readFileSync(__dirname + "/../../host/host.js","utf8").match(/function lend\([^]*?\n}/)[0];
 const env = Object.fromEntries(WebAssembly.Module.imports(module0).map(({name}) => [name, (...args) => {
   if (args[0] === 30) orders.push(new TextDecoder().decode(new Uint8Array(host.live.memory.buffer,args[1],args[2])));
 }]));
 
 const start = source => Function("module0","env","$","embeddedModule",`
-  const nativeUi = {}, wakeNative = () => {};
+  const nativeUi = {}, wakeNative = () => {}, MOST_ANSWER = 1 << 26;
+  ${lend}
   let stopped = false, inside = false;
   ${source}
   const wasm0 = new WebAssembly.Instance(module0,{env}).exports;
   let wasm = wasm0;
   wasm.__wasm_call_ctors();
-  return {stageNativeGeneration, nativeUi, get live() {return wasm}, busy(value) {inside = value}};
-`)(module0,{...env},() => ({textContent:gzipSync(bytes).toString("base64")}),async () => module0);
+  return {stageNativeGeneration, nativeUi, nativeWriterBusy, nativeTrialDraw, nativeTrialAnswer, get live() {return wasm}, busy(value) {inside = value}};
+`)(module0,{...env},() => ({textContent:gzipSync(bytes).toString("base64")}),async () => viewModule);
 
 const host = start(source), first = host.live;
 (async () => {
+  assert.equal(first.app_native_handoff_version(),1);
+  // A cache miss uses a private conversation release with no access to the
+  // browser slots. Exercise the same view_draw/view_copy exchange as a frame.
+  const trial = {core:{memory:new WebAssembly.Memory({initial:1})},viewModule};
+  const memory = new Uint8Array(trial.core.memory.buffer), model = Buffer.from('{"at":1}');
+  memory.set(model);
+  const size = host.nativeTrialDraw(trial,0,0,model.length);
+  host.nativeTrialAnswer(trial,32,size);
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(memory.subarray(32,32+size))).entries,[]);
   const canvas = first.app_native_open(800,600,0), dial = first.app_dialer_open();
   host.nativeUi.canvas = canvas;
   first.app_dialer(dial,0,0,0n,0);
@@ -31,7 +43,18 @@ const host = start(source), first = host.live;
   const offset = Buffer.from(bytes).indexOf("Opening Arterial");
   assert(offset > 0);
   migrated[offset] = 111;
-  for (const bad of [bytes.slice(0,100),incompatible]) {
+  // Same names and kinds, different call signatures. Swapping equal-length
+  // names keeps the module valid and leaves all the smoke exports untouched.
+  function swapped(a,b) {
+    const data = Buffer.from(migrated), left = data.indexOf(a), right = data.indexOf(b);
+    assert(a.length === b.length && left > 0 && right > 0);
+    data.write(a,right);
+    data.write(b,left);
+    assert(WebAssembly.validate(data));
+    return data;
+  }
+  for (const bad of [bytes.slice(0,100),incompatible,
+    swapped("app_desktop_heard","app_device_ticket"),swapped("host_paint","host_onion")]) {
     assert.equal((await host.stageNativeGeneration(bad)).status,"restart-required");
     assert.equal(host.live,first);
   }
@@ -41,12 +64,21 @@ const host = start(source), first = host.live;
   assert.equal((await broken.stageNativeGeneration(migrated)).activate(),false);
   assert.equal(broken.live,before);
   before.app_native_changed(drawing);
-  const failing = start(source.replace("nativeSmoke(test.core,nativeUi.canvas)", "throw Error('failed drawing')"));
+  const failing = start(source.replace("test.core.app_native_changed(nativeUi.canvas);",
+    "test.core.app_native_changed(nativeUi.canvas); throw Error('refresh failed');"));
   const working = failing.live;
   failing.nativeUi.canvas = working.app_native_open(800,600,0);
   assert.equal((await failing.stageNativeGeneration(migrated)).activate(),false);
   assert.equal(failing.live,working);
   working.app_native_changed(failing.nativeUi.canvas);
+  const busy = start(source.replace("entries.set(id,{kind,raw:handle});",
+    "entries.set(id,{kind:13,raw:handle});"));
+  assert(!busy.nativeWriterBusy());
+  const writer = busy.live;
+  writer.app_native_open(800,600,0);
+  assert(busy.nativeWriterBusy());
+  assert.equal((await busy.stageNativeGeneration(migrated)).activate(),false);
+  assert.equal(busy.live,writer);
   const moved = await host.stageNativeGeneration(migrated);
   assert(moved.activate());
   assert.notEqual(host.live.memory,first.memory);
@@ -86,6 +118,3 @@ const host = start(source), first = host.live;
   assert.equal(orders.pop(),"up 1");
   console.log("native generation passed");
 })().catch(error => { console.error(error); process.exitCode = 1; });
-
-// Both images must speak the same logical handoff before any live export.
-assert.equal(first.app_native_handoff_version(),1);

@@ -419,6 +419,64 @@ function nativeSections(bytes) {
   return sections;
 }
 
+// Module.imports/exports expose only names and kinds. For the pinned numeric
+// ABI resolve the type index of every boundary function in the validated
+// module. A linker may freely reorder definitions or introduce new types.
+function nativeSignatures(bytes,module) {
+  const sections = nativeSections(bytes), cursor = {at:0};
+  let data;
+  const uint = () => nativeUint(data,cursor);
+  const byte = () => data[cursor.at++];
+  const skipName = () => { const n = uint(); cursor.at += n; };
+  function vector(read) {
+    const n = uint(), out = [];
+    for (let i = 0; i < n; i++) out.push(read(i));
+    return out;
+  }
+  function section(id,read) {
+    data = sections.get(id);
+    cursor.at = 0;
+    const result = vector(read);
+    if (cursor.at !== data.length) throw Error("Unsupported Wasm section");
+    return result;
+  }
+  const types = section(1,() => {
+    if (byte() !== 0x60) throw Error("Unsupported Wasm type");
+    const scalar = () => {
+      const type = byte();
+      if (type < 0x7b || type > 0x7f) throw Error("Unsupported Wasm value");
+      return type;
+    };
+    return vector(scalar).join() + ">" + vector(scalar).join();
+  });
+  const imports = new Map(), exports = new Map();
+  const imported = WebAssembly.Module.imports(module), exported = WebAssembly.Module.exports(module);
+  const functions = section(2,i => {
+    skipName();
+    skipName();
+    const {module:origin,name} = imported[i];
+    if (byte() !== 0 || origin !== "env" || imports.has(name)) throw Error("Unsupported import");
+    const signature = types[uint()];
+    imports.set(name,signature);
+    return signature;
+  }).concat(section(3,() => types[uint()]));
+  section(7,i => {
+    skipName();
+    const kind = byte(), index = uint();
+    if (kind === 0) exports.set(exported[i].name,functions[index]);
+    else if (kind === 2 && index === 0) exports.set(exported[i].name,"memory");
+    else throw Error("Unsupported export");
+  });
+  return {imports,exports};
+}
+
+function nativeInterface(original,base,bytes,module) {
+  const before = nativeSignatures(original,base), after = nativeSignatures(bytes,module);
+  for (const [name,type] of after.imports) if (before.imports.get(name) !== type) return false;
+  for (const [name,type] of before.exports) if (after.exports.get(name) !== type) return false;
+  return true;
+}
+
 function nativeSame(a,b) {
   return a === b || !!a && !!b && a.length === b.length && a.every((byte,i) => byte === b[i]);
 }
@@ -476,8 +534,35 @@ function nativeDirectory(next = 1n) {
 }
 
 let nativeRoots = nativeDirectory(), nativeImage, nativeTransfer;
+function nativeWriterBusy() {
+  for (const entry of nativeRoots.entries.values()) if (entry.kind === 13) return true;
+  return false;
+}
 env.host_root = (kind,handle) => nativeRoots.root(kind,handle);
 env.host_handoff = (ptr,n) => nativeTransfer?.(ptr,n) ?? false;
+
+// A refreshed conversation can miss the migrated scene cache. Give only the
+// disposable built-in view a copy of the model, never a live view slot.
+function nativeTrialDraw(trial,pane,ptr,n) {
+  if (!trial.view) {
+    const view = new WebAssembly.Instance(trial.viewModule,{}).exports;
+    trial.view = view;
+    view.__wasm_call_ctors();
+    trial.at = view.view_start();
+  }
+  const {view,at} = trial;
+  const size = lend(view,"view_draw",[at,pane,new Uint8Array(trial.core.memory.buffer,ptr >>> 0,n)]);
+  if (size < 0 || size > MOST_ANSWER) throw Error("Invalid trial scene");
+  return size;
+}
+
+function nativeTrialAnswer(trial,out,n) {
+  const {view,at} = trial;
+  const ptr = n && view.blood_alloc(n,16) >>> 0;
+  if (n && !ptr || !view.view_copy(at,ptr,n)) throw Error("Missing trial scene");
+  new Uint8Array(trial.core.memory.buffer,out >>> 0,n).set(new Uint8Array(view.memory.buffer,ptr,n));
+  if (n) view.blood_free(ptr,n);
+}
 
 // Constructors and the trial run with no browser capabilities. The imports
 // start forwarding only once both the workspace and its directory are live.
@@ -489,6 +574,8 @@ function nativeSandbox(module, roots) {
     imports[name] = (...args) => {
       if (trial.live) return env[name](...args);
       switch (name) {
+        case "host_view_draw": return nativeTrialDraw(trial,...args.slice(1));
+        case "host_view_answer": return nativeTrialAnswer(trial,...args);
         case "host_root": return roots.root(...args);
         case "host_handoff": return trial.compare?.(...args) ?? false;
         case "host_emit": case "host_native_order": case "host_native_say": return;
@@ -530,8 +617,9 @@ function nativeMigrate(previous, target) {
         new Uint8Array(core.memory.buffer,ptr,n).set(source);
         const fresh = core.app_native_load_root(kind,ptr,n);
         if (!fresh) return false;
-        target.compare = (out,size) => nativeSame(source,new Uint8Array(core.memory.buffer,out >>> 0,size));
-        if (!core.app_native_save_root(kind,fresh)) return false;
+        let matched = false;
+        target.compare = (out,size) => matched = nativeSame(source,new Uint8Array(core.memory.buffer,out >>> 0,size));
+        if (!core.app_native_save_root(kind,fresh) || !matched) return false;
         roots.entries.set(id,{kind,raw:fresh});
         return received = true;
       } catch { return false; }
@@ -558,10 +646,10 @@ async function stageNativeGeneration(bytes) {
     const original = nativeImage ?? await nativeEmbeddedBytes("binary");
     const module = await WebAssembly.compile(copy);
     const base = await WebAssembly.compile(original);
-    const exports = new Map(WebAssembly.Module.exports(module).map(({name,kind}) => [name,kind]));
-    if (WebAssembly.Module.exports(base).some(({name,kind}) => exports.get(name) !== kind)) return restart;
     const layout = await nativeReplacement(original,copy).catch(() => null);
+    if (!layout && !nativeInterface(original,base,copy,module)) return restart;
     const test = nativeFresh(layout ? base : module,nativeDirectory());
+    if (!layout) test.viewModule = await embeddedModule("view");
     const trial = test.core;
     const canvas = trial.app_native_open(800,600,0);
     const candidate = layout ? new WebAssembly.Instance(layout,{env:test.env,live:trial}).exports : trial;
@@ -598,8 +686,12 @@ async function stageNativeGeneration(bytes) {
               test.roots.next = oldRoots.next;
               try {
                 nativeMigrate(previous,test);
+                test.core.app_native_changed(nativeUi.canvas);
                 nativeSmoke(test.core,nativeUi.canvas);
-              } finally { new Uint8Array(test.core.memory.buffer).fill(0); }
+              } finally {
+                new Uint8Array(test.core.memory.buffer).fill(0);
+                if (test.view) new Uint8Array(test.view.memory.buffer).fill(0);
+              }
             }
             target = nativeFresh(module,nativeDirectory(oldRoots.next));
             nativeMigrate(previous,target);
