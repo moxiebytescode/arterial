@@ -81,65 +81,47 @@ async function saveRelayRecord(profile,bytes) {
   if (profile === vault && !stopped) await recordPart(relayRecord,0,record);
 }
 
-// One stream per part. Only the pinned onion sees the fixed request. Blood
-// validates the v3 address in tor_connect and the mirror's canonical framing.
+// One HTTPS request at a time. Wasm repeats the URL and size checks,
+// owns TLS and consumes its stream events without exposing a raw exit.
 function torReleaseReader(ask) {
   let active;
-  // tor_close removes the connection synchronously. Its already queued
-  // events may still run this turn, including Pending after the last Data.
-  const closing = new Set();
-  function read(address,name,most,signal) {
+  function bound(url) {
+    if (!releaseSite?.desktopKey || typeof url !== "string" || url.length > 256) return 0;
+    const pages = "https://moxiebytescode.github.io/arterial/updates/";
+    if (releaseSite.url === pages) {
+      if (url === pages+"desktop.txt") return 2048;
+      return url === pages+"desktop.wasm" || url === pages+"desktop.assets" ? 64 << 20 : 0;
+    }
+    if (releaseSite.url !== "github") return 0;
+    if (url === "https://api.github.com/repos/moxiebytescode/arterial/releases/latest") return 1 << 20;
+    const asset = /^https:\/\/api\.github\.com\/repos\/moxiebytescode\/arterial\/releases\/assets\/([1-9][0-9]*)$/;
+    const raw = /^https:\/\/raw\.githubusercontent\.com\/moxiebytescode\/arterial\/refs\/tags\/arterial-assets-([1-9][0-9]*)\/desktop\.(txt|wasm|assets)$/;
+    const match = asset.exec(url) || raw.exec(url);
+    if (!match || !Number.isSafeInteger(Number(match[1]))) return 0;
+    return match[2] === "txt" ? 2048 : 64 << 20;
+  }
+  function read(url,most,signal) {
     return new Promise((resolve,reject) => {
-      const limit = name === "desktop.txt" ? 2048 : 64 << 20;
-      if (active || signal?.aborted || stopped || !releaseSite?.onion || address !== releaseSite.onion ||
-          !/^[a-z2-7]{56}\.onion$/.test(address) || !["desktop.txt","desktop.wasm","desktop.assets"].includes(name) ||
-          !Number.isSafeInteger(most) || most <= 0 || most > limit) throw Error("Invalid Tor release request");
-      const id = ask("tor_connect",utf8.encode(address),PORT,BigInt(Date.now()));
+      if (signal?.aborted || stopped) throw new DOMException("Tor read cancelled","AbortError");
+      if (active || !Number.isSafeInteger(most) || most <= 0 || most > bound(url))
+        throw new DOMException("Invalid Tor release request","DataError");
+      const id = ask("tor_github",utf8.encode(url),most,random(32),BigInt(Date.now()));
       if (!id) throw new DOMException("Tor unavailable","NetworkError");
-      const header = new Uint8Array(128);
-      let used = 0, body, offset = 0, sent = false;
-      const timeout = setTimeout(interrupt,180000);
-      active = {id,receive,cancel};
+      const timeout = setTimeout(() => finish("NetworkError"),180000);
+      active = {id,finish,cancel};
       signal?.addEventListener("abort",cancel,{once:true});
       function cancel() { finish("AbortError"); }
-      function interrupt() { finish("NetworkError"); }
-      function finish(error) {
+      function finish(error,status,bytes) {
         if (active?.id !== id) return;
         active = null;
         clearTimeout(timeout);
         signal?.removeEventListener("abort",cancel);
-        closing.add(id);
         ask("tor_close",id);
-        queueMicrotask(() => closing.delete(id));
         if (error) reject(new DOMException("Tor release read failed",error));
-        else resolve(body);
-      }
-      function receive(kind,data) {
-        if (stopped || signal?.aborted) return cancel();
-        if (kind === 7) return;
-        if (kind === 1 && !sent) {
-          sent = true;
-          const request = "GET /"+name+" HTTP/1.0\r\nHost: "+address+"\r\nConnection: close\r\n\r\n";
-          if (!ask("tor_send",id,utf8.encode(request))) interrupt();
-          return;
-        }
-        if (kind === 3) return body && offset === body.length ? finish() : interrupt();
-        if (kind === 4) return interrupt();
-        if (kind !== 2 || !sent) return finish("DataError");
-        let i = 0;
-        while (!body && i < data.length) {
-          header[used++] = data[i++];
-          if (used >= 4 && header[used-4] === 13 && header[used-3] === 10 &&
-              header[used-2] === 13 && header[used-1] === 10) {
-            const size = call("app_native_onion_size",header.subarray(0,used),most);
-            if (!size || size > most) return finish("DataError");
-            body = new Uint8Array(size);
-          } else if (used === header.length) return finish("DataError");
-        }
-        if (!body) return;
-        if (data.length - i > body.length - offset) return finish("DataError");
-        body.set(data.subarray(i),offset);
-        offset += data.length - i;
+        else if (stopped || signal?.aborted) reject(new DOMException("Tor read cancelled","AbortError"));
+        else if (status < 100 || status > 599 || bytes.length > most)
+          reject(new DOMException("Invalid Tor release response","DataError"));
+        else resolve({status,bytes});
       }
     });
   }
@@ -147,10 +129,10 @@ function torReleaseReader(ask) {
     read,
     cancel() { active?.cancel(); },
     receive(kind,id,data) {
-      // Found is indexed by hosted address, not connection.
-      if (kind === 6) return false;
-      if (active?.id !== id) return closing.has(id);
-      try { active.receive(kind,data); } catch { active?.cancel(); }
+      // 10 and 11 are transport and protocol errors. HTTP status events
+      // queued just before cancellation also stay out of the peer handler.
+      if (kind < 10) return false;
+      if (active?.id === id) active.finish(kind === 10 ? "NetworkError" : kind === 11 ? "DataError" : null,kind,data);
       return true;
     }
   };
@@ -305,7 +287,7 @@ function torClient(config, carrier, changed, heard, paused) {
   const ask = (...args) => current?.ask(...args) || 0;
   const client = {
     async readRelease(...args) {
-      if (!current || torLine?.client !== client || torLine.paused || torLine.invite) throw Error("Tor unavailable");
+      if (!current || torLine?.client !== client || torLine.paused || torLine.invite) throw new DOMException("Tor unavailable","NetworkError");
       return current.readRelease(...args);
     },
     refresh: () => live?.refresh(),

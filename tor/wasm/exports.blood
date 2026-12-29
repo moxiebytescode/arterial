@@ -16,7 +16,10 @@ extern service Host {
 
 /// `seeds` are the keys of the members whose addresses this client hosts, in the order of their numbers. Each also
 /// signs that member's own calls.
-struct Held { client: tor.Client, seeds: Vec<[u8; 32]> }
+struct Held {
+    client: tor.Client, seeds: Vec<[u8; 32]>
+    exit_id: u64 = 0, exchange: Option<tor.Github> = .None, entropy: [u8; 32] = [0; 32], now_ms: u64 = 0
+}
 
 fn key32(bytes: [u8]) -> [u8; 32] requires bytes.len == 32 {
     let out: [u8; 32] = [0; 32]
@@ -52,6 +55,7 @@ pub fn tor_prepare_relays(handle: u64, saved: [u8]) {
 @export("tor_receive")
 pub fn tor_receive(handle: u64, bytes: [u8], now_ms: u64) -> bool needs { Host } {
     let held = std.hot.box_take<Held>(handle)
+    held.now_ms = now_ms
     let outcome: Result<(), tor.Bad> = if bytes.len == 0 { try held.client.tick(now_ms) } else { try held.client.receive(bytes, now_ms) }
     if outcome is .Err(e) {
         std.hot.box_put<Held>(handle, move held)
@@ -167,14 +171,14 @@ pub fn tor_take_pair(handle: u64, same: bool, elapsed_ms: u64, now_ms: u64) -> b
 @export("tor_pause")
 pub fn tor_pause(handle: u64, conn: u64, on: bool) needs { Host } {
     let held = std.hot.box_take<Held>(handle)
-    held.client.pause(conn, on)
+    if conn != held.exit_id { held.client.pause(conn, on) }
     settle(handle, move held)
 }
 
 @export("tor_send")
 pub fn tor_send(handle: u64, conn: u64, bytes: [u8]) -> bool needs { Host } {
     let held = std.hot.box_take<Held>(handle)
-    let ok = held.client.send(conn, bytes)
+    let ok = conn != held.exit_id && held.client.send(conn, bytes)
     settle(handle, move held)
     ok
 }
@@ -182,14 +186,21 @@ pub fn tor_send(handle: u64, conn: u64, bytes: [u8]) -> bool needs { Host } {
 @export("tor_close")
 pub fn tor_close(handle: u64, conn: u64) needs { Host } {
     let held = std.hot.box_take<Held>(handle)
+    if conn == held.exit_id {
+        if std.mem.take(mut held.exchange) is .Some(g) { g.close() }
+        held.exit_id = 0
+        held.entropy = [0; 32]
+    }
     held.client.close(conn)
     settle(handle, move held)
 }
 
 /// Hands over what the call produced, once the client is back in its box.
 fn settle(handle: u64, move held: Held) needs { Host } {
-    let output = try held.client.output()
     let events = held.client.take_events()
+    let exit_id = held.exit_id
+    let answer = held.github(events)
+    let output = try held.client.output()
     let stamps = held.client.stamps()
     let copy = if events.any({ e => e is .Ready }) { held.client.take_relays() } else { [] }
     std.hot.box_put<Held>(handle, move held)
@@ -199,7 +210,9 @@ fn settle(handle: u64, move held: Held) needs { Host } {
         .Err(e) => { Host.event(4, 0, e.why); return }
     }
     if !copy.is_empty() { Host.event(8, 0, copy) }
+    if answer is .Some(a) { Host.event(a.kind, exit_id, a.body) }
     for event in events {
+        if event.on_github_stream(exit_id) { continue }
         match event {
             .Ready => Host.event(0, 0, "")
             .Connected(conn) => Host.event(1, conn, "")
