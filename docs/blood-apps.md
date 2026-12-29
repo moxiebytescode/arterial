@@ -162,8 +162,7 @@ that mistake:
 | `page-evaluator-covered` | paints over the words of the buttons |
 | `page-evaluator-short` | keeps the source field low |
 
-This check has not passed yet, and only a pass on a page as built, without other changes, counts. On 29 December 2026
-the page as built stopped it in Chrome before Apps opened, because the buttons of the gate could not be seen. In a
-copy where they were made transparent, `page-evaluator` ran to its end in Chrome, without the rules for the buttons
-and the field, which came later. That run only shows that the evaluator answers behind the canvas. The broken copies
-and Firefox have not run, and `web/check` does not start this check yet.
+Only a pass on a page as built, without other changes, counts. On 29 December 2026 `page-evaluator` passed that way in
+Chrome, on the canvas page built from `ba286d9`, whose SHA-256 starts with `31c1f3c8`. An earlier build, `974d28f`,
+stopped it before Apps opened, because the buttons of the gate could not be seen. The broken copies and Firefox have
+not run, and `web/check` does not start this check yet.
