@@ -431,6 +431,7 @@ function openProfile(ats, action) {
     for (const home of homes.values()) home.close();
     stopped = true;
     clearBanners();
+    endGuests();
     document.body.replaceChildren();
     await Promise.all([durable,Promise.allSettled(Array.from(preparing.keys(),eraseParts))]);
     location.reload();

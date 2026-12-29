@@ -3,7 +3,7 @@
 
 const PANES = ["windows", "status", "nav", "people", "thread", "composer", "notice", "announce",
   "app-Directory", "app-Files", "app-Pulse", "app-Settings", "account", "asking", "bell", "alerts",
-  "title-Chat", "title-Directory", "title-Files", "title-Pulse", "title-Settings", "communities"];
+  "title-Chat", "title-Directory", "title-Files", "title-Pulse", "title-Settings", "title-Apps", "app-Apps", "app-stage", "communities"];
 const TICK_MS = 1000;
 
 const $ = (id) => document.getElementById(id);
@@ -24,6 +24,7 @@ function stop(title, words) {
   if (stopped) return;
   stopped = true;
   clearBanners();
+  endGuests();
   const box = document.createElement("div");
   box.id = "stopped";
   box.setAttribute("role", "alert");
@@ -476,7 +477,7 @@ function paint(pane, html) {
   if (el.id === "windows" || el.id === "app-Files") wireExplorer();
   // What had the focus may be gone: a file was accepted, or its details closed.
   if (active) land(active,focused,row < 0 ? "" : [...el.querySelectorAll(".drop")].slice(0,row+1).at(-1),el.id === "alerts" ? "#alertsTitle" : "",editMode ? "[data-act=files-edit][data-arg=" + editMode + "]" : "",chosen,
-    el.id === "account" ? "#me > summary" : "",el.id === "app-Files" ? ".crumbs button:last-child" : "",el.id === "thread" ? el : "","#titlebar");
+    el.id === "account" ? "#me > summary" : "",el.id === "app-Files" ? ".crumbs button:last-child" : "",el.id === "app-stage" ? "#app-status" : "",el.id === "thread" ? el : "","#titlebar");
   if (caret !== null) $("file-search")?.setSelectionRange(caret, caret);
   if (thread && (atEnd || peer !== el.querySelector("ol")?.dataset.peer)) toNewest();
 }
@@ -842,7 +843,7 @@ document.addEventListener("click", (event) => {
   const action = button.dataset.act;
   if (action === "poll-close") clearPoll();
   if (action === "outside-on") return allowNotifications(tab).catch(crash);
-  const arg = id === "file-confirm" ? $("file-value")?.value ?? "" : button.dataset.arg ?? "";
+  const arg = id === "file-confirm" ? $("file-value")?.value ?? "" : button.dataset.from ? $(button.dataset.from).value : button.dataset.arg ?? "";
   act(action, arg);
   if (action === "files-edit" && arg) {
     ($("file-value") ?? $("file-confirm"))?.focus();
