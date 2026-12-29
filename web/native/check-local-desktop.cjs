@@ -75,25 +75,32 @@ async function check() {
       const {held,pending} = await navigator.locks.query();
       return [held,pending].map(list => list.filter(lock => lock.name === lockKey).length);
     };
-    // A second same-origin tab has its own Wasm image and update state.
-    // Stand in for its open community and stop the onion body indefinitely.
+    globalThis.hasWriter = busy;
     globalThis.stallMirror = envelope => {
-      front = {tor:true,onion:() => "",auth:{}};
-      releaseSite.onion = "a".repeat(56) + ".onion";
-      torLine = {up:true,changed:new Set(),client:{circuits:() => [],
-        readRelease:async (_address,name,_most,signal) => {
-          mirrorReads.push(name);
-          if (name === "desktop.txt") return Uint8Array.fromBase64(envelope);
-          return new Promise((_,reject) => signal.addEventListener("abort",() => reject(signal.reason)));
-        }
-      }};
       globalThis.cancelStall = () => env.host_desktop_fetch(8);
-      checkDesktopUpdate(null,"automatic");
+      releaseSite.onion = "a".repeat(56) + ".onion";
+      torLine.up = true;
+      torLine.paused = false;
+      torLine.client.readRelease = async (_address,name,_most,signal) => {
+        mirrorReads.push(name);
+        if (name === "desktop.txt") return Uint8Array.fromBase64(envelope);
+        return new Promise((_,reject) => signal.addEventListener("abort",() => reject(signal.reason)));
+      };
+      advance();
     };
-    globalThis.mirror = async envelope => {
-      const files = await desktopCache("arterial.desktop.1." + releaseSite.desktopKey);
-      files["desktop.txt"] = Uint8Array.fromBase64(envelope);
-      await damage();
+    globalThis.mirror = async (envelope,input) => {
+      const files = input ? {} : await desktopCache(lockKey);
+      globalThis.setRelease = signed => { files["desktop.txt"] = Uint8Array.fromBase64(signed); };
+      if (input) {
+        for (const file of input.files) files[file.name] = new Uint8Array(await file.arrayBuffer());
+      } else {
+        setRelease(envelope);
+        await damage();
+      }
+      globalThis.stopMirror = () => {
+        delete releaseSite.onion;
+        mirrorReads.length = 0;
+      };
       releaseSite.onion = "a".repeat(56) + ".onion";
       torLine.up = false;
       torLine.client.readRelease = async (address,name) => {
@@ -115,17 +122,21 @@ async function check() {
     };
   `;
   writeFileSync(file("page.html"),html.replace(original,() => script).replace(hash(original),hash(script)));
-  for (const version of ["2","3","4"]) execFileSync("web/release-desktop",[file("page.html"),file("key"),version,file(version)]);
+  for (const version of ["2","3","4","5","6"]) execFileSync("web/release-desktop",[file("page.html"),file("key"),version,file(version)]);
   await drive("local desktop",async b => {
     await b.call("Page.setInterceptFileChooserDialog",{enabled:true});
-    await b.call("Page.navigate",{url:pathToFileURL(file("page.html")).href});
-    await b.fill("Community name","Lab");
-    await b.fill("Your display name","Ada");
-    await b.press(/^Tor/,"button,input");
-    await b.fill("Choose a password","synthetic look pass");
-    await b.press("Create community");
-    await b.press(/^Continue/);
-    await b.place("Your profile");
+    async function create(name) {
+      await b.call("Page.navigate",{url:pathToFileURL(file("page.html")).href});
+      if (name === "Bo") await b.press("Create");
+      await b.fill("Community name",name);
+      await b.fill("Your display name",name);
+      await b.press(/^Tor/,"button,input");
+      await b.fill("Choose a password","synthetic look pass");
+      await b.press("Create community");
+      await b.press(/^Continue/);
+      await b.place("Your profile");
+    }
+    await create("Ada");
     let count = 0;
     async function result(intent,status,running) {
       for (let i = 0; i < 120 && await b.ask("results.length") <= count; i++) await pause(100);
@@ -141,20 +152,31 @@ async function check() {
       await b.call("DOM.setFileInputFiles",{objectId,files:["desktop.txt","desktop.assets","desktop.wasm"].map(name => file(version + "/" + name))});
     }
     await result("automatic","empty",1);
-    await b.ask("copyWithoutExplorer()");
     await b.press("Your profile");
     await b.press("Settings");
-    await b.call("Input.dispatchMouseEvent",{type:"mouseWheel",x:600,y:550,deltaX:0,deltaY:1000});
     await pause(400);
+    // Supply a fixture to the synthetic mirror outside the application's
+    // file workflow. Check once in a fresh window with no earlier writes.
+    const {result:{objectId}} = await b.call("Runtime.evaluate",{expression:
+      'globalThis.fixture = Object.assign(document.createElement("input"),{type:"file",multiple:true})'});
+    await b.call("DOM.setFileInputFiles",{objectId,files:["desktop.txt","desktop.assets","desktop.wasm"].map(name => file("2/" + name))});
+    await b.ask("mirror(null,fixture)");
+    await b.ask("connectMirror()");
+    assert.equal(await b.ask("hasWriter()"),false);
+    await b.press("Check for updates");
+    await result("automatic","updated",2);
+    assert.equal(await b.ask("writerChecks"),0);
+    assert.deepEqual(await b.ask("mirrorReads"),["desktop.txt","desktop.wasm","desktop.assets"]);
+    await b.ask("stopMirror(); copyWithoutExplorer()");
     await b.press("Update automatically: on");
-    await pick(2);
-    await result("import","available",1);
+    await pick(3);
+    await result("import","available",2);
     await b.press("Dismiss update notices");
     await b.ask("damage()");
     await b.press("Check for updates");
-    await result("discover","failed",1);
-    await pick(2);
-    await result("import","available",1);
+    await result("discover","failed",2);
+    await pick(3);
+    await result("import","available",2);
     async function deferred() {
       for (let i = 0; i < 120 && await b.ask("writerChecks") < 2; i++) await pause(100);
       assert(await b.ask("writerChecks >= 2"));
@@ -165,41 +187,51 @@ async function check() {
     await b.press("Update desktop");
     await deferred();
     await b.ask("writer(false)");
-    await result("manual","updated",2);
-    await pick(3);
-    await result("import","available",2);
+    await result("manual","updated",3);
+    await pick(4);
+    await result("import","available",3);
     await b.press("Update automatically: off");
     await b.ask("writer(true); advance()");
     await deferred();
     await b.press("Update automatically: on");
-    await result("automatic","cancelled",2);
+    await result("automatic","cancelled",3);
     await b.ask("writer(false)");
     await b.press("Update automatically: off");
     await b.ask("advance()");
-    await result("automatic","updated",3);
-    await pick(2);
-    await result("import","failed",3);
-    const signed = readFileSync(file("4/desktop.txt")).toString("base64");
+    await result("automatic","updated",4);
+    await pick(3);
+    await result("import","failed",4);
+    const signed = readFileSync(file("5/desktop.txt")).toString("base64");
     await b.ask('mirror("' + signed + '")');
     await b.ask("advance()");
-    await result("automatic","connecting",3);
+    await result("automatic","connecting",4);
     assert.deepEqual(await b.ask("mirrorReads"),[]);
+    await b.ask("connectMirror()");
+    await result("automatic","updated",5);
+    assert.deepEqual(await b.ask("mirrorReads"),["desktop.txt","desktop.wasm","desktop.assets"]);
+    const next = readFileSync(file("6/desktop.txt")).toString("base64");
+    await b.ask('mirrorReads.length = 0; setRelease("' + next + '")');
+    // Only Ada presses Check. Bo's timer starts an independent download,
+    // which stays pending until Ada has activated the release.
     const other = await b.newTab();
-    await b.call("Page.navigate",{url:pathToFileURL(file("page.html")).href});
-    await b.place(/./);
-    await b.ask('stallMirror("' + signed + '")');
+    await create("Bo");
+    for (let i = 0; i < 120 && !await b.ask("results.length"); i++) await pause(100);
+    assert.equal(await b.ask("results.length"),1);
+    await b.ask('stallMirror("' + next + '")');
     for (let i = 0; i < 100 && await b.ask("mirrorReads.length") < 2; i++) await pause(100);
     assert.deepEqual(await b.ask("mirrorReads"),["desktop.txt","desktop.wasm"]);
     assert.deepEqual(await b.ask("desktopLocks()"),[0,0]);
     await b.firstTab();
-    await b.ask("connectMirror()");
-    await result("automatic","updated",4);
+    await b.press("Check for updates");
+    await result("automatic","updated",6);
     assert.deepEqual(await b.ask("mirrorReads"),["desktop.txt","desktop.wasm","desktop.assets"]);
     await other();
-    assert.deepEqual(await b.ask("results"),[]);
+    assert.equal(await b.ask("results.length"),1);
+    assert.equal(await b.ask("hasWriter()"),false);
+    assert.deepEqual(await b.ask("requests"),[]);
     await b.ask("cancelStall()");
-    await pause(300);
-    assert.equal(await b.ask("results[0][2]"),"cancelled");
+    for (let i = 0; i < 100 && await b.ask("results.length") < 2; i++) await pause(100);
+    assert.equal(await b.ask("results[1][2]"),"cancelled");
     await b.firstTab();
     // The second caller must finish before the first releases the lock.
     await b.ask("holdDesktop()");
@@ -207,12 +239,12 @@ async function check() {
     for (let i = 0; i < 100 && !(await b.ask("desktopLocks()"))[1]; i++) await pause(100);
     assert.deepEqual(await b.ask("desktopLocks()"),[1,1]);
     await b.press("Update automatically: on");
-    await result("automatic","cancelled",4);
+    await result("automatic","cancelled",6);
     assert.deepEqual(await b.ask("desktopLocks()"),[1,0]);
     await b.ask("releaseDesktop()");
     assert.deepEqual(await b.ask("mirrorReads"),["desktop.txt","desktop.wasm","desktop.assets"]);
     assert.deepEqual(b.errors,[]);
   },{size:"1200,1600",dense:1,ms:120000});
-  console.log("Tor desktop import, revalidation, manual and automatic activation passed without fetch");
+  console.log("Tor desktop import, writer cleanup, single-window and concurrent automatic updates passed without fetch");
 }
 check().finally(() => rmSync(dir,{recursive:true,force:true})).catch(error => { console.error(error); process.exitCode = 1; });
