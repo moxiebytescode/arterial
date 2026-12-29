@@ -241,10 +241,8 @@ const mobileView = matchMedia("(max-width: 720px), (pointer: coarse) and (max-he
 function fitPhone() {
   const view = window.visualViewport, root = document.documentElement;
   if (!view || !mobileView.matches || Math.abs(view.scale - 1) > .01) return;
-  const covered = innerHeight - view.height;
   root.style.setProperty("--visible-height",view.height+"px");
   root.style.setProperty("--visible-top",Math.max(0,view.offsetTop)+"px");
-  root.style.setProperty("--visible-bottom",Math.max(0,covered-view.offsetTop)+"px");
   root.toggleAttribute("data-short",view.height < 520);
 }
 window.visualViewport?.addEventListener("resize",fitPhone);

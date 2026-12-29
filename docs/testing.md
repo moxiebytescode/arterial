@@ -423,9 +423,12 @@ list that does not scroll, a page that moves behind the drawer, small targets an
 The window and community access models in `web/web_tests.blood` and the approval model in
 `web/device_link_tests.blood` still govern the mobile views. Chrome’s `switching` scenario in
 `e2e/communities.blood` checks a focused composer at 320, 360 and 393 pixels wide and in 844 × 390
-landscape. It checks the newest message, dock, Send and bottom sheet placement. A simulated keyboard
-changes the visual viewport height and top offset. Forcing the page back to full height must put Send
-outside the visible area. The linking scenario checks full-page profile setup at 375 × 667.
+landscape. It checks the newest message, dock and Send. At 360 pixels the Add a community drawer
+must meet the right edge and span the visible height. A simulated keyboard changes the viewport
+height and top offset. Close must stay reachable after scrolling and the drawer must grow back
+when the keyboard closes. A forced bottom sheet must fail the placement check. Forcing the page
+back to full height must put Send outside the visible area. The linking scenario checks full-page
+profile setup at 375 × 667.
 These checks use browser emulation. Test Safari focus zoom and the keyboard on a physical iPhone separately.
 
 `e2e/onion.blood`, part of both runs, drives the onion in the system bar. Only the Tor client is a stand-in, so two tabs meet through
