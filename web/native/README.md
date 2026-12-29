@@ -131,7 +131,9 @@ as live. So a pane shows what just happened with `look.status`, and the loop has
    changed while another community was on screen, it is said when its own comes back.
 3. A text that goes and comes back is said again, because something happened again. One that only moves, as notices do
    on a phone, or that comes at two places at once, is said once.
-4. `host_native_say` hands each text to `nativeAnnounce` in the page. That belongs to `web/native/input`. It only touches
+4. What the page shows whatever community is on screen, such as a file that failed in another one, is no status. The loop
+   gives its words to `Herald.hear_page`, which knows no change of community.
+5. `host_native_say` hands each text to `nativeAnnounce` in the page. That belongs to `web/native/input`. It only touches
    the page, because Blood is still running, and nothing else may put these texts in a live region.
 
 A status never contains a password, a key or an invite. The words would go into the page, where other software reads
