@@ -16,7 +16,7 @@ impl verify.Named<str> for DeskSwapRule { fn action_name(_m: Self, a: str) -> st
 impl verify.Model<DeskSwapRoom, str> for DeskSwapRule {
     fn init(_m: Self, mut out: Vec<DeskSwapRoom>) { out.push(DeskSwapRoom { seat: 0, moved: [false, false], down: false, held: false, was: false, phone: false }) }
     fn actions(_m: Self, s: DeskSwapRoom, mut out: Vec<str>) {
-        for a in ["switch", "turn"] { out.push(a.clone()) }
+        for a in ["switch", "turn", "migrate"] { out.push(a.clone()) }
         if s.down { for a in ["pull", "up"] { out.push(a.clone()) } }
         if s.held { out.push("escape") }
         if !s.down && !s.phone { out.push("press") }
@@ -28,7 +28,8 @@ impl verify.Model<DeskSwapRoom, str> for DeskSwapRule {
             "pull" => if s.held { s.moved[s.seat] = !s.was }
             "up" => { s.down = false; s.held = false; s.was = false }
             "escape" => { s.moved[s.seat] = s.was; s.held = false; s.was = false }
-            // The window stays where the hand had it, and the hand holds nothing in the other community.
+            // A new canvas keeps the visible position but cannot inherit pointer capture.
+            "migrate" => { s.held = false; s.was = false }
             "switch" => { s.seat = 1 - s.seat; s.held = false; s.was = false }
             "turn" => { if s.held { s.moved[s.seat] = s.was }; s.held = false; s.was = false; s.phone = !s.phone }
             _ => return .None
@@ -70,6 +71,15 @@ impl verify.Sut<DeskSwapRoom, str> for DeskSwapCheck {
             "pull" => t.page.hand(ui.engine.EV_MOVE, x + far.0, y + far.1)
             "up" => { t.page.hand(ui.engine.EV_UP, x + far.0, y + far.1); t.down = false; t.was = false }
             "escape" => { t.page.key(ui.engine.HOST_KEY_ESCAPE); t.was = false }
+            "migrate" => {
+                let .Ok(desk) = try arterial.unpack<Desktop>(arterial.pack(t.page.d)) else { fail verify.Refused {} }
+                let .Ok(screen) = try arterial.unpack<arterial.web.Screen>(arterial.pack(t.page.s.screen)) else { fail verify.Refused {} }
+                t.page.d = desk
+                if t.page.slip != "orphan grip" { t.page.s.screen = screen }
+                t.page.ui = ui.web.Surface.open<Msg>(t.page.size.w, t.page.size.h, true)
+                t.was = false
+                t.page.look()
+            }
             "switch" => {
                 if t.page.slip != "nobody lets go" { let _ = t.page.d.leave(mut t.page.s) }
                 let now = std.mem.replace(mut t.page.s, t.other.clone())
@@ -94,7 +104,7 @@ impl verify.Sut<DeskSwapRoom, str> for DeskSwapCheck {
         // The picture says the same as the state, and no window hangs between its two places.
         if t.page.find("Settings window") is .Some(c) { assert (c.at.x, c.at.y) == (if here { (624.0f32, 278.0f32) } else { (584.0f32, 248.0f32) }) }
         let seat = t.page.window.front - 1
-        DeskSwapRoom { seat, moved: if seat == 0 { [here, t.moved(t.other)] } else { [t.moved(t.other), here] }, down: t.down, held: t.page.d.held.is_some(), was: t.was, phone }
+        DeskSwapRoom { seat, moved: if seat == 0 { [here, t.moved(t.other)] } else { [t.moved(t.other), here] }, down: t.down, held: t.page.d.held.is_some() || t.page.s.screen.grip.is_some(), was: t.was, phone }
     }
 }
 fn desk_swap_replay(slip: str) -> verify.Proof<str> needs { std.test.Asserts } fails { arterial.port.Unavailable, std.Malformed } {
@@ -104,8 +114,25 @@ fn desk_swap_replay(slip: str) -> verify.Proof<str> needs { std.test.Asserts } f
     spec.try_conform(space, mut t, .{ name: "swap" })
 }
 test "a drag belongs to the community it began in" { desk_swap_replay("")?.assert_proved() }
+test "a migrated desktop has no orphan grip" { verify.breaks("orphan grip", desk_swap_replay("orphan grip")?, .{ kind: .Some(.ConformDrift) }).assert_caught() }
 test "a window must be let go when its community leaves the screen" { verify.breaks("nobody lets go", desk_swap_replay("nobody lets go")?, .{ kind: .Some(.ConformDrift) }).assert_caught() }
 test "a hand must not take hold of the window of another community" { verify.breaks("the hand takes the other window", desk_swap_replay("the hand takes the other window")?, .{ kind: .Some(.ConformDrift) }).assert_caught() }
+
+test "migration settles the visible resize without committing the old drag on rollback" {
+    let t = DeskSwapCheck.new("")?
+    let prior = t.page.s.screen.keep()
+    let bounds = arterial.web.Bounds { x: 400, y: 200, w: 500, h: 400 }
+    assert t.page.s.screen.grab(.Settings, "se", 0, 0, bounds)
+    t.page.s.screen.drag(25, 50)
+    let next = arterial.unpack<arterial.web.Screen>(arterial.pack(t.page.s.screen))?
+    // A late cancel cannot undo a resize in the new canvas.
+    next.drop(false)
+    assert next.keep().any({ k => k.app is .Settings && k.place is .Some(b) && (b.w, b.h) == (525, 450) })
+    // The live canvas remains cancellable until the new one takes over.
+    assert t.page.s.screen.grip.is_some()
+    t.page.s.screen.drop(false)
+    assert t.page.s.screen.keep() == prior
+}
 
 // The keyboard
 
