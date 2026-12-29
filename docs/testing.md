@@ -44,10 +44,12 @@ blood=.toolchain/blood-0.0.24/blood
   a wrong network, a volunteer ticket, roster updates, management attempts and reopening. It catches a
   broken copy that makes the phone a second writer. A separate test follows an admin edit from both
   a linked creator and a linked admin and compares the exact signed packet.
-  The `devices` browser job runs `linked_phone` in `e2e/baseline.blood`. It reads the actual QR pixels,
-  passes the assembled ciphertext to the scanner callback, rejects a wrong key, opens a second profile,
-  unlocks it again and checks delivery under the same identity after a roster change.
-  The Tor network and camera are simulated. Run the scenario alone with
+  The approval model in `web/device_link_tests.blood` checks expiry, replacement and single release
+  against the Blood transitions and catches a version that skips approval.
+  The browser scenario feeds QR pixels through a synthetic camera, compares the codes, checks that
+  preview waits for approval and imports the profile. Standard uses local WebRTC with simulated signaling.
+  The simulated Tor case also checks reopening and message delivery. Offline coverage includes a wrong key.
+  Run the scenario alone with
   `build/baseline "$browser" "$PWD/build/arterial.html" "$dir" linktest` after building the browser fixtures.
 
 - **Files** in `web/files_tests.blood`. The one-part model tracks consent, the return address, the hash list, a failed write, retry and reload. A separate check tries all 16 combinations of owner and reader access at publication and at download. It drives the real file request, authorization, sealing, storage and decoding code. Broken copies send without a request, send to a helper as well, keep a damaged part or count a failed write. The three-member browser check observes the third tab’s incoming traffic, profile writes and part store. It also forces a storage failure and retries. The preparation model in `web/web_tests.blood` changes conversations, folders, windows, communities and access before finishing. It catches copies that use the current view, change the selection, lose progress or expose a fingerprint. The browser holds the second part while the sender opens another chat and community, then checks the original offer and the new draft.

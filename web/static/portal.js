@@ -664,6 +664,13 @@ function inspectInvite(link = false) {
   inviteTor = null;
   networkStart();
   if ((!deviceTicket && !value) || $("join").hidden) return;
+  if (!deviceTicket && value.startsWith(devicePrefix)) {
+    if (value.length > 1000000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value.slice(devicePrefix.length))) {
+      $("ticketStatus").textContent = "Paste the complete encrypted device code.";
+      return;
+    }
+    return scannedDevice(value);
+  }
   if (deviceTicket ? !call("app_device_preview",deviceTicket,utf8.encode(torNetwork)) :
       !call("app_preview_invite",utf8.encode(value),utf8.encode(torNetwork))) {
     if (deviceTicket) { clearDevice(); $("ticketStatus").textContent = "This device link cannot open in this build."; return; }

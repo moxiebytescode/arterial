@@ -11,7 +11,8 @@ let torLine = null;
 function torOpen(changed) {
   if (!torLine) {
     const line = torLine = {up:false,paused:false,changed:new Set(),heard() {}};
-    line.client = torClient(torNetwork,snowflake(torNetwork,globalThis.RTCPeerConnection),ready => {
+    line.carrier = snowflake(torNetwork,globalThis.RTCPeerConnection);
+    line.client = torClient(torNetwork,line.carrier,ready => {
       line.up = ready;
       line.paused = false;
       for (const hears of line.changed) hears(ready);
