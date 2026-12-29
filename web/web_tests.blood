@@ -889,7 +889,7 @@ impl verify.Named<str> for Doorway {
 impl verify.Model<Door, str> for Doorway {
     fn init(_m: Self, mut out: Vec<Door>) { out.push(Door { picked: "", up: false, made: "" }) }
     fn actions(_m: Self, _s: Door, mut out: Vec<str>) {
-        for a in ["standard", "tor", "connect", "drop", "create"] { out.push(a.clone()) }
+        for a in ["standard", "tor", "connect", "drop", "create", "join"] { out.push(a.clone()) }
     }
     fn step(_m: Self, s: Door, a: str) -> Option<Door> {
         let n = s.clone()
@@ -897,14 +897,14 @@ impl verify.Model<Door, str> for Doorway {
         match a {
             "connect" => n.up = true
             "drop" => n.up = false
-            "create" => n.made = if s.picked == "" { "ask" } else if s.picked == "tor" && !s.up { "wait" } else { s.picked.clone() }
+            "create" | "join" => n.made = if s.picked == "" { "ask" } else { s.picked.clone() }
             _ => n.picked = a.clone()
         }
         .Some(n)
     }
 }
 
-struct DoorCheck { at: Door, choice: Network, preselect: bool = false, hurry: bool = false }
+struct DoorCheck { at: Door, choice: Network, preselect: bool = false, block_local: bool = false }
 impl verify.Sut<Door, str> for DoorCheck {
     fn reset(mut t: Self) {
         t.at = Door { picked: "", up: false, made: "" }
@@ -917,17 +917,17 @@ impl verify.Sut<Door, str> for DoorCheck {
             "drop" => t.at.up = false
             "standard" => { t.at.picked = a.clone(); t.choice = .Standard }
             "tor" => { t.at.picked = a.clone(); t.choice = .Tor }
-            _ => t.at.made = match network_start(true, t.choice, t.at.up || t.hurry) {
+            _ => t.at.made = match network_start(true, t.choice) {
                 .Choose => "ask"
-                .Wait => "wait"
-                .Go => if t.choice == .Tor { "tor" } else { "standard" }
+                .TorLocal => if t.block_local && !t.at.up { "wait" } else { "tor" }
+                .Go => "standard"
             }
         }
     }
     fn observe(t: Self) -> Door { t.at.clone() }
 }
 
-test "a community needs a chosen network, and a Tor community needs Tor first" {
+test "create and join commit the selected transport even before Tor connects" {
     let spec = verify.spec<Doorway, Door, str>(Doorway {})
     let space = spec.explore(.{ name: "network choice", deadlock: true })
     let t = DoorCheck { at: Door { picked: "", up: false, made: "" }, choice: .Unchosen }
@@ -935,9 +935,9 @@ test "a community needs a chosen network, and a Tor community needs Tor first" {
     t.preselect = true
     verify.breaks("preselect Standard", spec.try_conform(space, mut t, .{ name: "network choice" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
     t.preselect = false
-    t.hurry = true
-    verify.breaks("create before Tor connects", spec.try_conform(space, mut t, .{ name: "network choice" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
-    for choice in [Network.Unchosen, .Standard, .Tor] { assert network_start(false, choice, false) == .Go }
+    t.block_local = true
+    verify.breaks("block local setup until Tor connects", spec.try_conform(space, mut t, .{ name: "network choice" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    for choice in [Network.Unchosen, .Standard, .Tor] { assert network_start(false, choice) == .Go }
 }
 
 test "help only renders known topics for the current build and never launches an app" {
@@ -959,7 +959,7 @@ test "whoever chooses Tor reads that it is experimental, not reviewed and no pro
             assert !text.contains(other)
         }
     }
-    // Tor starts with the choice, so the note must be there before it.
+    // Show the privacy note before the creator chooses a network.
     for choice in [Network.Unchosen, .Tor] { assert gate_note(.Some(.Public), choice) == tor_note(.Public) }
     assert gate_note(.Some(.Public), .Standard) == "" && gate_note(.None, .Unchosen) == ""
     assert !help_page("Privacy", .None).contains("anonymous")

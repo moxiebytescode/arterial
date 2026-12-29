@@ -357,10 +357,11 @@ function manageCommunities() {
 }
 
 // Opens every community of the profile. The first one is on screen.
-function openProfile(ats) {
+function openProfile(ats, action) {
   switcher = call("app_switcher");
   const opened = ats.map(connect), [first] = opened;
   $("pass").value = "";
+  if (!first.tor) loading();
   $("gate").remove();
   if (!first.member) $("nav").replaceChildren();
   $("links").hidden = false;
@@ -403,7 +404,11 @@ function openProfile(ats) {
   if (stopped) return;
   showHome(first);
   if (first.member && vault.used) manageKeys(vault);
-  land("#nav-chat","#connection","#links summary");
+  if (first.tor && !torLine.up) connectingScreen(action);
+  else {
+    loading();
+    land("#nav-chat","#connection","#links summary");
+  }
 }
 
 function importListings() {
@@ -487,24 +492,55 @@ function chooseProfile(matches) {
   $("resume").hidden = true;
 }
 
-// Tor connects as soon as someone picks it or pastes a Tor invite, before any profile exists.
 // null: no invite yet.
 let inviteTor = null;
+function loading(title, detail) {
+  if (!$("loading")) return;
+  $("loading").hidden = !title;
+  if (!title) return;
+  $("loadTitle").textContent = title;
+  $("loadDetail").textContent = detail;
+}
+
+// The encrypted profile is durable before openProfile starts the Tor client.
+function connectingScreen(action) {
+  const line = torLine, since = performance.now();
+  const detail = action === "create" ? "Community saved on this device."
+    : action === "accept" ? "Invite and profile saved on this device." : "Your profile is open.";
+  loading("Connecting to Tor",detail + " This can take a minute or more.");
+  const clock = $("routeElapsed"), skip = $("backgroundTor");
+  function tick() {
+    if (stopped || !clock.isConnected) return finish(true);
+    const seconds = Math.floor((performance.now() - since) / 1000);
+    clock.textContent = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2,"0");
+    if (seconds >= 60) $("loadDetail").textContent = detail + " Still trying Tor. You can reopen this profile with Unlock.";
+  }
+  const timer = setInterval(tick,1000);
+  function finish(ready) {
+    if (!ready) return;
+    clearInterval(timer);
+    line.changed.delete(finish);
+    if (stopped) return;
+    clock.hidden = skip.hidden = true;
+    skip.onclick = null;
+    loading();
+    land("#nav-chat","#connection","#links summary");
+  }
+  tick();
+  clock.hidden = skip.hidden = false;
+  skip.onclick = () => finish(true);
+  skip.focus();
+  line.changed.add(finish);
+}
 function networkStart() {
   if (!$("gate")) return 2;
   const creating = !$("new").hidden;
   const choice = creating ? ($("useTor").checked ? 2 : $("useStandard").checked ? 1 : 0) : $("join").hidden ? 1 : inviteTor === null ? 0 : inviteTor ? 2 : 1;
   const tor = !!torNetwork && choice === 2;
-  if (tor) { stopTransfer(); torOpen(networkStart); }
-  else torEnd();
-  const answer = call("app_network",torKind(),choice,Number(!!torLine?.up && !torLine.paused));
+  if (tor) stopTransfer();
+  const answer = call("app_network",torKind(),choice);
   $("snowNote").textContent = decoded(15);
   $("snowNote").hidden = !$("snowNote").textContent;
-  $("create").disabled = $("accept").disabled = answer === 1;
-  const words = !tor ? "" : answer === 1
-    ? "Connecting to Tor… You can " + (creating ? "create the community" : "join") + " once it’s connected."
-    : "Connected to Tor.";
-  if ($("networkState").textContent !== words) $("networkState").textContent = words;
   return answer;
 }
 
@@ -521,6 +557,7 @@ async function enter(action, selectedId = null) {
   } catch (error) {
     if ($("problem")) problem(error.message);
   } finally {
+    loading();
     gate.inert = false;
     gate.removeAttribute("aria-busy");
     if ($("choices") && !$("choices").hidden) $("matches").firstChild.focus();
@@ -540,6 +577,8 @@ async function accessProfile(action,selectedId) {
   const facts = [field("community"),field("myname"),invited,usingKey,generated,$("kept").checked,selectedId];
   const step = call("app_gate",utf8.encode(action),facts.reduce((bits,fact,i) => bits | (fact ? 1 << i : 0),0),start,$("pass").value.length);
   if (!step) return problem(decoded(31));
+  const title = {create:"Creating community",accept:"Joining community",resume:"Unlocking Arterial",volunteer:"Opening mailbox"}[action];
+  loading(title, usingKey ? "Waiting for your passkey…" : step === 1 ? "Preparing your keys…" : "Checking your profile…");
   let id = selectedId;
   let pass = $("pass").value;
   if (usingKey) {
@@ -566,14 +605,16 @@ async function accessProfile(action,selectedId) {
   }
   const first = action === "create" ? field("community") : field("ticket");
   const onion = Number($("useTor").checked);
+  loading(title, step === 1 ? "Setting up your encrypted profile…" : "Opening your encrypted profile…");
   return unlock(id, pass, step === 1, async () => {
     const entered = call("app_enter",utf8.encode(action),utf8.encode(first),utf8.encode(field("myname")),onion,utf8.encode(torNetwork));
     if (!entered) throw refusal();
+    loading(title, "Opening your workspace…");
     const ats = decoded(23).trim().split("\n").map(handle);
     await durable;
     if (vault.used) rememberKey(vault.used);
     const dial = action === "accept" && !$("joinAuto").hidden && $("dialOwner").checked;
-    openProfile(ats);
+    openProfile(ats,action);
     if (dial) front.dial(1,true);
   });
 }
@@ -761,13 +802,16 @@ async function boot() {
   const joining = readGuestLink();
   const mode = desktop();
   $("gate").inert = true;
+  loading("Opening Arterial", "Starting encryption…");
   try { await loadProvider(); }
   catch (error) {
     console.error(error);
     return stop("Encryption unavailable","The embedded cryptography could not start. Reopen a verified copy in a recent browser.");
   }
+  loading("Opening Arterial", "Starting the workspace…");
   wasm = (await WebAssembly.instantiate(await embeddedModule("binary"), {env})).exports;
   wasm.__wasm_call_ctors?.();
+  loading("Opening Arterial", "Checking saved profiles…");
   await openDatabase().catch(() => {});
   const [passwords, keys, available] = await Promise.all([
     hasSavedProfile("peer-v3/").catch(() => false),
@@ -787,6 +831,7 @@ async function boot() {
   mode(decoded(15));
   // A guest link selects Join once. Locking this tab must return to Unlock.
   addEventListener("hashchange", () => { if (readGuestLink()) mode("join"); });
+  loading();
   $("gate").inert = false;
   for (const id of ["create","accept","resume","volunteer"]) $(id).onclick = () => enter(id);
   // Someone who returns, or follows a guest link, has one thing to fill in.
