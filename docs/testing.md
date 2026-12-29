@@ -41,7 +41,7 @@ blood=.toolchain/blood-0.0.24/blood
 ### Exhaustive checks
 
 - **Windows** in `web/windows_tests.blood`. Five models, each replayed on the real shell and the style sheet it draws.
-  - *Order* follows three of the five apps through open, focus, minimize, close, the desktop button and turning into
+  - *Order* follows three of the six apps through open, focus, minimize, close, the desktop button and turning into
     a phone and back, in all 148 states and for two choices of three apps. It says which windows lie where, which has the
     focus, what the dock marks and which single window a phone shows. The title of a window can be reached by the
     keyboard exactly when the window can move. Broken copies keep a closed window, ignore a press on a window
@@ -100,7 +100,14 @@ blood=.toolchain/blood-0.0.24/blood
   reloads, and a copy with a slow disk must pass too. Leaving the page before the write has ended can lose the last move,
   and leaving with an arrow key down can lose the whole run of repeats. The profile then opens with the place before it,
   and the check accepts only those two. Not covered: touch dragging,
-  placement after a switch of community, and all five apps in one model.
+  placement after a switch of community, and all six apps in one model.
+- **Blood apps** in `web/apps_tests.blood`. Two models, each replayed on the real shell with answers written by hand as
+  `runtime/ABI.md` has them. They run neither the evaluator nor a browser.
+  - *BenchRule* says what is on the stage after every button, answer, failure and late answer. Broken copies count a
+    late answer, do not tell the worker to stop, lose the state, clear the screen after a failed press, leave
+    the worker of an app that failed when the window closes, or only minimize on Close.
+  - *Nesting* says in which groups every text stands, for all sequences of up to five calls. Broken copies close
+    groups too late or draw rows as columns.
 - **Calls that are cut off** in `e2e/cut_off.blood`, part of `windows`. When Firefox shuts down the process of a page that
   was left, it ends the running script without even running `finally`. A call into Blood then never returns, and the
   next event used to run into the workspace that it had taken out. The page now lets nothing enter Blood while a call has
@@ -579,6 +586,15 @@ real time. Separate examples cover markup in an app and in a mistake, 64-bit sta
 nothing is requested. Seven broken copies must each fail at their own step: a worker that is not ended, no time limit, a forgotten
 state, unescaped text, rows drawn as columns, a request during a run, and Close that only minimizes. Requests are counted on the page and through its
 policy, which the worker inherits. The check does not watch the worker's own network traffic.
+
+The same part runs every example as it ships, read from the editor, and the app that [Blood apps](blood-apps.md) shows. It compares the
+whole output after each press. It also checks that:
+
+- 400 letters without a break fit inside a column in a row, 1000 and 360 pixels wide. With wrapping turned off the measurement must fail.
+- A pressed button below the fold stays in place and keeps the focus. A copy that scrolls back to the top must fail.
+- A paste above the limit stays whole and is refused in words, for one-byte and three-byte characters.
+- Close ends the idle worker of an app that failed to start and puts the focus on the launcher. A copy that puts it elsewhere must fail.
+- Two communities in one tab keep their own text, app and state, and Lock drops both. A copy with one shared text must fail.
 
 `web/check peers` also plants an inline script and an `onerror` handler in the finished page. Neither may run, because the
 page's policy names one script by its hash. In a copy without that rule both run, so the rule is what stops them. The edited
