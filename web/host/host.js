@@ -457,10 +457,16 @@ function paint(pane, html) {
   const atEnd = thread && nearEnd(el);
 
   const menuOpen = $("me")?.open;
+  const opened = !el.firstElementChild;
   el.innerHTML = html;
   if (el.id === "account" && $("me")) $("me").open = !!menuOpen;
-  // An app that starts over starts at the top, even if it draws before the browser has laid the empty stage out.
-  if (el.id === "app-stage" && !el.querySelector("[data-ui]")) el.scrollTop = 0;
+  // Firefox keeps the scroll position of a closed window. Apps opens at the editor.
+  if (el.id === "app-stage" && opened) el.parentElement.scrollTop = 0;
+  // An app that starts over shows its beginning. A stage that scrolls by itself is at its top once it is empty and
+  // measured. In a narrow window it scrolls along with the editor above it.
+  if (el.id === "app-stage" && !el.querySelector("[data-ui]") && el.querySelector("[data-state=running], [data-state=error]")) {
+    el.parentElement.scrollTop += el.getBoundingClientRect().top - el.parentElement.getBoundingClientRect().top;
+  }
 
   for (const time of el.querySelectorAll("time")) stamp(time);
   const draft = el.querySelector("form") && drafts.get(el.querySelector("form").dataset.peer);

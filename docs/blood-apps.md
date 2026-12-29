@@ -57,8 +57,11 @@ app, so test before you subtract.
 - **Reset** starts the app that ran last from state 0, also if the text has changed since.
 - **Stop** ends the app and clears its output.
 - If a start fails, there is no output. If a button fails, the app keeps the state and the screen it had.
-- A press keeps the place you scrolled to. **Run** and **Reset** start at the top.
+- A press keeps the place you scrolled to. **Run** and **Reset** show the beginning of the output. In a narrow window the
+  editor is above it.
 - A source may have 65,536 bytes. The editor cuts nothing off, and **Run** says if it is too long.
+- A shorter source can still need more memory than the evaluator has. It then stops without a line number, or runs out
+  of time first. Make the source shorter or simpler, since running it again changes nothing.
 - Minimizing keeps the app. Closing the window ends it and keeps the text.
 - **My app** and each example keep their own text. Choosing another one does not touch the app that runs.
 
