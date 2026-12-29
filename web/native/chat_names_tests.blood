@@ -1,0 +1,105 @@
+/// Names from both directions side by side. `Naming` says on which line each one goes, and the painted heading and poll
+/// show that a name leaves its neighbours where they are.
+namespace arterial.native
+
+priv const DANA: str = "\u{5d3}\u{5e0}\u{5d4}"
+priv const WIDE: u64 = 12
+priv const LONGEST: str = "abcdefghijklmnopqrstuvwxyz"
+
+/// The number of lines, the column after the last name, and whether every piece is one whole name, part of one, or what
+/// separates two.
+@derive(Copy, Eq, Hash, Show)
+struct Named { people: u8, lines: u64, end: u64, apart: bool }
+@derive(Copy)
+struct Naming {}
+impl verify.Named<str> for Naming { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<Named, str> for Naming {
+    fn init(_m: Self, mut out: Vec<Named>) { out.push(Named { people: 0, lines: 0, end: 0, apart: true }) }
+    fn actions(_m: Self, x: Named, mut out: Vec<str>) { if x.people < 5 { for a in ["Ada", DANA, "Grace", LONGEST] { out.push(a.clone()) } } }
+    fn step(_m: Self, x: Named, a: str) -> Option<Named> {
+        // Counted by hand: eleven columns of a line are for names, the twelfth for a comma.
+        let wide: u64 = if a == "Grace" { 5 } else if a == LONGEST { 26 } else { 3 }
+        let people = x.people + 1
+        if wide == 26 { return .Some(Named { people, lines: x.lines + 3, end: 4, apart: true }) }
+        if x.lines > 0 && x.end + 2 + wide <= 11 { return .Some(Named { people, lines: x.lines, end: x.end + 2 + wide, apart: true }) }
+        .Some(Named { people, lines: x.lines + 1, end: wide, apart: true })
+    }
+}
+
+struct Namer { names: Vec<str>, broken: str }
+impl verify.Sut<Named, str> for Namer {
+    fn reset(mut n: Self) { n.names = [] }
+    fn apply(mut n: Self, a: str) fails { verify.Refused } { n.names.push(a.clone()) }
+    fn observe(n: Self) -> Named {
+        let lines = name_lines("", n.names, WIDE)
+        if n.broken == "one text" { lines = [[std.text.join(l, "")] for l in lines] }
+        if n.broken == "one line" && !lines.is_empty() { let all: Vec<str> = []; for l in lines { for p in l { all.push(p.clone()) } }; lines = [all] }
+        if n.broken == "no comma" { lines = [[p.clone() for p in l if p != ", "] for l in lines] }
+        let end: u64 = 0
+        if lines.len() > 0 { for p in lines[lines.len() - 1] { end += arterial.native.look.columns(p) } }
+        let whole = std.text.join([std.text.join(l, "") for l in lines], "")
+        let single = lines.all({ l => l.all({ p => p == ", " || n.names.any({ a => a.contains(p) }) }) })
+        Named { people: n.names.len().to_u8(), lines: lines.len(), end, apart: single && whole == std.text.join(n.names, ", ") }
+    }
+}
+
+test "every name is a text of its own, on the line where it fits" {
+    let spec = verify.spec<Naming, Named, str>(Naming {})
+    let space = spec.explore(.{ name: "naming" })
+    let n = Namer { names: [], broken: "" }
+    spec.try_conform(space, mut n, .{ name: "naming" }).assert_proved()
+    for fault in ["one text", "one line", "no comma"] {
+        n.broken = fault.clone()
+        verify.breaks(fault, spec.try_conform(space, mut n, .{ name: "naming" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "the words before the names keep their dot, and a screen reader gets each name by itself" {
+    assert name_lines("3 members", ["Ada", DANA], 40) == [["3 members", " · ", "Ada", ", ", DANA]]
+    assert name_lines("3 members", ["Ada", DANA], 12) == [["3 members", " · "], ["Ada", ", ", DANA]]
+    assert name_lines("3 members", [], 40) == [["3 members"]]
+    assert name_lines("", [], 40).is_empty()
+    assert names_spoken("2 members", ["Ada", DANA]) == "2 members · \u{2068}Ada\u{2069}, \u{2068}$DANA\u{2069}"
+    assert names_spoken("Offline", []) == "Offline" && names_spoken("", ["Ada"]) == "\u{2068}Ada\u{2069}"
+}
+
+/// Ada's community, where the member called `was` is called `now`.
+priv fn ChatPage.renamed(p: ChatPage, was: str, now: str) -> ChatPage {
+    let q = p.again()
+    let .Some(c) = std.mem.replace(mut q.s.client, .None) else { return q }
+    if c.board is .Some(b) {
+        let board = b.clone()
+        for i in 0..board.members.len() { if board.members[i].name == was { board.members[i].name = now.clone() } }
+        c.board = .Some(board)
+    }
+    q.s.client = .Some(c)
+    q
+}
+/// Where the texts are that are exactly these words, from the top.
+priv fn Glass.spots(g: Glass, words: str) -> Vec<(f32, f32)> { [(lane(r.1, 0), lane(r.1, 1)) for r in g.painted() if r.0 == words] }
+
+test "a name from right to left leaves the members before and after it in their places" {
+    let first = ChatPage.open()?
+    let .Some(c) = first.s.client else { assert false; return }
+    let .Some(b) = c.board else { assert false; return }
+    assert b.members.len() >= 3
+    let (before, mid, after) = (b.members[0].name.clone(), b.members[1].name.clone(), b.members[2].name.clone())
+    let g = Glass.open(first.renamed(mid, DANA), 900.0, 640.0)
+    assert g.press("Room general")
+    // Only the heading has them on one line. The list of people is a column.
+    let (a, d, z) = (g.spots(before), g.spots(DANA), g.spots(after))
+    assert a.any({ x => d.any({ y => z.any({ w => x.1 == y.1 && y.1 == w.1 && x.0 < y.0 && y.0 < w.0 }) }) })
+    assert g.heard("\u{2068}$before\u{2069}, \u{2068}$DANA\u{2069}, \u{2068}$after\u{2069}")
+    assert !g.painted().any({ r => r.0.contains(DANA) && r.0.contains(",") })
+}
+
+test "many members and long names stay inside a narrow window" {
+    let p = ChatPage.open()?
+    for (was, now) in [("Grace", LONG), ("Dee", "$DANA $DANA $DANA $DANA $DANA $DANA $DANA")] { p = p.renamed(was, now) }
+    for w in [300.0f32, 380.0, 900.0] {
+        let g = Glass.open(p, w, 1400.0)
+        assert g.press("Room general") && g.overflowing().is_empty()
+        // The composer is still below them.
+        assert g.says("Thequick") && g.has("Send")
+    }
+}
