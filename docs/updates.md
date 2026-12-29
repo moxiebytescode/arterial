@@ -156,7 +156,7 @@ The cache is shared by pages with the same browser storage origin and desktop pi
 
 ### Verification and activation
 
-The signed text starts with `arterial desktop release 1`. It binds a monotonically increasing release number, host interface, and the byte count and SHA-256 of each required file. The envelope uses the same Ed25519 verification as scenes. The page accepts only the desktop pin for this domain. It remembers the highest authenticated manifest in local storage per origin and pin, even after a failed transfer. Web Locks serialize checks across tabs. Missing locks or unavailable storage stop the update. Clearing site data, moving to a different origin or changing pins removes that history. A fresh page trusts its built-in minimum. Raise `DESKTOP_BUILTIN` when shipping a new baseline.
+The signed text starts with `arterial desktop release 1`. It binds a monotonically increasing release number, host interface, and the byte count and SHA-256 of each required file. The envelope uses the same Ed25519 verification as scenes. The page accepts only the desktop pin for this domain. It remembers the highest authenticated manifest in local storage per origin and pin, even after a failed transfer. Web Locks serialize changes to the highest authenticated manifest and the final activation. Tabs download in parallel and recheck the manifest before activation. Missing locks or unavailable storage stop the update. Clearing site data, moving to a different origin or changing pins removes that history. A fresh page trusts its built-in minimum. Raise `DESKTOP_BUILTIN` when shipping a new baseline.
 
 | Part | What happens during activation |
 | --- | --- |
@@ -173,7 +173,7 @@ The native build embeds [integration.json](../web/native/integration.json) as in
 
 The browser compares the signed script digest with SHA-256 of the entire running module. Changing even one byte requires a new page. A new browser API needs a host build that implements it before a signed adapter can select it. Unknown features, extra fields and unsupported adapter versions stop activation.
 
-If a file write is active, the page retries activation for up to 30 seconds without holding the update lock or fetching the files again. Turning off automatic updates cancels a pending automatic installation. A profile change or a newer authenticated release in another tab also stops the pending installation. If Settings says the desktop is busy, finish any transfers and choose **Check for updates** again.
+If a file write is active, the page retries activation for up to 30 seconds without holding the update lock or fetching the files again. Turning off automatic updates cancels a pending automatic installation. A profile change or a newer authenticated release in another tab also stops the pending installation. If Settings reports an active file write, let it finish and choose **Check for updates** again. If another window is holding the update lock, retry after that window finishes.
 
 The host verifies both files before staging either. It commits both changes in one browser turn and reverses a partial activation before returning control. A failed check leaves the running generation in place. If Settings asks for a newer copy, open a verified new page and unlock normally. No forced restart or persistent installation occurs. A bug after a successful desktop activation needs a corrected release with a higher number or a fresh page. An older manifest cannot undo it. Turn automatic updates off before reopening if necessary.
 
@@ -201,7 +201,7 @@ web/release-desktop build/native.html /secure/desktop.pem 2 public-files
 
 ## Run the proof
 
-After `web/native/check-preview build/native-test.html`, run `CHROME=/path/to/chrome node web/native/check-desktop.cjs build/native.html` for the offline publisher, real signature and Wasm checks, simulated activation failures and a Chrome profile that updates automatically from a simulated GitHub Release. Run `node web/updates_check.mjs` for transport checks. The Blood model covers serialized checks, failed transfers, incompatible offers and recovery after reload. It requires a conformance failure when a broken receiver forgets its history.
+After `web/native/check-preview build/native-test.html`, run `CHROME=/path/to/chrome node web/native/check-desktop.cjs build/native.html` for the offline publisher, real signature and Wasm checks, simulated activation failures and a Chrome profile that updates automatically from a simulated GitHub Release. Run `node web/updates_check.mjs` for transport checks. The Blood models cover concurrent downloads, serialized activation, failed transfers, incompatible offers and recovery after reload. The checks reject broken receivers that forget their history, hold the lock during a download or leave a writer open after a failed copy.
 
 ```sh
 .toolchain/blood-0.0.24/blood test --release web view

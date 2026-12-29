@@ -1,5 +1,5 @@
-// Only included in pages with a dedicated privileged pin. The lock covers checks from
-// other tabs on this origin too. Keep the highest authenticated offer even on failure.
+// Only included in pages with a dedicated privileged pin. Serialize the
+// authenticated floor and activation across tabs, never the transfer.
 let desktopRunning, desktopOffered;
 
 // Public release bytes only. One transaction replaces all three files. Nothing
@@ -136,55 +136,65 @@ async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
     if (intent === "import" && !files) return result("cancelled");
     if (cancelled()) return result("cancelled");
     if (intent === "automatic") cancelDesktopAutomatic = abort;
-    const checked = await navigator.locks.request(key,{signal:controller.signal},async () => {
-      if (cancelled()) return result("cancelled");
-      // A press consents to the exact signed body last offered in this page.
-      // The shared high-water mark can advance independently in another tab.
-      const accepted = prior?.manifest;
-      desktopRunning ??= call("app_native_builtin");
-      if (!desktopRunning) return result("failed");
-      if (local) readFile = await localDesktopReader(files,key);
-      if (!readFile) return result("empty");
-      const envelope = await readFile("desktop.txt",2048);
-      const body = await signedText(envelope,releaseSite.desktopKey);
-      if (!body || cancelled()) return result("failed");
-      const seen = localStorage.getItem(key) ?? "";
-      const offer = call("app_native_offer",body,utf8.encode(seen),desktopRunning);
-      if (!offer) return result("failed");
-      target = Math.abs(offer);
-      const manifest = text.decode(body);
-      localStorage.setItem(key,manifest);
-      if (offer < 0) return result("restart-required");
-      let binary, data;
-      if (local) {
-        binary = await part("desktop.wasm",0);
-        data = await part("desktop.assets",1);
-        if (files) await desktopCache(key,{"desktop.txt":envelope,"desktop.wasm":binary,"desktop.assets":data});
-        if (!allowed()) return result("failed");
-      }
-      if (offer === desktopRunning) return result("current");
-      if (files || intent === "discover" || (intent === "manual" && accepted !== manifest)) {
-        desktopOffered = {manifest,local,ready,close};
-        return result("available");
-      }
-
-      async function part(name,assets) {
-        if (cancelled()) throw Error("Profile changed");
-        const bytes = await readFile(name,64 << 20);
-        const digest = new Uint8Array(await crypto.subtle.digest("SHA-256",bytes));
-        if (cancelled() || !call("app_native_part",body,assets,bytes.length,digest)) throw Error("Wrong desktop part");
-        return bytes;
-      }
-      binary ??= await part("desktop.wasm",0);
-      data ??= await part("desktop.assets",1);
-      return {binary,data,manifest,offer};
-    });
-    if (checked.status) return checked;
+    // Wait for any earlier publisher before starting traffic. A queued check
+    // can still be withdrawn without contacting the mirror.
+    const exclusive = fn => navigator.locks.request(key,{signal:controller.signal},fn);
+    const floor = await exclusive(() => localStorage.getItem(key));
     if (cancelled()) return result("cancelled");
+    desktopRunning ??= call("app_native_builtin");
+    if (!desktopRunning) return result("failed");
+    if (local) readFile = await localDesktopReader(files,key);
+    if (!readFile) return result("empty");
+    const envelope = await readFile("desktop.txt",2048);
+    const body = await signedText(envelope,releaseSite.desktopKey);
+    if (!body || cancelled()) return result("failed");
+    const manifest = text.decode(body);
+    // A competing tab can advance the floor during any read. Never base a
+    // write on the preflight snapshot alone, or forget an authenticated offer.
+    const offer = await exclusive(() => {
+      if (cancelled()) return 0;
+      const seen = localStorage.getItem(key) ?? floor ?? "";
+      const next = call("app_native_offer",body,utf8.encode(seen),desktopRunning);
+      if (next) localStorage.setItem(key,manifest);
+      return next;
+    });
+    if (cancelled()) return result("cancelled");
+    if (!offer) return result("failed");
+    target = Math.abs(offer);
+    if (offer < 0) return result("restart-required");
+    const current = offer === desktopRunning;
+    const discover = files || intent === "discover" || (intent === "manual" && prior?.manifest !== manifest);
+    async function part(name,assets) {
+      if (cancelled()) throw Error("Profile changed");
+      const bytes = await readFile(name,64 << 20);
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256",bytes));
+      if (cancelled() || !call("app_native_part",body,assets,bytes.length,digest)) throw Error("Wrong desktop part");
+      return bytes;
+    }
+    // Offline offers require both verified parts. Network discovery only
+    // needs the envelope until the user approves that exact signed body.
+    let binary, data;
+    if (local || (!current && !discover)) {
+      binary = await part("desktop.wasm",0);
+      if (localStorage.getItem(key) !== manifest) return result("cancelled");
+      data = await part("desktop.assets",1);
+      if (localStorage.getItem(key) !== manifest) return result("cancelled");
+    }
+    if (files) {
+      const published = await exclusive(async () => {
+        if (cancelled() || localStorage.getItem(key) !== manifest) return false;
+        await desktopCache(key,{"desktop.txt":envelope,"desktop.wasm":binary,"desktop.assets":data});
+        return true;
+      });
+      if (!published || cancelled()) return result("cancelled");
+    }
+    if (current) return result("current");
+    if (discover) {
+      desktopOffered = {manifest,local,ready,close};
+      return result("available");
+    }
 
-    // Keep the exact verified bytes. Staging and waiting need no origin lock,
-    // and neither may retry a mutable reader or pick up a different offer.
-    const {binary,data,manifest,offer} = checked;
+    // Stage the verified bytes once and recheck the floor at commit.
     const assets = await stageDesktopAssets(data);
     if (assets.status !== "ready") return result("restart-required");
     let core, settled = false;
@@ -200,7 +210,7 @@ async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
       const deadline = performance.now() + 30000;
       for (;;) {
         if (cancelled()) return result("cancelled");
-        if (performance.now() >= deadline) return result("busy");
+        if (performance.now() >= deadline) return result(nativeWriterBusy() ? "busy" : "contended");
         if (!nativeWriterBusy()) {
           const answer = await navigator.locks.request(key,{ifAvailable:true},lock => {
             if (!lock) return null;
@@ -208,7 +218,7 @@ async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
             // or a file write may have started since the previous check.
             if (cancelled() || localStorage.getItem(key) !== manifest || desktopRunning >= offer)
               return result("cancelled");
-            if (performance.now() >= deadline) return result("busy");
+            if (performance.now() >= deadline) return result(nativeWriterBusy() ? "busy" : "contended");
             if (nativeWriterBusy()) return null;
             // The core can retire its previous memory in a microtask. Reverse
             // a failed activation before returning from this lock callback.

@@ -51,7 +51,7 @@ async function check() {
     assert(!held);
     if (options.ifAvailable && contended) {
       assert(options.ifAvailable);
-      contended = false;
+      if (contended !== "always") contended = false;
       return fn(null);
     }
     held = true;
@@ -163,6 +163,10 @@ async function check() {
   history.clear();
   active.clear();
   run = page();
+  contended = "always";
+  await ask("contended");
+  contended = false;
+  waits = 0;
   writer = true;
   await ask("busy");
   assert(waits > 0 && waits <= 120);
@@ -187,6 +191,27 @@ async function check() {
   assert.equal(waits,before + 2);
   assert.deepEqual(reads,["desktop.txt","desktop.wasm","desktop.assets"]);
   assert.deepEqual(active,new Set(["core","assets"]));
+  // Two tabs share a floor. Suspend a release at every download boundary.
+  // The second tab must finish before the stalled transfer can continue.
+  late = false;
+  for (const stopAt of publicFiles.keys()) {
+    history.clear();
+    const slow = page(), fast = page();
+    let resume, started;
+    const stalled = new Promise(resolve => { started = resolve; });
+    const gate = new Promise(resolve => { resume = resolve; });
+    const first = slow(async name => {
+      if (name === stopAt) { started(); await gate; }
+      return new Uint8Array(publicFiles.get(name));
+    },"automatic");
+    await stalled;
+    assert(!held,"shared lock held while reading " + stopAt);
+    const other = await fast(async name => new Uint8Array(newer[name] ?? publicFiles.get(name)),"automatic");
+    assert.equal(other.status,"updated");
+    resume();
+    assert.equal((await first).status,stopAt === "desktop.txt" ? "failed" : "cancelled");
+    assert.equal([...history.values()][0],body.replace("release 2","release 3"));
+  }
   // The onion reader must use the active Tor client even when GitHub and
   // a local cache exist. A disconnect invalidates even the same line object.
   history.clear();

@@ -155,3 +155,67 @@ test "desktop release waits for the writer and exclusive access before committin
     verify.breaks("skip the writer check", broken.try_explore(.{ name: "writer", deadlock: false }).verdict,
         .{ op: .Some("deferred activation"), kind: .Some(.Custom("unsafe commit")) }).assert_caught()
 }
+
+/// Two tabs accept different signed releases. Transfer can stall indefinitely.
+/// A successful claim and a commit are separate atomic steps. Only a writer
+/// in the committing tab can defer an otherwise eligible activation.
+@derive(Copy, Eq, Hash, Show)
+priv enum TabPhase { Start, Reading, Ready, Done }
+@derive(Copy, Eq, Hash, Show)
+priv struct TabUpdate {
+    slow: TabPhase = .Start, fast: TabPhase = .Start, floor: u64 = 1
+    writer: bool = false, root: bool = false, attempted: u64 = 0, installed: u64 = 0
+}
+@derive(Copy)
+priv struct SharedUpdates { hold: bool = false, skip_floor: bool = false, leak: bool = false }
+impl verify.Named<str> for SharedUpdates { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<TabUpdate, str> for SharedUpdates {
+    fn init(_m: Self, mut out: Vec<TabUpdate>) { out.push(TabUpdate {}) }
+    fn actions(_m: Self, _s: TabUpdate, mut out: Vec<str>) {
+        for a in ["slow", "fast", "write", "finish", "fail"] { out.push(a.clone()) }
+    }
+    fn step(m: Self, s: TabUpdate, a: str) -> Option<TabUpdate> {
+        let n = TabUpdate { attempted: 0, installed: 0, ..s }
+        if a == "write" { n.writer = true; n.root = true; return .Some(n) }
+        if a == "finish" || a == "fail" {
+            n.writer = false
+            if !m.leak || a == "finish" { n.root = false }
+            return .Some(n)
+        }
+        let fast = a == "fast"
+        let release: u64 = if fast { 3 } else { 2 }
+        let phase = if fast { s.fast } else { s.slow }
+        let next: TabPhase = match phase {
+            .Start => if release >= s.floor { n.floor = release; TabPhase.Reading } else { TabPhase.Done }
+            .Reading => .Ready
+            .Ready => {
+                n.attempted = release
+                let other = if fast { s.slow } else { s.fast }
+                if (fast && s.root) || (m.hold && other is .Reading) { TabPhase.Ready }
+                else {
+                    if release == s.floor || m.skip_floor { n.installed = release }
+                    TabPhase.Done
+                }
+            }
+            .Done => .Done
+        }
+        if fast { n.fast = next } else { n.slow = next }
+        .Some(n)
+    }
+    fn check(_m: Self, s: TabUpdate, mut broken: Vec<verify.FailureId>) {
+        if s.root != s.writer { broken.push(verify.FailureId.invariant("shared desktop", .Custom("abandoned writer"))) }
+        if s.attempted == s.floor && !(s.writer && s.attempted == 3) && s.installed != s.attempted {
+            broken.push(verify.FailureId.invariant("shared desktop", .Custom("download blocks peer")))
+        }
+        if s.installed > 0 && s.installed < s.floor { broken.push(verify.FailureId.invariant("shared desktop", .Custom("late rollback"))) }
+    }
+}
+test "desktop release transfers leave other tabs free to activate and respect the shared floor" {
+    let good = verify.spec<SharedUpdates, TabUpdate, str>(SharedUpdates {})
+    good.try_explore(.{ name: "two tabs" }).verdict.assert_proved()
+    for (fault, why) in [(SharedUpdates { hold: true }, "download blocks peer"), (SharedUpdates { skip_floor: true }, "late rollback"), (SharedUpdates { leak: true }, "abandoned writer")] {
+        let bad = verify.spec<SharedUpdates, TabUpdate, str>(fault)
+        verify.breaks(why, bad.try_explore(.{ name: "two tabs" }).verdict,
+            .{ op: .Some("shared desktop"), kind: .Some(.Custom(why.clone())) }).assert_caught()
+    }
+}

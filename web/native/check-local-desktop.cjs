@@ -25,7 +25,7 @@ async function check() {
     globalThis.requests = [];
     globalThis.fetch = async url => { if (url !== "http://127.0.0.1:9002/client") requests.push(String(url)); throw Error("unexpected fetch"); };
     globalThis.results = [];
-    // Represent an outstanding file writer in the real root directory.
+    // Exercise real writer roots, including a native copy with no HTML explorer.
     const busy = nativeWriterBusy;
     globalThis.writerChecks = 0;
     nativeWriterBusy = () => {
@@ -33,10 +33,21 @@ async function check() {
       if (waiting) writerChecks++;
       return waiting;
     };
+    let testWriterHandle;
     globalThis.writer = open => {
-      if (open) nativeRoots.entries.set(-1n,{kind:13,raw:0n});
-      else nativeRoots.entries.delete(-1n);
+      if (open) {
+        testWriterHandle = call("app_begin_file",tab,utf8.encode("waiting.txt"),1n,false,utf8.encode("import"),utf8.encode("my"));
+        if (!testWriterHandle) throw Error("writer refused");
+      } else call("app_drop_file",testWriterHandle);
+      if (busy() !== open) throw Error("wrong writer state");
       writerChecks = 0;
+    };
+    globalThis.copyWithoutExplorer = async () => {
+      const file = new File(["copy"],"copy.txt");
+      if (!await writeFile(tab,file,null,"import","my")) throw Error("copy refused");
+      if (busy()) throw Error("leaked writer after copy");
+      await writeFile(tab,file,{get isConnected() { throw Error("lost view"); }},"import","my");
+      if (busy()) throw Error("leaked writer after failure");
     };
     const checkLocal = checkDesktopUpdate;
     checkDesktopUpdate = async (...args) => {
@@ -63,6 +74,21 @@ async function check() {
     globalThis.desktopLocks = async () => {
       const {held,pending} = await navigator.locks.query();
       return [held,pending].map(list => list.filter(lock => lock.name === lockKey).length);
+    };
+    // A second same-origin tab has its own Wasm image and update state.
+    // Stand in for its open community and stop the onion body indefinitely.
+    globalThis.stallMirror = envelope => {
+      front = {tor:true,onion:() => "",auth:{}};
+      releaseSite.onion = "a".repeat(56) + ".onion";
+      torLine = {up:true,changed:new Set(),client:{circuits:() => [],
+        readRelease:async (_address,name,_most,signal) => {
+          mirrorReads.push(name);
+          if (name === "desktop.txt") return Uint8Array.fromBase64(envelope);
+          return new Promise((_,reject) => signal.addEventListener("abort",() => reject(signal.reason)));
+        }
+      }};
+      globalThis.cancelStall = () => env.host_desktop_fetch(8);
+      checkDesktopUpdate(null,"automatic");
     };
     globalThis.mirror = async envelope => {
       const files = await desktopCache("arterial.desktop.1." + releaseSite.desktopKey);
@@ -115,6 +141,7 @@ async function check() {
       await b.call("DOM.setFileInputFiles",{objectId,files:["desktop.txt","desktop.assets","desktop.wasm"].map(name => file(version + "/" + name))});
     }
     await result("automatic","empty",1);
+    await b.ask("copyWithoutExplorer()");
     await b.press("Your profile");
     await b.press("Settings");
     await b.call("Input.dispatchMouseEvent",{type:"mouseWheel",x:600,y:550,deltaX:0,deltaY:1000});
@@ -157,9 +184,23 @@ async function check() {
     await b.ask("advance()");
     await result("automatic","connecting",3);
     assert.deepEqual(await b.ask("mirrorReads"),[]);
+    const other = await b.newTab();
+    await b.call("Page.navigate",{url:pathToFileURL(file("page.html")).href});
+    await b.place(/./);
+    await b.ask('stallMirror("' + signed + '")');
+    for (let i = 0; i < 100 && await b.ask("mirrorReads.length") < 2; i++) await pause(100);
+    assert.deepEqual(await b.ask("mirrorReads"),["desktop.txt","desktop.wasm"]);
+    assert.deepEqual(await b.ask("desktopLocks()"),[0,0]);
+    await b.firstTab();
     await b.ask("connectMirror()");
     await result("automatic","updated",4);
     assert.deepEqual(await b.ask("mirrorReads"),["desktop.txt","desktop.wasm","desktop.assets"]);
+    await other();
+    assert.deepEqual(await b.ask("results"),[]);
+    await b.ask("cancelStall()");
+    await pause(300);
+    assert.equal(await b.ask("results[0][2]"),"cancelled");
+    await b.firstTab();
     // The second caller must finish before the first releases the lock.
     await b.ask("holdDesktop()");
     await b.ask("advance()");
@@ -171,7 +212,7 @@ async function check() {
     await b.ask("releaseDesktop()");
     assert.deepEqual(await b.ask("mirrorReads"),["desktop.txt","desktop.wasm","desktop.assets"]);
     assert.deepEqual(b.errors,[]);
-  },{size:"1200,1600",dense:1});
+  },{size:"1200,1600",dense:1,ms:120000});
   console.log("Tor desktop import, revalidation, manual and automatic activation passed without fetch");
 }
 check().finally(() => rmSync(dir,{recursive:true,force:true})).catch(error => { console.error(error); process.exitCode = 1; });

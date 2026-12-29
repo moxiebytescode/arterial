@@ -64,9 +64,11 @@ const discard = place => eraseParts(place).catch(() => {});
 async function writeFile(at,file,element,kind,value,ask=false) {
   const handle = call("app_begin_file",at,utf8.encode(file.name),BigInt(file.size),ask,utf8.encode(kind),utf8.encode(value));
   if (!handle) return fileProblem(at,"unreadable-file");
-  const place = decoded(32), step = Number(decoded(33));
-  progress(place,decoded(35));
+  let place, previous, kept, finished = false;
   try {
+    place = decoded(32);
+    const step = Number(decoded(33));
+    progress(place,decoded(35));
     for (let pos=0; pos<file.size && !stopped; pos+=step) {
       const bytes = new Uint8Array(await file.slice(pos,pos+step).arrayBuffer());
       if (!call("app_slice",handle,bytes)) throw Error();
@@ -74,18 +76,21 @@ async function writeFile(at,file,element,kind,value,ask=false) {
       await recordPart(place,pos/step,outputs[34]);
       progress(place,label);
     }
+    if (stopped) return false;
+    if (at!==tab) call("app_file_notice",at);
+    previous = at!==tab && decoded(36);
+    // A native copy or publication may have no HTML explorer to reveal.
+    const reveal = !!element?.isConnected && at===tab;
+    finished = true; // app_finish_file consumes the writer even on refusal.
+    kept = call("app_finish_file",handle,reveal);
   } catch (error) {
-    call("app_drop_file",handle);
     fileProblem(at,error.name==="QuotaExceededError" ? "file-space" : "unreadable-file");
-    if (!stopped) await discard(place);
-    return false;
+    // Release the writer in finally before waiting for storage cleanup.
+    return !stopped && place ? discard(place).then(() => false) : false;
   } finally {
-    progress(place);
+    if (!finished) call("app_drop_file",handle);
+    if (place) progress(place);
   }
-  if (stopped) return false;
-  if (at!==tab) call("app_file_notice",at);
-  const previous = at!==tab && decoded(36);
-  const kept = call("app_finish_file",handle,element.isConnected && at===tab);
   fileNotice(at,kept && previous);
   if (!kept) await discard(place);
   return kept;
