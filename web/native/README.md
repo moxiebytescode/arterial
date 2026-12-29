@@ -243,3 +243,6 @@ The numbers are in `message.blood`: composer 1, source editor 2, picture 3, came
 - Browser parts of a pane are `web/native/js/<area>.js`.
 - `web/native/bundle [OUT.html]` writes `build/native.html`, and never `build/arterial.html`. `web/native/check-build
   [PAGE [CONNECT]]` checks it. For a page with a network, `CONNECT` is what `build/embed network CONF [public]` prints.
+- `CHROME=... web/native/js/surface-check [PAGE]` puts a button, an input and a textarea over the canvas under every style of
+  the page, and fails if one of them would hide what is drawn. The styles of the old page are stronger than those of
+  `ui.web`, so `surface.css` has to clear them.

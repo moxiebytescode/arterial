@@ -16,7 +16,7 @@ for (const [what,old,now] of [["a line that is up",'!!line && !line.up','!!line'
 // picture, "late" one after it, "both" one that the start and its page hear of, "trap" an error of Blood.
 const text = readFileSync(join(__dirname,"bridge.js"),"utf8");
 const canvas = /function nativeMayRetry[^]*?(?=\n\/\/ Elements of the page)/.exec(text)[0] + "\n" + /async function startNative[^]*?\n}/.exec(text)[0];
-async function look(source, story) {
+async function look(source, story, load = async () => {}) {
   const used = [], ends = [], settle = async () => { for (let i = 0; i < 40; i++) await null; };
   const trap = new WebAssembly.RuntimeError("trap");
   const native_host = {async start({fail}) {
@@ -33,7 +33,7 @@ async function look(source, story) {
   }};
   const later = [], ui = {lost:0,shown:null,get frames() { return this.shown; },set frames(it) { if (it?.dead) ends.push("dead"); this.shown = it; }}, crash = error => ends.push(error.message);
   const {start,gpu} = Function("nativeUi","native_host","crash","document","console","NATIVE_FONTS","nativeExports","nativePainted","nativeAnnounce","nativeSaid","let stopped = false;\n" + source + "\nreturn {start:startNative,gpu:nativeGpu};")
-    (ui,native_host,crash,{fonts:{load:async () => {}}},{warn() {}},[],() => ({}),() => {},() => {},[]);
+    (ui,native_host,crash,{fonts:{load}},{warn() {}},["f"],() => ({}),() => {},() => {},[]);
   start().catch(crash);
   await settle();
   while (later.length) { later.shift()(); await settle(); }
@@ -76,3 +76,10 @@ const previews = async source => {
 test("a preview hears that its bytes are no picture, and ends either way",() => previews(orders));
 for (const [what,old,now] of [["an errand that never ends","if (!answer.over()) answer(); }","}"],["no word that it is no picture","Number(!!bytes)","1"]])
   test("caught: " + what,async () => { assert.equal(orders.split(old).length,2); await assert.rejects(previews(orders.replace(old,now)),assert.AssertionError); });
+
+const refused = async () => { throw Error("no fonts here"); };
+test("a browser that refuses the fonts still draws",async () => assert.strictEqual(await look(canvas,[],refused),"gpu shows"));
+test("caught: a refused font that ends the page",async () => {
+  assert.equal(canvas.split(".catch(console.warn)").length,2);
+  assert.notStrictEqual(await look(canvas.replace(".catch(console.warn)",""),[],refused),"gpu shows");
+});

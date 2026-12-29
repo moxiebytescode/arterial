@@ -252,8 +252,8 @@ function nativePainted(frame, ink) {
 
 const NATIVE_FONTS = ['400 14px "OpenMono Kinky"','700 14px "OpenMono Kinky"','500 14px "OpenMono Cond"'];
 async function startNative() {
-  // Text is painted once, not again when its font arrives.
-  await Promise.all(NATIVE_FONTS.map(font => document.fonts.load(font)));
+  // Text is painted once, not again when its font arrives. A browser may refuse a font. Then it uses one of its own.
+  await Promise.all(NATIVE_FONTS.map(font => document.fonts.load(font).catch(console.warn)));
   // The device can also be lost before the first picture. If nativeFailed hears of it, another start is under way.
   for (let frames; !frames;) {
     const lost = nativeUi.lost;
