@@ -306,7 +306,8 @@ $("desktop").addEventListener("dblclick", event => {
   const app = appOf(event.target.closest("[data-window] > header"));
   if (app && (pressed ?? "move") === "move" && !event.target.closest("button")) act("window","resize " + app);
 });
-// A held arrow key moves a window many times. Its place is saved once, when the key is up or cannot be heard any more.
+// A held arrow key moves a window many times. Its place is saved once, when the key is up or the title loses the
+// focus, as it also does when the browser window does. A page that is left meanwhile has no time to write.
 let nudged = 0n;
 function settle() {
   if (!nudged) return;
@@ -316,8 +317,6 @@ function settle() {
 }
 document.addEventListener("keyup", event => { if (event.key.startsWith("Arrow")) settle(); });
 document.addEventListener("focusout", () => queueMicrotask(settle));
-document.addEventListener("visibilitychange", settle);
-for (const name of ["blur","pagehide"]) window.addEventListener(name,settle);
 // A press anywhere in a window brings it forward before the press does anything. Buttons of a title bar act on their
 // own window and leave the order alone. The keyboard brings a window forward by going into it.
 $("desktop").addEventListener("click", event => {

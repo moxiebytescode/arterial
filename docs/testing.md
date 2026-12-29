@@ -40,7 +40,7 @@ blood=.toolchain/blood-0.0.24/blood
 
 ### Exhaustive checks
 
-- **Windows** in `web/windows_tests.blood`. Four models, each replayed on the real shell and the style sheet it draws.
+- **Windows** in `web/windows_tests.blood`. Five models, each replayed on the real shell and the style sheet it draws.
   - *Order* follows three of the five apps through open, focus, minimize, close, the desktop button and turning into
     a phone and back, in all 148 states and for two choices of three apps. It says which windows lie where, which has the
     focus, what the dock marks and which single window a phone shows. The title of a window can be reached by the
@@ -52,20 +52,25 @@ blood=.toolchain/blood-0.0.24/blood
     computes the same place at once. It covers moving, sizing, maximizing, a smaller and larger browser window, a phone
     and a reload, in 2,610 states. Broken copies leave the desktop, use the place on a phone, forget it, or keep one that
     was canceled. Another test pulls all eight edges every way.
+  - *Drag* says what the profile has while a hand holds a window and something else is saved: the place before,
+    because the hand can still take the window back. Broken copies save the place under the hand, or keep a canceled one.
   - *Held key* says what the profile has while an arrow key repeats: the old place until the key is up or something
-    else is saved. Broken copies save at every repeat, or never.
+    else is saved. Losing the focus counts as
+    the key coming up. Broken copies save at every repeat, never, or not when the focus is lost.
 
   `e2e/windows.blood` (`windows`, in Chrome and Firefox) uses a real pointer and keys, and checks that Close empties every
-  app and Minimize keeps its contents. Thirteen broken copies of the page must each fail at their own step. Among them: two
+  app and Minimize keeps its contents. Fourteen broken copies of the page must each fail at their own step. Among them: two
   steps in one place, a window measured while it opens at 97% of its size, a double press on an edge that maximizes,
   and a save at every key repeat. The model in `e2e/window_keys.blood` gives the way of Tab and Shift+Tab through a title
   bar and into the window behind, and the page takes all 12 transitions. Copies whose title cannot be reached, or whose window
-  does not come forward, are caught. That tour needs a browser window with the focus, so headless Firefox leaves it
-  out. It ran there once with the preference `focusmanager.testmode`.
+  does not come forward, are caught. A held arrow key must also be saved when Tab takes the focus
+  away before it comes up, and a copy that does not listen for that is caught. All this needs a browser window with
+  the focus. Headless Firefox never has it, and prints which steps and copies it skipped. They have only run in Chrome.
 
   A move is written to the encrypted profile in the background. The check waits for the end of that write before it
-  reloads, and a copy with a slow disk must pass too. Leaving the page before the write has ended can lose the last move.
-  The profile then opens with the place before it, and the check accepts only those two. Not covered: touch dragging,
+  reloads, and a copy with a slow disk must pass too. Leaving the page before the write has ended can lose the last move,
+  and leaving with an arrow key down can lose the whole run of repeats. The profile then opens with the place before it,
+  and the check accepts only those two. Not covered: touch dragging,
   placement after a switch of community, and all five apps in one model.
 - **Live updates** in `web/updates_tests.blood`, `web/releases_tests.blood`, `web/release_site_tests.blood`
   and `view/migration_tests.blood`. A model that knows only numbers follows checks, late and forged answers,

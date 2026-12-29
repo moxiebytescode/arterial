@@ -434,33 +434,37 @@ test "the arrow keys move and size a window, and other keys are left to the page
     assert !s.nudge(.Pulse, "Tab", false, at) && !s.nudge(.Files, "ArrowLeft", false, at)
 }
 
-/// How often a held arrow key moved a window, and what the profile has of that.
+/// How often a held arrow key moved a window, what the profile has of that, and whether the key still counts as down.
 @derive(Copy, Eq, Hash, Show)
-struct Repeats { at: i64, saved: i64 }
+struct Repeats { at: i64, saved: i64, down: bool }
 
 @derive(Copy, Eq, Show)
-enum RepeatMove { Press, Release, Another, Reload }
+enum RepeatMove { Press, Release, Leave, Another, Reload }
 
 @derive(Copy)
 struct HeldKey {}
 impl verify.Named<RepeatMove> for HeldKey { fn action_name(_m: Self, a: RepeatMove) -> str { "$a" } }
 impl verify.Model<Repeats, RepeatMove> for HeldKey {
-    fn init(_m: Self, mut out: Vec<Repeats>) { out.push(Repeats { at: 0, saved: 0 }) }
+    fn init(_m: Self, mut out: Vec<Repeats>) { out.push(Repeats { at: 0, saved: 0, down: false }) }
     fn actions(_m: Self, s: Repeats, mut out: Vec<RepeatMove>) {
         if s.at < 4 { out.push(.Press) }
-        for a in [RepeatMove.Release, .Another, .Reload] { out.push(a) }
+        if s.down { out.push(.Release); out.push(.Leave) }
+        for a in [RepeatMove.Another, .Reload] { out.push(a) }
     }
     fn step(_m: Self, s: Repeats, a: RepeatMove) -> Option<Repeats> {
         match a {
-            .Press => .Some(Repeats { at: s.at + 1, ..s })
+            .Press => .Some(Repeats { at: s.at + 1, down: true, ..s })
+            // A title without the focus does not hear the key come up, so losing the focus ends the run as well.
+            .Release | .Leave => .Some(Repeats { saved: s.at, down: false, ..s })
             // Whatever else is saved takes the place with it.
-            .Release | .Another => .Some(Repeats { saved: s.at, ..s })
-            .Reload => .Some(Repeats { at: s.saved, ..s })
+            .Another => .Some(Repeats { saved: s.at, ..s })
+            // Leaving with the key down loses the whole run, and nothing older.
+            .Reload => .Some(Repeats { at: s.saved, down: false, ..s })
         }
     }
 }
 
-struct HeldCheck { bench: Bench, shell: Shell, slip: str }
+struct HeldCheck { bench: Bench, shell: Shell, down: bool, slip: str }
 
 fn HeldCheck.save(mut t: HeldCheck) { provide { arterial.port.Store.InMemory(t.bench.store) } { assert (try t.shell.save_windows()).is_ok() } }
 
@@ -469,10 +473,12 @@ impl verify.Sut<Repeats, RepeatMove> for HeldCheck {
         provide { arterial.port.Store.InMemory(t.bench.store) } { assert (try arterial.port.Store.remove("windows")).is_ok() }
         let .Some(s) = (try t.bench.start("")).ok() else { assert false; return }
         t.shell = s
+        t.down = false
         t.shell.screen.measure(1280, 648, false)
         t.shell.bring(.Files)
     }
     fn apply(mut t: Self, a: RepeatMove) fails { verify.Refused } {
+        if a is .Press { t.down = true } else if a is .Release | .Leave | .Reload { t.down = false }
         match a {
             .Press => {
                 let at = Bounds { x: 100, y: 50, w: 400, h: 300 }
@@ -481,6 +487,7 @@ impl verify.Sut<Repeats, RepeatMove> for HeldCheck {
                 if t.slip == "every" { t.save() }
             }
             .Release => if t.slip != "never" { t.save() }
+            .Leave => if t.slip != "deaf" { t.save() }
             .Another => assert (try t.bench.send(mut t.shell, act("show", "directory"))).is_ok()
             .Reload => {
                 let .Some(s) = (try t.bench.start("")).ok() else { assert false; return }
@@ -491,7 +498,7 @@ impl verify.Sut<Repeats, RepeatMove> for HeldCheck {
         }
     }
     fn observe(t: Self) -> Repeats {
-        let s = Repeats { at: 0, saved: 0 }
+        let s = Repeats { at: 0, saved: 0, down: t.down }
         for k in t.shell.screen.keep() { if k.app is .Files && k.place is .Some(p) { s.at = (p.x - 100) / 24 } }
         provide { arterial.port.Store.InMemory(t.bench.store) } {
             if ((try arterial.port.Store.get("windows")).ok() ?? .None) is .Some(b) {
@@ -506,13 +513,117 @@ impl verify.Sut<Repeats, RepeatMove> for HeldCheck {
 test "a held arrow key moves the window each time and is saved once it is up, or with anything else" {
     let spec = verify.spec<HeldKey, Repeats, RepeatMove>(HeldKey {})
     let space = spec.explore(.{ name: "held key", deadlock: true })
-    assert space.states_len() == 15
+    // With the key up, 5 places that are all saved. With it down after 1 to 4 moves, any place up to there is.
+    assert space.states_len() == 5 + 14
     let bench = Bench.new()
-    let t = HeldCheck { bench, shell: bench.joined("Grace")?, slip: "" }
+    let t = HeldCheck { bench, shell: bench.joined("Grace")?, down: false, slip: "" }
     spec.try_conform(space, mut t, .{ name: "held key" }).assert_proved()
-    for slip in ["every", "never"] {
+    for slip in ["every", "never", "deaf"] {
         t.slip = slip.clone()
         verify.breaks(slip, spec.try_conform(space, mut t, .{ name: "held key" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+/// One window under the hand, in steps to the right of where it began. `from` is where the hand took hold of it.
+@derive(Copy, Eq, Hash, Show)
+struct Dragged { at: i64, saved: i64, from: Option<i64> }
+
+@derive(Copy, Eq, Show)
+enum DragMove { Grab, Move(i64), Release, Cancel, Another, Reload }
+
+@derive(Copy)
+struct DragRule {}
+impl verify.Named<DragMove> for DragRule { fn action_name(_m: Self, a: DragMove) -> str { "$a" } }
+impl verify.Model<Dragged, DragMove> for DragRule {
+    fn init(_m: Self, mut out: Vec<Dragged>) { out.push(Dragged { at: 0, saved: 0, from: .None }) }
+    fn actions(_m: Self, s: Dragged, mut out: Vec<DragMove>) {
+        if s.from.is_none() { out.push(.Grab) } else {
+            for to in 0..3i64 { if to != s.at { out.push(.Move(to)) } }
+            out.push(.Release)
+            out.push(.Cancel)
+        }
+        out.push(.Another)
+        out.push(.Reload)
+    }
+    fn step(_m: Self, s: Dragged, a: DragMove) -> Option<Dragged> {
+        match a {
+            .Grab => .Some(Dragged { from: .Some(s.at), ..s })
+            .Move(to) => .Some(Dragged { at: to, ..s })
+            .Release => .Some(Dragged { at: s.at, saved: s.at, from: .None })
+            .Cancel => { let back = s.from ?? s.at; .Some(Dragged { at: back, saved: back, from: .None }) }
+            // Until the hand lets go it can still take the window back, so only the place before counts.
+            .Another => .Some(Dragged { saved: s.from ?? s.at, ..s })
+            .Reload => .Some(Dragged { at: s.saved, saved: s.saved, from: .None })
+        }
+    }
+}
+
+struct DragCheck { bench: Bench, shell: Shell, from: Option<i64>, slip: str }
+
+fn DragCheck.save(mut t: DragCheck) { provide { arterial.port.Store.InMemory(t.bench.store) } { assert (try t.shell.save_windows()).is_ok() } }
+
+fn DragCheck.open(mut t: DragCheck) {
+    let .Some(s) = (try t.bench.start("")).ok() else { assert false; return }
+    t.shell = s
+    t.from = .None
+    t.shell.screen.measure(1280, 648, false)
+    t.shell.bring(.Files)
+}
+
+/// A window that nobody moved has no place of its own, which counts as step 0.
+fn stands(list: Vec<KeptWindow>) -> i64 {
+    for k in list { if k.app is .Files && k.place is .Some(p) { return (p.x - 100) / YARD_CELL } }
+    0
+}
+
+impl verify.Sut<Dragged, DragMove> for DragCheck {
+    fn reset(mut t: Self) {
+        provide { arterial.port.Store.InMemory(t.bench.store) } { assert (try arterial.port.Store.remove("windows")).is_ok() }
+        t.open()
+    }
+    fn apply(mut t: Self, a: DragMove) fails { verify.Refused } {
+        let here = t.at()
+        match a {
+            .Grab => {
+                t.from = .Some(here)
+                assert t.shell.screen.grab(.Files, "move", 0, 0, Bounds { x: 100 + here * YARD_CELL, y: 50, w: 400, h: 300 })
+            }
+            .Move(to) => t.shell.screen.drag((to - (t.from ?? 0)) * YARD_CELL, 0)
+            .Release => { t.shell.screen.drop(true); t.from = .None; t.save() }
+            .Cancel => { t.shell.screen.drop(t.slip == "kept"); t.from = .None; t.save() }
+            .Another => {
+                // Before, a save took the window for one that nobody holds.
+                let grip: Option<Grip> = if t.slip == "unconfirmed" { std.mem.replace(mut t.shell.screen.grip, .None) } else { .None }
+                assert (try t.bench.send(mut t.shell, act("show", "directory"))).is_ok()
+                if grip.is_some() { t.shell.screen.grip = move grip }
+            }
+            .Reload => t.open()
+        }
+    }
+    fn observe(t: Self) -> Dragged {
+        let s = Dragged { at: t.at(), saved: 0, from: t.from }
+        provide { arterial.port.Store.InMemory(t.bench.store) } {
+            if ((try arterial.port.Store.get("windows")).ok() ?? .None) is .Some(b) { s.saved = stands((try arterial.unpack<Vec<KeptWindow>>(b)).ok() ?? []) }
+        }
+        s
+    }
+}
+
+/// Where the window is drawn, not what would be saved of it.
+fn DragCheck.at(t: DragCheck) -> i64 {
+    let how = laid(t.shell.render(.Windows), "Files")
+    if how.contains("left:") { (pixels_after(how, "left:", "px") - 100) / YARD_CELL } else { 0 }
+}
+
+test "a window under the hand is saved where it was, until the hand lets go" {
+    let spec = verify.spec<DragRule, Dragged, DragMove>(DragRule {})
+    let space = spec.explore(.{ name: "drag", deadlock: true })
+    let bench = Bench.new()
+    let t = DragCheck { bench, shell: bench.joined("Grace")?, from: .None, slip: "" }
+    spec.try_conform(space, mut t, .{ name: "drag" }).assert_proved()
+    for slip in ["unconfirmed", "kept"] {
+        t.slip = slip.clone()
+        verify.breaks(slip, spec.try_conform(space, mut t, .{ name: "drag" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
     }
 }
 
