@@ -93,6 +93,14 @@ blood=.toolchain/blood-0.0.24/blood
   `build/baseline "$browser" "$PWD/build/arterial.html" "$dir" linktest` after building the browser fixtures.
 
 - **Files** in `web/files_tests.blood`. The one-part model tracks consent, the return address, the hash list, a failed write, retry and reload. A separate check tries all 16 combinations of owner and reader access at publication and at download. It drives the real file request, authorization, sealing, storage and decoding code. Broken copies send without a request, send to a helper as well, keep a damaged part or count a failed write. The three-member browser check observes the third tab’s incoming traffic, profile writes and part store. It also forces a storage failure and retries. The preparation model in `web/web_tests.blood` changes conversations, folders, windows, communities and access before finishing. It catches copies that use the current view, change the selection, lose progress or expose a fingerprint. The browser holds the second part while the sender opens another chat and community, then checks the original offer and the new draft.
+- **A failed attachment** in `web/web_tests.blood`. The model follows two conversations and a second community while a file is saved,
+  fails, returns and is sent again. The draft keeps its For all choice and waits in memory until its own conversation is on
+  screen. It returns once, only to an empty composer, and is dropped if the member lost the room. Another file starts as Download.
+  Broken copies forget the choice, lose the draft, use the conversation on screen, overwrite a newer edit, restore behind
+  another community, keep it without access or restore it twice. `e2e/drafts.blood` (`drafts`, in Chrome and Firefox) forces a full disk, an
+  abort whose `tx.error` is null and a failed erase in the page. It checks Accept and Decline in the second member’s tab after the retry.
+  Seven edited pages must each fail at their own step. The `switching` part fails a write behind another community.
+  Locking or reloading the page forgets a waiting draft.
 - **Files on several devices** in `web/shelves_tests.blood`. The owner and the reader have two devices each, and a helper
   is connected. The owner’s devices come and go while three devices ask for one file. Requests and answers cross the real
   connections in `web/peers.blood` and use the real authorization, sealing and storage code. Broken copies ask only the
@@ -502,7 +510,7 @@ it and runs its scenarios in a separate encrypted mount. Each line of
 loopback server for their scenarios. More jobs can reduce
 elapsed time at the cost of more runner minutes and possible queueing.
 
-`e2e/pipeline_tests.blood` checks all 28 browser and scenario combinations
+`e2e/pipeline_tests.blood` checks all browser and scenario combinations
 against the plan. Every supported pair occurs exactly once. Only Chrome runs
 the passkey check. Copies missing or repeating the direct connection scenario
 must fail. GitHub runs the generated matrix with fail-fast disabled. The
