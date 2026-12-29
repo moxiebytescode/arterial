@@ -1,0 +1,311 @@
+/// The Chat pane as its canvas shows it. Every step here presses a control by the name that a screen reader says, and
+/// reads what is painted. `Showing` says which parts are on screen, for a wide and a narrow window.
+namespace arterial.native
+
+/// The page of chat_state_tests.blood behind a real surface.
+struct Glass { ui: ui.web.Surface<Msg>, p: ChatPage, size: ui.Size, now: u64 = 0 }
+
+fn Glass.open(p: ChatPage, w: f32, h: f32) -> Glass {
+    let g = Glass { ui: ui.web.Surface.open<Msg>(w, h, true), p: p.again(), size: ui.Size { w, h } }
+    g.look()
+    g
+}
+
+struct Drawn { s: arterial.web.Shell, t: Talk, size: ui.Size, heard: Vec<Msg> }
+fn draw_chat(d: Drawn, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        chat(d.s, d.t, d.size, mut v)
+        chat_dialogs(d.s, d.t, mut v)
+    }
+}
+fn hear(mut d: Drawn, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> { d.heard.push(move m); move c }
+
+/// The state as the page sets it before a frame.
+fn Glass.drawn(mut g: Glass) -> Drawn {
+    let c = g.p.s.conversation(1)
+    let release: arterial.view.Ten = arterial.view.Release.fresh()
+    let json = std.json.encode(c)
+    g.p.t.scene = arterial.view.Scene.read(release.draw(arterial.view.THREAD, c), c, json.len())
+    g.p.t.model = c
+    g.p.t.now_ms = 1_800_000_000_000
+    Drawn { s: g.p.s.clone(), t: g.p.t.clone(), size: g.size, heard: [] }
+}
+
+/// One step with an event, and then what it asked for.
+fn Glass.step(mut g: Glass, kind: u32, mods: u32, a: i32, b: i32) {
+    let d = g.drawn()
+    g.now += 20_000_000
+    let _ = g.ui.step_with(mut d, g.now, kind, mods, a, b, draw_chat, hear)
+    for m in d.heard {
+        match m {
+            .Act { name, arg } => g.p.press(name, arg)
+            .Edit { name, change } => { g.p.t.edit(g.p.s, name, change); g.p.work() }
+        }
+    }
+}
+/// Draws what changed outside a step, as the page does after a message came.
+fn Glass.look(mut g: Glass) { g.ui.win.invalidate(); g.step(0, 0, 0, 0); g.step(0, 0, 0, 0) }
+
+fn bytes_text(bytes: Vec<u8>, at: u32, len: u32) -> str {
+    let from = at.to_u64()
+    if from + len.to_u64() > bytes.len() { return "" }
+    std.text.from_utf8_lossy(bytes[from..from + len.to_u64()])
+}
+
+/// The controls a screen reader can press, by name. A field says its hint in a second line.
+fn Glass.controls(g: Glass) -> Vec<(str, u64, u8)> {
+    let none: [u8; 0] = []
+    let names = Vec.filled<u8>(g.ui.copy_names(mut none).to_u64(), 0)
+    let _ = g.ui.copy_names(mut names)
+    [(bytes_text(names, n.label_at, n.label_len).split("\n")[0].clone(), n.id, n.flags) for n in g.ui.controls]
+}
+fn Glass.has(g: Glass, name: str) -> bool { g.controls().any({ c => c.0 == name }) }
+fn Glass.press(mut g: Glass, name: str) -> bool {
+    let .Some(c) = g.controls().find({ c => c.0 == name }) else { return false }
+    g.step(ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_PRESS, c.1.to_u32().to_i32(), (c.1 >> 32).to_u32().to_i32())
+    g.look()
+    true
+}
+/// Whether a screen reader finds these words, painted or not.
+fn Glass.heard(g: Glass, words: str) -> bool {
+    let none: [u8; 0] = []
+    let names = Vec.filled<u8>(g.ui.copy_names(mut none).to_u64(), 0)
+    let _ = g.ui.copy_names(mut names)
+    std.text.from_utf8_lossy(names).contains(words)
+}
+/// Everything painted, one line of text each, with its place.
+fn Glass.painted(g: Glass) -> Vec<(str, ui.engine.TextRun)> { [(bytes_text(g.ui.win.slab.v.decl.bytes, r.byte_off, r.byte_len), r) for r in g.ui.runs] }
+fn Glass.says(g: Glass, words: str) -> bool { g.painted().any({ r => r.0.contains(words) }) }
+
+// Showing.
+
+@derive(Copy, Eq, Hash, Show)
+enum Place { Nowhere, General, Lab, Grace }
+@derive(Copy, Eq, Hash, Show)
+enum ChatOver { Nothing, NewRoom, Members }
+@derive(Copy, Eq, Hash, Show)
+struct Sight { at: Place, list: bool, talk: bool, composer: bool, form: bool, over: ChatOver }
+
+@derive(Copy)
+struct Showing { narrow: bool }
+fn Showing.sight(m: Showing, at: Place, form: bool, over: ChatOver) -> Sight {
+    let talk = !m.narrow || !(at is .Nowhere)
+    let open = !(at is .Nowhere)
+    Sight { at, list: !m.narrow || at is .Nowhere, talk, composer: open && !form, form: open && form, over }
+}
+impl verify.Named<str> for Showing { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<Sight, str> for Showing {
+    fn init(m: Self, mut out: Vec<Sight>) { out.push(m.sight(.Nowhere, false, .Nothing)) }
+    fn actions(m: Self, x: Sight, mut out: Vec<str>) {
+        // Nothing under a dialog can be pressed.
+        if !(x.over is .Nothing) { out.push("Cancel"); return }
+        if x.list { for a in ["Room general", "Private room lab", "Grace", "Create room"] { out.push(a.clone()) } }
+        if m.narrow && x.talk { out.push("All conversations") }
+        if x.at is .Lab { out.push("Members") }
+        if x.composer && !(x.at is .Grace) { out.push("Poll") }
+        if x.form { out.push("Cancel") }
+    }
+    fn step(m: Self, x: Sight, a: str) -> Option<Sight> {
+        .Some(match a {
+            "Room general" => m.sight(.General, x.form && x.at is .General, .Nothing)
+            "Private room lab" => m.sight(.Lab, x.form && x.at is .Lab, .Nothing)
+            "Grace" => m.sight(.Grace, false, .Nothing)
+            "All conversations" => m.sight(.Nowhere, false, .Nothing)
+            "Poll" => m.sight(x.at, true, .Nothing)
+            "Create room" => m.sight(x.at, x.form, .NewRoom)
+            "Members" => m.sight(x.at, x.form, .Members)
+            _ => if x.over is .Nothing { m.sight(x.at, false, .Nothing) } else { m.sight(x.at, x.form, .Nothing) }
+        })
+    }
+}
+
+struct ChatWindow { first: ChatPage, g: Glass, wide: f32, broken: str }
+impl verify.Sut<Sight, str> for ChatWindow {
+    fn reset(mut w: Self) { w.g = Glass.open(w.first, w.wide, 640.0) }
+    fn apply(mut w: Self, a: str) fails { verify.Refused } {
+        if w.broken == "form stays" && a == "Cancel" && w.g.p.s.asking { return }
+        if !w.g.press(a) { fail verify.Refused {} }
+        if w.broken == "stuck" && a == "Grace" { w.g.p.s.peer = .None; w.g.look() }
+    }
+    fn observe(w: Self) -> Sight {
+        let g = w.g
+        let at: Place = if g.p.s.peer is .Some(p) { if p == place("general") { .General } else if p == place("lab") { .Lab } else { .Grace } } else { .Nowhere }
+        // Under a dialog nothing can be pressed, so this goes by what is painted.
+        Sight {
+            at, list: g.says("CONVERSATIONS"), talk: g.says("Choose a room or a person") || g.says("Start the conversation") || g.says("No messages yet")
+            composer: g.says("Attach"), form: g.says("Ask the room")
+            over: if g.says("Create room") { .NewRoom } else if g.says("Manage room members") { .Members } else { .Nothing }
+        }
+    }
+}
+
+test "a wide window shows the list beside the conversation, and a narrow one shows them in turn" {
+    let first = ChatPage.open()?
+    for (narrow, wide) in [(false, 900.0f32), (true, 380.0)] {
+        let spec = verify.spec<Showing, Sight, str>(Showing { narrow })
+        let space = spec.explore(.{ name: "showing", deadlock: true })
+        let w = ChatWindow { first: first.again(), g: Glass.open(first, wide, 640.0), wide, broken: "" }
+        spec.try_conform(space, mut w, .{ name: "showing" }).assert_proved()
+        for fault in ["form stays", "stuck"] {
+            w.broken = fault.clone()
+            verify.breaks(fault, spec.try_conform(space, mut w, .{ name: "showing" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+        }
+    }
+}
+
+// What fits.
+
+priv const LONG: str = "Thequickbrownfoxjumpsoverthelazydogandthenrunsallthewaybacktothebeginningofthisverylongword and some words after it, enough for a few lines in any window there is."
+
+fn lane(r: ui.engine.TextRun, i: u64) -> f32 { std.simd.f32x4.lane(r.rect, i) }
+/// Every text ends inside its pane.
+fn Glass.overflowing(g: Glass) -> Vec<str> {
+    [r.0.clone() for r in g.painted() if r.1.byte_len > 0 && (lane(r.1, 0) < -0.5 || lane(r.1, 0) + lane(r.1, 2) > g.size.w + 0.5)]
+}
+
+test "long words, names, questions and voters stay inside the window" {
+    let p = ChatPage.open()?
+    p.press("talk", place("general").hex())
+    let _ = p.send(.Compose(LONG))
+    p.press("chat-poll")
+    p.press("chat-question", LONG)
+    p.press("chat-ask")
+    assert p.s.client is .Some(c) && c.items.len() == 2
+    for w in [300.0f32, 380.0, 507.0, 700.0, 1080.0] {
+        let g = Glass.open(p, w, 1400.0)
+        assert g.overflowing().is_empty()
+        assert g.says("Thequick") && g.says("Yes")
+    }
+    // The check sees a line that nobody broke.
+    let g = Glass.open(p, 380.0, 640.0)
+    g.size = ui.Size { w: 100.0, h: 640.0 }
+    assert !g.overflowing().is_empty()
+}
+
+test "Enter sends what was typed, and the message is painted with its time and state" {
+    let g = Glass.open(ChatPage.open()?, 900.0, 640.0)
+    assert g.press("Room general")
+    assert g.has("Message to # general")
+    g.p.write("hello there")
+    assert g.press("Send")
+    assert g.says("hello there") && g.says("Queued") && g.says("08:00") && g.heard("You:")
+    assert g.p.t.draft(place("general").hex()).words.value() == ""
+}
+
+test "a poll is asked and answered on the canvas" {
+    let g = Glass.open(ChatPage.open()?, 900.0, 900.0)
+    assert g.press("Room general") && g.press("Poll")
+    g.p.press("chat-question", "Friday?")
+    g.look()
+    assert g.press("Send poll")
+    assert !g.p.s.asking && g.says("Friday?") && g.says("0 votes · Choose one")
+    let yes = "\u{2068}Yes\u{2069}, 0 votes"
+    assert g.press(yes)
+    assert g.says("1 vote") && g.has("\u{2068}Yes\u{2069}, 1 vote: \u{2068}You\u{2069}")
+    let .Some(c) = g.controls().find({ c => c.0.starts_with("\u{2068}Yes") }) else { assert false; return }
+    assert (c.2 & ui.SELECTED) != 0
+}
+
+test "only the creator can change the rooms and admins, and nobody else is offered it" {
+    let g = Glass.open(ChatPage.open("Grace")?, 900.0, 640.0)
+    assert !g.has("Create room") && !g.has("Invite someone")
+    assert g.press("Private room lab") && !g.has("Members")
+    g.p.press("chat-room-new")
+    g.p.press("chat-appoint", "${card("Ada").id.hex()}/true")
+    assert g.p.t.editor is .Closed
+    let a = Glass.open(ChatPage.open()?, 900.0, 640.0)
+    a.p.press("chat-appoint", "${card("Ada").id.hex()}/true")
+    assert a.p.t.editor is .Closed
+    a.p.press("chat-appoint", "${card("Grace").id.hex()}/true")
+    a.look()
+    assert a.says("Make Grace an admin") && a.press("Make admin")
+    assert a.p.appointed == ["${card("Grace").id.hex()}/true"]
+    // Waiting for the answer, the button is dimmed and does nothing.
+    let _ = a.press("Make admin")
+    assert a.p.appointed.len() == 1
+    a.p.told(.Refused { turn: a.p.turns[0], why: "Try again later." })
+    a.look()
+    assert a.says("Try again later.") && a.press("Make admin")
+    assert a.p.appointed.len() == 2
+}
+
+/// `item` arrived in the community.
+fn ChatPage.arrive(mut p: ChatPage, from: str, peer: arterial.Id, state: arterial.ItemState, text: str, file: Option<arterial.File>) {
+    let .Some(c) = std.mem.replace(mut p.s.client, .None) else { return }
+    let id = place("item ${c.items.len()}")
+    c.items.push(arterial.Item { key: arterial.ItemKey { from_id: card(from).id, id }, peer, order: c.items.len() + 1, at_ms: 1_800_000_000_000, text: text.clone(), file: file.clone(), state })
+    p.s.client = .Some(c)
+}
+fn attached(name: str, ask: bool) -> Option<arterial.File> { .Some(arterial.File { id: place(name), name: name.clone(), size: 2048, root: seed_of(name), ask }) }
+
+test "a file waits until it is accepted or declined, and says whose it is" {
+    let first = ChatPage.open()?
+    first.arrive("Grace", place("general"), .Received, "", attached("plan.pdf", true))
+    for (button, declined) in [("Accept", false), ("Decline", true)] {
+        let g = Glass.open(first, 900.0, 640.0)
+        assert g.press("Room general, 1 new")
+        assert g.says("plan.pdf") && g.says("2 KB") && g.heard("\u{2068}Grace\u{2069}:") && !g.heard("You:")
+        let .Some(c) = g.controls().find({ c => c.0.contains(button) }) else { assert false; return }
+        assert g.press(c.0)
+        let .Some(f) = g.p.t.model.messages[0].file else { assert false; return }
+        assert f.stage != "offered" && (f.stage == "declined") == declined
+        assert !g.controls().any({ c => c.0.contains("Decline") })
+    }
+}
+
+test "a message says why it failed, and a late press on a button that is gone does nothing" {
+    let p = ChatPage.open()?
+    p.arrive("Ada", card("Grace").id, .Refused(.TooLarge), "big", .None)
+    p.arrive("Grace", card("Grace").id, .Broken, "", .None)
+    let g = Glass.open(p, 380.0, 640.0)
+    assert g.press("Grace, 1 new") && g.says("Not delivered.") && g.says("could not be opened") && g.overflowing().is_empty()
+    let asked = g.p.t.model.messages[0].path.clone()
+    for what in ["take", "decline", "open", "save", "vote-0", "members", "nonsense"] { g.p.t.act(g.p.s, "chat-do", "$what\u{1f}$asked") }
+    assert g.p.t.orders.is_empty()
+}
+
+test "nobody writes where nobody reads" {
+    // The other members left Ada alone in #lab.
+    let p = ChatPage.open()?
+    let .Some(c) = std.mem.replace(mut p.s.client, .None) else { assert false; return }
+    let .Some(b) = c.board else { assert false; return }
+    let board = b.clone()
+    board.rooms[1].epochs.push(1)
+    c.board = .Some(board)
+    p.s.client = .Some(c)
+    let g = Glass.open(p, 900.0, 640.0)
+    assert g.press("Private room lab") && g.says("Only you are here. Choose Members") && !g.has("Send")
+    assert g.press("Members") && g.says("Manage room members")
+    // Removed from the community, a member can still read.
+    let r = Glass.open(p, 900.0, 640.0)
+    assert r.press("Room general") && r.has("Send")
+    let .Some(d) = std.mem.replace(mut r.p.s.client, .None) else { assert false; return }
+    d.link = .Removed
+    r.p.s.client = .Some(d)
+    r.look()
+    assert r.says("# general") && !r.has("Send") && !r.has("Poll")
+}
+
+test "every width and height has the composer in reach, also with six lines, a file and the poll form" {
+    for (w, h) in [(300.0f32, 480.0f32), (380.0, 640.0), (667.0, 375.0), (900.0, 480.0)] {
+        let g = Glass.open(ChatPage.open()?, w, h)
+        assert g.press("Room general")
+        g.p.write("$LONG $LONG $LONG")
+        g.p.pick(place("general").hex())
+        g.look()
+        assert g.has("Send") && g.says("a.txt") && g.overflowing().is_empty()
+        for r in g.painted() { if r.0 == "SEND" { assert lane(r.1, 1) + lane(r.1, 3) <= h } }
+        assert g.press("Remove a.txt") && !g.says("a.txt")
+        assert g.press("Poll") && g.has("Send poll") && g.overflowing().is_empty()
+        for r in g.painted() { if r.0 == "SEND POLL" { assert lane(r.1, 1) + lane(r.1, 3) <= h } }
+    }
+}
+
+test "times are those of the member's own zone" {
+    // 2027-01-15 08:00 UTC, a leap day, and the last minute of a year.
+    assert when_text(1_800_000_000_000, 1_800_000_000_000, 0) == "08:00"
+    assert when_text(1_800_000_000_000, 1_800_000_000_000, -510) == "23:30"
+    assert when_text(1_709_164_800_000, 1_800_000_000_000, 0) == "Feb 29, 2024, 00:00"
+    assert when_text(1_704_067_140_000, 1_800_000_000_000, 0) == "Dec 31, 2023, 23:59"
+    assert when_text(1_704_067_140_000, 1_800_000_000_000, 60) == "Jan 1, 2024, 00:59"
+}

@@ -1,0 +1,125 @@
+/// The Chat pane: rooms and people on the left, and the open conversation beside them. A narrow window shows one of
+/// the two. What is typed, chosen or half done is in `Talk`.
+namespace arterial.native
+
+priv const LIST: f32 = 248.0
+
+/// Whether the list and the conversation take turns. `DESIGN.md` has the sizes.
+pub fn chat_is_narrow(s: arterial.web.Shell, size: ui.Size) -> bool {
+    s.screen.phone || size.w <= 506.0 || (size.w <= 695.0 && size.h <= 408.0)
+}
+
+pub fn chat(s: arterial.web.Shell, t: Talk, size: ui.Size, mut v: ui.View<Msg>) {
+    let .Some(c) = s.client else { return }
+    if !c.joined { return }
+    let narrow = chat_is_narrow(s, size)
+    v.row("chat", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h } }) { mut v =>
+        if !narrow || s.peer.is_none() { people(s, t, c, if narrow { size.w } else { LIST }, size.h, mut v) }
+        if !narrow || s.peer.is_some() { conversation(s, t, c, ui.Size { w: if narrow { size.w } else { size.w - LIST }, h: size.h }, narrow, mut v) }
+    }
+}
+
+fn act(name: str, arg: str = "") -> Msg { .Act { name: name.clone(), arg: arg.clone() } }
+
+/// Heard and not seen. A screen reader skips what has no size.
+fn aside(mut v: ui.View<Msg>, key: str, text: str) {
+    let style = v.style(ui.Style { font: ui.Font.sized(0.0, 0) })
+    v.text_box(key, text, .Fixed { pt: 1.0 }, .Fixed { pt: 1.0 }, style)
+}
+
+/// A button in a group that goes on in the next line where the width ends.
+struct Tool { key: str, label: str, press: arterial.native.look.Press = arterial.native.look.Press {}, msg: Msg }
+
+fn tool_width(t: Tool) -> f32 {
+    let w = if t.press.small { arterial.native.look.Type.Small.width(t.label) + 20.0 } else { arterial.native.look.Type.Body.width(t.label) + 24.0 }
+    if t.press.width > 0.0 { std.num.min<f32>(w, t.press.width) } else { w }
+}
+
+/// Which tools share a line.
+fn lined(widths: Vec<f32>, width: f32, gap: f32) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let used: f32 = 0.0
+    for i in 0..widths.len() {
+        let more = widths[i] + gap
+        if out.is_empty() || used + more > width + gap { out.push([]); used = 0.0 }
+        let last = out.len() - 1
+        out[last].push(i)
+        used += more
+    }
+    out
+}
+
+fn tools(mut v: ui.View<Msg>, key: str, all: Vec<Tool>, width: f32, justify: ui.Justify = .Start) {
+    if all.is_empty() { return }
+    v.col(key, ui.Box { w: .Fixed { pt: width }, h: .Hug, gap: arterial.native.look.RELATED }) { mut v =>
+        let lines = lined([tool_width(t) for t in all], width, arterial.native.look.RELATED)
+        for n in 0..lines.len() {
+            v.row_ix(n, ui.Box { w: .Fill, h: .Hug, gap: arterial.native.look.RELATED, align: .Center, justify }) { mut v =>
+                for i in lines[n] {
+                    let t = all[i].clone()
+                    arterial.native.look.button(mut v, t.key, t.label, arterial.native.look.Press { width: width, ..t.press }, t.msg.clone())
+                }
+            }
+        }
+    }
+}
+
+priv fn people(s: arterial.web.Shell, t: Talk, c: arterial.Client, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let ground = v.style(ui.Style { bg: .Some(arterial.native.look.Paint.Side.color()), pad: ui.Insets.xy(8.0, arterial.native.look.GROUP) })
+    let inside = w - 16.0
+    v.scroll("people", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap: 6.0, style: ground }) { mut v =>
+        let manages = s.manages(c)
+        v.row("heading", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            arterial.native.look.words(mut v, "title", "CONVERSATIONS", .Section, .Ink)
+            v.describe_heading()
+            v.space()
+            if manages { arterial.native.look.button(mut v, "invite", "+ Invite", arterial.native.look.Press { role: .Link, small: true, spoken: "Invite someone" }, act("invite")) }
+        }
+        if manages && t.has_invites { arterial.native.look.button(mut v, "saved-invites", "Saved invites", arterial.native.look.Press { role: .Link, small: true }, act("saved-invites")) }
+        if c.board is .Some(b) {
+            v.row("rooms-label", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                arterial.native.look.words(mut v, "title", "Rooms", .Small, .Soft)
+                v.describe_heading()
+                v.space()
+                if manages { arterial.native.look.button(mut v, "new-room", "+ New", arterial.native.look.Press { role: .Link, small: true, spoken: "Create room" }, act("chat-room-new")) }
+            }
+            for r in b.rooms {
+                if b.includes(r, c.me.id, r.epochs.len()) { place_row(mut v, r.id, if r.private_room { r.name.clone() } else { "# ${r.name}" }, if r.private_room { .Some(.Lock) } else { .None }, if r.private_room { "Private room ${r.name}" } else { "Room ${r.name}" }, s.unread(r.id), s.peer == .Some(r.id), inside) }
+            }
+            v.row("direct-label", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                arterial.native.look.words(mut v, "title", "Direct messages", .Small, .Soft)
+                v.describe_heading()
+            }
+        }
+        let all = s.contacts()
+        for p in all { place_row(mut v, p.card.id, p.card.name, .None, p.card.name, p.unread, s.peer == .Some(p.card.id), inside) }
+        if all.is_empty() {
+            let words = if c.board.is_some() { "Invite a member to start a conversation." } else { "Nobody to write to yet. Find people in the Directory." }
+            v.row("nobody", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(10.0, 0.0) }) { mut v => arterial.native.look.para(mut v, "words", words, .Body, .Soft, inside - 20.0) }
+        }
+    }
+}
+
+priv fn place_row(mut v: ui.View<Msg>, id: arterial.Id, label: str, icon: Option<arterial.native.look.Icon>, spoken: str, unread: u64, here: bool, w: f32) {
+    v.stack("to-${id.hex()}", ui.Box { w: .Fixed { pt: w }, h: .Hug }) { mut v =>
+        let count = "$unread"
+        let room = if unread > 0 { w - arterial.native.look.Type.Tiny.width(count) - 24.0 } else { w }
+        let said = if unread > 0 { "$spoken, $unread new" } else { spoken.clone() }
+        // The name ends before the count, and the whole row can be pressed.
+        arterial.native.look.button(mut v, "open", label, arterial.native.look.Press { role: .Quiet, start: true, fill: true, width: room, icon, choice: true, chosen: here, spoken: said }, act("talk", id.hex()))
+        if unread > 0 {
+            v.row("count", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, justify: .End, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                v.decorative()
+                arterial.native.look.badge(mut v, "badge", count)
+            }
+        }
+    }
+}
+
+priv fn conversation(s: arterial.web.Shell, t: Talk, c: arterial.Client, size: ui.Size, narrow: bool, mut v: ui.View<Msg>) {
+    let ground = v.style(ui.Style { bg: .Some(arterial.native.look.Paint.Panel.color()) })
+    v.col("conversation", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, style: ground }) { mut v =>
+        thread(t, size, narrow, mut v)
+        below(s, t, c, size, narrow, mut v)
+    }
+}

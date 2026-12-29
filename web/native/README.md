@@ -74,6 +74,29 @@ behind after a press or a drag. Other tests cover the layout, names and reach at
 communities, a phone, which window is painted on top and the outline of the wallpaper.
 `web/window_places_tests.blood` holds the places to the models of `web/windows_tests.blood`.
 
+## Chat
+
+`chat.blood` draws the pane, `chat_thread.blood` the scene of the signed view, and `chat_composer.blood` what lies below
+it. `chat_dialogs` is drawn once at the root, over the windows. There is one `Talk` for each community. The loop:
+
+1. sets `Talk.model`, `scene`, `mark`, `has_invites`, `now_ms` and `zone` before it draws;
+2. gives `chat-` acts to `Talk.act`, the edit `chat-draft` to `Talk.edit` and news to `Talk.tell`, each with the `Shell`;
+3. calls `Talk.settle` after every `Shell.handle` and when another community comes to the front;
+4. then drains `take_order`. `Act`, `Compose`, `ChangeRoom`, `Appoint`, `ToNewest` and `Focus` are its own work. It answers
+   `Composed` after a `Compose` and after the act `poll`, and `Changed`, then `Saved` or `Refused`, after a change.
+   `Listen`, `SendFile` and `Forget` go to `js/chat.js`.
+
+A button of the signed view comes back as `chat-do`. `arterial.view.deed` looks up what it means now, so a late press does
+nothing. Members opens the room editor of the conversation that the deed names, and only for somebody who manages it.
+
+`chat_state_tests.blood` has models of the composer and its files, the room editor with late answers, and the poll form.
+`chat_tests.blood` has one of what is on screen in a wide and a narrow window, replayed through the pinned `ui.web`. Broken
+copies put a file into the wrong conversation, lose or repeat a message, publish a private room, take the creator out of
+one, let a late answer close the next editor, ask a hidden answer and leave a form open.
+
+Times are in the zone that the page has now, also for a message from the other half of the year. The whole conversation is
+laid out in every drawing.
+
 ## What screen readers hear
 
 `ui.web` makes elements of buttons, checkboxes and fields, with their state. A button that opens something sets
