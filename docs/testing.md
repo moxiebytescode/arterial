@@ -6,10 +6,11 @@ See [the experimental baseline](baseline.md) for the newer encrypted stores, bro
 
 ## The delivery model
 
-`replay/model.blood` is a finite model of one item. It covers the transport policy, lost and late requests, retries without a limit, restarts of both apps, and revoked members. It calls no core or mailbox code. `blood test replay` does the following:
+`replay/model.blood` is a finite model of one item. It covers the transport policy, lost and late requests, retries without a limit, restarts of both apps, and members who are revoked and let back in. It calls no core or mailbox code. `blood test replay` does the following:
 
-- **Explores every state.** The model has 2,500 states, and its rules hold in all of them.
+- **Explores every state.** The model has 11,628 states, and its rules hold in all of them.
 - **Takes every transition on the real code.** Two real clients and the real mailbox run on a fake clock, network, and disk. After each step, the test compares them with the model.
+- **Keeps a refusal.** Somebody who was refused sends nothing until their app restarts, and after that only the question to come in. Once they are let in, a letter that waited goes out. Whether they were refused is read from the answers, not from what the client says or saves.
 - **Runs 100 seeded histories of 400 steps.** Each history has 12 messages, 6 of them with files. Requests overlap, get lost, arrive late, and repeat.
 - **Breaks the rules on purpose.** Each break must fail the check:
 
@@ -21,6 +22,9 @@ See [the experimental baseline](baseline.md) for the newer encrypted stores, bro
 | The recipient confirms before it saves | Model |
 | The sender treats silence as success | Model |
 | The node serves a revoked sender | Model |
+| A restarted app forgets that it was refused | Model and real code |
+
+Not covered: a recipient who is let back in after the sender was told that they are gone. A late copy of that letter could then still arrive, although the sender sees it as refused.
 
 The replay found one bug in the mailbox. After a lost answer and a revoked recipient, a retry was told that an item the node already had was refused. The bug is fixed and has a regression test.
 

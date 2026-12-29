@@ -11,9 +11,10 @@ pub enum Path { Direct, TorUp, TorDown }
 @derive(Copy, Eq, Hash, Show, verify.Statechart)
 pub enum Mine { Unwritten, Letter, Sent, Refused }
 
-/// The sender's one request, from leaving the device until its answer arrives or is lost.
+/// The sender's one request, from leaving the device until its answer arrives or is lost. `Knock` asks to be let in
+/// and carries no letter. `Welcome` is the yes to it.
 @derive(Copy, Eq, Hash, Show)
-pub enum Out { Quiet, Asked, Taken, Denied, NoRecipient }
+pub enum Out { Quiet, Asked, Taken, Denied, NoRecipient, Knock, Welcome }
 
 /// A sealed upload the sender gave up on that is still travelling.
 @derive(Copy, Eq, Hash, Show)
@@ -25,9 +26,9 @@ pub enum Box { Absent, Held, Done }
 @derive(Copy, Eq, Hash, Show)
 pub enum Got { Nothing, Complete }
 
-/// The recipient's one request.
+/// The recipient's one request. `Knock` and `Welcome` are the same as for the sender.
 @derive(Copy, Eq, Hash, Show)
-pub enum In { Quiet, AskList, GotNone, GotLetter, AskConfirm, GotConfirm, Denied }
+pub enum In { Quiet, AskList, GotNone, GotLetter, AskConfirm, GotConfirm, Denied, Knock, Welcome }
 
 @derive(Copy, Eq, Hash, Show)
 pub enum Revoked { Nobody, Sender, Recipient }
@@ -39,8 +40,10 @@ pub struct State {
     pub mine: Mine = .Unwritten
     pub out: Out = .Quiet
     pub stray: Stray = .Nothing
-    /// The sender's app knows it was removed, until it restarts.
+    /// The sender's app was refused and is silent until it restarts.
     pub sender_cut: bool = false
+    /// The sender was refused and not let in since. A restart does not change that.
+    pub sender_out: bool = false
     pub letter: Box = .Absent
     pub open: bool = false
     pub got: Got = .Nothing
@@ -48,11 +51,14 @@ pub struct State {
     pub shown: u8 = 0
     pub inward: In = .Quiet
     pub reader_cut: bool = false
+    pub reader_out: bool = false
     pub revoked: Revoked = .Nobody
     /// A TorOnly workspace put something on another route, or on none.
     pub leaked: bool = false
     /// The node stored something new from a revoked sender.
     pub intruded: bool = false
+    /// Somebody who was refused sent more than the question to come in, or sent even that before a restart.
+    pub pressed: bool = false
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -74,6 +80,8 @@ pub enum Act {
     AnswerReader
     RevokeSender
     RevokeRecipient
+    /// Whoever was revoked is a member again. Their app learns of it when it asks.
+    Readmit
     TorChanges
 }
 
@@ -95,6 +103,8 @@ pub enum Mutant {
     OpenDoor
     /// The node checks the recipient before checking whether it already has the item.
     RefuseHeld
+    /// A restarted app no longer knows that it was refused.
+    ForgetsRefusal
 }
 
 pub struct Delivery {
@@ -104,9 +114,9 @@ pub struct Delivery {
     pub mutant: Mutant = .Honest
 }
 
-const ACTS: [Act; 17] = [
+const ACTS: [Act; 18] = [
     .Compose, .Retry, .DeliverUpload, .DropUpload, .Abandon, .DeliverStray, .AnswerSender, .RestartSender, .OpenReader,
-    .CloseReader, .Poll, .DeliverInward, .DropInward, .AnswerReader, .RevokeSender, .RevokeRecipient, .TorChanges,
+    .CloseReader, .Poll, .DeliverInward, .DropInward, .AnswerReader, .RevokeSender, .RevokeRecipient, .Readmit, .TorChanges,
 ]
 
 impl verify.Model<State, Act> for Delivery {
@@ -138,6 +148,7 @@ pub fn broken_rules(s: State) -> Vec<str> {
     if s.letter is .Done && !(s.got is .Complete) { broken.push("confirmed_means_saved") }
     if s.leaked { broken.push("tor_only") }
     if s.intruded { broken.push("revoked_stays_out") }
+    if s.pressed { broken.push("refused_only_asks") }
     broken
 }
 
@@ -156,8 +167,11 @@ fn Delivery.next(m: Delivery, s: State, a: Act) -> Option<State> {
             m.ask(mut n)
         }
         .DeliverUpload => {
-            if !(s.out is .Asked) { return .None }
-            n.out = m.store(mut n)
+            n.out = match s.out {
+                .Asked => m.store(mut n)
+                .Knock => if s.revoked is .Sender { .Denied } else { .Welcome }
+                _ => return .None
+            }
         }
         .DropUpload => {
             if s.out is .Quiet { return .None }
@@ -182,12 +196,18 @@ fn Delivery.next(m: Delivery, s: State, a: Act) -> Option<State> {
             .Denied => {
                 n.out = .Quiet
                 n.sender_cut = true
+                n.sender_out = true
+            }
+            .Welcome => {
+                // The letter that waited goes out at once.
+                n.sender_out = false
+                m.ask(mut n)
             }
             .NoRecipient => {
                 n.out = .Quiet
                 n.mine = .Refused
             }
-            .Quiet | .Asked => return .None
+            .Quiet | .Asked | .Knock => return .None
         }
         .RestartSender => {
             if s.mine is .Unwritten { return .None }
@@ -206,11 +226,10 @@ fn Delivery.next(m: Delivery, s: State, a: Act) -> Option<State> {
         }
         .Poll => {
             if !s.open || !(s.inward is .Quiet) || s.reader_cut || !routed { return .None }
-            n.inward = .AskList
-            if s.path is .TorDown { n.leaked = true }
+            m.poll(mut n)
         }
         .DeliverInward => {
-            if s.revoked is .Recipient && s.inward is .AskList | .AskConfirm {
+            if s.revoked is .Recipient && s.inward is .AskList | .AskConfirm | .Knock {
                 n.inward = .Denied
                 return .Some(n)
             }
@@ -220,6 +239,7 @@ fn Delivery.next(m: Delivery, s: State, a: Act) -> Option<State> {
                     n.inward = .GotConfirm
                     n.letter = .Done
                 }
+                .Knock => n.inward = .Welcome
                 _ => return .None
             }
         }
@@ -237,12 +257,26 @@ fn Delivery.next(m: Delivery, s: State, a: Act) -> Option<State> {
             .Denied => {
                 n.inward = .Quiet
                 n.reader_cut = true
+                n.reader_out = true
+            }
+            .Welcome => {
+                n.reader_out = false
+                m.poll(mut n)
             }
             _ => return .None
         }
         .RevokeSender | .RevokeRecipient => {
             if !m.revocation || !(s.revoked is .Nobody) { return .None }
             n.revoked = if a is .RevokeSender { .Sender } else { .Recipient }
+        }
+        .Readmit => match s.revoked {
+            .Nobody => return .None
+            .Sender => n.revoked = .Nobody
+            .Recipient => {
+                // Left out: a sender who was told that the recipient is gone. A late copy of that letter could then still arrive.
+                if s.mine is .Refused || s.out is .NoRecipient { return .None }
+                n.revoked = .Nobody
+            }
         }
         .TorChanges => {
             // Both apps restart with the other route table.
@@ -260,8 +294,17 @@ fn Delivery.next(m: Delivery, s: State, a: Act) -> Option<State> {
     .Some(n)
 }
 
+/// The sender's next request: its letter, or for somebody who was refused only the question to come in.
 priv fn Delivery.ask(m: Delivery, mut n: State) {
-    n.out = .Asked
+    n.out = if n.sender_out && !(m.mutant is .ForgetsRefusal) { .Knock } else { .Asked }
+    if n.sender_out && !(n.out is .Knock) { n.pressed = true }
+    if n.path is .TorDown { n.leaked = true }
+}
+
+/// The same for the reader, who otherwise asks what waits for them.
+priv fn Delivery.poll(m: Delivery, mut n: State) {
+    n.inward = if n.reader_out && !(m.mutant is .ForgetsRefusal) { .Knock } else { .AskList }
+    if n.reader_out && !(n.inward is .Knock) { n.pressed = true }
     if n.path is .TorDown { n.leaked = true }
 }
 
