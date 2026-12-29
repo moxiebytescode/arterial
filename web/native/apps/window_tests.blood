@@ -132,7 +132,8 @@ test "the focus finds its button again after lines break elsewhere, and goes to 
         // The same window, narrower.
         s.desk.size = ui.Size { w: 300.0, h }
         s.redraw()
-        let .Some(c) = s.control("Button 4") else { assert h < 300.0; continue }
+        assert s.reaches("Button 4")
+        let .Some(c) = s.control("Button 4") else { assert false; return }
         assert landing(s.desk.pane, s.desk.workshop, s.desk.size, ui.Id.root(), held).bits == c.id
         s.run(counter(0))
         assert s.control("Run") is .Some(run) && landing(s.desk.pane, s.desk.workshop, s.desk.size, ui.Id.root(), held).bits == run.id
@@ -179,11 +180,32 @@ test "drafts outlive the window, and each text has its own" {
     assert s.press("My app") && s.editor().1.ends_with("// mine")
 }
 
-test "a screen reader hears the reason with the words" {
-    let s = Screen.sized(900.0, 600.0)
-    assert announcement(s.desk.workshop) == "Not running"
-    s.run(trouble())
-    assert announcement(s.desk.workshop) == "Something went wrong. Your app stopped by itself."
+/// What a screen reader is told by itself, as the loop of the desktop asks for it.
+fn Screen.told(s: Screen) -> Vec<str> { [n.text.clone() for n in arterial.native.look.news(s.surface.win.slab.v.decl)] }
+
+test "a screen reader is told how it went, the reason, and every remark with its place" {
+    for (w, h) in [(900.0f32, 600.0f32), (320.0, 240.0)] {
+        let s = Screen.sized(w, h)
+        assert s.told() == ["Not running"]
+        s.run(trouble())
+        assert s.told() == ["Something went wrong", "Your app stopped by itself. Line 2, column 3: overflow"]
+        s.run(counter(0))
+        assert s.told() == ["Running"]
+    }
+}
+
+test "a heading of an app is one heading for a screen reader, however many lines it has" {
+    let s = Screen.sized(320.0, 700.0)
+    let a = Reply {}
+    a.node(4, 0, "A heading that is too long for one line")
+    a.node(5, 0, "words")
+    s.run(a.bytes())
+    let titles: Vec<str> = []
+    let names = s.surface.win.a11y.curr.name_bytes()
+    for id in s.surface.win.slab.v.decl.id {
+        if s.surface.win.a11y.node(id) is .Some(n) && n.role is .Heading { titles.push(std.text.from_utf8_lossy(names[n.label_at.to_u64()..(n.label_at + n.label_len).to_u64()])) }
+    }
+    assert titles == ["A heading that is too long for one line"]
 }
 
 fn Screen.letters(s: Screen) -> f32 {
@@ -252,7 +274,8 @@ test "inside a scope of the desktop the focus finds its buttons as well" {
         s.redraw()
         s.run(wide())
         for (i, name) in [(0u64, "Run"), (1, "Stop"), (2, "Reset")] { assert s.found(name) is .Some(.Tool(n)) && n == i }
-        let .Some(held) = s.found("Button 2") else { assert h < 300.0; continue }
+        assert s.reaches("Button 2")
+        let .Some(held) = s.found("Button 2") else { assert false; return }
         // With the identity of another place nothing is found, and the focus would be lost.
         let .Some(c) = s.control("Button 2") else { assert false; return }
         assert holding(s.desk.pane, s.desk.workshop, s.desk.size, ui.Id.root(), ui.Id { bits: c.id }) is .None
@@ -281,59 +304,190 @@ test "the source reaches the evaluator as it was typed, with its tabs" {
     assert s.editor().1.ends_with(typed)
 }
 
-/// Where a low window stands. `app` is whether what the app drew is scrolled to its end, which a failure must not
-/// change, and `failure` the same for the failure and all below it, if there is one.
+/// What is scrolled away from its beginning: what the app drew, which a failure must not change, and the failure itself,
+/// if there is one. A tall window shows them apart, and a failure leaves less height for the app, so its end may go out
+/// of view while its place is kept. In a low window the failure stands above the app, and both scroll as one.
 @derive(Copy, Eq, Hash, Show)
 struct Place { app: bool, failure: Option<bool> }
 @derive(Copy)
-struct Low {}
-impl verify.Named<str> for Low { fn action_name(_m: Self, a: str) -> str { a.clone() } }
-impl verify.Model<Place, str> for Low {
+struct Scrolling { low: bool }
+impl verify.Named<str> for Scrolling { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<Place, str> for Scrolling {
     fn init(_m: Self, mut out: Vec<Place>) { out.push(Place { app: false, failure: .None }) }
-    fn actions(_m: Self, _s: Place, mut out: Vec<str>) { for a in ["breaks", "works", "wheel"] { out.push(a.clone()) } }
-    fn step(_m: Self, s: Place, a: str) -> Option<Place> {
+    fn actions(m: Self, s: Place, mut out: Vec<str>) {
+        for a in ["starts", "breaks", "works", "wheel"] { out.push(a.clone()) }
+        if !m.low && s.failure is .Some(_) { out.push("wheel over the failure") }
+    }
+    fn step(m: Self, s: Place, a: str) -> Option<Place> {
         .Some(match a {
+            "starts" => Place { app: false, failure: .None }
             "breaks" => Place { failure: .Some(false), ..s }
             "works" => Place { failure: .None, ..s }
-            _ => if s.failure is .Some(_) { Place { failure: .Some(true), ..s } } else { Place { app: true, ..s } }
+            "wheel" => if m.low && s.failure is .Some(_) { Place { failure: .Some(true), ..s } } else { Place { app: true, ..s } }
+            _ => Place { failure: .Some(true), ..s }
         })
     }
 }
 /// `seen` is where the app stood when it was last on the window.
-struct Stand { screen: Screen, seen: bool, slip: str }
-fn low_screen() -> Screen { let s = Screen.sized(320.0, 240.0); s.run(wide()); s }
+struct Stand { low: bool, screen: Screen, seen: bool, slip: str }
+fn started(low: bool) -> Screen { let s = if low { Screen.sized(320.0, 240.0) } else { Screen.sized(900.0, 600.0) }; s.run(wide()); s }
+fn Stand.wheel(mut t: Stand, y: i32) {
+    t.screen.send(ui.engine.EV_MOVE, (t.screen.desk.size.w * 12.0).to_i32(), y * 16)
+    t.screen.send(ui.engine.EV_SCROLL, 0, -9000i32 * 16)
+}
 impl verify.Sut<Place, str> for Stand {
-    fn reset(mut t: Self) { t.screen = low_screen(); t.seen = false }
+    fn reset(mut t: Self) { t.screen = started(t.low); t.seen = false }
     fn apply(mut t: Self, a: str) fails { verify.Refused } {
-        if a == "wheel" {
-            t.screen.send(ui.engine.EV_MOVE, 160i32 * 16, 220i32 * 16)
-            t.screen.send(ui.engine.EV_SCROLL, 0, -9000i32 * 16)
-            if t.screen.desk.workshop.failure().is_none() { t.seen = t.screen.says("line 39") }
-            return
+        match a {
+            "wheel" => t.wheel(if t.low { 220 } else { 560 })
+            "wheel over the failure" => t.wheel(110)
+            "starts" => {
+                // A broken copy that takes a start for a press, and so stays where the app before was scrolled to.
+                if t.slip == "keeps" { update(mut t.screen.desk.pane, mut t.screen.desk.workshop, .Press(1)); t.screen.answer(wide()) }
+                else { t.screen.run(wide()) }
+            }
+            _ => {
+                update(mut t.screen.desk.pane, mut t.screen.desk.workshop, .Press(1))
+                // Broken copies: every failure has the same place, or no press keeps the place of the app.
+                if t.slip == "same" { t.screen.desk.pane.presses = 0 }
+                if t.slip == "forgets" { t.screen.desk.pane.runs += 1 }
+                t.screen.answer(if a == "breaks" { complaint() } else { wide() })
+            }
         }
-        update(mut t.screen.desk.pane, mut t.screen.desk.workshop, .Press(1))
-        // Broken copies: every failure has the same place, or no press keeps the place of the app.
-        if t.slip == "same" { t.screen.desk.pane.presses = 0 }
-        if t.slip == "forgets" { t.screen.desk.pane.runs += 1 }
-        t.screen.answer(if a == "breaks" { complaint() } else { wide() })
-        if a == "works" { t.seen = t.screen.says("line 39") }
+        if !t.low || t.screen.desk.workshop.failure().is_none() { t.seen = !t.screen.says("Button 1") }
     }
     fn observe(t: Self) -> Place {
-        let failed = t.screen.desk.workshop.failure().is_some()
-        let end = t.screen.says("line 39")
-        let reason = t.screen.says("Blood refused this source.")
-        if failed { assert reason != end || t.slip != "" }
-        Place { app: if failed { t.seen } else { end }, failure: if failed { .Some(!reason) } else { .None } }
+        let failure: Option<bool> = if t.screen.desk.workshop.failure().is_some() { .Some(!t.screen.says("Blood refused this source.")) } else { .None }
+        if failure is .Some(end) { assert end == t.screen.says(if t.low { "line 39" } else { "the last one" }) }
+        Place { app: t.seen, failure }
     }
 }
 
-test "in a low window every failure begins at the top, and what works again is where it was" {
-    let spec = verify.spec<Low, Place, str>(Low {})
-    let space = spec.explore(.{ name: "low", deadlock: false })
-    let t = Stand { screen: low_screen(), seen: false, slip: "" }
-    spec.try_conform(space, mut t, .{ name: "low" }).assert_proved()
-    for slip in ["same", "forgets"] {
-        t.slip = slip.clone()
-        verify.breaks(slip, spec.try_conform(space, mut t, .{ name: "low" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+test "every failure begins at its reason, a start at the top, and what works again is where it was" {
+    for low in [true, false] {
+        let name = if low { "low" } else { "tall" }
+        let spec = verify.spec<Scrolling, Place, str>(Scrolling { low })
+        let space = spec.explore(.{ name: name.clone(), deadlock: false })
+        let t = Stand { low, screen: started(low), seen: false, slip: "" }
+        spec.try_conform(space, mut t, .{ name: name.clone() }).assert_proved()
+        for slip in ["same", "forgets", "keeps"] {
+            t.slip = slip.clone()
+            verify.breaks(slip, spec.try_conform(space, mut t, .{ name: name.clone() }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+        }
     }
 }
+
+/// Which button has the focus. `all` is an app of three buttons, of which Two and Three send the same number, and
+/// otherwise it drew only Two. After a stop there is none.
+@derive(Copy, Eq, Hash, Show)
+enum App { Gone, All, One }
+@derive(Eq, Hash, Show)
+struct Focus { size: u64, app: App, failed: bool, on: str }
+/// The last is low, and breaks no line that the first does not. The second breaks the row of the app.
+const SHAPES: [(str, f32, f32); 3] = [("wide", 900.0, 600.0), ("narrow", 320.0, 700.0), ("low", 900.0, 240.0)]
+@derive(Copy)
+struct Focusing {}
+fn drawn_by(app: App) -> Vec<str> { match app { .Gone => [], .All => ["The first of them", "Two", "Three"], .One => ["Two"] } }
+fn is_tool(name: str) -> bool { name == "Run" || name == "Stop" || name == "Reset" }
+fn Focus.pushed_down(s: Focus) -> bool { s.size == 2 && s.failed }
+/// The same button, or else Run.
+fn Focus.kept(s: Focus) -> Focus {
+    let there = if s.on == "Stop" { s.app != .Gone } else if is_tool(s.on) { true } else { !s.pushed_down() && drawn_by(s.app).any({ n => n == s.on }) }
+    if there { s.clone() } else { Focus { on: "Run", ..s.clone() } }
+}
+impl verify.Named<str> for Focusing { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<Focus, str> for Focusing {
+    fn init(_m: Self, mut out: Vec<Focus>) { out.push(Focus { size: 0, app: .All, failed: false, on: "Run" }) }
+    fn actions(_m: Self, s: Focus, mut out: Vec<str>) {
+        for name in ["Run", "Stop", "Reset"] { if name != "Stop" || s.app != .Gone { out.push(name.clone()) } }
+        if !s.pushed_down() { for name in drawn_by(s.app) { out.push(name.clone()) } }
+        for i in 0..SHAPES.len() { if i != s.size { out.push(SHAPES[i].0.clone()) } }
+        out.push("starts")
+        if s.app != .Gone { for a in ["draws all", "draws one", "breaks", "stops"] { out.push(a.clone()) } }
+    }
+    fn step(_m: Self, s: Focus, a: str) -> Option<Focus> {
+        let n = s.clone()
+        match a {
+            // A start takes the app away until its answer.
+            "starts" => { n.app = .All; n.failed = false; if !is_tool(n.on) { n.on = "Run" }; return .Some(n) }
+            "draws all" => { n.app = .All; n.failed = false }
+            "draws one" => { n.app = .One; n.failed = false }
+            "breaks" => n.failed = true
+            "stops" => { n.app = .Gone; n.failed = false }
+            _ => {
+                let shape = false
+                for i in 0..SHAPES.len() { if SHAPES[i].0 == a { n.size = i; shape = true } }
+                if !shape { n.on = a.clone(); return .Some(n) }
+            }
+        }
+        .Some(n.kept())
+    }
+}
+fn buttons(app: App) -> Vec<u8> {
+    let a = Reply {}
+    if app == .All { a.node(2, 0, ""); a.node(7, 1, "The first of them"); a.node(7, 3, "Two"); a.node(7, 3, "Three"); a.node(3, 0, "") }
+    else { a.node(5, 0, "words"); a.node(7, 3, "Two") }
+    a.bytes()
+}
+struct Hand { screen: Screen, slip: str }
+fn Hand.new(slip: str) -> Hand {
+    let s = Screen.sized(900.0, 600.0)
+    s.desk.within = true
+    s.redraw()
+    s.run(buttons(.All))
+    let .Some(run) = s.control("Run") else { return Hand { screen: s, slip: slip.clone() } }
+    s.focus(run.id)
+    Hand { screen: s, slip: slip.clone() }
+}
+/// What the desktop does around everything that changes the window.
+fn Hand.around(mut t: Hand, change: |mut Screen| -> ()) {
+    let held = holding(t.screen.desk.pane, t.screen.desk.workshop, t.screen.desk.size, t.screen.base(), t.screen.surface.win.eph.focus)
+    change(mut t.screen)
+    t.screen.redraw()
+    let .Some(spot) = held else { return }
+    let all = spots(t.screen.desk.pane, t.screen.desk.workshop, t.screen.desk.size, t.screen.base())
+    // Broken copies: nobody lands, all buttons of one number are the same, only what is still there is found, or a
+    // button is looked for where a failure pushed it out of view.
+    if t.slip == "lost" { return }
+    if t.slip == "gone" && !all.any({ x => x.0 == spot }) { return }
+    if t.slip == "twin" && spot is .Drawn { event, .. } { spot = .Drawn { event, twin: 0 } }
+    let to = landing(t.screen.desk.pane, t.screen.desk.workshop, t.screen.desk.size, t.screen.base(), spot)
+    if t.slip == "unseen" { for (s, id) in all { if s == spot { to = id } } }
+    t.screen.focus(to.bits)
+}
+impl verify.Sut<Focus, str> for Hand {
+    fn reset(mut t: Self) { t.screen = Hand.new("").screen }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        for (name, w, h) in SHAPES { if a == name { t.around({ mut s => s.desk.size = ui.Size { w, h } }); return } }
+        let answer = match a {
+            "starts" | "draws all" => buttons(.All)
+            "draws one" => buttons(.One)
+            "breaks" => trouble()
+            "stops" => { t.around({ mut s => update(mut s.desk.pane, mut s.desk.workshop, .Stop) }); return }
+            _ => { if t.screen.control(a) is .Some(c) { t.screen.focus(c.id) }; return }
+        }
+        t.around({ mut s => update(mut s.desk.pane, mut s.desk.workshop, if a == "starts" { .Run } else { .Press(3) }) })
+        t.around({ mut s => s.answer(answer) })
+    }
+    fn observe(t: Self) -> Focus {
+        let on = ""
+        for c in t.screen.controls() { if c.id == t.screen.surface.win.eph.focus.bits && !c.off { on = c.name.clone() } }
+        let size = 0u64
+        for i in 0..SHAPES.len() { if SHAPES[i].1 == t.screen.desk.size.w && SHAPES[i].2 == t.screen.desk.size.h { size = i } }
+        let app: App = match t.screen.desk.workshop.drawn() { .None => .Gone, .Some(nodes) => if nodes.len() > 2 { .All } else { .One } }
+        Focus { size, app, failed: t.screen.says("Your app stopped by itself."), on }
+    }
+}
+
+fn focused(slips: Vec<str>) needs { std.test.Asserts } {
+    let spec = verify.spec<Focusing, Focus, str>(Focusing {})
+    let space = spec.explore(.{ name: "focus", deadlock: false })
+    if slips.is_empty() { let t = Hand.new(""); spec.try_conform(space, mut t, .{ name: "focus" }).assert_proved() }
+    for slip in slips {
+        let t = Hand.new(slip)
+        verify.breaks(slip, spec.try_conform(space, mut t, .{ name: "focus" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "the focus stays on its button, whatever changes around it, and goes to Run without it" { focused([]) }
+test "a focus that is lost, on the wrong twin, or sent to what is gone or out of view, is caught" { focused(["lost", "twin", "gone", "unseen"]) }

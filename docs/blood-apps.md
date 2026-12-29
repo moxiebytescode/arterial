@@ -79,8 +79,9 @@ the network, the clock or the page. Three layers hold that, each on its own:
 2. [`guest.blood`](../web/guest.blood) trusts neither of them. It checks the header, every length, limit, group and label of
    a frame again, and refuses the whole frame if one is wrong. In the words of an error message, broken UTF-8 is
    replaced with a mark instead, because a damaged reason is better than none.
-3. Every tag and attribute that is drawn comes from Arterial. Labels and error messages are escaped text. A button of
-   an app sends its number back to that app, and only while it is on the screen.
+3. An app sends no markup, only numbers, labels and groups. What is drawn from them is decided by Arterial: the tags and
+   attributes of the page, where labels and error messages are escaped text, and the views of the native window. A
+   button of an app sends its number back to that app, and only while it is on the screen.
 
 An app can still show any words, for example a false request for a password. Read what you paste before you run it.
 
@@ -101,3 +102,25 @@ text that is being typed.
 | `Nesting` | In which groups every text stands, for all sequences of up to 5 calls | Groups closed too late, rows drawn as columns |
 
 They do not run the evaluator or a browser. The worker is a stand-in that answers by the rules of the format.
+
+### The native window
+
+[`web/native/apps`](../web/native/apps) draws the same window with Blood's own `ui`, for the desktop on a canvas. No
+page uses it yet. It shares the workshop, the checks of a frame and the evaluator with the page above, and replaces the
+two panes: `pane.blood` is the window, and `frame.blood` breaks the rows of a frame into lines and draws them, which `ui`
+does not do by itself.
+
+`holding` and `landing` keep the focus. The desktop asks `holding` before it changes the workshop or the size, and moves
+the focus to what `landing` says once the window is drawn again. A window with less than 300 for the output scrolls a
+failure and the output as one, and there the focus goes to **Run** after a failed press.
+
+The tests press and scroll a real `ui.web.Surface` without a browser, and replay these models against it:
+
+| Model | Says | Broken copies it catches |
+| --- | --- | --- |
+| `Placing` | Where every text, heading, number and button stands and how large it is, for all sequences of up to 5 groups and texts, and of up to 3 with every kind | Rows drawn as columns, lines that never break, parts of a row that stand a point off, and a heading, a number or a button drawn as text |
+| `Playing` | What the window shows and asks for after every button, example, edit and answer, and which reason it gives for each way a call can end | A Stop that nothing hears, a Run of the example instead of the draft, drafts that mix, an example too far, a window that is not drawn again, a late answer that counts, one reason for all |
+| `Scrolling` | That each failure begins at its reason, a start at the top, and that the app is where it was after a failure, in a tall and a low window | Failures that share a place, a press that loses the place, a start that is taken for a press |
+| `Focusing` | Which button has the focus after every press, answer, failure, stop and change of size, in a wide, a narrow and a low window | A focus nobody moves, the wrong one of two buttons with the same number, no way on from a button that is gone, a button that a failure pushed out of view |
+
+They do not show that a browser moves its focus, reads the window aloud or scrolls it by touch.

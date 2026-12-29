@@ -174,20 +174,31 @@ enum Call { Nothing, Start, Add }
 /// `drafts` is for each of two texts whether an x was typed at its end, and `began` which of them runs. `on` is the
 /// buttons on the right that can be pressed.
 @derive(Eq, Hash, Show)
-struct Play { chosen: u64, drafts: (bool, bool), began: Option<(u64, bool)>, asked: Call, shown: Option<u64>, words: str, hint: bool, trouble: bool, on: str }
+struct Play { chosen: u64, drafts: (bool, bool), began: Option<(u64, bool)>, asked: Call, shown: Option<u64>, words: str, hint: bool, trouble: str, on: str }
 
-fn Play.new() -> Play { Play { chosen: 0, drafts: (false, false), began: .None, asked: .Nothing, shown: .None, words: "Not running", hint: true, trouble: false, on: "Run" } }
+fn Play.new() -> Play { Play { chosen: 0, drafts: (false, false), began: .None, asked: .Nothing, shown: .None, words: "Not running", hint: true, trouble: "", on: "Run" } }
 
+/// How a call can end without a frame, and how the window begins to say so.
+const ENDS: [(str, str); 5] = [
+    ("fail", "Your app stopped by itself."), ("garble", "The answer of the evaluator could not be read"), ("time", "Your app ran out of time")
+    ("trap", "The evaluator could not finish"), ("missing", "The evaluator could not start")
+]
+
+/// `ends` takes every end of a call and late answers, and leaves the texts alone. Without it, it is the other way round.
 @derive(Copy)
-struct Playing {}
+struct Playing { ends: bool }
 impl verify.Named<str> for Playing { fn action_name(_m: Self, a: str) -> str { a.clone() } }
 impl verify.Model<Play, str> for Playing {
     fn init(_m: Self, mut out: Vec<Play>) { out.push(Play.new()) }
-    fn actions(_m: Self, s: Play, mut out: Vec<str>) {
-        for a in ["My app", "Counter", "Run", "Stop", "Reset"] { out.push(a.clone()) }
-        if !(if s.chosen == 0 { s.drafts.0 } else { s.drafts.1 }) { out.push("type") }
+    fn actions(m: Self, s: Play, mut out: Vec<str>) {
+        for a in ["Run", "Stop", "Reset"] { out.push(a.clone()) }
+        if m.ends { out.push("late") }
+        else {
+            for a in ["My app", "Counter"] { out.push(a.clone()) }
+            if !(if s.chosen == 0 { s.drafts.0 } else { s.drafts.1 }) { out.push("type") }
+        }
         if s.shown is .Some(n) && n < 1 { out.push("Add") }
-        if !(s.asked is .Nothing) { out.push("answer"); out.push("fail") }
+        if !(s.asked is .Nothing) { out.push("answer"); for (end, _) in ENDS { if m.ends || end == "fail" { out.push(end.clone()) } } }
     }
     fn step(_m: Self, s: Play, a: str) -> Option<Play> {
         let n = s.clone()
@@ -198,13 +209,14 @@ impl verify.Model<Play, str> for Playing {
             "Counter" => n.chosen = 1
             "type" => if s.chosen == 0 { n.drafts.0 = true } else { n.drafts.1 = true }
             "Run" => n.began = .Some((s.chosen, if s.chosen == 0 { s.drafts.0 } else { s.drafts.1 }))
-            "Stop" => if busy || s.shown.is_some() { n.asked = .Nothing; n.shown = .None; n.words = "Stopped"; n.trouble = false; n.hint = true }
-            "Add" => if !busy { n.asked = .Add; n.words = "Working"; n.trouble = false }
+            "Stop" => if busy || s.shown.is_some() { n.asked = .Nothing; n.shown = .None; n.words = "Stopped"; n.trouble = ""; n.hint = true }
+            "Add" => if !busy { n.asked = .Add; n.words = "Working"; n.trouble = "" }
             "answer" => { n.shown = if s.asked is .Start { .Some(0) } else { .Some((s.shown ?? 0) + 1) }; n.asked = .Nothing; n.words = "Running" }
-            "fail" => { n.asked = .Nothing; n.words = "Something went wrong"; n.trouble = true }
-            _ => {}
+            // An answer to a call that nobody waits for changes nothing.
+            "late" => {}
+            _ => for (end, _) in ENDS { if a == end { n.asked = .Nothing; n.words = "Something went wrong"; n.trouble = end.clone() } }
         }
-        if begins { n.asked = .Start; n.shown = .None; n.words = "Starting"; n.trouble = false; n.hint = false }
+        if begins { n.asked = .Start; n.shown = .None; n.words = "Starting"; n.trouble = ""; n.hint = false }
         n.on = "Run"
         if !(n.asked is .Nothing) || n.shown.is_some() { n.on.push(" Stop") }
         if n.began.is_some() { n.on.push(" Reset") }
@@ -214,7 +226,7 @@ impl verify.Model<Play, str> for Playing {
 }
 
 /// The browser's side: `work` is the call that its worker has, and `began` the source it last started with.
-struct Player { screen: Screen, work: Option<(u64, u64, u64)>, began: Option<(u64, bool)>, slip: str }
+struct Player { last: u64 = 0, screen: Screen, work: Option<(u64, u64, u64)>, began: Option<(u64, bool)>, slip: str }
 fn Player.new(slip: str) -> Player { Player { screen: Screen.new(900.0, 600.0, slip), work: .None, began: .None, slip: slip.clone() } }
 
 /// Which of the two texts this is, and whether an x was typed at its end.
@@ -228,21 +240,36 @@ fn which(text: str) -> (u64, bool) {
 }
 
 impl verify.Sut<Play, str> for Player {
-    fn reset(mut t: Self) { t.screen = Screen.new(900.0, 600.0, t.slip); t.work = .None; t.began = .None }
+    fn reset(mut t: Self) { t.screen = Screen.new(900.0, 600.0, t.slip); t.work = .None; t.began = .None; t.last = 0 }
     fn apply(mut t: Self, a: str) fails { verify.Refused } {
         match a {
             "type" => { let _ = t.screen.type_in("x") }
-            "answer" | "fail" => {
-                let .Some((id, state, event)) = t.work else { return }
-                t.work = .None
-                let _ = t.screen.desk.workshop.done(id, 0, if a == "answer" { counter(state + event) } else { trouble() })
+            "late" | "answer" | "fail" | "garble" | "time" | "trap" | "missing" => {
+                if a == "late" {
+                    // The call before the one that is awaited, or the broken copy that takes any answer.
+                    if t.work is .Some((id, _, _)) { let _ = t.screen.desk.workshop.done(if t.slip == "late" { id } else { id - 1 }, 0, counter(7)) }
+                    else { assert !t.screen.desk.workshop.done(t.last, 0, counter(7)) }
+                } else {
+                    let .Some((id, state, event)) = t.work else { return }
+                    t.work = .None
+                    let end: (u32, Vec<u8>) = match a {
+                        "answer" => (0, counter(state + event))
+                        "fail" => (0, trouble())
+                        "garble" => (0, [1, 2, 3])
+                        "trap" => (2, [])
+                        "time" => (3, [])
+                        _ => (4, [])
+                    }
+                    if t.slip == "vague" && a != "answer" { end = (2, []) }
+                    let _ = t.screen.desk.workshop.done(id, end.0, end.1)
+                }
                 if t.slip != "stale" { t.screen.surface.win.invalidate() }
                 t.screen.send(0, 0, 0)
             }
             _ => { let _ = t.screen.press(a) }
         }
         match t.screen.desk.workshop.take_order() {
-            .Some(.Run { id, state, event, source }) => { t.work = .Some((id, state, event)); if event == 0 { t.began = .Some(which(source)) } }
+            .Some(.Run { id, state, event, source }) => { t.last = id; t.work = .Some((id, state, event)); if event == 0 { t.began = .Some(which(source)) } }
             .Some(.Stop) => t.work = .None
             .None => {}
         }
@@ -259,28 +286,33 @@ impl verify.Sut<Play, str> for Player {
             for known in ["Not running", "Starting", "Working", "Running", "Something went wrong", "Stopped"] { if w.text == known { words.push(known) } }
             if (try std.num.parse_u64(w.text)).ok() is .Some(n) { shown = .Some(n) }
         }
+        let reason = ""
+        for (end, begins) in ENDS { if t.screen.texts().any({ w => w.x > 450.0 && w.text.starts_with(begins) }) { reason.push(end) } }
+        // What stands under the reason belongs to it.
+        assert (reason == "fail") == (t.screen.says("Line 2, column 3") && t.screen.says("overflow"))
         let on = ""
         for c in t.screen.controls() { if c.x > 450.0 && !c.off { if on != "" { on.push(" ") }; on.push(c.name) } }
         Play {
             chosen: if mine.0 == chosen { chosen } else { 9 }, drafts: if chosen == 0 { (mine.1, other) } else { (other, mine.1) }
             began: t.began, asked: match t.work { .None => .Nothing, .Some((_, _, 0)) => .Start, _ => .Add }, shown, words, on
             hint: t.screen.says("Press Run to see your app here.")
-            trouble: t.screen.says("Your app stopped by itself.") && t.screen.says("Line 2, column 3") && t.screen.says("overflow")
+            trouble: reason
         }
     }
 }
 
-test "the window shows and asks what the model says, whatever is pressed, typed and answered" {
-    let spec = verify.spec<Playing, Play, str>(Playing {})
-    let space = spec.explore(.{ name: "playing", deadlock: false })
-    let t = Player.new("")
-    spec.try_conform(space, mut t, .{ name: "playing" }).assert_proved()
-}
-test "a window that is deaf, stale or mixes up its texts is caught" {
-    let spec = verify.spec<Playing, Play, str>(Playing {})
-    let space = spec.explore(.{ name: "playing", deadlock: false })
-    for slip in ["deaf", "example", "mixed", "twice", "stale"] {
+fn played(name: str, m: Playing, slips: Vec<str>) needs { std.test.Asserts } {
+    let spec = verify.spec<Playing, Play, str>(m)
+    let space = spec.explore(.{ name: name.clone(), deadlock: false })
+    if slips.is_empty() { let t = Player.new(""); spec.try_conform(space, mut t, .{ name: name.clone() }).assert_proved() }
+    for slip in slips {
         let t = Player.new(slip)
-        verify.breaks(slip, spec.try_conform(space, mut t, .{ name: "playing" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+        verify.breaks(slip, spec.try_conform(space, mut t, .{ name: name.clone() }), .{ kind: .Some(.ConformDrift) }).assert_caught()
     }
 }
+
+test "the window shows and asks what the model says, whatever is pressed, typed and answered" { played("playing", Playing { ends: false }, []) }
+test "a window that is deaf, stale or mixes up its texts is caught" { played("playing", Playing { ends: false }, ["deaf", "example", "mixed", "twice", "stale"]) }
+
+test "the window says how every call ended, and a late answer changes nothing" { played("ends", Playing { ends: true }, []) }
+test "a window that takes late answers, or gives one reason for everything, is caught" { played("ends", Playing { ends: true }, ["late", "vague"]) }

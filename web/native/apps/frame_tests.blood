@@ -24,6 +24,7 @@ fn drawn(move nodes: Vec<arterial.web.GuestNode>, width: f32) -> Vec<(str, f32, 
     for r in surface.runs {
         let at = r.byte_off.to_u64()
         let box = r.rect.to_array()
+        if r.size_milli == 0 { continue }
         out.push((std.text.from_utf8_lossy(bytes[at..at + r.byte_len.to_u64()]), box[0], box[1] + box[3] / 2.0))
     }
     out
@@ -49,11 +50,21 @@ const LETTER: f32 = 8.4
 const LINE: f32 = 21.0
 const APART: f32 = 12.0
 
-/// 11 letters go on a line of the output. The long text breaks inside its only word.
+/// A letter and a line of a heading and of a number, and what a button has around its label: 12 on each side, and a
+/// height of 36.
+const HEADING: (f32, f32) = (12.0, 26.0)
+const NUMBER: (f32, f32) = (16.8, 33.6)
+
+/// 11 letters go on a line of the output, or 8 of a heading. The long texts break inside their only word. `y` is the
+/// middle of a line.
 fn written(name: str) -> Crate {
     match name {
-        "short" => Crate { col: false, w: 4.0 * LETTER, h: LINE, spots: [Mark { letters: 4, x: 0.0, y: 0.0 }] }
-        _ => Crate { col: false, w: OUTPUT, h: 2.0 * LINE, spots: [Mark { letters: 11, x: 0.0, y: 0.0 }, Mark { letters: 3, x: 0.0, y: LINE }] }
+        "short" => Crate { col: false, w: 4.0 * LETTER, h: LINE, spots: [Mark { letters: 4, x: 0.0, y: LINE / 2.0 }] }
+        "heading" => Crate { col: false, w: OUTPUT, h: 2.0 * HEADING.1, spots: [Mark { letters: 8, x: 0.0, y: HEADING.1 / 2.0 }, Mark { letters: 2, x: 0.0, y: HEADING.1 * 1.5 }] }
+        "title" => Crate { col: false, w: 3.0 * HEADING.0, h: HEADING.1, spots: [Mark { letters: 3, x: 0.0, y: HEADING.1 / 2.0 }] }
+        "number" => Crate { col: false, w: 2.0 * NUMBER.0, h: NUMBER.1, spots: [Mark { letters: 2, x: 0.0, y: NUMBER.1 / 2.0 }] }
+        "button" => Crate { col: false, w: 5.0 * LETTER + 24.0, h: 36.0, spots: [Mark { letters: 5, x: 12.0, y: 18.0 }] }
+        _ => Crate { col: false, w: OUTPUT, h: 2.0 * LINE, spots: [Mark { letters: 11, x: 0.0, y: LINE / 2.0 }, Mark { letters: 3, x: 0.0, y: LINE * 1.5 }] }
     }
 }
 
@@ -114,17 +125,17 @@ fn places(calls: Vec<str>) -> Vec<Mark> {
 @derive(Eq, Hash, Show)
 struct Sheet { calls: Vec<str>, spots: Vec<(u64, i64, i64)> }
 fn tenths(n: f32) -> i64 { std.f32.round(n * 10.0).to_i64() }
-fn sheet(calls: Vec<str>) -> Sheet { Sheet { calls: calls.clone(), spots: [(s.letters, tenths(s.x), tenths(s.y + LINE / 2.0)) for s in places(calls)] } }
+fn sheet(calls: Vec<str>) -> Sheet { Sheet { calls: calls.clone(), spots: [(s.letters, tenths(s.x), tenths(s.y)) for s in places(calls)] } }
 
-const MOST_CALLS: u64 = 5
-
+/// Every sequence of up to `most` calls. The groups need five, and the kinds of things are told apart in three.
 @derive(Copy)
-struct Placing {}
+struct Placing { most: u64, kinds: bool }
 impl verify.Named<str> for Placing { fn action_name(_m: Self, a: str) -> str { a.clone() } }
 impl verify.Model<Sheet, str> for Placing {
     fn init(_m: Self, mut out: Vec<Sheet>) { out.push(sheet([])) }
-    fn actions(_m: Self, s: Sheet, mut out: Vec<str>) {
-        if s.calls.len() == MOST_CALLS { return }
+    fn actions(m: Self, s: Sheet, mut out: Vec<str>) {
+        if s.calls.len() == m.most { return }
+        if m.kinds { for a in ["heading", "title", "number", "button"] { out.push(a.clone()) } }
         for a in ["col", "row", "short", "long"] { out.push(a.clone()) }
         if s.calls.count({ c => c == "col" || c == "row" }) > s.calls.count({ c => c == "end" }) { out.push("end") }
     }
@@ -144,6 +155,10 @@ impl verify.Sut<Sheet, str> for RealSheet {
                 "row" => { open += 1; if t.slip == "turned" { .Col } else { .Row } }
                 "end" => { open -= 1; .End }
                 "short" => .Text("four")
+                "heading" => if t.slip == "plain" { .Text("tenletters") } else { .Heading("tenletters") }
+                "title" => .Heading("Two")
+                "number" => if t.slip == "small" { .Text("42") } else { .Number(42) }
+                "button" => if t.slip == "bare" { .Text("Press") } else { .Button { label: "Press", event: 1 } }
                 _ => .Text("fourteenletter")
             })
         }
@@ -154,13 +169,17 @@ impl verify.Sut<Sheet, str> for RealSheet {
     }
 }
 
-test "every text stands where the groups around it say, and a full row goes on below" {
-    let spec = verify.spec<Placing, Sheet, str>(Placing {})
-    let space = spec.explore(.{ name: "placing", deadlock: false })
+fn placed(name: str, m: Placing, slips: Vec<str>) needs { std.test.Asserts } {
+    let spec = verify.spec<Placing, Sheet, str>(m)
+    let space = spec.explore(.{ name: name.clone(), deadlock: false })
     let t = RealSheet { calls: [], slip: "" }
-    spec.try_conform(space, mut t, .{ name: "placing" }).assert_proved()
-    for slip in ["turned", "endless", "loose"] {
+    spec.try_conform(space, mut t, .{ name: name.clone() }).assert_proved()
+    for slip in slips {
         t.slip = slip.clone()
-        verify.breaks(slip, spec.try_conform(space, mut t, .{ name: "placing" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+        verify.breaks(slip, spec.try_conform(space, mut t, .{ name: name.clone() }), .{ kind: .Some(.ConformDrift) }).assert_caught()
     }
 }
+
+test "every text stands where the groups around it say, and a full row goes on below" { placed("placing", Placing { most: 5, kinds: false }, ["turned", "endless", "loose"]) }
+
+test "headings, numbers and buttons have their own size, and everything beside and below them makes room" { placed("kinds", Placing { most: 3, kinds: true }, ["plain", "small", "bare"]) }
