@@ -267,3 +267,87 @@ test "a message is announced once, by its own community, and never an older one 
         verify.breaks(what, spec.try_conform(space, mut s, .{ name: "messages" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
     }
 }
+
+/// One text of the page and one of whoever is on screen. 1 is harmless, and 2 has the password in it.
+@derive(Copy, Eq, Hash, Show)
+priv struct Air { page: u8 = 0, front: u8 = 0, typed: bool = false, said: [u8; 3] = [0; 3] }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum AirEvent { Page(u8), Front(u8), Both(u8), Typed(bool), Redraw }
+
+@derive(Copy)
+priv struct AirModel {}
+priv const AIR_TEXTS: [str; 3] = ["", "Could not save the file.", "Copied hunter2-hunter2 for you"]
+
+impl verify.Named<AirEvent> for AirModel { fn action_name(_m: Self, e: AirEvent) -> str { "$e" } }
+impl verify.Model<Air, AirEvent> for AirModel {
+    fn init(_m: Self, mut out: Vec<Air>) { out.push(Air {}) }
+    fn actions(_m: Self, _s: Air, mut out: Vec<AirEvent>) {
+        for t in 0..3u8 { out.push(.Page(t)); out.push(.Front(t)); out.push(.Both(t)) }
+        out.push(.Typed(true))
+        out.push(.Typed(false))
+        out.push(.Redraw)
+    }
+    fn step(_m: Self, before: Air, e: AirEvent) -> Option<Air> {
+        let s = before
+        s.said = [0; 3]
+        match e { .Page(t) => s.page = t, .Front(t) => s.front = t, .Both(t) => { s.page = t; s.front = t }, .Typed(on) => s.typed = on, .Redraw => {} }
+        // Said if either of the two has it now and did not have it before, once, and never while the password is there.
+        for t in 1..3u8 {
+            let fresh = (s.page == t && before.page != t) || (s.front == t && before.front != t)
+            if fresh && !(t == 2 && s.typed) { s.said[t.to_u64()] = 1 }
+        }
+        .Some(s)
+    }
+}
+
+/// `Apart` is how the loop did it at first.
+@derive(Copy, Eq)
+priv enum AirSlip { None, Twice, PageTells, Apart }
+priv struct AirStage { herald: Herald, state: Air, slip: AirSlip }
+priv fn air_news(t: u8) -> Vec<arterial.native.look.News> { if t == 0 { [] } else { [arterial.native.look.News { id: ui.Id.none(), text: AIR_TEXTS[t.to_u64()].clone() }] } }
+priv fn AirStage.new(slip: AirSlip) -> AirStage {
+    let s = AirStage { herald: Herald.new(), state: Air {}, slip }
+    let _ = s.herald.turn([], .Some(OnAir { session: 1, news: [] }))
+    s
+}
+impl verify.Sut<Air, AirEvent> for AirStage {
+    fn reset(mut s: Self) { s = AirStage.new(s.slip) }
+    fn apply(mut s: Self, e: AirEvent) fails { verify.Refused } {
+        match e { .Page(t) => s.state.page = t, .Front(t) => s.state.front = t, .Both(t) => { s.state.page = t; s.state.front = t }, .Typed(on) => s.state.typed = on, .Redraw => {} }
+        let page: Vec<str> = if s.state.page == 0 { [] } else { [AIR_TEXTS[s.state.page.to_u64()].clone()] }
+        let secrets: Vec<str> = if s.state.typed { ["hunter2-hunter2"] } else { [] }
+        let news = air_news(s.state.front)
+        let words: Vec<str> = if s.slip is .None { s.herald.turn(page, .Some(OnAir { session: 1, news: news.clone(), secrets: secrets.clone() })) } else {
+            let known: Vec<str> = if s.slip is .Twice { secrets.clone() } else { [] }
+            let all = s.herald.hear_page(page, known)
+            for w in s.herald.hear(1, news, secrets) { if !(s.slip is .PageTells) || !all.contains(w) { all.push(w.clone()) } }
+            all
+        }
+        s.state.said = [0; 3]
+        for w in words { for t in 1..3u64 { if w == AIR_TEXTS[t] { s.state.said[t] += 1 } } }
+    }
+    fn observe(s: Self) -> Air { s.state }
+}
+
+test "what the page and the screen both say is said once, and a password on screen silences both" {
+    let spec = verify.spec<AirModel, Air, AirEvent>(AirModel {})
+    let space = spec.explore(.{ name: "one turn", deadlock: false })
+    let real = AirStage.new(.None)
+    spec.try_conform(space, mut real, .{ name: "one turn" }).assert_proved()
+    for (what, slip) in [("the same words twice in one breath", AirSlip.Twice), ("the page tells a password", .PageTells), ("two lists that know nothing of each other", .Apart)] {
+        let broken = AirStage.new(slip)
+        verify.breaks(what, spec.try_conform(space, mut broken, .{ name: "one turn" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+priv fn message_turn(mut h: Herald, order: u64, text: str, secrets: [str]) -> Vec<str> {
+    h.turn([], .Some(OnAir { session: 1, news: [], secrets: std.slice.to_vec(secrets), message: .Some(.{ order, text: text.clone() }) }))
+}
+
+test "a message on screen is silent too if it has a password in it, and is not said late" {
+    let h = Herald.new()
+    assert message_turn(mut h, 1, "hunter2-hunter2 came", ["hunter2-hunter2"]).is_empty()
+    assert message_turn(mut h, 1, "hunter2-hunter2 came", []).is_empty()
+    assert message_turn(mut h, 2, "New message from Bo", []) == ["New message from Bo"]
+}

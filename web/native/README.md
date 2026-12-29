@@ -276,4 +276,8 @@ The numbers are in `message.blood`: composer 1, source editor 2, picture 3, came
   gone. The check stops the clock that would say it again a second later. Deaf buttons have to be noticed.
 - `CHROME=... web/native/js/fault-check [PAGE]` makes the drawing fail. The canvas starts again up to three times. `ui.web`
   would let the old one go on beside it, and both would hear each press, so the adapter ends the old one first.
+- `CHROME=... web/native/js/voice-check [PAGE]` hears what the loop gives to screen readers. Trouble with files that two
+  communities have at once is said once. While the gate shows a link that lets people in, a text with that link in it is
+  not said, not by the page either. `Herald.turn` decides both, and `herald_tests.blood` has its model. The page says the
+  trouble of a community off screen, and that community says it once more when it comes on screen.
 - `web/native/js/chrome.js` drives Chrome for these checks.
