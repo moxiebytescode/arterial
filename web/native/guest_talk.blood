@@ -17,7 +17,7 @@ pub enum GuestStage {
     Looking
     /// Connected. The next line proves that the other side holds the link.
     Greeting
-    /// Both people compare. The next line is what they came for.
+    /// Both people compare. What they came for is next, over Tor or once this person agreed too.
     Comparing
     /// Only the last receipt is still on its way.
     Leaving
@@ -34,14 +34,16 @@ pub enum GuestInput {
     Heard(str)
     /// What the key opened, or nothing if it did not.
     Unwrapped(Option<Vec<u8>>)
+    /// The person compared, and lets the devices connect directly. Means nothing before there is something to compare.
+    Agree
     /// Whether this page has Tor now.
     Up(bool)
     /// The number of the call that `Dial` made, or 0.
     Placed(u64)
     /// A call opened, brought text or ended.
     Line { what: u32, line: u64, text: str }
-    /// The connection is gone for good.
-    Lost
+    /// The connection is gone for good. The reason is for the person, and may be empty.
+    Lost(str)
     /// The person left.
     Stop
 }
@@ -54,6 +56,10 @@ pub enum GuestOrder {
     /// Start a Tor client for this meeting only.
     StartTor
     Dial
+    /// The person sees what to compare.
+    Shown
+    /// The person agreed, so this device may tell the other its address.
+    Agree
     /// Send this over the call, the direct connection or the introducer.
     Say(str)
     /// Open these bytes with the private key. `label` is bound to them.
@@ -85,6 +91,7 @@ pub struct GuestTalk {
     /// A line is being worked on, so another one is too many.
     busy: bool = false
     up: bool = false
+    agreed: bool = false
     line: u64 = 0
     again: u64 = 0
     left_at: u64 = 0
@@ -149,6 +156,10 @@ pub fn GuestTalk.step(mut t: GuestTalk, move input: GuestInput, at: GuestClock, 
         }
         .Open => if t.at is .Looking && (t.link.kind is .Live || !t.key.is_empty()) { t.greet(at, mut out) }
         .Heard(text) => return t.hear(text, at, nonce, check)
+        .Agree => if t.at is .Comparing && !t.link.onion && !t.agreed {
+            t.agreed = true
+            out.push(.Agree)
+        }
         .Unwrapped(opened) => {
             if !t.busy { return out }
             t.busy = false
@@ -156,6 +167,7 @@ pub fn GuestTalk.step(mut t: GuestTalk, move input: GuestInput, at: GuestClock, 
             return t.fail(false)
         }
         .Up(on) => {
+            if t.link.kind is .Live { return [t.note(if on { "Waiting for the sender…" } else { "Tor disconnected. Keep both screens open while we retry." })] }
             t.up = on
             if on {
                 if t.at is .Looking {
@@ -185,20 +197,20 @@ pub fn GuestTalk.step(mut t: GuestTalk, move input: GuestInput, at: GuestClock, 
                 _ => {}
             }
         }
-        .Lost => return t.fail(false)
+        .Lost(why) => return t.fail(false, why)
     }
     out
 }
 
 /// For the descriptions of a direct connection: they have this device's address, so only the side that was compared
-/// may read them. Nothing without its key.
+/// may read them, and only once this person agreed. Nothing without that and its key.
 pub fn GuestTalk.cover(t: GuestTalk, kind: str, words: str, nonce: [u8]) -> Option<str> {
-    if t.secret.is_empty() { return .None }
+    if t.secret.is_empty() || !t.agreed { return .None }
     let (iv, sealed) = t.seal(kind, words, nonce)?
     .Some(if t.link.kind is .Phone { "$iv.$sealed" } else { json_line([iv, sealed]) })
 }
 pub fn GuestTalk.uncover(t: GuestTalk, kind: str, words: str) -> Option<str> {
-    if t.secret.is_empty() { return .None }
+    if t.secret.is_empty() || !t.agreed { return .None }
     let parts: Vec<str> = if t.link.kind is .Phone { [p.clone() for p in words.split(".")] } else { (try std.json.decode<Vec<str>>(words)).ok()? }
     t.unseal(kind, parts)
 }
@@ -220,6 +232,7 @@ priv fn GuestTalk.greet(mut t: GuestTalk, at: GuestClock, mut out: Vec<GuestOrde
             // The code is of the key itself, so it is known before the desktop says anything.
             t.at = .Comparing
             out.push(.Tell(.Compare(t.digits())))
+            if !t.link.onion { out.push(.Shown) }
         }
         .Friend | .Again => out.push(.Say("${json_line([t.name.clone(), t.key.clone()])}\n"))
     }
@@ -242,7 +255,7 @@ priv fn GuestTalk.hear(mut t: GuestTalk, text: str, at: GuestClock, nonce: [u8],
         let .Ok(a) = try std.json.decode<LiveAnswer>(text) else { return [] }
         if a.challenge != t.challenge || check(.Invite(a.code.clone())).is_none() { return [] }
         t.at = .Over
-        return [.Tell(.Pasted(a.code.clone())), .End]
+        return [.Tell(.Received(a.code.clone())), .End]
     }
     if t.at is .Looking || t.busy || t.got.len + text.len > MAX_LINE { return t.fail(false) }
     t.got.push(text)
@@ -261,6 +274,7 @@ priv fn GuestTalk.line_of(mut t: GuestTalk, line: str, at: GuestClock, nonce: [u
             t.busy = true
             return .Some([.Unwrap { sealed: unbase(line)?, label: "" }])
         }
+        if !t.link.onion && !t.agreed { return .None }
         let parts = line.split(".")
         if parts.len() != 3 { return .None }
         t.context = "${parts[1]}.${parts[2]}"
@@ -273,13 +287,15 @@ priv fn GuestTalk.line_of(mut t: GuestTalk, line: str, at: GuestClock, nonce: [u
         t.busy = true
         return .Some([.Unwrap { sealed, label: t.context.clone() }])
     }
+    // Without this person's word there was no direct connection, so this came over the introducer.
+    if !t.link.onion && !t.agreed { return .None }
     let code = t.unseal("invite", (try std.json.decode<Vec<str>>(line)).ok()?)?
     if !is_invite(code) { return .None }
     let seen = check(.Invite(code.clone()))?
     if seen.volunteer || seen.onion != t.link.onion || t.link.kind is .Friend && seen.name != t.name { return .None }
     let out: Vec<GuestOrder> = [.Say("${t.sealed_line("ack", "received", nonce)?}\n")]
     if t.link.onion { out.push(.Keep(code.clone())) }
-    out.push(.Tell(.Pasted(code)))
+    out.push(.Tell(.Received(code)))
     t.linger(at)
     .Some(out)
 }
@@ -303,7 +319,9 @@ priv fn GuestTalk.unwrapped(mut t: GuestTalk, raw: Vec<u8>, at: GuestClock, nonc
     let words = arterial.web.friend_words(std.bytes.of_str(json_line([t.context.clone(), std.enc.base64_str(raw, .Standard)])))
     let .Some(proof) = t.sealed_line("proof", "ready", nonce) else { return t.fail(false) }
     t.at = .Comparing
-    [.Say("$proof\n"), .Tell(.Compare([w.clone() for w in words.split(" · ")]))]
+    let out: Vec<GuestOrder> = [.Say("$proof\n"), .Tell(.Compare([w.clone() for w in words.split(" · ")]))]
+    if !t.link.onion { out.push(.Shown) }
+    out
 }
 
 priv fn GuestTalk.linger(mut t: GuestTalk, at: GuestClock) {
@@ -312,13 +330,13 @@ priv fn GuestTalk.linger(mut t: GuestTalk, at: GuestClock) {
     t.secret = []
 }
 
-priv fn GuestTalk.fail(mut t: GuestTalk, late: bool) -> Vec<GuestOrder> {
+priv fn GuestTalk.fail(mut t: GuestTalk, late: bool, why: str = "") -> Vec<GuestOrder> {
     t.at = .Over
     t.secret = []
     let news: GateNews = match t.link.kind {
         .Live => .Uninvited("Invite unavailable. Ask for a new link or the full code.")
-        .Phone => .Parted { title: if late { "Pairing expired" } else { "Couldn’t connect" }, words: "Open Link a device on the desktop and scan a new QR code, or use offline transfer." }
-        .Friend | .Again => .Parted { title: if late { "Link expired" } else { "Invite interrupted" }, words: "Ask for a new link or use a saved invite. Both tabs need to stay open." }
+        .Phone => .Parted { title: if late { "Pairing expired" } else { "Couldn’t connect" }, words: if why.is_empty() { "Open Link a device on the desktop and scan a new QR code, or use offline transfer." } else { why.clone() } }
+        .Friend | .Again => .Parted { title: if late { "Link expired" } else { "Invite interrupted" }, words: if why.is_empty() { "Ask for a new link or use a saved invite. Both tabs need to stay open." } else { why.clone() } }
     }
     [.Tell(news), .End]
 }

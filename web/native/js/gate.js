@@ -20,10 +20,11 @@
     if (!call("app_guest_open",gate(),utf8.encode(link),utf8.encode(name),Number(introduction().by === "onion"),...clock(),random(16))) return;
     const label = decoded(15), keys = outputs[24].slice(), onion = keys.length === 96, live = label === "live-invite";
     const control = new AbortController(), {signal} = control;
-    let secret, tor, line = 0n, send, told = false, reading = Promise.resolve();
-    const self = talk = {leave: () => step(13)};
+    let secret, tor, line = 0n, send, meeting, agreed = false, told = false, reading = Promise.resolve();
+    const self = talk = {leave: () => step(13),agree: () => step(14)};
     const over = () => signal.aborted || stopped;
-    const lost = () => step(12);
+    // The reason is for the person. Errors of the browser are not.
+    const lost = why => step(12,0n,typeof why === "string" ? why : "");
     const rest = everySecond(() => step(!told && answer.over() ? 13 : 0));
     function end() {
       if (signal.aborted) return;
@@ -60,7 +61,7 @@
       },
       Introduce() {
         if (live) {
-          signalBox(keys,label,2,signal,words => step(7,0n,JSON.stringify(words)),lost).then(put => {
+          signalBox(keys,label,2,signal,words => step(7,0n,JSON.stringify(words)),lost,{reach:on => step(10,Number(on))}).then(put => {
             send = words => { put(JSON.parse(words)).catch(lost); };
             step(6);
           }).catch(lost);
@@ -77,6 +78,9 @@
         step(11,line);
       },
       Say(held) { send(held[0]); },
+      // The gate has the words by now, and is drawn before anybody can press.
+      Shown() { if (!told && !answer.over()) meeting.shown(); },
+      Agree() { agreed = true; meeting.agree(); },
       Keep(held) {
         if (!tor.up || tor.paused || !tor.client.finishPair(line)) return;
         tor.kept = true;
@@ -108,7 +112,13 @@
         if (over() || !call("app_guest_cover",gate(),Number(open),utf8.encode(kind),utf8.encode(words),random(12))) throw Error();
         return decoded(30);
       };
-      const meeting = introduce(keys,label,false,control,{left,fail:lost,heard,
+      let state = "";
+      meeting = introduce(keys,label,false,control,{left,fail:lost,heard,
+        note(words) {
+          if (!agreed || words === state) return;
+          state = words;
+          acts.Tell([{Meeting:{note:words,title:"",time:""}}]);
+        },
         cover:() => ({seal:(kind,words) => covered(false,kind,words),open:(kind,words) => covered(true,kind,words)}),
         met() {
           send = words => pieces(words,part => isOpen ? channel.send(part) : meeting.say(part));
@@ -127,7 +137,6 @@
           };
           return pc;
         }});
-      meeting.agree();
     }
     run(JSON.parse(decoded(30)));
     step(0);
@@ -156,7 +165,7 @@
     const place = id => words.places?.find(place => place.id === id)?.text ?? "";
     answer({Ready:{0:{joining,passwords,keys,can_use_keys:able,tor:[null,"Private","Public"][Number(kind)] ?? null,
       touch:matchMedia("(pointer: coarse)").matches,by:words.by,friend_note:words.friend ?? "",phone_note:words.phone ?? "",
-      live_note:place("retrieveNote"),dial_note:place("dialOwnerNote")}}});
+      live_note:place("retrieveNote"),approve_note:words.approve ?? "",dial_note:place("dialOwnerNote")}}});
   }
 
   async function matching(password) {
@@ -290,6 +299,7 @@
     Start: start,
     Forget(answer) { forget(); answer(); },
     Meet: meet,
+    Agree(answer) { talk?.agree(); answer(); },
     Enter: enter,
     Scan: scan,
     async Copy({text:value,id},answer) {
