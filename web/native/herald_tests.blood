@@ -1,0 +1,147 @@
+/// Two communities. The first shows two texts and the second one, each drawn by `look.status` on the real `ui.web`. The
+/// model keeps what stands there and what was heard, by its own rules.
+namespace arterial.native
+
+/// 0 is no text, 1 and 2 are words, and 3 has a password in it.
+priv const HERALD_TEXTS: [str; 4] = ["", "Connected", "Could not reach the relay", "Copied hunter2-hunter2 for you"]
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Hearing {
+    front: u8 = 0
+    shows: [u8; 3] = [0; 3]
+    /// What was on the canvas when each was last drawn, also by a session that is over.
+    drawn: [u8; 3] = [0; 3]
+    known: [bool; 2] = [true, false]
+    /// Closed after it was on screen. Without this the model could not tell it from one that nobody ever saw.
+    closed: [bool; 2] = [false; 2]
+    /// What the last event said, by text.
+    said: [u8; 3] = [0; 3]
+}
+
+/// Texts 0 and 1 are in the first community, and 2 in the second.
+@derive(Copy, Eq, Hash, Show)
+priv enum HeraldEvent { Text { which: u8, text: u8 }, Redraw, Front(u8), Reopen(u8) }
+
+@derive(Copy)
+priv struct HeraldModel {}
+
+priv fn herald_home(which: u64) -> u8 { if which == 2 { 1 } else { 0 } }
+
+impl verify.Named<HeraldEvent> for HeraldModel { fn action_name(_m: Self, e: HeraldEvent) -> str { "$e" } }
+impl verify.Model<Hearing, HeraldEvent> for HeraldModel {
+    fn init(_m: Self, mut out: Vec<Hearing>) { out.push(Hearing {}) }
+    fn actions(_m: Self, _s: Hearing, mut out: Vec<HeraldEvent>) {
+        for which in 0..3u8 { for text in 0..4u8 { out.push(.Text { which, text }) } }
+        out.push(.Redraw)
+        for home in 0..2u8 { out.push(.Front(home)); out.push(.Reopen(home)) }
+    }
+    fn step(_m: Self, before: Hearing, e: HeraldEvent) -> Option<Hearing> {
+        let s = before
+        s.said = [0; 3]
+        match e {
+            .Text { which, text } => s.shows[which.to_u64()] = text
+            .Redraw => {}
+            .Front(home) => s.front = home
+            .Reopen(home) => {
+                if s.known[home.to_u64()] { s.closed[home.to_u64()] = true }
+                s.known[home.to_u64()] = false
+            }
+        }
+        let first = !s.known[s.front.to_u64()]
+        for i in 0..3u64 {
+            if herald_home(i) != s.front { continue }
+            let text = s.shows[i]
+            if !first && text != s.drawn[i] && (text == 1 || text == 2) { s.said[i] = text }
+            s.drawn[i] = text
+        }
+        s.known[s.front.to_u64()] = true
+        .Some(s)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum HeraldSlip { None, EveryDrawing, OneMemory, SaysOld, TellsSecrets, KeepsClosed }
+
+priv struct HeraldStage { surface: ui.web.Surface<Msg>, herald: Herald, sessions: [u64; 2], next: u64, state: Hearing, clock: u64, slip: HeraldSlip }
+
+priv fn HeraldStage.new(slip: HeraldSlip) -> HeraldStage {
+    let s = HeraldStage {
+        surface: ui.web.Surface.open<Msg>(800.0, 600.0, true), herald: Herald {}, sessions: [1, 2], next: 3, state: Hearing {}, clock: 0, slip
+    }
+    s.show()
+    s
+}
+
+priv fn draw_hearing(h: Hearing, mut v: ui.View<Msg>) {
+    v.col("all", ui.Box { h: .Fill }) { mut v =>
+        for i in 0..3u64 {
+            if herald_home(i) == h.front && h.shows[i] != 0 {
+                arterial.native.look.status(mut v, "text $i", HERALD_TEXTS[h.shows[i].to_u64()], .Muted, 400.0)
+            }
+        }
+    }
+}
+priv fn hear_nothing(mut _h: Hearing, move _m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> { move c }
+
+priv fn HeraldStage.show(mut s: HeraldStage) {
+    s.clock += 1000
+    s.surface.win.invalidate()
+    let _ = s.surface.step_with(mut s.state, s.clock, 0, 0, 0, 0, draw_hearing, hear_nothing)
+    let session = if s.slip == .OneMemory { 1 } else { s.sessions[s.state.front.to_u64()] }
+    if s.slip == .EveryDrawing { s.herald.end(session); let _ = s.herald.hear(session, [], []) }
+    if s.slip == .SaysOld && !s.state.known[s.state.front.to_u64()] { let _ = s.herald.hear(session, [], []) }
+    let secrets = if s.slip == .TellsSecrets { "" } else { "hunter2-hunter2" }
+    let words = s.herald.hear(session, arterial.native.look.news(s.surface.win.slab.v.decl), [secrets])
+    s.state.said = [0; 3]
+    // In the order of the page, so each word belongs to the next text that shows it.
+    let i = 0u64
+    for w in words {
+        while i < 3 && !(herald_home(i) == s.state.front && HERALD_TEXTS[s.state.shows[i].to_u64()] == w && s.state.drawn[i] != s.state.shows[i]) { i += 1 }
+        if i == 3 { s.state.said = [9; 3]; break }
+        s.state.said[i] = s.state.shows[i]
+        i += 1
+    }
+    for k in 0..3u64 { if herald_home(k) == s.state.front { s.state.drawn[k] = s.state.shows[k] } }
+    s.state.known[s.state.front.to_u64()] = true
+}
+
+impl verify.Sut<Hearing, HeraldEvent> for HeraldStage {
+    fn reset(mut s: Self) { s = HeraldStage.new(s.slip) }
+    fn apply(mut s: Self, e: HeraldEvent) fails { verify.Refused } {
+        match e {
+            .Text { which, text } => s.state.shows[which.to_u64()] = text
+            .Redraw => {}
+            .Front(home) => s.state.front = home
+            .Reopen(home) => {
+                if s.slip != .KeepsClosed {
+                    s.herald.end(s.sessions[home.to_u64()])
+                    s.sessions[home.to_u64()] = s.next
+                    s.next += 1
+                }
+                if s.state.known[home.to_u64()] { s.state.closed[home.to_u64()] = true }
+                s.state.known[home.to_u64()] = false
+            }
+        }
+        s.show()
+    }
+    fn observe(s: Self) -> Hearing { s.state }
+}
+
+test "a text is heard once, by whoever is on screen, and never with a password in it" {
+    let spec = verify.spec<HeraldModel, Hearing, HeraldEvent>(HeraldModel {})
+    let space = spec.explore(.{ name: "herald", deadlock: false })
+    let real = HeraldStage.new(.None)
+    spec.try_conform(space, mut real, .{ name: "herald" }).assert_proved()
+}
+
+test "broken heralds are caught" {
+    let spec = verify.spec<HeraldModel, Hearing, HeraldEvent>(HeraldModel {})
+    let space = spec.explore(.{ name: "herald", deadlock: false })
+    for (name, slip) in [
+        ("say it with every drawing", HeraldSlip.EveryDrawing), ("one memory for all communities", .OneMemory)
+        ("say what stood there before", .SaysOld), ("say a password", .TellsSecrets), ("remember a closed community", .KeepsClosed)
+    ] {
+        let broken = HeraldStage.new(slip)
+        verify.breaks(name, spec.try_conform(space, mut broken, .{ name: "herald" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

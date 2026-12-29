@@ -55,9 +55,19 @@ Areas: `Gate`, `Chat`, `Files`, `Dialog`, `Shell`.
 ## What screen readers hear
 
 `ui.web` makes elements of buttons, checkboxes and fields, with their state. Everything else is silent, also a text
-that a pane marks as live. So a pane shows what just happened with `look.status`, and after each step the loop compares
-`look.news(decl)` with that of the step before. It gives a text that is new or has changed to the page's `announce`, and
-leaves out empty ones.
+that a pane marks as live. So a pane shows what just happened with `look.status`, and the loop has it said:
+
+1. After the last drawing of a turn, the loop gives `look.news(decl)` to its `Herald`, with the session on screen.
+2. The `Herald` returns what is new: a text that appeared or changed. It is said once, not with every drawing, and not
+   again after another community was on screen. What a session shows when it is first drawn is not news. If a text
+   changed while another community was on screen, it is said when its own comes back.
+3. A text that goes and comes back is said again, because something happened again.
+4. `host_native_say` hands each text to `nativeAnnounce` in the page. That belongs to `web/native/input`. It only touches
+   the page, because Blood is still running, and nothing else may put these texts in a live region.
+
+A status never contains a password, a key or an invite. The words would go into the page, where other software reads
+them. As a second guard, the loop passes the secrets that are being typed, and the `Herald` keeps a text silent that
+contains one of 8 or more characters. A pane that holds such a field has to give them to the loop.
 
 ## Places that the browser fills
 
