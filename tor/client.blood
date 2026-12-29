@@ -90,6 +90,8 @@ struct Circuit {
     hops: Vec<Hop>
     secret: [u8; 32]
     streams: Vec<Stream>
+    /// A consensus may finish before its certificates. Never carry it across retries.
+    pending_consensus: Option<Vec<u8>> = .None
     next_stream: u64
     /// Data cells this side may still send, and the digests the far side must prove it received.
     credit: u64
@@ -170,6 +172,9 @@ pub struct Client {
     priv wanted: Set<str>
     /// Microdescriptors by `digest_name`.
     priv known: Map<str, Micro>
+    priv saved_relays: Option<Map<str, Micro>> = .None
+    priv collect_relays: bool = false
+    priv relay_copy: Vec<u8> = []
     priv relays: Vec<Relay>
     priv rings: Vec<RelayRing> = []
     /// Which relays may belong to one owner. `Relay.family` points here.
@@ -598,7 +603,12 @@ fn Client.extend(mut c: Client, i: u64) fails { Bad } {
 /// The circuit has all its hops.
 fn Client.built(mut c: Client, i: u64) fails { Bad } {
     match c.circuits[i].goal {
-        .Directory => if c.config.bridge.is_some() { c.get(i, .Bridge, "/tor/server/authority") } else { c.get(i, .Authorities, "/tor/keys/all") }
+        .Directory => {
+            // Use the same directory circuit, overlapping the independent HTTP requests.
+            if c.config.bridge.is_some() { c.get(i, .Bridge, "/tor/server/authority") }
+            c.get(i, .Authorities, "/tor/keys/all")
+            c.get(i, .Consensus, "/tor/status-vote/current/consensus-microdesc")
+        }
         .Descriptor(conn) => {
             let .Some(x) = c.conns.find_index({ x => x.id == conn }) else { return }
             c.get(i, .Descriptor(conn), "/tor/hs/3/${std.enc.base64_str(c.conns[x].blinded, .StandardNoPad)}")
@@ -766,7 +776,15 @@ fn Client.stream_cell(mut c: Client, i: u64, cell: RelayCell) fails { Bad } {
                 c.events.push(.Closed(conn))
             } else {
                 match try unpacked(body) {
-                    .Ok(document) => c.document(i, job, document)?
+                    .Ok(document) => {
+                        if job is .Consensus { c.circuits[i].pending_consensus = .Some(move document) }
+                        else { c.document(i, job, document)? }
+                        if job is .Bridge | .Authorities | .Consensus && c.circuits[i].streams.is_empty() {
+                            if std.mem.take(mut c.circuits[i].pending_consensus) is .Some(list) {
+                                c.document(i, .Consensus, list)?
+                            }
+                        }
+                    }
                     .Err(e) => if c.circuits[i].goal is .Directory { c.directory_later(i) } else { fail e }
                 }
             }
@@ -834,21 +852,24 @@ fn Client.load_directory(mut c: Client) { c.open_circuit(.Directory, []) }
 fn Client.document(mut c: Client, i: u64, job: Job, body: [u8]) fails { Bad } {
     let now = c.now_ms / 1000
     match job {
-        .Bridge => {
-            c.bridge = .Some(read_bridge(body, c.config)?)
-            c.get(i, .Authorities, "/tor/keys/all")
-        }
-        .Authorities => {
-            c.authorities = read_authorities(body, c.config.authorities, now)?
-            c.get(i, .Consensus, "/tor/status-vote/current/consensus-microdesc")
-        }
+        .Bridge => c.bridge = .Some(read_bridge(body, c.config)?)
+        .Authorities => c.authorities = read_authorities(body, c.config.authorities, now)?
         .Consensus => {
             c.loading = .Some(read_consensus(body, c.authorities, c.config.authorities, now)?)
+            c.restore_relays()
             c.load_relays(i)
         }
         .Relays => {
-            for (digest, micro) in read_microdescriptors(body)? {
-                if c.wanted.remove(digest_name(digest)) { c.known.insert(digest_name(digest), micro.clone()) }
+            for (digest, micro) in read_microdescriptors(body, c.collect_relays)? {
+                let name = digest_name(digest)
+                if !c.wanted.remove(name) { continue }
+                if c.collect_relays {
+                    if c.relay_copy.len() + micro.source.len() > MAX_DOCUMENT {
+                        c.collect_relays = false
+                        c.relay_copy = []
+                    } else { c.relay_copy.push_bytes(micro.source) }
+                }
+                c.known.insert(name, Micro { source: "", ..micro.clone() })
             }
         }
         .Descriptor(conn) => {
@@ -869,6 +890,33 @@ fn Client.document(mut c: Client, i: u64, job: Job, body: [u8]) fails { Bad } {
         .Connection(_) => {}
     }
     if c.circuits[i].goal is .Directory && c.loading.is_some() && c.circuits[i].streams.is_empty() { c.use_directory(i)? }
+}
+
+/// Public microdescriptors only. Parsing the old bytes confers no trust.
+/// Only a complete match to the new signed directory can suppress requests.
+/// A partial hit must not reveal the prior directory through a custom request.
+pub fn Client.prepare_relays(mut c: Client, body: [u8]) {
+    if c.consensus.is_some() || c.loading.is_some() || c.collect_relays { return }
+    c.collect_relays = true
+    if body.len == 0 || body.len > MAX_DOCUMENT { return }
+    let .Ok(entries) = try read_microdescriptors(body) else { return }
+    let saved: Map<str, Micro> = Map.new()
+    for (digest, micro) in entries { saved.insert(digest_name(digest), micro.clone()) }
+    c.saved_relays = .Some(move saved)
+}
+
+pub fn Client.take_relays(mut c: Client) -> Vec<u8> {
+    if !c.is_ready() || !c.collect_relays { return [] }
+    c.collect_relays = false
+    std.mem.take(mut c.relay_copy)
+}
+
+fn Client.restore_relays(mut c: Client) {
+    let .Some(saved) = std.mem.take(mut c.saved_relays) else { return }
+    let .Some(d) = c.loading else { return }
+    if d.listed.is_empty() || !d.listed.all({ l => saved.contains(digest_name(l.digest)) }) { return }
+    c.known = move saved
+    c.collect_relays = false
 }
 
 /// Asks for the relays the new consensus lists that this client has no keys for.

@@ -910,12 +910,12 @@ test "the first descriptors wait for all points or ten seconds, and four leave a
         }
         let points: Vec<u64> = if all { [1, 2, 3] } else { [1, 2] }
         let revision = (now + if all { 2000 } else { 10_000 }) / 1000
-        // The first period in the list goes first, whatever its number.
+        // The initial slots cover both periods even when no holder replies.
         assert out == [
-            .Upload { period: 8, holder: [1; 32], revision, points: points.clone() }, .Upload { period: 8, holder: [2; 32], revision, points: points.clone() },
-            .Upload { period: 8, holder: [3; 32], revision, points: points.clone() }, .Upload { period: 7, holder: [1; 32], revision, points: points.clone() },
+            .Upload { period: 8, holder: [1; 32], revision, points: points.clone() }, .Upload { period: 7, holder: [1; 32], revision, points: points.clone() },
+            .Upload { period: 8, holder: [2; 32], revision, points: points.clone() }, .Upload { period: 7, holder: [2; 32], revision, points: points.clone() },
         ]
-        assert h.step(.Kept { period: 7, holder: [1; 32], revision }, now + 10_000, 6) == [.Upload { period: 7, holder: [2; 32], revision: (now + 10_000) / 1000, points: points.clone() }]
+        assert h.step(.Kept { period: 7, holder: [1; 32], revision }, now + 10_000, 6) == [.Upload { period: 8, holder: [3; 32], revision: (now + 10_000) / 1000, points: points.clone() }]
         let next = h.step(.Kept { period: 8, holder: [2; 32], revision }, now + 10_000, 7)
         assert next == [.Upload { period: 7, holder: [3; 32], revision: (now + 10_000) / 1000, points: points.clone() }, .Found(true)]
         // An answer to something else changes nothing.
@@ -1127,4 +1127,65 @@ test "after any faults the host is found again, and stays found for days" (seed:
     // Three points in three days, each for 18 to 24 hours.
     let asked = t.newest - before
     assert asked >= 9 && asked <= 13
+}
+
+/// Count the first batch before any reply. For equal-size periods the first
+/// four slots can cover the first two holders of each, even if all four stall.
+@derive(Copy, Eq, Hash, Show)
+struct FirstBatch { holders: u64, covered: u64 }
+
+@derive(Copy)
+struct Publication {}
+impl verify.Named<u64> for Publication {
+    fn action_name(_m: Self, n: u64) -> str { "$n holders per period" }
+}
+impl verify.Model<FirstBatch, u64> for Publication {
+    fn init(_m: Self, mut out: Vec<FirstBatch>) { out.push(FirstBatch { holders: 0, covered: 0 }) }
+    fn actions(_m: Self, s: FirstBatch, mut out: Vec<u64>) {
+        if s.holders == 0 { for n in 1..9u64 { out.push(n) } }
+    }
+    fn step(_m: Self, s: FirstBatch, n: u64) -> Option<FirstBatch> {
+        if s.holders > 0 { return .None }
+        .Some(FirstBatch { holders: n, covered: std.num.min(4, 2 * n) })
+    }
+}
+
+struct PublicationTrial { serial: bool, seen: FirstBatch }
+impl verify.Sut<FirstBatch, u64> for PublicationTrial {
+    fn reset(mut b: Self) { b.seen = FirstBatch { holders: 0, covered: 0 } }
+    fn apply(mut b: Self, n: u64) fails { verify.Refused } {
+        let holders: Vec<[u8; 32]> = []
+        for i in 0..n { holders.push(host_numbered32(i + 1)) }
+        let t = host_town(.Nothing, 3, move holders)
+        t.pages()
+        if b.serial {
+            for i in 0..n {
+                let j = t.h.copies.find_index({ c => c.period == 100 && c.holder == host_numbered32(i + 1) }) ?? 99
+                t.h.copies.swap(i, j)
+            }
+        }
+        for i in 1..4u64 { t.arrive(i) }
+        b.seen.holders = n
+        for period in t.periods {
+            for i in 0..2u64 {
+                if t.posts.any({ p => p.period == period && p.holder == host_numbered32(i + 1) }) { b.seen.covered += 1 }
+            }
+        }
+        for _ in 0..(2 * n) {
+            assert t.posts.len() > 0 && t.posts.len() <= 4
+            t.answer(0, true)
+        }
+        assert t.posts.is_empty() && t.truth.len() == 2 * n && t.found && t.wrong.is_empty()
+    }
+    fn observe(b: Self) -> FirstBatch { b.seen }
+}
+
+test "first publication covers both periods without waiting for earlier holders" {
+    let spec = verify.spec<Publication, FirstBatch, u64>(Publication {})
+    let space = spec.explore(.{ name: "publication", deadlock: false })
+    assert space.states_len() == 9
+    let b = PublicationTrial { serial: false, seen: FirstBatch { holders: 0, covered: 0 } }
+    spec.try_conform(space, mut b, .{ name: "publication" }).assert_proved()
+    b.serial = true
+    verify.breaks("all of one period before the other", spec.try_conform(space, mut b, .{ name: "publication" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
 }
