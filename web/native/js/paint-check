@@ -3,14 +3,10 @@
 // Chat and counts the light pixels where words belong. It does so in Chrome as it is, on a screen as large and dense as
 // 6K, and in a Chrome with a working WebGPU that gives the first copy of a canvas again for the rest of the picture. In
 // Safari, a page that drew with WebGPU lost its words like that. A copy of the page that draws with WebGPU has to fail.
+// Some browsers also refuse the fonts of the page. Then no word may be wider than Blood measured, or its end is cut off.
 //   CHROME=... web/native/js/paint-check [PAGE [FOLDER for the pictures]]
-const {spawn} = require("node:child_process"), fs = require("node:fs"), {tmpdir} = require("node:os"), {join,dirname,resolve} = require("node:path"), {pathToFileURL} = require("node:url");
+const fs = require("node:fs"), {tmpdir} = require("node:os"), {join,dirname,resolve} = require("node:path"), {pathToFileURL} = require("node:url"), {drive,found,pause} = require("./chrome.js");
 const page = resolve(process.argv[2] ?? join(__dirname,"../../../build/native.html")), keep = process.argv[3];
-const chrome = process.env.CHROME ? fs.realpathSync(process.env.CHROME) : ["/opt/google/chrome/chrome","/usr/bin/chromium"].find(fs.existsSync);
-if (!chrome) { console.error("paint-check: set CHROME to a Chrome binary"); process.exit(1); }
-const pause = ms => new Promise(done => setTimeout(done,ms));
-// Does not keep the check alive once it is done.
-const limit = ms => new Promise((_done,fail) => setTimeout(() => fail(Error("took too long")),ms).unref());
 
 // Runs in the page before anything else.
 const FIRST_COPY = `(() => {
@@ -32,52 +28,26 @@ const FIRST_COPY = `(() => {
 })()`;
 const GPU = ["--enable-unsafe-webgpu","--ignore-gpu-blocklist","--enable-features=Vulkan","--use-vulkan=swiftshader","--use-angle=swiftshader","--use-webgpu-adapter=swiftshader"];
 
-async function look(name, file, gpu, size = "1200,800", dense = 2) {
-  const dir = fs.mkdtempSync(join(tmpdir(),"paint-"));
-  const env = {...process.env,VK_ICD_FILENAMES:join(dirname(chrome),"vk_swiftshader_icd.json")};
-  const child = spawn(chrome,["--headless=new","--no-sandbox","--no-first-run","--remote-debugging-pipe","--window-size=" + size,"--force-device-scale-factor=" + dense,"--user-data-dir=" + dir,...gpu ? GPU : ["--disable-gpu"],"about:blank"],
-    {stdio:["ignore","ignore","ignore","pipe","pipe"],env,detached:true});
-  const gone = new Promise(done => child.on("exit",done));
-  let id = 0, rest = "", session;
-  const asked = new Map();
-  child.stdio[4].on("data",data => {
-    const all = (rest + data).split("\0");
-    rest = all.pop();
-    for (const m of all.map(text => JSON.parse(text))) asked.get(m.id)?.(m);
-  });
-  const call = (method, params = {}) => new Promise((done,fail) => {
-    const n = ++id;
-    asked.set(n,m => m.error ? fail(Error(method + ": " + m.error.message)) : done(m.result));
-    child.stdio[3].write(JSON.stringify({id:n,method,params,...session && {sessionId:session}}) + "\0");
-  });
-  const ask = async expression => {
-    const r = await call("Runtime.evaluate",{expression,awaitPromise:true,returnByValue:true});
-    if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
-    return r.result.value;
+// Counts the words that reach further than their letters should. Every text here is in one of two fonts, each with one
+// width for all letters.
+const TOO_WIDE = `(() => {
+  const {prototype:ink} = CanvasRenderingContext2D, fill = ink.fillText;
+  window.tooWide = []; window.texts = 0;
+  ink.fillText = function (text,...at) {
+    const size = parseFloat(/([\\d.]+)px/.exec(this.font)[1]), pitch = this.font.includes("Cond") ? .53 : .6, now = this.getTransform();
+    if (/^[ -~]{3,}$/.test(text)) { texts++; if (this.measureText(text).width * now.a > text.length * pitch * size * devicePixelRatio * 1.01 && !tooWide.includes(text)) tooWide.push(text); }
+    return fill.call(this,text,...at);
   };
-  // Waits for the control, since a page is ready a little before its controls are.
-  async function place(label, tags = "button") {
-    const find = `(() => { const e = [...document.querySelectorAll(${JSON.stringify(tags.split(",").map(tag => "#surface " + tag).join())})].find(e => e.ariaLabel === ${JSON.stringify(label)}); if (!e) return null; const {x,y,width,height} = e.getBoundingClientRect(); return {x,y,width,height}; })()`;
-    for (let i = 0; i < 300; i++) { const at = await ask(find); if (at) return at; await pause(100); }
-    throw Error("never saw " + label);
-  }
-  async function press(label, tags) {
-    const {x,y,width,height} = await place(label,tags);
-    for (const type of ["mousePressed","mouseReleased"]) await call("Input.dispatchMouseEvent",{type,x:x + width / 2,y:y + height / 2,button:"left",clickCount:1});
-    await pause(200);
-  }
-  const work = async () => {
-    const {targetId} = await call("Target.createTarget",{url:"about:blank"});
-    session = (await call("Target.attachToTarget",{targetId,flatten:true})).sessionId;
-    await call("Page.enable");
+})()`;
+
+function look(name, file, gpu, size, first = gpu ? FIRST_COPY : "") {
+  const env = {VK_ICD_FILENAMES:join(dirname(found()),"vk_swiftshader_icd.json")};
+  return drive(name,async ({call,ask,place,press,fill}) => {
     // A broken copy has another script than its policy names.
     await call("Page.setBypassCSP",{enabled:true});
-    if (gpu) await call("Page.addScriptToEvaluateOnNewDocument",{source:FIRST_COPY});
+    if (first) await call("Page.addScriptToEvaluateOnNewDocument",{source:first});
     await call("Page.navigate",{url:pathToFileURL(file).href});
-    for (const [label,words] of [["Community name","Lab"],["Your display name","Ada"],["Choose a password","synthetic look pass"]]) {
-      await press(label,"input");
-      await call("Input.insertText",{text:words});
-    }
+    for (const [label,words] of [["Community name","Lab"],["Your display name","Ada"],["Choose a password","synthetic look pass"]]) await fill(label,words);
     await press("Create community");
     await press("Chat");
     const title = await place("Chat window"), row = await place("Room development"), dock = await place("Settings");
@@ -100,11 +70,9 @@ async function look(name, file, gpu, size = "1200,800", dense = 2) {
     })()`);
     // The page counts for itself whether it copied out of WebGPU, and whether this browser has one that works.
     const works = gpu && await ask(`(async () => { const a = await navigator.gpu?.requestAdapter(); if (!a) return false; const d = await a.requestDevice(); const lost = await Promise.race([d.lost.then(() => true),new Promise(done => setTimeout(() => done(false),300))]); d.destroy(); return !lost; })()`);
-    return {light,works,copies:gpu ? await ask("gpuCopies") : 0};
-  };
-  try { return await Promise.race([work(),limit(80000),gone.then(() => { throw Error("Chrome ended"); })]); }
-  catch (error) { throw Error(name + ": " + error.message); }
-  finally { try { process.kill(-child.pid,"SIGKILL"); } catch {} await gone; fs.rmSync(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100}); }
+    const {copies,wide,texts} = await ask("({copies:window.gpuCopies ?? 0,wide:window.tooWide,texts:window.texts})");
+    return {light,works,copies,wide,texts};
+  },{size,env,...gpu ? {flags:GPU} : {}});
 }
 
 (async () => {
@@ -113,14 +81,24 @@ async function look(name, file, gpu, size = "1200,800", dense = 2) {
     const text = fs.readFileSync(page,"utf8"), off = "  if (false) {\n    let device = null";
     if (text.split(off).length !== 2) throw Error("the page may draw with WebGPU");
     fs.writeFileSync(copy,text.replace(off,"  if (navigator.gpu) {\n    let device = null"));
-    const [plain,large,first,broken] = await Promise.all([look("plain",page,false),look("large",page,false,"3008,1692",2),look("first-copy",page,true),look("broken",copy,true)]);
-    console.log(JSON.stringify({plain,large,first,broken}));
+    const [plain,large,first,broken] = await Promise.all([look("plain",page,false,undefined,TOO_WIDE),look("large",page,false,"3008,1692"),look("first-copy",page,true),look("broken",copy,true)]);
+    // The same page with fonts that nobody can read, as it is and with one fault each.
+    const change = (name,text,old,now) => { if (text.split(old).length !== 2) throw Error("nothing to break: " + name); const file = join(dir,name + ".html"); fs.writeFileSync(file,text.replace(old,() => now)); return file; };
+    const damaged = text.replace(/(url\(data:font\/woff2;base64,)[^)]+/g,"$1AAAA");
+    if (damaged.length > text.length - 1000) throw Error("the page has no fonts to refuse");
+    fs.writeFileSync(join(dir,"refused.html"),damaged);
+    const cut = change("cut",damaged,"  return narrow < .995 ? narrow : 1;","  return 1;"), stops = change("stops",damaged,"document.fonts.load(font).catch(console.warn)","document.fonts.load(font)");
+    const [refused,wide,stopped] = await Promise.all([look("refused",join(dir,"refused.html"),false,undefined,TOO_WIDE),look("cut",cut,false,undefined,TOO_WIDE),look("stops",stops,false,undefined,TOO_WIDE).then(() => "",error => error.message)]);
+    console.log(JSON.stringify({plain,large,first,broken,refused,wide,stopped}));
     const words = seen => Object.values(seen.light).every(n => n > 60);
     if (!words(plain)) throw Error("words are missing");
     if (!words(large)) throw Error("words are missing on a large and dense screen");
+    if (plain.texts < 20 || plain.wide.length) throw Error("words are wider than Blood measured: " + plain.wide);
+    if (!words(refused) || refused.texts < 20 || refused.wide.length) throw Error("without the fonts of the page, words are missing or too wide: " + refused.wide);
+    if (!wide.wide.length || !stopped) throw Error("a page that cuts words off, or stops, without its fonts was not caught");
     if (!first.works || !broken.works) throw Error("this Chrome has no WebGPU that works, so nothing is shown about it");
     if (!words(first) || first.copies) throw Error("words are missing where the first copy stays, or the page copied from WebGPU");
     if (!broken.copies || Object.values(broken.light).some(n => n > 10)) throw Error("the copy that draws with WebGPU was not caught");
-    console.log("ok: words are painted, also in a browser that keeps the first copy of a WebGPU canvas. The copy that draws with WebGPU loses them");
+    console.log("ok: words are painted, also in a browser that keeps the first copy of a WebGPU canvas. The copy that draws with WebGPU loses them. Without its fonts the page starts, and no word is too wide");
   } finally { fs.rmSync(dir,{recursive:true,force:true}); }
 })().catch(error => { console.error("paint-check: " + error.message); process.exitCode = 1; });

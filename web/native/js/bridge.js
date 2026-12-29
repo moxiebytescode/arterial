@@ -248,6 +248,15 @@ function nativePainted(frame, ink) {
 }
 
 const NATIVE_FONTS = ['400 14px "OpenMono Kinky"','700 14px "OpenMono Kinky"','500 14px "OpenMono Cond"'];
+// How much narrower to draw this font, so that a letter is as wide as Blood counts in `Type.pitch` of web/native/look.
+// That is 1 for the fonts of the page. All fonts are here or refused before the first picture.
+const nativeWidths = new Map();
+function nativeNarrow(ink, face, size) {
+  let wide = nativeWidths.get(ink.font);
+  if (wide === undefined) nativeWidths.set(ink.font,wide = ink.measureText("M").width);
+  const narrow = (face === 16 ? .53 : .6) * size / wide;
+  return narrow < .995 ? narrow : 1;
+}
 async function startNative() {
   // Text is painted once, not again when its font arrives. A browser may refuse a font. Then it uses one of its own.
   await Promise.all(NATIVE_FONTS.map(font => document.fonts.load(font).catch(console.warn)));

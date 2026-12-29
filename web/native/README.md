@@ -267,3 +267,11 @@ The numbers are in `message.blood`: composer 1, source editor 2, picture 3, came
   refuses a page that may ask for WebGPU. `check-build` and `check-handoff` call it, so neither a build nor a page to hand
   out gets past it. `CHROME=... web/native/js/paint-check [PAGE]` counts the pixels of words in a picture of the page, also
   in a Chrome that is made to do what Safari does, and catches a copy of the page that draws with WebGPU.
+- A browser may refuse the fonts of the page. It then draws in its own, and `nativeNarrow` in `bridge.js` makes that as
+  narrow as `Type.pitch` counts, or titles lose their ends. WebKit refused the three files of `web/fonts` until they were
+  packed again with fontTools, with the same letters and widths. `paint-check` damages the fonts to see this.
+- `CHROME=... web/native/js/entrance-check PREVIEW` presses each way into a dialog or panel, in a Standard community that
+  opens with a passkey and in one on Tor. PREVIEW comes from `check-preview`. Blood opens no dialog before the page said
+  what it knows of the community. It says so while the gate is still there, and `Canvas.known` keeps it until the gate is
+  gone. The check stops the clock that would say it again a second later. Deaf buttons have to be noticed.
+- `web/native/js/chrome.js` drives Chrome for these checks.

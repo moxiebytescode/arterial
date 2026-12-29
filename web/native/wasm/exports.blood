@@ -54,6 +54,8 @@ priv struct Canvas {
     size: ui.Size
     facts: arterial.native.Facts = arterial.native.Facts {}
     about: About = About {}
+    /// What the page said for the dialogs of this community while the gate was still there.
+    known: Option<(u64, arterial.native.DialogPlace)> = .None
     /// Something happened to the community since its panes were last told.
     stale: bool = true
     /// Where Chat wants the keyboard after the next drawing, and the conversation that is open.
@@ -150,7 +152,7 @@ pub fn again(canvas: u64, width: f32, height: f32, reduced: bool) {
 
 /// A link that was opened or pasted while the page was here already. Without the gate it means nothing.
 @export("app_native_pasted")
-pub fn pasted(canvas: u64, link: [u8]) needs { Page } {
+pub fn pasted(canvas: u64, link: [u8]) needs { arterial.wasm.Host, Page } {
     let c = std.hot.box_take<Canvas>(canvas)
     let text = std.text.from_utf8_lossy(link)
     c.at_door({ mut d => d.tell(.Pasted(text.clone())) })
@@ -159,7 +161,7 @@ pub fn pasted(canvas: u64, link: [u8]) needs { Page } {
 }
 
 /// Lets something happen at the gate, if it is still there, and has the page do what it asks for.
-priv fn Canvas.at_door(mut c: Canvas, body: |mut arterial.native.GateRoom| -> ()) needs { Page } {
+priv fn Canvas.at_door(mut c: Canvas, body: |mut arterial.native.GateRoom| -> ()) needs { arterial.wasm.Host, Page } {
     let .Some(d) = std.mem.replace(mut c.door, .None) else { return }
     body(mut d)
     let session = d.session
@@ -172,7 +174,11 @@ priv fn Canvas.at_door(mut c: Canvas, body: |mut arterial.native.GateRoom| -> ()
         }
     }
     // The desktop is next. Nothing that the gate waited for matters any more.
-    if d.gate.is_done() { c.errands.end(session); c.herald.end(session); c.stale = true } else { c.door = .Some(move d) }
+    if !d.gate.is_done() { c.door = .Some(move d); return }
+    c.errands.end(session)
+    c.herald.end(session)
+    c.stale = true
+    if std.mem.replace(mut c.known, .None) is .Some((tab, p)) && tab == c.tab { c.knows(p) }
 }
 
 /// Puts a community on the canvas, or none.
@@ -248,7 +254,7 @@ pub fn preview(canvas: u64, ticket: u64, key: [u8], good: bool, bytes: [u8]) {
     std.hot.box_put<Canvas>(canvas, move c)
 }
 
-priv fn Canvas.hear_gate(mut c: Canvas, text: str) needs { Page } {
+priv fn Canvas.hear_gate(mut c: Canvas, text: str) needs { arterial.wasm.Host, Page } {
     let .Ok(news) = try std.json.decode<arterial.native.GateNews>(text) else { assert false; return }
     let (session, before, after) = (0u64, "", "")
     c.at_door({ mut d => session = d.session; before = d.gate.outcome(news); d.tell(news); after = d.gate.outcome(news) })
@@ -271,8 +277,17 @@ priv fn Canvas.dialog_orders(mut c: Canvas, at: u64) needs { arterial.wasm.Host,
     }
 }
 
+/// Without this no dialog of the community on the canvas opens.
+priv fn Canvas.knows(mut c: Canvas, p: arterial.native.DialogPlace) needs { arterial.wasm.Host, Page } {
+    let (here, now) = (c.place(), c.moment())
+    for i in 0..c.places.len() {
+        if i == here { c.places[i].dialogs.show(p.clone(), now) } else { c.places[i].dialogs.hide(now) }
+        c.dialog_orders(i)
+    }
+}
+
 /// What the page knows of the community on the canvas for its dialogs, as JSON. Those of the others are put away. False
-/// if nobody took it, because the gate is still there: the page has to say it again.
+/// while the gate is still there. The first press can come right after it, so what the page said counts from then on.
 @export("app_native_dialogs")
 pub fn dialogs(canvas: u64, mono: u64, place: [u8]) -> bool needs { arterial.wasm.Host, Page } {
     let c = std.hot.box_take<Canvas>(canvas)
@@ -280,13 +295,7 @@ pub fn dialogs(canvas: u64, mono: u64, place: [u8]) -> bool needs { arterial.was
     let read = (try std.json.decode<arterial.native.DialogPlace>(std.text.from_utf8_lossy(place))).ok()
     assert read is .Some(_)
     let there = c.on() != 0
-    if there && read is .Some(p) {
-        let (here, now) = (c.place(), c.moment())
-        for i in 0..c.places.len() {
-            if i == here { c.places[i].dialogs.show(p.clone(), now) } else { c.places[i].dialogs.hide(now) }
-            c.dialog_orders(i)
-        }
-    }
+    if read is .Some(p) { if there { c.knows(p) } else { c.known = .Some((c.tab, p)) } }
     c.surface.win.invalidate()
     std.hot.box_put<Canvas>(canvas, move c)
     there
