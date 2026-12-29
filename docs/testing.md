@@ -429,6 +429,11 @@ fourteen long rows, and at 320 × 568 with text about twice as large. After each
 give the focus back to the bell. Six broken copies must each fail for their own reason: a bottom sheet, a header that scrolls away, a
 list that does not scroll, a page that moves behind the drawer, small targets and a forgotten focus. Chrome also checks reduced motion.
 
+Run `onion` and `alerts` in full headless Chrome as well as the headless shell when changing these checks.
+`switch_tab` only selects where the driver sends commands. Use `foreground` before measuring a resized panel or scrolling
+by wheel. Full Chrome can pause animation frames and wheel input in a hidden tab. Keep the tab hidden for the checks
+that exercise notifications while the user is away.
+
 The window and community access models in `web/web_tests.blood` and the approval model in
 `web/device_link_tests.blood` cover the underlying actions. For placement, the three-state Blood model
 in `e2e/panels.blood` covers raising and lowering the keyboard and turning the phone to landscape and
