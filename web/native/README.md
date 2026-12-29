@@ -12,6 +12,7 @@ being built, and no page uses them yet.
   its window as further arguments. It reads and draws. Nothing else happens in it.
 - What somebody does comes back as `Msg.Act { name, arg }`. The loop keeps messages until the step is over, runs them
   in order, and then draws again.
+- A change to a text that a pane holds itself comes back as `Msg.Edit { name, change }`, and goes to the pane's `edit`.
 - A package with a message of its own is mounted with `v.scope(key, wrap, body)`. It never names `arterial.native`.
 - The loop holds one state per pane and community beside its `Shell`. The gate has one for the page, since it runs
   before there is a `Shell`.
