@@ -3,47 +3,70 @@
 set -eu
 cd "$(dirname "$0")/../.."
 page=${1:-build/native.html}
-# What the page may connect to, `'none'` unless it was built with a network. For one with a network that is
-#   web/native/check-build PAGE "$(build/embed network CONF [public])"
+# What the page may connect to, `'none'` unless it was built with a network, and the file of that network. For one with a
+# network that is
+#   web/native/check-build PAGE "$(build/embed network CONF [public])" CONF
 connect=${2:-"'none'"}
+network=${3:-}
 parts=build/native
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 fail() { echo "native/check-build: $1" >&2; exit 1; }
 
-# The page has one script, whose hash is in the policy, and connects nowhere else.
+# The page has one policy, word for word this one. It names the hash of the only script that may run.
 sound() {
-  grep -Fq "script-src '$(build/embed script "$parts/page.js")' 'wasm-unsafe-eval'; connect-src $connect; worker-src blob:; base-uri 'none'" "$1" &&
+  [ "$(grep -c 'http-equiv="Content-Security-Policy"' "$1")" = 1 ] &&
+    grep -Fq "<meta http-equiv=\"Content-Security-Policy\" content=\"script-src '$(build/embed script "$parts/page.js")' 'wasm-unsafe-eval'; connect-src $connect; worker-src blob:; base-uri 'none'\">" "$1" &&
     [ "$(grep -c '<script type="module">' "$1")" = 1 ] && grep -q 'id="surface"' "$1"
 }
 sound "$page" || fail "the page may run or load something else"
-sed "s/connect-src /connect-src * /" "$page" >"$dir/loose.html"
-if sound "$dir/loose.html"; then fail "a page that may connect passed"; fi
+loose() { # NAME SED: a copy whose policy must be refused
+  sed "$2" "$page" >"$dir/loose.html"
+  if cmp -s "$page" "$dir/loose.html"; then fail "nothing to break: $1"; fi
+  if sound "$dir/loose.html"; then fail "a page that $1 passed"; fi
+}
+loose "may connect" "s/; connect-src /&* /"
+loose "may start a worker from anywhere" "s/; worker-src blob:/; worker-src */"
+loose "runs any script, as the first rule of a kind counts" 's/ content="script-src /&*; script-src /'
+loose "names another script" "s/ content=\"script-src 'sha256-..../ content=\"script-src 'sha256-AAAA/"
+loose "has no policy" '/http-equiv="Content-Security-Policy"/d'
 
-# The browser refuses a script that has another hash. This finds it here, and any other part that is not the built one.
+# Every part is the one that was built, and the network is the file that was given. Without one the page has neither a
+# network nor a Tor client. The browser would refuse only a script that has another hash. The copies came from the build
+# for the public network: each part is swapped, cut short, left out and there twice.
 cat >"$dir/parts.mjs" <<'END'
 import {readFileSync} from "node:fs";
 import {gunzipSync} from "node:zlib";
-const [page,parts] = process.argv.slice(2), text = readFileSync(page,"utf8"), open = '<script type="module">', close = "</script></body></html>\n";
-const wrong = [];
-if (!text.endsWith(close) || text.slice(text.lastIndexOf(open) + open.length,-close.length) !== readFileSync(parts + "/page.js","utf8")) wrong.push("script");
-const files = {pq:"build/pq/provider.wasm",view:parts + "/view.wasm",evaluator:"build/blood-evaluator.wasm",binary:parts + "/app.wasm",tor:"build/tor.wasm"};
-const blobs = [...text.matchAll(/<script type="application\/octet-stream" id="(\w+)">([^<]*)<\/script>/g)];
-// The network file is the caller's own.
-const names = blobs.map(([,id]) => id).filter(id => id !== "network").sort().join(" ");
-if (names !== "binary evaluator pq view" && !(names === "binary evaluator pq tor view" && blobs.some(([,id]) => id === "network"))) wrong.push("list of modules");
-for (const [,id,packed] of blobs) if (files[id]) try {
-  if (!gunzipSync(Buffer.from(packed,"base64")).equals(readFileSync(files[id]))) throw Error();
-} catch { wrong.push(id); }
-if (wrong.length) { console.error(wrong.join(" ")); process.exit(1); }
+const [page,parts,network] = process.argv.slice(2), read = name => readFileSync(name), text = read(page).toString();
+const open = '<script type="module">', close = "</script></body></html>\n", blob = id => `<script type="application/octet-stream" id="${id}">`;
+const files = {pq:"build/pq/provider.wasm",view:parts + "/view.wasm",evaluator:"build/blood-evaluator.wasm",binary:parts + "/app.wasm",...network && {tor:"build/tor.wasm",network}};
+const built = Object.fromEntries(Object.entries(files).map(([id,name]) => [id,read(name)])), script = read(parts + "/page.js").toString();
+function wrong(text) {
+  const found = [], blobs = [...text.matchAll(/<script type="application\/octet-stream" id="(\w+)">([^<]*)<\/script>/g)];
+  if (!text.endsWith(close) || text.slice(text.lastIndexOf(open) + open.length,-close.length) !== script) found.push("script");
+  if (blobs.map(([,id]) => id).sort().join() !== Object.keys(built).sort().join()) found.push("list");
+  for (const [,id,packed] of blobs) if (built[id]) try {
+    const bytes = Buffer.from(packed,"base64");
+    if (!(id === "network" ? bytes : gunzipSync(bytes)).equals(built[id])) throw Error();
+  } catch { found.push(id); }
+  return found.join(" ");
+}
+const is = wrong(text);
+if (is) { console.error("not what was built: " + is); process.exit(1); }
+const inside = id => { const at = text.indexOf(blob(id)) + blob(id).length; return text.slice(at,text.indexOf("<",at)); };
+const copies = [["another script","script",text.replace('const introductionBroker = "','$&x')]];
+for (const id in built) {
+  const own = inside(id), whole = blob(id) + own + "</script>", other = id === "network" ? Buffer.from(built.network.toString().replace(/[a-z]/,"x$&")).toString("base64") : inside(id === "pq" ? "view" : "pq");
+  copies.push(["another " + id,id,text.replace(own,() => other)],["half of " + id,id,text.replace(own,() => own.slice(0,own.length >> 3 << 2))],
+    ["no " + id,"list",text.replace(whole,"")],["twice " + id,"list",text.replace(whole,() => whole + whole)]);
+}
+if (!network) for (const id of ["tor","network"]) copies.push(["a page without a network that has " + id,"list",text.replace(blob("pq"),() => blob(id) + "AAAA</script>" + blob("pq"))]);
+for (const [name,why,copy] of copies) {
+  if (copy === text) { console.error("nothing to break: " + name); process.exit(1); }
+  if (wrong(copy) !== why) { console.error(`${name} was noticed as '${wrong(copy)}', not '${why}'`); process.exit(1); }
+}
 END
-node "$dir/parts.mjs" "$page" "$parts" || fail "the page has other parts than the built ones"
-sed 's/^const introductionBroker = ".*/const introductionBroker = "wss:other";/' "$page" >"$dir/other.html"
-if node "$dir/parts.mjs" "$dir/other.html" "$parts" 2>"$dir/log"; then fail "a page with another script passed"; fi
-[ "$(cat "$dir/log")" = script ] || fail "another script was refused for another reason: $(cat "$dir/log")"
-sed 's/id="evaluator">..../id="evaluator">AAAA/' "$page" >"$dir/other.html"
-if node "$dir/parts.mjs" "$dir/other.html" "$parts" 2>"$dir/log"; then fail "a page with another evaluator passed"; fi
-[ "$(cat "$dir/log")" = evaluator ] || fail "another evaluator was refused for another reason: $(cat "$dir/log")"
+node "$dir/parts.mjs" "$page" "$parts" "$network" || fail "the parts of the page are not checked, or not the built ones"
 
 # What stays when no script runs: the loading screen, and after a while a way to reload.
 helps() { grep -q '<div id="loading" role="status"' "$1" && grep -q '<p id="loadLate">.*<a href="">reload</a>.*invite link, open it again' "$1" && grep -q '<noscript>' "$1"; }
