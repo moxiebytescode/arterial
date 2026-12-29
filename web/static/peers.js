@@ -13,11 +13,11 @@ function torPeers(at, receive, told, changed) {
 }
 
 function openPeers() {
-  const peers = call("app_peers_open");
+  const now = () => BigInt(Math.ceil(performance.now()));
+  const peers = call("app_peers_open",now());
   const joined = new Map();
   const orders = [];
   let busy = false, closed = false;
-  const now = () => BigInt(Math.ceil(performance.now()));
   function step(what, about = 0n, bytes = empty, at = 0n) {
     if (closed || stopped) return;
     call("app_peers",peers,at,what,about,bytes,now(),random(32));
@@ -106,6 +106,8 @@ function openPeers() {
           call("app_peers_admit",peers,at,now());
           obey();
         },
+        // What the onion says now, or nothing once this is closed. It only looks.
+        onion: () => !closed && call("app_peers_onion",peers,at,Number(tor.paused),now()) ? JSON.parse(decoded(24)) : null,
         close() {
           if (!joined.delete(at)) return;
           call("app_peers_leave",peers,at);

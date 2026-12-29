@@ -96,6 +96,12 @@ blood=.toolchain/blood-0.0.24/blood
   twice, nobody watches the clock, and every connection counts as a good one. The model covers the
   decisions. That bytes arrive in order rests on the Snowflake and Tor's own checks.
   `web/check tor` kills a volunteer during a transfer.
+- **What the onion says** in `web/onion_tests.blood`. Tor becomes ready, fails and loses its volunteer while two
+  members, another device of the same member and a member of a second community come and go. The real `Dialer` and
+  `Homes` replay every step. Broken cases: a first attempt that fails looks like a lost connection, failed attempts are hidden, a loss
+  counts as a failed attempt, an interruption looks connected, another community’s members or the member’s own device
+  count, and Tor alone counts as a member. Separate examples cover the clock and the words. That Tor and its volunteer
+  report a loss in time is outside the model. Until then the onion can still say connected.
 - **Community updates** in `replay/membership_tests.blood`. One member joins at revision 2 and hears every later one, older
   ones, a forgery and another community's update in any order, closes and reopens, and can be cut off before saving. The
   model has 10 states and 80 steps, and says which members and rooms each revision shows. Broken cases: an unsigned update is
@@ -314,6 +320,11 @@ forgets the focus when it paints and one when a dialog closes. Each must fail at
 The same run shortens the conversation, as a phone’s keyboard does. The newest message must stay in view, also in a
 Chat opened again after scrolling up. A third copy never follows, and a fourth forgets it once Chat was closed. Both must
 hide the message.
+
+`e2e/onion.blood`, part of both runs, drives the onion in the system bar. Only the Tor client is a stand-in, so two tabs meet through
+the page’s real connections. It checks each state, the elapsed time, the panel’s focus and Escape, and in Chrome the
+layout at 1280 and 360 pixels. One copy never refreshes, one repeats unchanged words to a screen reader and one ignores a lost
+volunteer. Each must fail at its own step. Headless Firefox never focuses its window, so real key presses are tried only in Chrome.
 
 `web/check peers` also plants an inline script and an `onerror` handler in the finished page. Neither may run, because the
 page's policy names one script by its hash. In a copy without that rule both run, so the rule is what stops them. The edited

@@ -1,0 +1,218 @@
+/// The onion in the system bar, in the real page with its real link and connections. Only the Tor client is a
+/// stand-in, so the test decides when Tor is ready, fails or loses its volunteer. Two tabs meet through it.
+/// Copies of the page with one rule taken out must be caught.
+namespace arterial.e2e.onion
+
+pub fn run(chrome: str, page: str, dir: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let source = arterial.e2e.rules.any_script(std.text.from_utf8_lossy(std.sys.Fs.read(page)?))?
+    let b = arterial.e2e.Browser.start(chrome, "$dir/profile", "Onion")?
+    defer b.quit()
+    let wrong = walk(mut b, source, dir, "kept")?
+    if wrong != "" { fail arterial.e2e.Problem { what: "the onion is wrong: $wrong. It says ${words(mut b)?}" } }
+    for (name, rule, without, caught) in [
+        ("still", "setInterval(showOnion,TICK_MS);", "", "the time passes")
+        ("loud", "if ($(id).textContent !== words) $(id)", "$(id)", "nothing is said twice")
+        ("blind", "peers,at,Number(tor.paused),now()", "peers,at,0,now()", "the volunteer goes")
+    ] {
+        let first = walk(mut b, arterial.e2e.rules.swap(source, rule, without)?, dir, name)?
+        if first != caught { fail arterial.e2e.Problem { what: "the broken copy '$name' was to fail at '$caught' and not at '$first'" } }
+    }
+    if !b.requested.all({ u => u.starts_with("file://") || u.starts_with("data:") || u.starts_with("blob:") || u == "about:blank" }) {
+        fail arterial.e2e.Problem { what: "the page asked for something: ${b.requested}" }
+    }
+    if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "a page reported an error: ${b.errors[0]}" } }
+    std.sys.Stdio.eprintln("ok   the onion tells Tor, members and lost connections apart, by keyboard and at 360 pixels, and three broken copies are caught")
+}
+
+/// Stands in for web/static/tor.js's client. Tabs find each other by the member keys that they host and call.
+const FAKE_CLIENT: str = r#"
+torClient = (config,carrier,changed,heard,paused) => {
+    const bus = new BroadcastChannel("fake tor lines"), me = crypto.randomUUID(), lines = new Map();
+    let up = false, last = 0n, own;
+    const post = (line,kind,more) => { const to = lines.get(line); if (to?.tab) bus.postMessage({...more,kind,tab:to.tab,line:to.line}); };
+    const drop = line => { if (lines.delete(line)) heard(3,line,empty); };
+    const name = async seed => {
+        const head = Uint8Array.fromHex("302e020100300506032b657004220420");
+        const key = await crypto.subtle.importKey("pkcs8",new Uint8Array([...head,...seed]),"Ed25519",true,["sign"]);
+        return Uint8Array.fromBase64((await crypto.subtle.exportKey("jwk",key)).x,{alphabet:"base64url"}).toHex();
+    };
+    bus.onmessage = async ({data}) => {
+        if (data.kind === "call") {
+            if (!up || await own !== data.to) return;
+            // Hearing of this call can make the page dial, which takes the next number.
+            const line = ++last;
+            lines.set(line,{tab:data.from,line:data.line});
+            heard(5,line,new Uint8Array([0,0,0,0,0,0,0,1,...Uint8Array.fromHex(data.key)]));
+            return post(line,"open",{from:me,theirs:line});
+        }
+        if (data.tab !== me || !lines.has(data.line)) return;
+        if (data.kind === "open") { lines.set(data.line,{tab:data.from,line:data.theirs}); heard(1,data.line,empty); }
+        if (data.kind === "bytes") heard(2,data.line,data.bytes);
+        if (data.kind === "close") drop(data.line);
+    };
+    const rest = setInterval(() => heard(0),1000);
+    window.sky = {
+        ready(on) {
+            for (const line of [...lines.keys()]) { post(line,"close"); lines.delete(line); }
+            up = on;
+            changed(on);
+        },
+        pause: paused
+    };
+    return {
+        get stage() { return up ? "" : "Looking for a Snowflake volunteer"; },
+        get canRetry() { return !up; },
+        retry() { sky.ready(false); },
+        host(seed) { own = name(seed.slice()); return 1n; },
+        callers() {},
+        dial(address,key) {
+            const line = ++last, to = key.toHex();
+            lines.set(line,{});
+            own.then(mine => bus.postMessage({kind:"call",to,key:mine,from:me,line}));
+            // Nobody is at that address.
+            setTimeout(() => { if (lines.get(line) && !lines.get(line).tab) drop(line); },1500);
+            return line;
+        },
+        send(line,bytes) { post(line,"bytes",{bytes:bytes.slice()}); return lines.has(line); },
+        pause() {},
+        close(line) { post(line,"close"); lines.delete(line); },
+        end() { clearInterval(rest); bus.close(); }
+    };
+};
+"#
+
+/// Goes through what can happen to a connection. Returns the first thing that the onion got wrong, or nothing.
+fn walk(mut b: arterial.e2e.Browser, source: str, dir: str, name: str) -> str
+    needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let network = std.enc.base64_str(b"entry 127.0.0.1:1\nonion synthetic\n", .Standard)
+    let module = "<script type=\"application/octet-stream\" id=\"binary\">"
+    let page = arterial.e2e.rules.swap(source, module, "<script type=\"application/octet-stream\" id=\"network\">$network</script>\n$module")?
+    page = arterial.e2e.rules.swap(page, "boot().catch(crash);", "${FAKE_CLIENT}boot().catch(crash);")?
+    std.sys.Fs.write("$dir/$name.html", std.bytes.of_str(page))?
+    let url = "file://$dir/$name.html"
+    open(mut b, url)?
+    b.click("[data-mode=new]")?
+    b.type_into("#community", "Lab")?
+    b.type_into("#myname", "Ada")?
+    b.click("#useTor")?
+    b.type_into("#pass", "synthetic vault only")?
+    b.click("#create")?
+    // The person does not wait for Tor.
+    b.wait_for("the way past the wait", "document.querySelector('#backgroundTor').checkVisibility()")?
+    if !holds(mut b, "document.querySelector('#loadRetry').checkVisibility() && document.querySelector('#loadStage').textContent.includes('Snowflake')")? { return "the loading stage" }
+    b.click("#backgroundTor")?
+    if !says(mut b, "connecting", "Connecting", "Connecting to Tor")? { return "Tor was never reached" }
+    if !(b.eval("document.querySelector('#loading').hidden && document.querySelector('#torState').matches('button') && !document.querySelector('#torPanel').checkVisibility()")?.as_bool() ?? false) { return "a closed panel" }
+
+    let _ = b.eval("document.querySelector('#torState').focus()")?
+    press(mut b, "Enter")?
+    if !holds(mut b, "document.querySelector('#torPanel').matches(':popover-open') && $DETAIL.includes('hasn’t reached Tor yet')")? { return "Enter opens the panel" }
+    let _ = b.eval("window.said=0; new MutationObserver(all => said+=all.length).observe(document.querySelector('#torPanel [role=status]'),{subtree:true,childList:true,characterData:true}); window.then=document.querySelector('#torTime').textContent; 0")?
+    if !holds(mut b, "document.querySelector('#torTime').textContent.startsWith('Trying for ') && document.querySelector('#torTime').textContent !== then")? { return "the time passes" }
+    b.idle(1500)?
+    if b.count("said")? > 0 { return "nothing is said twice" }
+    if !holds(mut b, "document.querySelector('#torStage').textContent.includes('Snowflake')")? { return "the attempt stage" }
+    b.click("#retryTor")?
+    let _ = b.eval("sky.ready(false); document.querySelector('#torState').focus(); 0")?
+    if !holds(mut b, "$RETRY.startsWith('2 attempts have failed.')")? || !says(mut b, "connecting", "Connecting", "Connecting to Tor")? { return "two attempts fail" }
+    if name == "kept" { pictures(mut b, "$dir/connecting")? }
+    press(mut b, "Tab")?
+    if !holds(mut b, "document.activeElement.matches('#torPanel [data-help=Connection]')")? { return "Tab goes into the panel" }
+    press(mut b, "Escape")?
+    if !holds(mut b, "!document.querySelector('#torPanel').checkVisibility() && document.activeElement.id==='torState'")? { return "Escape closes the panel" }
+
+    let _ = b.eval("sky.ready(true); 0")?
+    if !says(mut b, "connected", "Nobody else here", "Connected to Tor")? { return "Tor without members" }
+    let _ = b.eval("sky.pause(true); 0")?
+    if !says(mut b, "waiting", "Interrupted", "Tor connection interrupted")? { return "the volunteer goes" }
+    let _ = b.eval("sky.pause(false); 0")?
+    if !says(mut b, "connected", "Nobody else here", "Connected to Tor")? { return "another volunteer comes" }
+
+    b.click("#nav-chat")?
+    b.click("#inviteSomeone")?
+    b.type_into("#guest", "Grace")?
+    b.click("#makeInvite")?
+    b.wait_for("an invite", "document.querySelector('#inviteName').textContent==='Invite Grace'")?
+    let ticket = b.text("document.querySelector('#guestKey').value")?
+    b.click("#closeInvite")?
+    let ada = b.new_tab()?
+    let grace = b.session.clone()
+    open(mut b, url)?
+    b.click("[data-mode=join]")?
+    b.type_into("#ticket", ticket)?
+    b.wait_for("a good invite", "document.querySelector('#accept').checkVisibility()")?
+    b.type_into("#pass", "synthetic guest pass")?
+    b.click("#accept")?
+    b.wait_for("Tor being tried", "document.querySelector('#backgroundTor').checkVisibility()")?
+    let _ = b.eval("sky.ready(true); 0")?
+    if !says(mut b, "connected", "1 other member", "Connected to Tor and 1 other member")? { return "the guest meets the creator" }
+    b.switch_tab(ada)
+    if !says(mut b, "connected", "1 other member", "Connected to Tor and 1 other member")? { return "the creator meets the guest" }
+    b.click("#torState")?
+    if !holds(mut b, "/^Tor connected for (0:0[1-9]|0:[1-5]|[1-9])/.test(document.querySelector('#torTime').textContent)")? { return "the time while connected" }
+    if name == "kept" { pictures(mut b, "$dir/members")? }
+    b.switch_tab(grace)
+    let _ = b.eval("sky.ready(false); 0")?
+    if !says(mut b, "waiting", "Reconnecting", "Tor connection lost")? { return "the guest loses Tor" }
+    b.visit("about:blank")?
+    b.switch_tab(ada)
+    if !says(mut b, "connected", "Nobody else here", "Connected to Tor")? { return "the guest goes" }
+    let _ = b.eval("sky.ready(false); 0")?
+    if !says(mut b, "waiting", "Reconnecting", "Tor connection lost")? { return "Tor is lost" }
+    if !holds(mut b, "document.querySelector('#torTime').textContent.startsWith('Lost for ') && !$RETRY.includes('failed')")? { return "a lost connection is no failed attempt" }
+    if name == "kept" { pictures(mut b, "$dir/lost")? }
+    b.click("#torPanel [data-help=Connection]")?
+    if !holds(mut b, "document.querySelector('#guide').open && !document.querySelector('#torPanel').checkVisibility()")? { return "the guide opens" }
+    ""
+}
+
+const DETAIL: str = "document.querySelector('#torDetail').textContent"
+const RETRY: str = "document.querySelector('#torRetry').textContent"
+
+fn open(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.visit(url)?
+    b.wait_for("the page", "document.body?.dataset.ready==='yes'")?
+}
+
+fn holds(mut b: arterial.e2e.Browser, js: str) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    try { b.wait_for("the onion", js, 10_000)?; true } catch { arterial.e2e.Problem { .. } => false }
+}
+
+fn says(mut b: arterial.e2e.Browser, icon: str, label: str, title: str) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    holds(mut b, "(chip => chip.checkVisibility() && chip.dataset.state==='$icon' && chip.textContent==='Tor: $label' && document.querySelector('#torTitle').textContent==='$title')(document.querySelector('#torState'))")?
+}
+
+fn words(mut b: arterial.e2e.Browser) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.text("(document.querySelector('#torState')?.outerHTML ?? '') + (document.querySelector('#torPanel')?.outerHTML ?? '')")?
+}
+
+fn is_firefox(mut b: arterial.e2e.Browser) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.eval("navigator.userAgent.includes('Firefox')")?.as_bool() ?? false
+}
+
+/// A real key press in Chrome. Headless Firefox never gives its window the focus, and keys then press nothing, so
+/// there a click opens and closes the panel, and the focus is put where Tab would take it.
+fn press(mut b: arterial.e2e.Browser, key: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    if is_firefox(mut b)? {
+        let _ = b.eval(if key == "Tab" { "document.querySelector('#torPanel button').focus()" } else { "document.querySelector('#torState').focus(); document.querySelector('#torState').click()" })?
+        return
+    }
+    let code: u64 = match key { "Enter" => 13, "Tab" => 9, _ => 27 }
+    let text = if key == "Enter" { ",\"text\":\"\\r\"" } else { "" }
+    let _ = b.call("Input.dispatchKeyEvent", "{\"type\":\"keyDown\",\"key\":\"$key\",\"code\":\"$key\",\"windowsVirtualKeyCode\":$code$text}")?
+    let _ = b.call("Input.dispatchKeyEvent", "{\"type\":\"keyUp\",\"key\":\"$key\",\"code\":\"$key\",\"windowsVirtualKeyCode\":$code}")?
+}
+
+/// With the panel open, at 1280 and at 360 pixels. A phone must show all of it, and a finger must find the button.
+fn pictures(mut b: arterial.e2e.Browser, path: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let fits = "(() => { const [chip,panel]=['#torState','#torPanel'].map(id => document.querySelector(id).getBoundingClientRect()), bar=document.querySelector('#bar'); return panel.width>0 && panel.left>=0 && panel.right<=innerWidth && panel.bottom<=innerHeight && panel.top>=chip.bottom && chip.width>=44 && bar.scrollWidth<=innerWidth && document.elementFromPoint(chip.left+chip.width/2,chip.top-4)?.closest('#torState') !== null })()"
+    if is_firefox(mut b)? { b.screenshot("$path.png")?; b.wait_for("room for the panel", fits)?; return }
+    for (width, height, phone) in [(1280u64, 800u64, false), (360, 640, true)] {
+        let _ = b.call("Emulation.setDeviceMetricsOverride", "{\"width\":$width,\"height\":$height,\"deviceScaleFactor\":1,\"mobile\":$phone}")?
+        b.wait_for("room for the panel at $width pixels", fits, 5_000)?
+        b.screenshot("$path-$width.png")?
+    }
+    let _ = b.call("Emulation.clearDeviceMetricsOverride", "{}")?
+}

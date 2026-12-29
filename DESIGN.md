@@ -130,6 +130,8 @@ Opening an app brings up one opaque window. The app keeps its icon in the title 
 
 Pulse has no dock icon. The heartbeat in the system bar opens it and hides it again.
 
+In a Tor community the onion next to it is an outlined button with a few words, such as **Connecting** or **2 other members**. It opens a panel with the details. A narrow window shows the drawing and the number of connected members. The words stay for screen readers.
+
 **Pale red** marks connection failures, rejected messages and destructive actions. Red is everywhere, so never rely on it alone: errors always have words, and states have their own shapes.
 
 **The Stamp Rule.** A main action is a red stamp with a rough edge and dark capitals. Use one per view where possible. Everything else is a plain outline or red text.

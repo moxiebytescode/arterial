@@ -14,7 +14,7 @@ function connect(at) {
   const network = utf8.encode(torNetwork);
   const delivery = call("app_delivery",at);
   if (!delivery) throw Error("Could not open this tab’s mailbox.");
-  let tab = 0n, route = "connecting";
+  let tab = 0n;
   const signed = (...packet) => isSigned(auth,...packet);
   // Which request of this tab an answer belongs to.
   const asked = new Map();
@@ -94,14 +94,11 @@ function connect(at) {
     pass(tag,call("app_end",tab,delivery,tag));
   }
   const names = {at,room:(auth.rooms ? "arterial-rooms-1/" : "arterial-pair-2/") + auth.workspace,workspace:auth.workspace};
-  const link = communityLink({record:auth.tor,names,at},receive,state => {
-    route = state;
-    if (front === home) showRoute(state);
-  });
+  const link = communityLink({record:auth.tor,names,at},receive,() => { if (front === home) showOnion(); });
   const files = fileLink(link,() => auth,() => tab,delivery,revision);
   const lost = tag => call("app_lost",tab,tag);
   const home = {
-    at, member, tor:link.tor, signed, dial:link.dial,
+    at, member, tor:link.tor, signed, dial:link.dial, onion:link.onion,
     get auth() { return auth; },
     get tab() { return tab; },
     // The core hands Tor work only to onionSend, so the other path has nothing to carry it.
@@ -127,7 +124,7 @@ function connect(at) {
     show() {
       link.show(true);
       showConnections(home);
-      if (link.tor) showRoute(route);
+      showOnion();
       if (member) return;
       $("status").textContent = auth.community;
       $("people").innerHTML = "<div class='gate'><h1>Mailbox running</h1><p>Keep this tab open for offline delivery. Lock the profile to stop.</p></div>";
@@ -145,13 +142,32 @@ function titleOf(home) {
   return decoded(15);
 }
 
-function showRoute(state) {
+// The onion button and its panel, for the community in front. web/onion.blood has the words.
+function showAttempt(line,stage,button) {
+  const words = line?.client?.stage || "";
+  if (stage.textContent !== words) stage.textContent = words;
+  stage.hidden = !words;
+  button.hidden = !line?.client?.canRetry;
+  button.onclick = () => {
+    if (stopped || line !== torLine || line.up) return;
+    line.client.retry();
+    showAttempt(line,stage,button);
+  };
+}
+function showOnion() {
+  const now = !stopped && front?.onion();
+  if (!now) return;
   const chip = $("torState");
-  chip.dataset.state = state;
-  const words = {connected:"Tor connected",connecting:"Connecting to Tor",waiting:"Reconnecting to Tor"}[state];
-  chip.title = words;
-  chip.setAttribute("aria-label",words);
-  chip.querySelector("use").setAttribute("href",{connected:"#icon-tor",connecting:"#icon-tor-wait",waiting:"#icon-tor-off"}[state]);
+  if (chip.dataset.state !== now.icon) {
+    chip.dataset.state = now.icon;
+    chip.querySelector("use").setAttribute("href",{connected:"#icon-tor",connecting:"#icon-tor-wait",waiting:"#icon-tor-off"}[now.icon]);
+  }
+  showAttempt(torLine,$("torStage"),$("retryTor"));
+  chip.dataset.count = now.count;
+  chip.title = now.title;
+  // An unchanged line is left alone, or a screen reader would say it every second.
+  for (const [id,words] of [["torLabel",now.label],["torTitle",now.title],["torDetail",now.detail],["torRetry",now.retry],["torTime",now.time]])
+    if ($(id).textContent !== words) $(id).textContent = words;
 }
 
 // The Connections panel and the invitations, for the community in front.
@@ -378,12 +394,10 @@ function openProfile(ats, action) {
   if (first.tor) {
     // Nothing else in this tab may open a peer connection either.
     globalThis.RTCPeerConnection = undefined;
-    const chip = document.createElement("button");
-    chip.id = "torState";
-    chip.className = "signal";
-    chip.dataset.help = "Connection";
-    chip.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#icon-tor-wait"/></svg>';
-    $("status").after(chip);
+    $("status").after($("torState"),$("torPanel"));
+    $("torState").hidden = false;
+    // Time passes and members come and go without a change in the link.
+    setInterval(showOnion,TICK_MS);
     $("pair").remove();
     $("deviceNote").textContent = "This invite works on up to three devices at once. Open this same address on each and choose Join.";
   }
@@ -519,6 +533,7 @@ function connectingScreen(action) {
   const clock = $("routeElapsed"), skip = $("backgroundTor");
   function tick() {
     if (stopped || !clock.isConnected) return finish(true);
+    showAttempt(line,$("loadStage"),$("loadRetry"));
     const seconds = Math.floor((performance.now() - since) / 1000);
     clock.textContent = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2,"0");
     if (seconds >= 60) $("loadDetail").textContent = detail + " Still trying Tor. You can reopen this profile with Unlock.";
@@ -529,6 +544,8 @@ function connectingScreen(action) {
     clearInterval(timer);
     line.changed.delete(finish);
     if (stopped) return;
+    $("loadStage").hidden = $("loadRetry").hidden = true;
+    $("loadRetry").onclick = null;
     clock.hidden = skip.hidden = true;
     skip.onclick = null;
     loading();
