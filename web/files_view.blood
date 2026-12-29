@@ -1,0 +1,319 @@
+/// What Files and Directory show, as plain data. `arterial.native` draws it and decides nothing about it.
+namespace arterial.web
+
+/// Something to press. `act` and `arg` make an `Event.Act`, or one of the few that only the page can carry out:
+/// `pick-import`, `pick-encrypted`, `invite`, `saved-invites`, `appoint` and `copy`.
+@derive(Eq)
+pub struct Press { pub act: str, pub arg: str = "", pub label: str, pub kind: PressKind = .Plain
+    /// What a screen reader says, if the label alone is not enough.
+    pub spoken: str = ""
+}
+@derive(Copy, Eq, Show)
+pub enum PressKind { Plain, Main, Danger }
+
+/// Heading and words for a place with nothing in it, or for something that is wrong.
+@derive(Eq)
+pub struct Notice { pub title: str, pub words: str }
+
+@derive(Eq)
+pub struct FilePlace { pub key: str, pub label: str, pub icon: str, pub here: bool }
+
+@derive(Eq)
+pub struct FileLine {
+    pub key: str, pub name: str, pub icon: str, pub folder: bool, pub selected: bool
+    /// Where it is or who sent it, when the open place does not say so.
+    pub origin: str
+    /// Its size, or what it is.
+    pub note: str
+    /// A folder of the member's own, which has actions besides opening it.
+    pub manage: bool
+}
+
+pub struct FileDetail {
+    pub key: str, pub name: str, pub folder: bool, pub words: str
+    /// When it was sent or imported, or 0. Only the page knows the member's clock and calendar.
+    pub at: u64 = 0
+    pub presses: Vec<Press> = []
+    /// Said after the button that shares with everyone.
+    pub warning: str = ""
+    pub manage: Vec<Press> = []
+    pub fingerprint: str = "", pub preview: Option<Preview> = .None
+}
+
+pub struct FileEditor {
+    pub mode: str, pub title: str, pub words: str, pub draft: str
+    /// The folders or conversations to choose from, as key and name.
+    pub choices: Vec<(str, str)> = []
+    /// Missing if there is nothing to choose from.
+    pub confirm: Option<Press>
+}
+
+pub struct FilesView {
+    pub spots: Vec<FilePlace>, pub path: Vec<(str, str)>
+    /// The conversation that a file is being chosen for.
+    pub picking: str = ""
+    pub grid: bool, pub query: str, pub error: str
+    /// The open folder takes new folders. Imports go to `parent`.
+    pub local: bool, pub parent: str
+    pub note: str, pub lines: Vec<FileLine>, pub empty: Option<Notice>, pub count: str
+    pub detail: Option<FileDetail>, pub editor: Option<FileEditor>
+}
+
+@derive(Eq)
+pub enum FileContent { Loading, Empty, Words(str), Picture, Unavailable }
+
+@derive(Eq)
+pub struct Preview { pub key: str, pub digest: str = "", pub content: FileContent = .Loading }
+
+priv const SAMPLE: u64 = 8192
+
+fn begins(bytes: [u8], head: [u8]) -> bool { bytes.len >= head.len && bytes[..head.len] == head }
+
+/// Text and pictures only. A document is never opened or read as markup.
+fn read_content(bytes: [u8]) -> FileContent {
+    if bytes.len == 0 { return .Empty }
+    if begins(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) || begins(bytes, [0xff, 0xd8, 0xff]) || begins(bytes, b"GIF8") ||
+        (bytes.len >= 12 && begins(bytes, b"RIFF") && bytes[8..12] == b"WEBP") { return .Picture }
+    let cut = bytes.len > SAMPLE
+    // The sample may end inside a character. Only then may its last few bytes be missing the rest.
+    let end = if cut { std.bytes.utf8_rewind_incomplete(bytes[..SAMPLE], SAMPLE) } else { bytes.len }
+    let sample = bytes[..end]
+    if !std.bytes.is_valid_utf8(sample) { return .Unavailable }
+    for b in sample { if b == 0 { return .Unavailable } }
+    let words = std.text.from_utf8_lossy(sample)
+    if cut { words.push("\n… (preview truncated)") }
+    .Words(words)
+}
+
+/// The file whose bytes the page has to read for the preview. It is named once for each time a file is opened.
+pub fn Shell.preview_due(mut s: Shell) -> Option<str> {
+    let showing = s.screen.showing(.Files)
+    if showing is .Closed || s.explorer.selected.is_empty() { s.explorer.preview = .None }
+    if !(showing is .Open) || !s.is_joined() || s.explorer.selected.is_empty() { return .None }
+    if s.explorer.preview is .Some(p) && p.key == s.explorer.selected { return .None }
+    s.explorer.preview = .None
+    let c = s.client?
+    let (_, copy) = selected_file(s.explorer, c)?
+    if copy.file.size > PREVIEW_LIMIT { return .None }
+    let key = s.explorer.selected.clone()
+    s.explorer.preview = .Some(Preview { key: key.clone() })
+    .Some(key)
+}
+
+/// `bytes` is missing if the file could not be read, or the page cannot draw it as a picture.
+pub fn Shell.show_preview(mut s: Shell, key: str, bytes: Option<Vec<u8>>) {
+    // Another file may have been selected while the page was reading.
+    let .Some(old) = s.explorer.preview else { return }
+    if old.key != key { return }
+    s.explorer.preview = .Some(if bytes is .Some(b) { Preview { key: key.clone(), digest: std.enc.hex_str(std.crypto.sha256(b)), content: read_content(b) } }
+        else { Preview { key: key.clone(), digest: old.digest.clone(), content: .Unavailable } })
+}
+
+/// Where a file can move: every folder but its own and those inside it.
+fn Explorer.targets(x: Explorer, f: Document) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if f.parent != "my" { out.push(("my", "My Files")) }
+    for d in x.entries {
+        if d.folder && d.key != f.parent && x.allowed_parent(f.key, d.key) { out.push((d.key.clone(), folder_label(x, d.key))) }
+    }
+    out
+}
+
+fn Explorer.first_draft(x: Explorer) -> str {
+    let .Some(f) = x.entries.find({ f => f.key == x.selected }) else { return "" }
+    match x.edit {
+        "rename" => f.name.clone()
+        "move" => { let to = x.targets(f); if to.is_empty() { "" } else { to[0].0.clone() } }
+        _ => ""
+    }
+}
+
+pub fn Shell.files_view(s: Shell) -> Option<FilesView> {
+    let c = s.client?
+    if !c.joined { return .None }
+    let x = s.explorer
+    let current = place(x)
+    let spots: Vec<FilePlace> = []
+    for (key, label, icon) in [("my","My Files","personal"), ("recent","Recent","recent"), ("folders","Shared","shared"), ("shared","From Chat","received"), ("rooms","Rooms","rooms")] {
+        spots.push(FilePlace { key: key.clone(), label: label.clone(), icon: icon.clone(), here: current == key })
+    }
+    let mine = x.dir == "by-${c.me.id.hex()}"
+    let found = file_rows(x, c)
+    let lines: Vec<FileLine> = []
+    for row in found {
+        let f = row.file
+        lines.push(FileLine {
+            key: f.key.clone(), name: f.name.clone(), icon: file_icon(f), folder: f.folder, selected: x.selected == f.key, origin: row.origin.clone()
+            note: if !row.unavailable.is_empty() { row.unavailable.clone() } else if !f.folder { size_text(f.size) } else if f.parent == "rooms" { "Room" } else { "Folder" }
+            manage: f.folder && f.parent != "rooms" && f.parent != "folders"
+        })
+    }
+    let count = if lines.len() == 1 { "1 item" } else { "${lines.len()} items" }
+    let chosen = found.find({ row => row.file.key == x.selected })
+    let detail = if chosen is .Some(row) { Option<FileDetail>.Some(detail_of(x, c, row)) } else { Option<FileDetail>.None }
+    // A file that is not here, or not whole, has nothing to edit.
+    let blocked = chosen is .Some(row) && (!row.unavailable.is_empty() || missing(x, c, row.file.key))
+    let editing = !x.edit.is_empty() && !blocked && (chosen.is_some() || x.edit == "new")
+    .Some(FilesView {
+        spots, path: trail(x, c, current), picking: if x.picking is .Some(peer) { c.destination(peer) ?? "Chat" } else { "" }
+        grid: x.grid, query: x.query.clone(), error: x.error.clone(), local: x.local(x.dir), parent: if x.local(x.dir) { x.dir.clone() } else { "my" }
+        note: if mine && !c.others.is_empty() { "Only files shared from this device appear here." } else { "" }
+        empty: if lines.is_empty() { .Some(nothing_here(x, current, mine)) } else { .None }
+        lines, count, detail, editor: if editing { .Some(editor_of(s, c)) } else { .None }
+    })
+}
+
+fn trail(x: Explorer, c: arterial.Client, current: str) -> Vec<(str, str)> {
+    let path: Vec<(str, str)> = [(current.clone(), match current { "folders" => "Shared", "my" => "My Files", "shared" => "From Chat", "recent" => "Recent", _ => "Rooms" })]
+    if current == "my" { for f in folder_path(x, x.dir) { path.push((f.key.clone(), f.name.clone())) } }
+    else if current == "folders" && x.dir.starts_with("by-") && (try arterial.Id.from_hex(x.dir[3..])).ok() is .Some(id) {
+        path.push((x.dir.clone(), if id == c.me.id { "My Shared folder" } else { c.destination(id) ?? "Shared" }))
+    } else if current == "rooms" && x.dir != "rooms" && (try arterial.Id.from_hex(x.dir[1..])).ok() is .Some(id) {
+        path.push((x.dir.clone(), c.destination(id) ?? "Unavailable room"))
+    }
+    path
+}
+
+fn nothing_here(x: Explorer, current: str, mine: bool) -> Notice {
+    if !x.query.trim().is_empty() { return Notice { title: "No matches", words: "Try a different file name." } }
+    if mine { return Notice { title: "Nothing shared yet", words: "Choose a file in My Files and select Add to Shared." } }
+    if x.dir.starts_with("by-") { return Notice { title: "Nothing shared yet", words: "" } }
+    match current {
+        "shared" => Notice { title: "No files from Chat yet", words: "Attachments people send you in Chat will appear here." }
+        "recent" => Notice { title: "No recent files", words: "Imported files and Chat attachments appear here." }
+        "rooms" => Notice { title: "No room files yet", words: "Share a file in a room to see it here." }
+        "folders" => Notice { title: "Nothing shared yet", words: "" }
+        _ => Notice { title: "This folder is empty", words: "Import a file from your device or create a folder to get started." }
+    }
+}
+
+fn missing(x: Explorer, c: arterial.Client, key: str) -> bool { c.items.find({ i => file_key(i) == key }) is .Some(item) && !ready(x, item) }
+
+fn detail_of(x: Explorer, c: arterial.Client, row: FileRow) -> FileDetail {
+    let f = row.file
+    let d = FileDetail { key: f.key.clone(), name: f.name.clone(), folder: f.folder, words: if f.folder { "" } else { size_text(f.size) } }
+    if missing(x, c, f.key) && c.items.find({ i => file_key(i) == f.key }) is .Some(item) && item.file is .Some(entry) {
+        let mine = item.key.from_id == c.me.id
+        d.words = "${d.words} · ${if mine { "Your device that has it must be online." } else { "The owner’s device that has it must be online." }}"
+        d.fingerprint = std.enc.hex_str(entry.root.raw)
+        let a = attachment(x, item, entry, mine)
+        match a.stage {
+            "paused" => {
+                d.warning = "Free some browser storage."
+                d.presses.push(Press { act: "files-take", arg: f.key.clone(), label: "Try again" })
+            }
+            "waiting" | "downloading" => {
+                let words = if a.stage == "downloading" { "Downloading" } else if mine { "Waiting for your other device" } else { "Waiting for the owner’s device" }
+                d.warning = "$words · ${a.done}/${a.count} parts"
+            }
+            _ => {
+                if a.stage == "declined" { d.warning = "Declined" }
+                d.presses.push(Press { act: "files-take", arg: f.key.clone(), label: if a.ask { "Accept" } else { "Download" }, kind: .Main })
+                if a.ask && a.stage != "declined" { d.presses.push(Press { act: "files-decline", arg: f.key.clone(), label: "Decline" }) }
+            }
+        }
+        return d
+    }
+    if !row.unavailable.is_empty() { d.words = row.unavailable.clone(); return d }
+    let own = row.peer.is_empty() && f.parent != "folders"
+    if f.folder { d.presses.push(Press { act: "files-dir", arg: f.key.clone(), label: "Open folder", kind: .Main }) } else {
+        d.at = f.at
+        if x.picking is .Some(peer) && can_send(c, peer) {
+            d.presses.push(Press { act: "files-attach", label: "Attach to ${c.destination(peer) ?? "Chat"}", kind: .Main })
+        } else { d.presses.push(Press { act: "files-edit", arg: "share", label: "Share in Chat", kind: .Main }) }
+        if f.place.is_some() {
+            d.presses.push(Press { act: "files-publish", label: "Add to Shared" })
+            d.warning = "With Add to Shared, everyone in this community can download it while this device is online."
+        }
+        d.presses.push(Press { act: "files-export", label: "Save encrypted" })
+        d.presses.push(Press { act: "files-plain", label: "Save an unencrypted copy" })
+        if !row.peer.is_empty() {
+            d.presses.push(Press { act: "files-copy", label: "Copy to My Files" })
+            d.presses.push(Press { act: "talk", arg: row.peer.clone(), label: "Open conversation" })
+        }
+        if selected_file(x, c) is .Some((_, copy)) {
+            d.fingerprint = std.enc.hex_str(copy.file.root.raw)
+            if f.size <= PREVIEW_LIMIT { d.preview = .Some(if x.preview is .Some(p) && p.key == f.key { p.clone() } else { Preview { key: f.key.clone() } }) }
+        }
+    }
+    if own {
+        for (key, label) in [("rename","Rename"),("move","Move"),("delete","Delete")] {
+            d.manage.push(Press { act: "files-edit", arg: key.clone(), label: label.clone(), kind: if key == "delete" { .Danger } else { .Plain } })
+        }
+    }
+    d
+}
+
+fn editor_of(s: Shell, c: arterial.Client) -> FileEditor {
+    let x = s.explorer
+    let verb = x.edit
+    let title = match verb { "new" => "New folder", "rename" => "Rename", "delete" => "Delete from My Files?", "move" => "Move to", _ => "Share in Chat" }
+    let words = match verb {
+        "new" | "rename" => ""
+        "delete" => "This removes the local copy. Messages and previously shared files stay in Chat."
+        "move" => "Choose another folder in My Files. Create a folder first if the list is empty."
+        _ => "Review the attachment in Chat before sending. Invite someone first if the list is empty."
+    }
+    let choices: Vec<(str, str)> = []
+    if verb == "move" && x.entries.find({ f => f.key == x.selected }) is .Some(f) { choices = x.targets(f) }
+    if verb == "share" {
+        if c.board is .Some(b) { for r in b.rooms { if can_send(c, r.id) { choices.push((r.id.hex(), "# ${r.name}")) } } }
+        for p in s.contacts() { if can_send(c, p.card.id) { choices.push((p.card.id.hex(), p.card.name.clone())) } }
+    }
+    let label = match verb { "new" => "Create folder", "delete" => "Delete", "share" => "Continue to Chat", "move" => "Move here", _ => "Save" }
+    let stuck = (verb == "move" || verb == "share") && !choices.any({ o => o.0 == x.draft })
+    FileEditor {
+        mode: verb.clone(), title: title.clone(), words: words.clone(), choices, draft: x.draft.clone()
+        confirm: if stuck { .None } else { .Some(Press {
+            act: "files-done", label: label.clone(), kind: if verb == "delete" { .Danger } else { .Main }
+        }) }
+    }
+}
+
+@derive(Eq)
+pub struct PersonLine { pub id: str, pub name: str, pub role: str, pub code: str, pub press: Option<Press> }
+
+pub struct DirectoryView {
+    /// The community no longer accepts this member.
+    pub removed: Option<Notice>
+    /// Only the creator and admins can invite.
+    pub manages: bool
+    pub standing: Notice, pub listing: Press
+    /// Empty when there is nobody to name. Everyone sees who the admins are, listed or not.
+    pub admins: Vec<PersonLine>, pub people: Vec<PersonLine>
+}
+
+pub fn Shell.directory_view(s: Shell) -> Option<DirectoryView> {
+    let c = s.client?
+    if !c.joined { return .None }
+    let admins: Vec<PersonLine> = []
+    if c.board is .Some(b) {
+        let first = b.members[0].id
+        let creator = !s.linked && first == c.me.id
+        if !s.admins.is_empty() || (creator && b.members.len() > 1) {
+            for p in b.members {
+                let on = s.admins.contains(p.id)
+                if !creator && !on && p.id != first { continue }
+                let label = if on { "Remove admin" } else { "Make admin" }
+                admins.push(s.person_line(c, p, if creator && p.id != c.me.id {
+                    .Some(Press { act: "appoint", arg: "${p.id.hex()}/${!on}", label: label.clone(), spoken: "$label ${p.name}" })
+                } else { .None }))
+            }
+        }
+    }
+    let people: Vec<PersonLine> = []
+    for p in c.people { people.push(s.person_line(c, p, .Some(Press { act: "talk", arg: p.id.hex(), label: "Message", spoken: "Message ${p.name}" }))) }
+    .Some(DirectoryView {
+        removed: if c.link is .Removed { .Some(Notice { title: "You no longer have access", words: "This community no longer accepts your profile. Messages you already have stay on this device." }) } else { .None }
+        manages: s.manages(c), admins, people
+        standing: if c.listed { Notice { title: "You are listed", words: "Members of this community can see your name and public keys." } }
+            else { Notice { title: "You are not listed", words: "Listing yourself shows your name and public keys to members of this community." } }
+        listing: Press { act: "publish", arg: "${!c.listed}", label: if c.listed { "Remove my listing" } else { "List me" }, kind: if c.listed { .Plain } else { .Main } }
+    })
+}
+
+fn Shell.person_line(s: Shell, c: arterial.Client, p: arterial.Entry, move press: Option<Press>) -> PersonLine {
+    let creator = if c.board is .Some(b) { b.members[0].id == p.id } else { false }
+    PersonLine { id: p.id.hex(), name: p.name.clone(), code: twin(c, p.id, p.name), press
+        role: if creator { "Creator" } else if s.admins.contains(p.id) { "Admin" } else { "" } }
+}

@@ -1,0 +1,177 @@
+/// What Files says apart from any drawing: which preview belongs to which file, and what a file from someone else offers.
+namespace arterial.web
+
+test "a preview is text only if it is text, and never looks at a name" {
+    assert read_content(b"") is .Empty
+    assert read_content(b"hello") is .Words(w) && w == "hello"
+    assert read_content([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0]) is .Picture
+    assert read_content([0xff, 0xd8, 0xff, 0xe0]) is .Picture
+    assert read_content(b"GIF89a") is .Picture
+    assert read_content(b"RIFF1234WEBPVP8 ") is .Picture
+    assert read_content(b"RIFF1234WAVEfmt ") is .Words(_)
+    assert read_content(b"a\0b") is .Unavailable
+    assert read_content([0xff, 0xfe, 0x41]) is .Unavailable
+    // A letter of two bytes lies across the end of the sample. That must not make the text unreadable.
+    let long: Vec<u8> = [97u8 for _ in 0..8191]
+    long.append_move(std.bytes.of_str("é and more"))
+    assert read_content(long) is .Words(cut) && cut.contains("truncated") && !cut.contains("é")
+    // The same broken letter at the real end of a file does.
+    assert read_content(long[..8192]) is .Unavailable
+}
+
+/// The promise for a preview: the page may answer late and in any order, but what is shown belongs to what is chosen.
+@derive(Copy, Eq, Hash, Show)
+priv struct Reading { chosen: u8, shown: u8, asked: (bool, bool) }
+@derive(Copy)
+priv struct ReadingRule {}
+impl verify.Named<str> for ReadingRule { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<Reading, str> for ReadingRule {
+    fn init(_m: Self, mut out: Vec<Reading>) { out.push(Reading { chosen: 0, shown: 0, asked: (false, false) }) }
+    fn actions(m: Self, s: Reading, mut out: Vec<str>) { for a in ["choose 1", "choose 2", "close", "answer 1", "answer 2"] { if m.step(s, a).is_some() { out.push(a.clone()) } } }
+    fn step(_m: Self, s: Reading, a: str) -> Option<Reading> {
+        let n = s
+        match a {
+            "choose 1" => if s.chosen != 1 { n.chosen = 1; n.shown = 0; n.asked.0 = true }
+            "choose 2" => if s.chosen != 2 { n.chosen = 2; n.shown = 0; n.asked.1 = true }
+            "close" => { n.chosen = 0; n.shown = 0 }
+            "answer 1" => { if !s.asked.0 { return .None }; n.asked.0 = false; if s.chosen == 1 { n.shown = 1 } }
+            _ => { if !s.asked.1 { return .None }; n.asked.1 = false; if s.chosen == 2 { n.shown = 2 } }
+        }
+        .Some(n)
+    }
+}
+
+priv struct ReadingCheck { b: Bench, s: Shell, asked: (bool, bool), broken: bool }
+priv fn two_files(b: Bench) -> Option<Shell> {
+    let s = (try b.joined("Grace")).ok()?
+    let _ = (try b.send(mut s, act("dock", "Files"))).ok()?
+    for name in ["1", "2"] {
+        let copy = sample_copy(name, std.bytes.of_str(name))
+        copy.place = secret("place $name").to_id()
+        let _ = (try b.send(mut s, .Prepared { target: .Folder("my"), reveal: false, copy })).ok()?
+    }
+    .Some(s)
+}
+priv fn ReadingCheck.key(t: ReadingCheck, name: str) -> str { if t.s.explorer.entries.find({ f => f.name == name }) is .Some(f) { f.key.clone() } else { "" } }
+impl verify.Sut<Reading, str> for ReadingCheck {
+    fn reset(mut t: Self) {
+        t.b = Bench.new()
+        let .Some(s) = two_files(t.b) else { assert false; return }
+        t.s = move s
+        t.asked = (false, false)
+    }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        let name = if a == "close" { "" } else { a.split(" ")[1] }
+        if a.starts_with("answer") {
+            if name == "1" { t.asked.0 = false } else { t.asked.1 = false }
+            // The slip forgets for which file the page was reading.
+            let key = if t.broken { t.s.explorer.selected.clone() } else { t.key(name) }
+            t.s.show_preview(key, .Some(std.bytes.of_str(name)))
+            return
+        }
+        let key = if name.is_empty() { "" } else { t.key(name) }
+        assert (try t.b.send(mut t.s, act("files-select", key))).is_ok()
+        if t.s.preview_due() is .Some(due) {
+            if due == t.key("1") { t.asked.0 = true } else { t.asked.1 = true }
+            // The page is asked once.
+            assert t.s.preview_due().is_none()
+        }
+    }
+    fn observe(t: Self) -> Reading {
+        let s = Reading { chosen: 0, shown: 0, asked: t.asked }
+        if t.s.files_view() is .Some(f) && f.detail is .Some(d) {
+            s.chosen = if d.name == "1" { 1 } else { 2 }
+            if d.preview is .Some(p) && p.content is .Words(w) { s.shown = if w == "1" { 1 } else { 2 } }
+        }
+        s
+    }
+}
+test "a preview belongs to the file that is chosen, however late the page answers" {
+    let spec = verify.spec<ReadingRule, Reading, str>(ReadingRule {})
+    let space = spec.explore(.{ name: "preview", deadlock: false })
+    let b = Bench.new()
+    let .Some(s) = two_files(b) else { assert false; return }
+    let t = ReadingCheck { b, s, asked: (false, false), broken: false }
+    spec.try_conform(space, mut t, .{ name: "preview" }).assert_proved()
+    t.broken = true
+    verify.breaks("a late answer is shown for another file", spec.try_conform(space, mut t, .{ name: "preview" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+/// The promise for a file in a room or conversation: nothing is fetched before somebody says so, and a refusal can be taken back.
+@derive(Copy, Eq, Hash, Show)
+priv enum FileOffer { Asked, Refused, Coming }
+@derive(Copy)
+priv struct OfferRule {}
+impl verify.Named<str> for OfferRule { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<FileOffer, str> for OfferRule {
+    fn init(_m: Self, mut out: Vec<FileOffer>) { out.push(.Asked) }
+    fn actions(_m: Self, s: FileOffer, mut out: Vec<str>) { for a in offer_labels(s) { out.push(a.clone()) } }
+    fn step(_m: Self, _s: FileOffer, a: str) -> Option<FileOffer> { .Some(if a == "Accept" { .Coming } else { .Refused }) }
+}
+priv fn offer_labels(s: FileOffer) -> Vec<str> { match s { .Asked => ["Accept", "Decline"], .Refused => ["Accept"], .Coming => [] } }
+
+priv struct OfferCheck { b: Bench, s: Shell, broken: bool }
+priv fn offered_file(b: Bench) -> Option<Shell> {
+    let s = (try b.joined("Grace")).ok()?
+    let c = std.mem.replace(mut s.client, .None)?
+    let file = sample_copy(HOSTILE, b"hello").file
+    file.ask = true
+    let item = arterial.Item { key: arterial.ItemKey { from_id: card("Grace").id, id: file.id }, peer: card("Grace").id, order: 0, at_ms: 1, text: "", file: .Some(file), state: .Sent }
+    let key = file_key(item)
+    c.items.push(move item)
+    s.client = .Some(c)
+    for (name, arg) in [("dock", "Files"), ("files-dir", "shared"), ("files-select", key)] { let _ = (try b.send(mut s, act(name, arg))).ok()? }
+    .Some(s)
+}
+impl verify.Sut<FileOffer, str> for OfferCheck {
+    fn reset(mut t: Self) {
+        t.b = Bench.new()
+        let .Some(s) = offered_file(t.b) else { assert false; return }
+        t.s = move s
+    }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        let .Some(f) = t.s.files_view() else { assert false; return }
+        let .Some(d) = f.detail else { assert false; return }
+        let .Some(p) = d.presses.find({ p => p.label == a }) else { assert false; return }
+        if t.broken && a == "Decline" { return }
+        assert (try t.b.send(mut t.s, act(p.act, p.arg))).is_ok()
+    }
+    fn observe(t: Self) -> FileOffer {
+        let .Some(f) = t.s.files_view() else { assert false; return .Asked }
+        let .Some(d) = f.detail else { assert false; return .Asked }
+        let labels = [p.label.clone() for p in d.presses]
+        // Neither a form nor a preview exists for a file that is not here.
+        assert d.name == HOSTILE && d.preview.is_none() && d.manage.is_empty()
+        if labels == ["Accept", "Decline"] { return .Asked }
+        if labels == ["Accept"] && d.warning == "Declined" { return .Refused }
+        assert labels.is_empty() && d.warning.contains("Waiting for the owner’s device")
+        .Coming
+    }
+}
+test "a file from someone else waits for a yes, and a no can be taken back" {
+    let spec = verify.spec<OfferRule, FileOffer, str>(OfferRule {})
+    let space = spec.explore(.{ name: "offer", deadlock: false })
+    let b = Bench.new()
+    let .Some(s) = offered_file(b) else { assert false; return }
+    let t = OfferCheck { b, s, broken: false }
+    spec.try_conform(space, mut t, .{ name: "offer" }).assert_proved()
+    t.broken = true
+    verify.breaks("declining does nothing", spec.try_conform(space, mut t, .{ name: "offer" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "sharing goes to the conversation that was chosen last" {
+    let b = Bench.new()
+    let .Some(s) = two_files(b) else { assert false; return }
+    let key = s.explorer.entries[0].key.clone()
+    let _ = b.send(mut s, act("files-select", key))?
+    let _ = b.send(mut s, act("files-edit", "share"))?
+    let .Some(before) = s.files_view() else { assert false; return }
+    let .Some(form) = before.editor else { assert false; return }
+    // Nothing is chosen for the member, so nothing can be confirmed yet.
+    assert form.confirm.is_none() && form.choices == [(card("Grace").id.hex(), "Grace")]
+    let _ = b.send(mut s, act("files-draft", "nobody"))?
+    assert s.files_view() is .Some(f) && f.editor is .Some(e) && e.confirm.is_none()
+    let _ = b.send(mut s, act("files-draft", form.choices[0].0))?
+    assert s.files_view() is .Some(f) && f.editor is .Some(e) && e.confirm is .Some(p) && p.act == "files-done"
+    assert b.send(mut s, act("files-done", ""))? is .Read { use_as: .Stage(peer), .. } && peer == card("Grace").id
+}
