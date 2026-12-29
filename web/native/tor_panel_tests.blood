@@ -2,6 +2,7 @@
 namespace arterial.native
 
 fn desk_onion(state: str) -> arterial.web.OnionWords {
+    if state == "met" { return arterial.web.Onion { state: .Met, members: 2, mine: false, failed: 0, seconds: 9 }.words() }
     let (icon, label, title, detail, retry, time): (str, str, str, str, str, str) = match state {
         "connected" => ("connected", "Nobody else here", "Connected to Tor", "Messages wait here.", "Leave this tab open.", "Tor connected for 0:09")
         _ => ("connecting", "Connecting", "Connecting to Tor", "That can take a minute.", "Arterial keeps trying.", "Trying for 0:09")
@@ -15,13 +16,13 @@ fn desk_onion(state: str) -> arterial.web.OnionWords {
 struct TorRoom { link: str, lid: str, says: str, offers: Vec<str>, tried: bool }
 @derive(Copy)
 struct TorRule {}
-const TOR_LINKS: [str; 4] = ["standard", "connecting", "stuck", "connected"]
+const TOR_LINKS: [str; 5] = ["standard", "connecting", "stuck", "connected", "met"]
 fn TorRoom.settled(move s: TorRoom) -> TorRoom {
     if s.link == "standard" && s.lid == "tor" { s.lid = "" }
     s.offers = []
     s.says = ""
     if s.lid == "tor" {
-        s.says = if s.link == "connected" { "Connected to Tor" } else { "Connecting to Tor" }
+        s.says = match s.link { "met" => "Connected to Tor / 2 other members", "connected" => "Connected to Tor / Nobody else here", _ => "Connecting to Tor" }
         s.offers.push("About connections")
         if s.link == "stuck" { s.offers.push("Retry Tor") }
     }
@@ -74,14 +75,18 @@ impl verify.Sut<TorRoom, str> for TorCheck {
     fn observe(t: Self) -> TorRoom {
         let all = t.page.controls()
         let lid = match t.page.d.over { .Tor => "tor", .Help(_) => "help", .Nothing => "", _ => "other" }
-        let link = if t.page.facts.onion is .Some(o) { if o.icon == "connected" { "connected" } else if t.page.facts.retry { "stuck" } else { "connecting" } } else { "standard" }
+        let link = if t.page.facts.onion is .Some(o) { if o.count == "2" { "met" } else if o.icon == "connected" { "connected" } else if t.page.facts.retry { "stuck" } else { "connecting" } } else { "standard" }
         let drawn = ""
         for r in t.page.ui.runs { drawn.push(desk_words(t.page.ui.win.slab.v.decl.bytes, r.byte_off, r.byte_len)); drawn.push(" ") }
         let says = ""
         for w in ["Connected to Tor", "Connecting to Tor"] { if drawn.contains(w) { says = w.clone() } }
         if lid == "tor" && link != "standard" {
-            for w in ["9", if link == "connected" { "Leave this" } else { "Looking for" }] { assert drawn.contains(w) }
-            assert drawn.contains("Looking for") == (link != "connected")
+            for w in ["Nobody else here", "2 other members"] {
+                if t.page.ui.runs.any({ r => desk_words(t.page.ui.win.slab.v.decl.bytes, r.byte_off, r.byte_len) == w }) { says.push(" / $w") }
+            }
+            assert drawn.contains("9")
+            if link == "connected" { assert drawn.contains("Leave this") }
+            assert drawn.contains("Looking for") == (link == "connecting" || link == "stuck")
         }
         if all.find({ c => c.name.starts_with("Tor: ") }) is .Some(c) { assert c.flags & arterial.native.look.EXPANDABLE != 0 && (c.flags & ui.EXPANDED != 0) == (lid == "tor") }
         for c in all { if c.name == "Retry Tor" || c.name == "About connections" { assert c.at.x >= 0.0 && c.at.x + c.at.w <= t.page.size.w && c.at.y + c.at.h <= t.page.size.h } }
@@ -123,4 +128,85 @@ test "the keyboard goes into the Tor panel and comes back to its button" {
         p.look()
         assert p.at() == "Tor: Connecting to Tor"
     }
+}
+
+/// Changing the local snapshot never opens the disclosure. An open one follows the snapshot
+/// until closed, and reopening the panel starts folded. The order is the order Tor reported.
+@derive(Eq, Hash, Show)
+struct CircuitView { count: u64, open: bool, rows: Vec<str> }
+@derive(Copy)
+struct CircuitRule {}
+impl verify.Named<str> for CircuitRule { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<CircuitView, str> for CircuitRule {
+    fn init(_m: Self, mut out: Vec<CircuitView>) { out.push(CircuitView { count: 0, open: false, rows: [] }) }
+    fn actions(_m: Self, _s: CircuitView, mut out: Vec<str>) {
+        for a in ["building", "ready", "empty", "toggle", "reopen"] { out.push(a.clone()) }
+    }
+    fn step(_m: Self, before: CircuitView, a: str) -> Option<CircuitView> {
+        let s = before.clone()
+        match a { "toggle" => s.open = !s.open, "reopen" => s.open = false, "building" => s.count = 1, "ready" => s.count = 2, _ => s.count = 0 }
+        s.rows = if !s.open { [] } else { match s.count {
+            0 => ["No local circuits"]
+            1 => ["Rendezvous", "Building", "1. Entry", "ID 12ab3456"]
+            _ => ["Rendezvous", "Established", "1. Entry", "ID 12ab3456", "2. Middle", "ID 789abcde", "Directory", "Building", "1. Bridge"]
+        } }
+        .Some(s)
+    }
+}
+struct CircuitCheck { page: DeskPage, reverse: bool }
+impl verify.Sut<CircuitView, str> for CircuitCheck {
+    fn reset(mut t: Self) {
+        t.page.d = Desktop {}
+        t.page.facts = Facts { onion: .Some(desk_onion("connected")) }
+        t.page.look()
+        assert t.page.enter("Tor: Only you. Connected to Tor")
+    }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        match a {
+            "toggle" => {
+                let .Some(c) = t.page.controls().find({ c => c.name.contains("local circuits") }) else { fail verify.Refused {} }
+                assert t.page.enter(c.name)
+            }
+            "reopen" => { t.page.key(ui.engine.HOST_KEY_ESCAPE); assert t.page.enter("Tor: Only you. Connected to Tor") }
+            "empty" => t.page.facts.circuits = []
+            _ => {
+                let first = TorHop { role: "Entry", relay: "12ab3456" }
+                let next = TorHop { role: "Middle", relay: "789abcde" }
+                let hops: Vec<TorHop> = if a == "building" { [first] } else if t.reverse { [next, first] } else { [first, next] }
+                t.page.facts.circuits = [TorCircuit { purpose: "Rendezvous", building: a == "building", hops }]
+                if a == "ready" { t.page.facts.circuits.push(TorCircuit { purpose: "Directory", building: true, hops: [TorHop { role: "Bridge", relay: "" }] }) }
+            }
+        }
+        t.page.look()
+    }
+    fn observe(t: Self) -> CircuitView {
+        let count: u64 = 99
+        let open = false
+        for c in t.page.controls() {
+            if !c.name.contains("local circuits") { continue }
+            assert c.flags & arterial.native.look.EXPANDABLE != 0
+            open = c.flags & ui.EXPANDED != 0
+            for i in 0..3 { if c.name.ends_with("($i)") { count = i } }
+        }
+        let rows: Vec<str> = []
+        let inside = false
+        for r in t.page.ui.runs {
+            let w = desk_words(t.page.ui.win.slab.v.decl.bytes, r.byte_off, r.byte_len)
+            if inside { rows.push(w.clone()) }
+            if w.contains("local circuits (") { inside = true }
+        }
+        CircuitView { count, open, rows }
+    }
+}
+fn circuit_replay(reverse: bool) -> verify.Proof<str> needs { std.test.Asserts } fails { arterial.port.Unavailable, std.Malformed } {
+    let spec = verify.spec<CircuitRule, CircuitView, str>(CircuitRule {})
+    let space = spec.explore(.{ name: "local circuits", deadlock: true })
+    let page = DeskPage.open(320.0, 720.0)?
+    page.real = true
+    let t = CircuitCheck { page, reverse }
+    spec.try_conform(space, mut t, .{ name: "local circuits" })
+}
+test "local circuits follow the live snapshot while expanded" { circuit_replay(false)?.assert_proved() }
+test "local circuits with reversed hops must be noticed" {
+    verify.breaks("reversed hops", circuit_replay(true)?, .{ kind: .Some(.ConformDrift) }).assert_caught()
 }
