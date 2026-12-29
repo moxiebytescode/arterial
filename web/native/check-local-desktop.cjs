@@ -25,6 +25,19 @@ async function check() {
     globalThis.requests = [];
     globalThis.fetch = async url => { if (url !== "http://127.0.0.1:9002/client") requests.push(String(url)); throw Error("unexpected fetch"); };
     globalThis.results = [];
+    // Represent an outstanding file writer in the real root directory.
+    const busy = nativeWriterBusy;
+    globalThis.writerChecks = 0;
+    nativeWriterBusy = () => {
+      const waiting = busy();
+      if (waiting) writerChecks++;
+      return waiting;
+    };
+    globalThis.writer = open => {
+      if (open) nativeRoots.entries.set(-1n,{kind:13,raw:0n});
+      else nativeRoots.entries.delete(-1n);
+      writerChecks = 0;
+    };
     const checkLocal = checkDesktopUpdate;
     checkDesktopUpdate = async (...args) => {
       const result = await checkLocal(...args);
@@ -84,10 +97,25 @@ async function check() {
     await result("discover","failed",1);
     await pick(2);
     await result("import","available",1);
+    async function deferred() {
+      for (let i = 0; i < 120 && await b.ask("writerChecks") < 2; i++) await pause(100);
+      assert(await b.ask("writerChecks >= 2"));
+      assert.equal(await b.ask("results.length"),count);
+      assert.deepEqual(await b.ask("requests"),[]);
+    }
+    await b.ask("writer(true)");
     await b.press("Update desktop");
+    await deferred();
+    await b.ask("writer(false)");
     await result("manual","updated",2);
     await pick(3);
     await result("import","available",2);
+    await b.press("Update automatically: off");
+    await b.ask("writer(true); advance()");
+    await deferred();
+    await b.press("Update automatically: on");
+    await result("automatic","cancelled",2);
+    await b.ask("writer(false)");
     await b.press("Update automatically: off");
     await b.ask("advance()");
     await result("automatic","updated",3);

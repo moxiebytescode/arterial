@@ -167,6 +167,8 @@ The native build embeds [integration.json](../web/native/integration.json) as in
 
 The browser compares the signed script digest with SHA-256 of the entire running module. Changing even one byte requires a new page. A new browser API needs a host build that implements it before a signed adapter can select it. Unknown features, extra fields and unsupported adapter versions stop activation.
 
+If a file write is active, the page retries activation for up to 30 seconds without holding the update lock or fetching the files again. Turning off automatic updates cancels a pending automatic installation. A profile change or a newer authenticated release in another tab also stops the pending installation. If Settings says the desktop is busy, finish any transfers and choose **Check for updates** again.
+
 The host verifies both files before staging either. It commits both changes in one browser turn and reverses a partial activation before returning control. A failed check leaves the running generation in place. If Settings asks for a newer copy, open a verified new page and unlock normally. No forced restart or persistent installation occurs. A bug after a successful desktop activation needs a corrected release with a higher number or a fresh page. An older manifest cannot undo it. Turn automatic updates off before reopening if necessary.
 
 ### Prepare and publish

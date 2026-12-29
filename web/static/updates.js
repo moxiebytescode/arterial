@@ -2,6 +2,7 @@
 // A release is a Wasm module that imports nothing. It sees only the bytes lent to it here and answers with bytes,
 // so it can reach neither the profile, the keys, the network nor the page.
 const running = new Map();
+let desktopOptOut = 0;
 let slots = 0, viewAnswer;
 
 // Throws if the module is no release. Nothing of it is on screen before Blood says so.
@@ -44,9 +45,12 @@ Object.assign(env,{
   host_view_answer: (out, n) => view(out,n).set(viewAnswer),
   host_view_stop: slot => { running.delete(slot); },
   host_desktop_fetch(code) {
+    // Invalidate even a queued automatic check if the preference changes.
+    if (code === 8) { desktopOptOut++; return; }
+    const consent = desktopOptOut;
     const local = code >= 4;
     const intent = ["discover","manual","automatic","import"][local ? code - 4 : code];
-    queueMicrotask(() => bringDesktop(intent,local).catch(crash));
+    queueMicrotask(() => bringDesktop(intent,local,consent).catch(crash));
   },
   host_view_fetch(attempt, name, n, size) {
     const file = string(name,n);
@@ -142,14 +146,14 @@ async function signedText(bytes,publicKey = releaseSite.key) {
 
 // Each list pins one reader. A failed discovery must never apply an earlier desktop offer.
 let desktopFile, sceneFile;
-async function bringDesktop(intent,local) {
+async function bringDesktop(intent,local,consent) {
   let result = {status:"failed"};
   try {
     if (local) {
-      if (front?.tor === true && releaseSite?.desktopKey) result = await checkDesktopUpdate(null,intent);
+      if (front?.tor === true && releaseSite?.desktopKey) result = await checkDesktopUpdate(null,intent,consent);
     } else {
       requireStandard();
-      if (desktopFile && releaseSite.desktopKey) result = await checkDesktopUpdate(desktopFile,intent);
+      if (desktopFile && releaseSite.desktopKey) result = await checkDesktopUpdate(desktopFile,intent,consent);
     }
   } catch (error) { console.warn(error); }
   call("app_desktop_heard",tab,utf8.encode(result.status),result.release ?? 0,result.target ?? 0);

@@ -53,10 +53,11 @@ async function localDesktopReader(files,key) {
   };
 }
 
-async function checkDesktopUpdate(readFile, intent) {
+async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
   const local = readFile === null;
   const home = front;
   const allowed = () => home && home === front && home.tor === local && !stopped;
+  const cancelled = () => !allowed() || (intent === "automatic" && consent !== desktopOptOut);
   let target = 0;
   const result = status => ({status,release:desktopRunning,target});
   if (!["discover","manual","automatic"].includes(intent) && !(local && intent === "import")) return result("failed");
@@ -65,8 +66,8 @@ async function checkDesktopUpdate(readFile, intent) {
   try {
     const files = intent === "import" ? await chooseDesktopFiles() : null;
     if (intent === "import" && !files) return result("cancelled");
-    return await navigator.locks.request(key,async () => {
-      if (!allowed()) return result("failed");
+    const checked = await navigator.locks.request(key,async () => {
+      if (cancelled()) return result("cancelled");
       // A press consents to the exact signed body last offered in this page.
       // The shared high-water mark can advance independently in another tab.
       const accepted = desktopOffered;
@@ -107,27 +108,49 @@ async function checkDesktopUpdate(readFile, intent) {
       }
       binary ??= await part("desktop.wasm",0);
       data ??= await part("desktop.assets",1);
-      const assets = await stageDesktopAssets(data);
-      if (assets.status !== "ready") return result("restart-required");
-      let core, committed = false;
-      try {
-        if (!allowed()) return result("failed");
-        core = await stageNativeGeneration(binary);
-        if (core.status !== "ready") return result("restart-required");
-        // One synchronous turn, including reversal if either participant refuses.
-        if (!allowed()) return result("failed");
-        if (!core.activate() || !assets.activate()) return result("restart-required");
-        desktopRunning = offer;
-        committed = true;
-        // Nonthrowing retirement hooks run only after both participants commit.
-        core.finalize?.();
-        assets.finalize?.();
-        return result("updated");
-      } finally {
-        if (!committed) {
-          try { assets.rollback(); } finally { core?.rollback?.(); }
-        }
-      }
+      return {binary,data,manifest,offer};
     });
+    if (checked.status) return checked;
+    if (cancelled()) return result("cancelled");
+
+    // Keep the exact verified bytes. Staging and waiting need no origin lock,
+    // and neither may retry a mutable reader or pick up a different offer.
+    const {binary,data,manifest,offer} = checked;
+    const assets = await stageDesktopAssets(data);
+    if (assets.status !== "ready") return result("restart-required");
+    let core, committed = false;
+    try {
+      if (cancelled()) return result("cancelled");
+      core = await stageNativeGeneration(binary);
+      if (core.status !== "ready") return result("restart-required");
+      const deadline = performance.now() + 30000;
+      for (;;) {
+        if (cancelled()) return result("cancelled");
+        if (performance.now() >= deadline) return result("busy");
+        if (!nativeWriterBusy()) {
+          const answer = await navigator.locks.request(key,{ifAvailable:true},lock => {
+            if (!lock) return null;
+            // One synchronous turn. Another tab may have advanced the floor
+            // or a file write may have started since the previous check.
+            if (cancelled() || localStorage.getItem(key) !== manifest || desktopRunning >= offer)
+              return result("cancelled");
+            if (performance.now() >= deadline) return result("busy");
+            if (nativeWriterBusy()) return null;
+            if (!core.activate() || !assets.activate()) return result("restart-required");
+            desktopRunning = offer;
+            committed = true;
+            core.finalize?.();
+            assets.finalize?.();
+            return result("updated");
+          });
+          if (answer) return answer;
+        }
+        await new Promise(resolve => setTimeout(resolve,250));
+      }
+    } finally {
+      if (!committed) {
+        try { assets.rollback(); } finally { core?.rollback?.(); }
+      }
+    }
   } catch { return result("failed"); }
 }

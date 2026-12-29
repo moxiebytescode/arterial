@@ -45,18 +45,37 @@ async function check() {
   const lend = /function lend\([^]*?\n}/.exec(read("web/host/host.js"))[0];
   const history = new Map(), home = {tor:false}, active = new Set();
   const storage = {getItem:k => history.get(k),setItem:(k,v) => history.set(k,v)};
-  let reject = false, stageCount = 0;
+  let reject = false, stageCount = 0, writer = false, held = false, waits = 0, late = false;
+  let contended = false;
+  const locks = {async request(key,options,fn) {
+    assert(!held);
+    if (fn && contended) {
+      assert(options.ifAvailable);
+      contended = false;
+      return fn(null);
+    }
+    held = true;
+    try { return await (fn ?? options)({name:key}); } finally { held = false; }
+  }};
+  let onWait = () => {};
+  const delay = fn => {
+    assert(!held,"writer wait starves other tabs");
+    waits++;
+    onWait();
+    fn();
+  };
   const stage = name => async () => {
     stageCount++;
+    if (late && name === "core") writer = true;
     return {status:"ready",activate() { active.add(name); return !(reject && name === "assets"); },rollback() { active.delete(name); }};
   };
-  const page = () => Function("env","releaseSite","front","navigator","localStorage","wasm","stageNativeGeneration","stageDesktopAssets",`
+  const page = () => Function("env","releaseSite","front","navigator","localStorage","wasm","stageNativeGeneration","stageDesktopAssets","nativeWriterBusy","setTimeout","performance",`
     const text = new TextDecoder(), utf8 = new TextEncoder(), stopped = false;
     ${lend}
     const call = (name,...args) => lend(wasm,name,args);
     ${source}
-    return checkDesktopUpdate;
-  `)({},site,home,{locks:{request:(_,fn) => fn()}},storage,wasm,stage("core"),stage("assets"));
+    return Object.assign(checkDesktopUpdate,{cancel:() => env.host_desktop_fetch(8)});
+  `)({},site,home,{locks},storage,wasm,stage("core"),stage("assets"),() => writer,delay,{now:() => waits*1000});
   let run = page(), reads = [];
   const ask = async (status,changes = {},intent = "automatic",target = 2) => {
     reads = [];
@@ -122,6 +141,33 @@ async function check() {
   run = page();
   await ask("failed");
   assert.deepEqual(reads,["desktop.txt"]);
+  history.clear();
+  active.clear();
+  run = page();
+  writer = true;
+  await ask("busy");
+  assert(waits > 0 && waits <= 120);
+  assert.equal(active.size,0);
+  onWait = () => run.cancel();
+  await ask("cancelled");
+  assert.equal(active.size,0);
+  onWait = () => { home.tor = true; };
+  await ask("cancelled");
+  home.tor = false;
+  await ask("available",{},"discover");
+  onWait = () => { history.set([...history.keys()][0],body.replace("release 2","release 3")); writer = false; };
+  await ask("cancelled",{},"manual");
+  assert.equal(active.size,0);
+  history.clear();
+  await ask("available",{},"discover");
+  late = true;
+  contended = true;
+  const before = waits;
+  onWait = () => { writer = false; };
+  await ask("updated",{},"manual");
+  assert.equal(waits,before + 2);
+  assert.deepEqual(reads,["desktop.txt","desktop.wasm","desktop.assets"]);
+  assert.deepEqual(active,new Set(["core","assets"]));
   if (process.argv[2]) await automatic(process.argv[2],site);
   console.log("desktop release checks passed");
 }

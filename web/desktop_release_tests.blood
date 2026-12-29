@@ -112,3 +112,46 @@ test "desktop release manual install requires a fresh press after republication"
     verify.breaks("install latest", broken.try_explore(.{ name: "manual install" }).verdict,
         .{ op: .Some("manual install"), kind: .Some(.Custom("unconfirmed release")) }).assert_caught()
 }
+
+/// One signed generation, already verified and consented to. Two retry
+/// intervals stand for the bounded timer. A writer and a competing tab can
+/// each become busy again, and cancellation or supersession is irrevocable.
+@derive(Copy, Eq, Hash, Show)
+priv struct DeferredInstall {
+    writer: bool = true, contention: bool = false, authorised: bool = true
+    remaining: u64 = 2, installed: bool = false
+}
+@derive(Copy)
+priv struct WriterRule { broken: bool = false }
+impl verify.Named<str> for WriterRule { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<DeferredInstall, str> for WriterRule {
+    fn init(_m: Self, mut out: Vec<DeferredInstall>) { out.push(DeferredInstall {}) }
+    fn actions(_m: Self, s: DeferredInstall, mut out: Vec<str>) {
+        if !s.installed && s.authorised && s.remaining > 0 {
+            for a in ["writer", "other tab", "cancel", "retry"] { out.push(a.clone()) }
+        }
+    }
+    fn step(m: Self, s: DeferredInstall, a: str) -> Option<DeferredInstall> {
+        let n = s
+        match a {
+            "writer" => n.writer = !s.writer
+            "other tab" => n.contention = !s.contention
+            "cancel" => n.authorised = false
+            _ => if !s.contention && (!s.writer || m.broken) { n.installed = true } else { n.remaining -= 1 }
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: DeferredInstall, mut broken: Vec<verify.FailureId>) {
+        if s.installed && (s.writer || s.contention || !s.authorised || s.remaining == 0) {
+            broken.push(verify.FailureId.invariant("deferred activation", .Custom("unsafe commit")))
+        }
+    }
+}
+
+test "desktop release waits for the writer and exclusive access before committing" {
+    let good = verify.spec<WriterRule, DeferredInstall, str>(WriterRule {})
+    good.try_explore(.{ name: "writer", deadlock: false }).verdict.assert_proved()
+    let broken = verify.spec<WriterRule, DeferredInstall, str>(WriterRule { broken: true })
+    verify.breaks("skip the writer check", broken.try_explore(.{ name: "writer", deadlock: false }).verdict,
+        .{ op: .Some("deferred activation"), kind: .Some(.Custom("unsafe commit")) }).assert_caught()
+}
