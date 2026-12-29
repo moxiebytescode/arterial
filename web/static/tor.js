@@ -107,7 +107,7 @@ function torClient(config, carrier, changed, heard, paused) {
     }
   }
   function attempt(n) {
-    let tor, handle, snapshot, gone = false;
+    let tor, handle, snapshot, generation, gone = false;
     const profile = vault;
     // Disk and the volunteer race. Deliver the result once both the client and
     // the read are ready. Blood ignores it once directory requests are decided.
@@ -166,7 +166,9 @@ function torClient(config, carrier, changed, heard, paused) {
           queueMicrotask(() => event(k,i,data));
         }
       };
-      tor = (await WebAssembly.instantiate(await embeddedModule("tor"),{env:imports})).exports;
+      const loading = embeddedModule("tor");
+      generation = modules.get("tor");
+      tor = (await WebAssembly.instantiate(await loading,{env:imports})).exports;
       if (gone) return;
       tor.__wasm_call_ctors?.();
       handle = invoke("tor_start",utf8.encode(config),random(32),now());
@@ -175,11 +177,12 @@ function torClient(config, carrier, changed, heard, paused) {
       savedRelays = undefined;
     }
     const link = carrier({
-      opened: () => step(1,n),
+      opened: () => { if (!gone) step(1,n); },
       // The relay speaks only after the client does.
-      bytes: data => { if (!handle || !invoke("tor_receive",handle,data,now())) lost(); },
+      bytes: data => { if (gone) return; if (!handle || !invoke("tor_receive",handle,data,now())) lost(); },
       pause: () => { if (handle && !gone) invoke("tor_adrift",handle); if (usable()) paused(true); },
       resume: () => {
+        if (gone) return;
         if (!handle || !invoke("tor_replace",handle)) return lost();
         if (usable()) paused(false);
       },
@@ -187,8 +190,11 @@ function torClient(config, carrier, changed, heard, paused) {
     });
     const self = {
       lost,
+      refresh() {
+        if (generation && generation !== modules.get("tor")) lost();
+      },
       start: () => { start().catch(lost); },
-      tick() { link.tick(); if (handle && !gone && !invoke("tor_receive",handle,empty,now())) lost(); },
+      tick() { if (gone) return; link.tick(); if (handle && !gone && !invoke("tor_receive",handle,empty,now())) lost(); },
       drop() {
         if (gone) return;
         gone = true;
@@ -209,12 +215,16 @@ function torClient(config, carrier, changed, heard, paused) {
   step(0);
   const rest = everySecond(() => {
     step(0);
+    // Pairing owns its transport through receipt or cancellation. A held
+    // caller may also become the profile line after the upgrade.
+    if (torLine?.client === client && !torLine.invite) live?.refresh();
     live?.tick();
     if (stopped) rest();
     else heard(0);
   });
   const ask = (...args) => current?.ask(...args) || 0;
-  return {
+  const client = {
+    refresh: () => live?.refresh(),
     circuits: () => current?.circuits() ?? [],
     get stage() {
       if (ended || current) return "";
@@ -245,4 +255,5 @@ function torClient(config, carrier, changed, heard, paused) {
       step(4);
     }
   };
+  return client;
 }

@@ -42,13 +42,20 @@ function endGuest(at) {
 }
 function endGuests() { for (const at of [...guests.keys()]) endGuest(at); }
 
+// Drain admitted jobs, including those still waiting for worker startup.
+function retireGuests() {
+  for (const guest of guests.values()) {
+    if (!guest.job && guest.generation !== modules.get("evaluator")) endGuest(guest.at);
+  }
+}
+
 // Blood hears of each run once, unless it stopped or replaced it.
 function guestDone(guest, outcome, answer = new Uint8Array()) {
   const {id} = guest.job;
   clearTimeout(guest.timer);
   guest.job = null;
   guest.busy = false;
-  if (outcome === GUEST_LATE || outcome === GUEST_BROKEN) endGuest(guest.at);
+  if (outcome === GUEST_LATE || outcome === GUEST_BROKEN || guest.generation !== modules.get("evaluator")) endGuest(guest.at);
   call("app_guest_done",homes.get(guest.at).tab,id,outcome,answer);
 }
 
@@ -93,7 +100,6 @@ Object.assign(env,{
   host_guest_run(at, id, state, event, source, n) {
     const job = {id,state,event,source:view(source,n).slice()};
     // A run cannot be interrupted, so a newer one needs a new worker. One that still starts takes the newer job.
-    // A committed update retires an old worker only when the next run arrives.
     const prior = guests.get(at);
     if (prior && (prior.busy || prior.generation !== modules.get("evaluator"))) endGuest(at);
     let guest = guests.get(at);
