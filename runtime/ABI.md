@@ -1,7 +1,7 @@
 # Evaluator ABI, version 1
 
 `build/blood-evaluator.wasm` takes Blood source text and runs one frame of it. It is built from Blood's own compiler.
-`runtime/build` makes it after `./setup`, and does nothing if nothing changed. `runtime/check` tests it.
+`runtime/build` makes it after `./setup`, and does nothing if nothing changed. `runtime/check` tests it, also in Chrome.
 
 ## Imports
 
@@ -80,6 +80,8 @@ A trap names the place where the program was, and the step limit at least the fu
 | --- | --- |
 | Source | 65,536 bytes |
 | Functions | 64 |
+| Loops and branches in one function | 256 |
+| Loops and branches in the source | 1,024 |
 | Steps in one frame | 100,000 |
 | Memory of the running program | 16 MiB |
 | Nodes, `ui.end()` included | 256 |
@@ -87,6 +89,9 @@ A trap names the place where the program was, and the step limit at least the fu
 | One label | 1,024 bytes |
 | All labels | 32,768 bytes |
 | Messages | 8, of 1,024 bytes each |
+
+Loops and branches are `if`, `match`, `for`, `while`, `loop`, `&&`, `||`, `?` and `??`. The compiler's work on a function
+grows with the square of them. A function can lower its own number of steps with `@budget`, not raise it.
 
 ## State
 
@@ -97,6 +102,10 @@ The evaluator keeps nothing between calls. The caller holds the source and the s
 3. With status 0 keep the new state and draw the frame. Otherwise keep the old state and the old frame, and show the messages.
 4. To draw again without a press, use event 0. The caller decides if edited source starts at state 0 or keeps the state.
 
-The step limit covers only the running program, not the compiler. Run the module in a Worker, and end the Worker if an
-answer takes too long. The memory ends at 256 MiB: `blood_alloc` then answers 0, and a call that needs more throws. If a call
-throws, drop the instance and make a new one. Neither loses the source or the state.
+The step limit covers only the running program, not the compiler. The largest sources in `runtime/check` take up to about
+2 seconds and 128 MiB in Chrome on a busy machine, and there may be slower ones. Run the module in a Worker, and end the
+Worker if an answer takes too long.
+
+The stack has 16 MiB below all other memory, so a call that needs more throws and overwrites nothing. The memory ends at
+256 MiB: `blood_alloc` then answers 0, and a call that needs more throws. If a call throws, drop the instance and make a
+new one. Neither loses the source or the state.

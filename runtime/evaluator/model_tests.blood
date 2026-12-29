@@ -280,3 +280,86 @@ test "functions call each other in any order, and circles are refused" {
     l.one_pass = true
     verify.breaks("reads the text once", spec.try_conform(space, mut l, .{ name: "calls" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
 }
+
+// Four: limits. Each may be reached and none passed, whatever else the app uses up. The first one that is passed answers.
+
+@derive(Copy, Eq, Hash, Show)
+enum Limit { Source, Memory, Labels, Steps }
+
+/// Of the source's length and the labels: 0 little, 1 all that ABI.md allows, 2 one byte more. Of the memory and the steps: 0 little,
+/// 1 without an end. `status` is the promise.
+@derive(Copy, Eq, Hash, Show)
+struct Use { source: u64, memory: u64, labels: u64, steps: u64, status: u32 }
+
+const LITTLE: Use = Use { source: 0, memory: 0, labels: 0, steps: 0, status: 0 }
+
+fn more(u: Use, a: Limit) -> Use {
+    let n = u
+    match a {
+        .Source => n.source = std.num.min(u.source + 1, 2)
+        .Memory => n.memory = 1
+        .Labels => n.labels = std.num.min(u.labels + 1, 2)
+        .Steps => n.steps = 1
+    }
+    n
+}
+
+@derive(Copy)
+struct Limits {}
+
+impl verify.Named<Limit> for Limits { fn action_name(_m: Self, a: Limit) -> str { "$a" } }
+
+impl verify.Model<Use, Limit> for Limits {
+    fn init(_m: Self, mut out: Vec<Use>) { out.push(LITTLE) }
+    fn actions(_m: Self, _s: Use, mut out: Vec<Limit>) {
+        for a in [Limit.Source, .Memory, .Labels, .Steps] { out.push(a) }
+    }
+    fn step(_m: Self, s: Use, a: Limit) -> Option<Use> {
+        let n = more(s, a)
+        // The app below takes memory and labels before it loops.
+        n.status = if n.source == 2 || n.memory == 1 || n.labels == 2 { 5 } else if n.steps == 1 { 4 } else { 0 }
+        .Some(n)
+    }
+}
+
+/// `forgets` stands for an evaluator without that limit: it never gets to see that the app passes it.
+@derive(Copy)
+struct Glutton { s: Use, forgets: Option<Limit> = .None }
+
+fn hungry(u: Use) -> str {
+    let app = "fn app(state: u64, event: u64) -> u64 {\n"
+    if u.memory == 1 { app.push("let i = 0u64\nwhile i < 1000 { let x = [event; 60000]; i += x[1] + 1 }\n") }
+    if u.labels > 0 { app.push("for i in 0..32 { ui.text(\"${std.text.repeat("x", 1024)}\") }\n") }
+    if u.labels == 2 { app.push("ui.text(\"x\")\n") }
+    if u.steps == 1 { app.push("while true {}\n") }
+    app.push("state }")
+    if u.source > 0 { app.push(std.text.repeat(" ", 65535 + u.source - app.len())) }
+    app
+}
+
+impl verify.Sut<Use, Limit> for Glutton {
+    fn reset(mut g: Self) { g.s = LITTLE }
+    fn apply(mut g: Self, a: Limit) fails { verify.Refused } {
+        g.s = more(g.s, a)
+        let seen = g.s
+        match g.forgets {
+            .Some(.Source) => seen.source = std.num.min(seen.source, 1)
+            .Some(.Memory) => seen.memory = 0
+            .Some(.Labels) => seen.labels = std.num.min(seen.labels, 1)
+            .Some(.Steps) => seen.steps = 0
+            .None => ()
+        }
+        g.s.status = answer(std.bytes.of_str(hungry(seen)), 0, 0).status.code()
+    }
+    fn observe(g: Self) -> Use { g.s }
+}
+
+test "every limit may be reached and none passed" {
+    let spec = verify.spec<Limits, Use, Limit>(Limits {})
+    let g = Glutton { s: LITTLE }
+    conforms(spec, mut g, "limits").assert_proved()
+    for forgets in [Limit.Source, .Memory, .Labels, .Steps] {
+        g.forgets = .Some(forgets)
+        verify.breaks("forgets $forgets", conforms(spec, mut g, "limits"), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

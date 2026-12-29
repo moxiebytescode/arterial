@@ -1,7 +1,7 @@
 #!/bin/sh
 # Writes build/blood-evaluator.wasm: Blood's own compiler and interpreter with runtime/evaluator in front. ABI.md describes it.
 # Run ./setup first. The first run downloads the compiler's source at the commit that package.lock names. A run that
-# finds nothing changed does nothing. `runtime/build test` runs the models and tests instead, for runtime/check.
+# finds nothing changed does nothing. `runtime/build test BROWSER` then also runs the models and tests, for runtime/check.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -11,6 +11,7 @@ root=$PWD
 blood=$root/.toolchain/blood-$VERSION/blood
 tree=$root/.toolchain/blood-source-$VERSION
 out=$root/build/blood-evaluator.wasm
+if [ "${1:-}" = test ]; then : "${2:?expected a browser}"; fi
 die() { echo "runtime/build: $*" >&2; exit 1; }
 sum() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 
@@ -30,7 +31,7 @@ source_ok() { [ -d "$tree/.git" ] && git -C "$tree" diff --quiet "$COMMIT" -- LI
 fresh() { source_ok && [ -f "$out" ] && [ "$(cat "$out.inputs" 2>/dev/null)" = "$inputs $(sum "$out" | cut -d ' ' -f 1)" ]; }
 if [ "${1:-}" != test ] && fresh; then exit 0; fi
 
-# One at a time: builds and tests share the source tree.
+# One at a time: builds and tests share the source tree, and the tests are about the module that was just built.
 mkdir -p build
 lock=$root/.toolchain/evaluator.lock
 waited=0
@@ -64,23 +65,29 @@ cp runtime/adapters/check.blood "$tree/compiler/check/guest.blood"
 cp runtime/adapters/own.blood "$tree/compiler/own/guest.blood"
 cp -R runtime/evaluator "$tree/evaluator"
 cp -R runtime/module "$tree/evaluator_file"
-echo 'Workspace { members: ["std", "compiler", "pkg/verify", "pkg/diff", "pkg/binfmt", "pkg/core", "evaluator", "evaluator_file"] }' >"$tree/workspace.blood"
-if [ "${1:-}" = test ]; then
-    export BLOOD_NO_VERDICT_CACHE=1 BLOOD_DB="$root/.toolchain/evaluator-tests"
-    cd "$tree"
-    "$blood" test evaluator evaluator_file --dev
-    "$blood" run evaluator_file.main -- "$out"
-    exit 0
+cp -R runtime/browser "$tree/evaluator_browser"
+mkdir "$tree/evaluator_e2e"
+mv "$tree/evaluator_browser/driver.package" "$tree/evaluator_e2e/package.blood"
+cp e2e/browser.blood "$tree/evaluator_e2e/"
+echo 'Workspace { members: ["std", "compiler", "pkg/verify", "pkg/diff", "pkg/binfmt", "pkg/core", "evaluator", "evaluator_file", "evaluator_browser", "evaluator_e2e"] }' >"$tree/workspace.blood"
+if ! fresh; then
+    # Its own store, so it can run beside the other builds. Blood does not see what the linker wrapper runs or adds, so
+    # the store is named after both.
+    store=$root/.toolchain/evaluator-store-$(sum runtime/link "$(command -v "$linker")" | sum | cut -c 1-16)
+    # A failed build leaves the old module, which no longer matches its inputs.
+    (cd "$tree" && BLOOD_DB="$store" ARTERIAL_WASM_LD="$linker" BLOOD_WASM_LD="$root/runtime/link" "$blood" build evaluator.run --emit cdylib --target wasm32-unknown-unknown -o "$out.new" >"$root/build/blood-evaluator.log" 2>&1) || {
+        cat build/blood-evaluator.log >&2
+        die "the build failed"
+    }
+    mv "$out.new" "$out"
+    echo "$inputs $(sum "$out" | cut -d ' ' -f 1)" >"$out.inputs"
 fi
+[ "${1:-}" = test ] || exit 0
 
-# Its own store, so it can run beside the other builds. Blood does not see what the linker wrapper runs or adds, so the
-# store is named after both.
-export BLOOD_DB="$root/.toolchain/evaluator-store-$(sum runtime/link "$(command -v "$linker")" | sum | cut -c 1-16)"
-export ARTERIAL_WASM_LD="$linker"
-# A failed build leaves the old module, which no longer matches its inputs.
-(cd "$tree" && BLOOD_WASM_LD="$root/runtime/link" "$blood" build evaluator.run --emit cdylib --target wasm32-unknown-unknown -o "$out.new" >"$root/build/blood-evaluator.log" 2>&1) || {
-    cat build/blood-evaluator.log >&2
-    die "the build failed"
-}
-mv "$out.new" "$out"
-echo "$inputs $(sum "$out" | cut -d ' ' -f 1)" >"$out.inputs"
+export BLOOD_NO_VERDICT_CACHE=1 BLOOD_DB="$root/.toolchain/evaluator-tests"
+pages=$(mktemp -d)
+trap 'rm -rf "$lock" "$pages"' EXIT
+cd "$tree"
+"$blood" run evaluator_file.main -- "$out"
+"$blood" test evaluator evaluator_file --dev
+"$blood" run evaluator_browser.main -- "$2" "$out" "$pages"

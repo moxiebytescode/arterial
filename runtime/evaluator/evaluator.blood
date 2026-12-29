@@ -24,16 +24,68 @@ fn trap_text(kind: compiler.BirTrapKind, detail: str) -> str {
         .BoundsCheck => "an index outside of its list"
         .Utf8Boundary => "a text was cut inside a character"
         .HostDepthLimit => "too many functions called each other"
+        .HeapBudgetExceeded => "it took more memory than its own @budget allows"
         .AssertionFailed => "an assertion failed"
         _ => "a trap"
     }
     if detail == "" { "The app stopped: $why." } else { "The app stopped: $why ($detail)." }
 }
 
+/// Whether a run ended because a value needs more memory than the interpreter hands out. Some of its own limits are
+/// tighter than `MOST_MEMORY`.
+fn is_memory(gap: str) -> bool {
+    let parts = ["VM byte cap", "VM allocation cap", "materialization limit", "byte limit", "exceeds VM limit", "VM work cap"].to_vec()
+    parts.any({ part => gap.contains(part) })
+}
+
+/// The loops and branches that a token begins.
+fn branches(t: blood.LexToken) -> u64 {
+    match t.kind {
+        .Keyword { k: .If | .For | .While | .Loop | .Match } => 1
+        .Punct { p: .And | .Or | .Coalesce | .Question } => 1
+        // Code inside a text counts too, rather too much of it than too little.
+        .Quoted => {
+            if !t.text.contains("$${") { return 0 }
+            let n = 0u64
+            for word in ["if", "for", "while", "loop", "match", "&&", "||", "?"] { n += t.text.split(word).len() - 1 }
+            n
+        }
+        _ => 0
+    }
+}
+
+/// Refuses a source that could take the compiler too long, or past the end of its memory or stack. Its work on a
+/// function grows with the square of the loops and branches in it, and it has no limit of its own.
+fn check_size(src: str) fails { Fault } {
+    // The parser says what is wrong with a source that has no tokens.
+    let .Some(tokens) = (try blood.parse_lex_for_parse(src)).ok() else { return }
+    let all = 0u64
+    let here = 0u64
+    let depth = 0u64
+    let start = 0u64
+    for t in tokens {
+        match t.kind {
+            .Keyword { k: .Fn } => if depth == 0 { start = t.span.lo.to_u64(); here = 0 }
+            .Punct { p: .LBrace } => depth += 1
+            .Punct { p: .RBrace } => depth = std.u64.saturating_sub(depth, 1)
+            _ => ()
+        }
+        let n = branches(t)
+        here += n
+        all += n
+        if here <= MOST_BRANCHES && all <= MOST_ALL_BRANCHES { continue }
+        let at = blood.drive_core.byte_to_line_col(src, start)
+        let text = if here > MOST_BRANCHES { "A function has at most $MOST_BRANCHES loops and branches. Split this one." }
+            else { "An app has at most $MOST_ALL_BRANCHES loops and branches." }
+        fail Fault { status: .Limit, messages: [Message { line: at.line.to_u32(), column: at.col.to_u32(), text }] }
+    }
+}
+
 /// Runs `src` once: the next state and the ui calls, not yet checked as a frame.
 fn run_once(src: [u8], state: u64, event: u64) -> (u64, Vec<Node>) fails { Fault } {
     if src.len > MOST_SOURCE { fail Fault.of(.Limit, "The source has at most $MOST_SOURCE bytes.") }
     let text = try { std.text.from_utf8_slice(src)? } catch { _ => fail Fault.of(.Refused, "The source is not UTF-8.") }
+    check_size(text)?
     let p = build(text)?
     let h = blood.eval.heap_new()
     h.recorded = p.recorded.clone()
@@ -44,16 +96,20 @@ fn run_once(src: [u8], state: u64, event: u64) -> (u64, Vec<Node>) fails { Fault
         let a = blood.eval.eval_run(p.module, p.entry, [.Bits { bits: state }, .Bits { bits: event }], mut h, blood.eval.EvalRun { budget, ptr_width: .B32 })?
         blood.eval.eval_bits(a.value)?
     } catch {
-        blood.eval.Trap { kind, detail, func, site, .. } => {
+        blood.eval.Trap { kind, detail, func, site, steps } => {
             let (line, column) = if func.to_u64() < p.places.len() { p.places[func.to_u64()].at(blood.prove.origin_site(site)) } else { (0u32, 0u32) }
             let long = kind is .StepBudgetExceeded
-            let text = if long { "The app took more than $MOST_STEPS steps." } else { trap_text(kind, detail) }
+            // A function may carry a smaller `@budget` of its own.
+            let text = if !long { trap_text(kind, detail) }
+                else if steps > MOST_STEPS { "The app took more than $MOST_STEPS steps." }
+                else { "The app took more steps than its own @budget allows." }
             fail Fault { status: if long { .TooLong } else { .Trapped }, messages: [Message { line, column, text }] }
         }
         blood.eval.Gap { what } => {
             if what == blood.eval.RECORDED_CALLS { fail Fault.of(.Limit, "A frame has at most $MOST_NODES ui calls.") }
             if what == blood.eval.RECORDED_BYTES { fail Fault.of(.Limit, "All labels of a frame together have at most $MOST_LABELS bytes.") }
-            if what.starts_with("VM byte cap") || what.starts_with("VM allocation cap") { fail Fault.of(.Limit, "The app used too much memory.") }
+            if what.starts_with("VM buffer copy cap") { fail Fault.of(.Limit, "The app copied more than its own @budget allows.") }
+            if is_memory(what) { fail Fault.of(.Limit, "The app used too much memory.") }
             fail Fault.of(.Unsupported, "This app cannot run here: $what")
         }
     }
