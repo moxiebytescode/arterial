@@ -367,8 +367,11 @@ function manageCommunities() {
       dialog.close();
       showHome(home);
       $("communities").querySelector("[aria-current]").focus();
-    } catch (error) { crash(error); }
-    finally { busy = $("addSave").disabled = $("closeAdding").disabled = false; }
+    } catch (error) { if (!stopped) crash(error); }
+    finally {
+      busy = false;
+      if (!stopped) $("addSave").disabled = $("closeAdding").disabled = false;
+    }
   }
   document.addEventListener("click", event => {
     const button = event.target.closest("button");
