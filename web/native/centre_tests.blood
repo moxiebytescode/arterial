@@ -1,0 +1,112 @@
+/// Files without an entry, and the directory in a wide window: what they say stands in the middle, as in the page of HTML.
+namespace arterial.native
+
+/// The promise: whichever empty place is open and whatever size the window gets, its contents are in the middle, or begin
+/// at the top if the window is too low for them. It knows sizes, not boxes.
+@derive(Copy, Eq, Hash, Show)
+priv enum Bare { Mine, Recent, Search }
+@derive(Copy, Eq, Hash, Show)
+priv enum Stands { Middle, Top, Astray }
+@derive(Copy, Eq, Hash, Show)
+priv struct Hollow { place: Bare, w: u32, h: u32, stands: Stands }
+@derive(Copy)
+priv struct HollowRule {}
+impl verify.Named<str> for HollowRule { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<Hollow, str> for HollowRule {
+    fn init(_m: Self, mut out: Vec<Hollow>) { out.push(Hollow { place: .Mine, w: 1000, h: 900, stands: .Middle }) }
+    fn actions(_m: Self, _s: Hollow, mut out: Vec<str>) { for a in ["mine", "recent", "search", "320", "700", "1000", "1201", "low", "tall"] { out.push(a.clone()) } }
+    fn step(_m: Self, s: Hollow, a: str) -> Option<Hollow> {
+        let n = s
+        match a {
+            "mine" => n.place = .Mine, "recent" => n.place = .Recent, "search" => n.place = .Search
+            "low" => { n.h = 260; n.stands = .Top }
+            "tall" => { n.h = 900; n.stands = .Middle }
+            _ => n.w = (std.num.parse_u64(a) ?? 0).to_u32()
+        }
+        .Some(n)
+    }
+}
+
+priv fn hollow(s: Hollow, told: ui.Size) -> Option<FilesGlass> {
+    let g = FilesGlass.open("Ada", ["Ada", "Grace"], .Files, s.w.to_f32(), s.h.to_f32())?
+    match s.place { .Mine => {}, .Recent => g.act("files-dir", "recent"), .Search => g.act("files-search", "nowhere") }
+    g.size = told
+    g.paint()
+    .Some(g)
+}
+
+/// Where the drawn parts of the pane are. All of them have to agree.
+priv fn stands(g: FilesGlass, w: f32) -> Stands {
+    let left: f32 = if w < 690.0 { 0.0 } else if w < 930.0 { 160.0 } else { 186.0 }
+    let middle = left + (w - left) / 2.0
+    let decl = g.scene.slab.v.decl
+    let .Some(at) = decl.find(ui.Id.root().child("files").child("work").child("browser").child("nothing")) else { return .Astray }
+    let boxes = g.scene.slab.shown.presented
+    let room = boxes[at.to_u64()]
+    let (top, bottom, parts) = (room.y + room.h, room.y, 0u64)
+    // The leaves inside: the drawing, each line of text and the button.
+    for i in (at.to_u64() + 1)..decl.end[at.to_u64()].to_u64() {
+        let r = boxes[i]
+        if decl.end[i].to_u64() != i + 1 || r.w < 1.0 || r.h < 1.0 { continue }
+        if (r.x + r.w / 2.0 - middle).abs() > 1.0 { return .Astray }
+        top = std.f32.min(top, r.y)
+        bottom = std.f32.max(bottom, r.y + r.h)
+        parts += 1
+    }
+    if parts < 3 { return .Astray }
+    let (above, below) = (top - room.y, room.y + room.h - bottom)
+    if above >= 0.0 && (above - below).abs() <= 2.0 { return .Middle }
+    if above >= 0.0 && above < 40.0 && below < above { return .Top }
+    .Astray
+}
+
+/// `late` is a loop that tells the pane the size that the window had at first.
+priv struct AtHollow { s: Hollow, late: bool }
+impl verify.Sut<Hollow, str> for AtHollow {
+    fn reset(mut t: Self) { t.s = Hollow { place: .Mine, w: 1000, h: 900, stands: .Middle } }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        // Only what somebody did. Where things stand is read from the canvas.
+        match a {
+            "mine" => t.s.place = .Mine, "recent" => t.s.place = .Recent, "search" => t.s.place = .Search
+            "low" => t.s.h = 260, "tall" => t.s.h = 900
+            _ => t.s.w = (std.num.parse_u64(a) ?? 0).to_u32()
+        }
+    }
+    fn observe(t: Self) -> Hollow {
+        let told = if t.late { ui.Size { w: 1000.0, h: 900.0 } } else { ui.Size { w: t.s.w.to_f32(), h: t.s.h.to_f32() } }
+        let .Some(g) = hollow(t.s, told) else { return Hollow { stands: .Astray, ..t.s } }
+        Hollow { stands: stands(g, t.s.w.to_f32()), ..t.s }
+    }
+}
+test "what an empty folder says stands in the middle, or at the top if there is no room" {
+    let spec = verify.spec<HollowRule, Hollow, str>(HollowRule {})
+    let space = spec.explore(.{ name: "an empty folder", deadlock: false })
+    let begin = Hollow { place: .Mine, w: 1000, h: 900, stands: .Middle }
+    let t = AtHollow { s: begin, late: false }
+    spec.try_conform(space, mut t, .{ name: "an empty folder" }).assert_proved()
+    t.late = true
+    verify.breaks("the pane does not hear of a new size", spec.try_conform(space, mut t, .{ name: "an empty folder" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+/// Whether the column of the directory has as much room on its left as on its right.
+priv fn balanced(w: f32, told: f32) -> bool {
+    let .Some(g) = FilesGlass.open("Ada", ["Ada", "Grace"], .Directory, w, 700.0) else { return false }
+    g.size = ui.Size { w: told, h: 700.0 }
+    g.paint()
+    let decl = g.scene.slab.v.decl
+    for i in 0..decl.id.len() {
+        if g.scene.a11y.speak(decl.id[i]).starts_with("List me, ") && g.scene.rect_of(decl.id[i]) is .Some(b) {
+            // The button ends 16 points and a line before the column does, which has a border of its own.
+            let pad: f32 = if w < 560.0 { 16.0 } else { 24.0 }
+            let column = std.f32.min(w, 720.0) - 2.0 * pad
+            let edge = if w < 560.0 { b.x - 16.0 } else { b.x + b.w + 16.0 - column }
+            return (edge - (w - column) / 2.0).abs() <= 2.0
+        }
+    }
+    false
+}
+test "the directory keeps to the middle of a wide window" {
+    for w in [340.0f32, 560.0, 720.0, 900.0, 1400.0] { assert balanced(w, w) }
+    // A pane that still has the size from before a window grew.
+    assert !balanced(1400.0, 720.0)
+}
