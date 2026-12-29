@@ -1,0 +1,126 @@
+/// The Tor button and its panel, pressed on the whole desktop.
+namespace arterial.native
+
+fn desk_onion(state: str) -> arterial.web.OnionWords {
+    let (icon, label, title, detail, retry, time): (str, str, str, str, str, str) = match state {
+        "connected" => ("connected", "Nobody else here", "Connected to Tor", "Messages wait here.", "Leave this tab open.", "Tor connected for 0:09")
+        _ => ("connecting", "Connecting", "Connecting to Tor", "That can take a minute.", "Arterial keeps trying.", "Trying for 0:09")
+    }
+    arterial.web.OnionWords { icon: icon.clone(), label: label.clone(), count: "", title: title.clone(), detail: detail.clone(), retry: retry.clone(), time: time.clone() }
+}
+
+/// `link` is what the page says: standard, connecting, stuck or connected. `lid` is what lies over the windows, `offers`
+/// what the panel lets somebody do, and `tried` whether the last press asked for another attempt.
+@derive(Eq, Hash, Show)
+struct TorRoom { link: str, lid: str, says: str, offers: Vec<str>, tried: bool }
+@derive(Copy)
+struct TorRule {}
+const TOR_LINKS: [str; 4] = ["standard", "connecting", "stuck", "connected"]
+fn TorRoom.settled(move s: TorRoom) -> TorRoom {
+    if s.link == "standard" && s.lid == "tor" { s.lid = "" }
+    s.offers = []
+    s.says = ""
+    if s.lid == "tor" {
+        s.says = if s.link == "connected" { "Connected to Tor" } else { "Connecting to Tor" }
+        s.offers.push("About connections")
+        if s.link == "stuck" { s.offers.push("Retry Tor") }
+    }
+    s
+}
+impl verify.Named<str> for TorRule { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<TorRoom, str> for TorRule {
+    fn init(_m: Self, mut out: Vec<TorRoom>) { out.push(TorRoom { link: "standard", lid: "", says: "", offers: [], tried: false }) }
+    fn actions(_m: Self, s: TorRoom, mut out: Vec<str>) {
+        for l in TOR_LINKS { if l != s.link { out.push(l.clone()) } }
+        if s.lid == "" { if s.link != "standard" { out.push("chip") } } else { out.push("escape"); out.push("beside") }
+        if s.offers.contains("Retry Tor") { out.push("retry") }
+        if s.lid == "tor" { out.push("about") }
+    }
+    fn step(_m: Self, before: TorRoom, a: str) -> Option<TorRoom> {
+        let s = before.clone()
+        s.tried = a == "retry"
+        match a { "chip" => s.lid = "tor", "about" => s.lid = "help", "escape" | "beside" => s.lid = "", "retry" => {}, _ => s.link = a.clone() }
+        .Some(s.settled())
+    }
+}
+struct TorCheck { fresh: arterial.web.Shell, page: DeskPage }
+impl verify.Sut<TorRoom, str> for TorCheck {
+    fn reset(mut t: Self) {
+        t.page.s = t.fresh.clone()
+        t.page.d = Desktop {}
+        t.page.facts = Facts {}
+        t.page.asked = []
+        t.page.ui = ui.web.Surface.open<Msg>(t.page.size.w, t.page.size.h, true)
+        t.page.look()
+    }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        t.page.asked = []
+        match a {
+            "chip" => { let .Some(c) = t.page.controls().find({ c => c.name.starts_with("Tor: ") }) else { fail verify.Refused {} }; assert t.page.press(c.name) }
+            "escape" => t.page.key(ui.engine.HOST_KEY_ESCAPE)
+            // Below the bar, at the left.
+            "beside" => { t.page.hand(ui.engine.EV_DOWN, 4.0, 60.0); t.page.hand(ui.engine.EV_UP, 4.0, 60.0) }
+            "about" => assert t.page.press("About connections")
+            "retry" => assert t.page.press("Retry Tor")
+            _ => {
+                t.page.facts.onion = if a == "standard" { .None } else { .Some(desk_onion(a)) }
+                t.page.facts.stage = if a == "connecting" || a == "stuck" { "Looking for a volunteer" } else { "" }
+                t.page.facts.retry = a == "stuck"
+            }
+        }
+        t.page.look()
+        t.page.look()
+    }
+    fn observe(t: Self) -> TorRoom {
+        let all = t.page.controls()
+        let lid = match t.page.d.over { .Tor => "tor", .Help(_) => "help", .Nothing => "", _ => "other" }
+        let link = if t.page.facts.onion is .Some(o) { if o.icon == "connected" { "connected" } else if t.page.facts.retry { "stuck" } else { "connecting" } } else { "standard" }
+        let drawn = ""
+        for r in t.page.ui.runs { drawn.push(desk_words(t.page.ui.win.slab.v.decl.bytes, r.byte_off, r.byte_len)); drawn.push(" ") }
+        let says = ""
+        for w in ["Connected to Tor", "Connecting to Tor"] { if drawn.contains(w) { says = w.clone() } }
+        if lid == "tor" && link != "standard" {
+            for w in ["9", if link == "connected" { "Leave this" } else { "Looking for" }] { assert drawn.contains(w) }
+            assert drawn.contains("Looking for") == (link != "connected")
+        }
+        if all.find({ c => c.name.starts_with("Tor: ") }) is .Some(c) { assert c.flags & arterial.native.look.EXPANDABLE != 0 && (c.flags & ui.EXPANDED != 0) == (lid == "tor") }
+        for c in all { if c.name == "Retry Tor" || c.name == "About connections" { assert c.at.x >= 0.0 && c.at.x + c.at.w <= t.page.size.w && c.at.y + c.at.h <= t.page.size.h } }
+        let offers: Vec<str> = []
+        for w in ["About connections", "Retry Tor"] { if all.any({ c => c.name == w }) { offers.push(w.clone()) } }
+        TorRoom { link: link.clone(), lid: lid.clone(), says, offers, tried: t.page.asked.contains("tor-retry ") }
+    }
+}
+fn tor_replay(w: f32, h: f32, slip: str) -> verify.Proof<str> needs { std.test.Asserts } fails { arterial.port.Unavailable, std.Malformed } {
+    let spec = verify.spec<TorRule, TorRoom, str>(TorRule {})
+    let space = spec.explore(.{ name: "tor panel", deadlock: true })
+    let page = DeskPage.open(w, h)?
+    page.slip = slip.clone()
+    page.real = true
+    let t = TorCheck { fresh: page.s.clone(), page }
+    spec.try_conform(space, mut t, .{ name: "tor panel" })
+}
+test "the Tor button opens its panel, which offers a retry only while one can start" { for (w, h) in [(1400.0f32, 900.0f32), (390.0, 844.0), (320.0, 568.0), (700.0, 320.0)] { tor_replay(w, h, "")?.assert_proved() } }
+test "a retry that is always offered must be noticed" { verify.breaks("a retry is always there", tor_replay(1400.0, 900.0, "a retry is always there")?, .{ kind: .Some(.ConformDrift) }).assert_caught() }
+test "a Tor panel over a community without Tor must be noticed" { verify.breaks("the panel outlives its community", tor_replay(1400.0, 900.0, "the panel outlives its community")?, .{ kind: .Some(.ConformDrift) }).assert_caught() }
+test "a Tor panel that Escape leaves open must be noticed" { verify.breaks("the menu stays", tor_replay(390.0, 844.0, "the menu stays")?, .{ kind: .Some(.ConformDrift) }).assert_caught() }
+
+test "the keyboard goes into the Tor panel and comes back to its button" {
+    for (w, h) in [(1400.0f32, 900.0f32), (390.0, 844.0)] {
+        let p = DeskPage.open(w, h)?
+        p.real = true
+        p.facts.onion = .Some(desk_onion("stuck"))
+        p.facts.retry = true
+        p.look()
+        assert p.enter("Tor: Connecting") && p.at() == "About connections"
+        // Another attempt leaves the panel open, and the keyboard on its button.
+        assert p.enter("Retry Tor") && p.asked.contains("tor-retry ") && p.d.over is .Tor && p.at() == "Retry Tor"
+        p.key(ui.engine.HOST_KEY_ESCAPE)
+        p.look()
+        assert p.d.over is .Nothing && p.at() == "Tor: Connecting"
+        // Help comes in place of the panel, and also leads back to it.
+        assert p.enter("Tor: Connecting") && p.enter("About connections") && p.d.over == .Help("Connection")
+        p.key(ui.engine.HOST_KEY_ESCAPE)
+        p.look()
+        assert p.at() == "Tor: Connecting"
+    }
+}

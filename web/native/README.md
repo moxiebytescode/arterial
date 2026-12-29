@@ -59,8 +59,8 @@ Areas: `gate`, `chat`, `files`, `dialog`, `side`, `shell`. `answer.home` is the 
 
 `desktop.blood` draws the wallpaper, bar, communities, windows and dock, and before joining a panel under the windows that
 says what the community waits for. `desktop_plan.blood` holds the `Desktop` of the tab: where the parts lie, the window under the hand, how far a
-phone's list of communities is pushed along, and what lies over the windows (`Over`: the member's menu, the alerts or
-Help, one at a time). `desktop_focus.blood` says where the keyboard goes. Each step:
+phone's list of communities is pushed along, and what lies over the windows (`Over`: the member's menu, the alerts,
+the Tor panel of `tor_panel.blood` or Help, one at a time). `desktop_focus.blood` says where the keyboard goes. Each step:
 
 1. `d.fit(mut s, window, vp, facts)`, before drawing. Without a profile, `d.fit_alone(vp, facts)`.
 2. All layers are children of one `v.stack` that fills the scene, in this order: `desktop`, which draws each pane;
