@@ -231,13 +231,15 @@ What a tab behind a home router needs, from the reference client, broker and pro
 
 | Need | What the page does | Checked by |
 | --- | --- | --- |
-| An address the volunteer can send to | Waits up to 5 s for STUN, then sends the offer with the public address | `web/check-offer` in Chrome and Firefox, `web/snow_tests.blood` |
+| An address the volunteer can send to | On the first attempt sends the offer as soon as STUN finds a public UDP mapping. Retries gather all candidates for up to 5 s. | `web/check-offer` in Chrome and Firefox, `web/snow_tests.blood` |
 | A volunteer that suits the router | Claims an open router first. After a volunteer that could not be reached it says `unknown` and gets one that everybody can reach. If there is none, it takes any again. Only the last step differs from the reference | Both |
 | Time | 15 s for the broker, 10 s to connect, 10 s between the starts of two tries, 90 s for the first volunteer | `web/snow_tests.blood`, `web/reconnect_tests.blood` |
 | Slow lines | Repeats follow the round trip, which is measured afresh for each volunteer. While there is none, no relay is blamed for silence (`tor/refresh_tests.blood`). On a simulated line of 100 kB/s and 300 ms each way, 600 kB took 6.5 s and 615 kB on the wire. With the earlier fixed 500 ms it took 51 s and 9.8 MB, and at 30 kB/s it did not finish in 200 s | `tor/patience_tests.blood` |
 | More than one STUN server | Asks two for each try and others for the next | `web/network_tests.blood` |
 
 `web/check-offer` replaces the broker inside the page and answers STUN with a made-up public address, to which nothing is sent. It needs no Tor. `web/check tor` runs it first.
+
+On 29 December 2026, in five fresh Chrome profiles per build with one local STUN server answering and one silent, median time from peer creation to the first broker request fell from 5,011 ms to 22 ms. From clicking Create to that request it fell from 5,167 ms to 181 ms. This fixture measures offer preparation only. A broker match, the Tor directory, publication and delivery still take additional time.
 
 Only a real connection can show:
 
