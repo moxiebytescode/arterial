@@ -2,7 +2,7 @@
 
 These results come from one Linux x86-64 virtual machine with 8 cores, Blood 0.0.24, Chrome for Testing 159.0.8154.112 and Firefox 162.0.2, both in headless mode.
 
-See [the experimental baseline](baseline.md) for the newer encrypted stores, browser peers, app permissions and Tor communities.
+Start with the [community guide](baseline.md) for user workflows. See [native browser coverage](native-ui-parity.md) for the canvas desktop and [GitHub checks](#github) for the release process.
 
 ## The delivery model
 
@@ -752,7 +752,7 @@ Every run checks secrets, scripts, types, lint, both Blood test modes and both
 browsers. Blood verdict reuse is off. Main saves compiled artifacts, pull requests
 can restore them, and version tags start from scratch.
 
-Replay, web and Tor tests compile in separate jobs. A fourth job lists every
+Replay, web and Tor tests compile in separate jobs. Each job selects exact test names so a native Tor test cannot also match the Tor package by substring. A fourth job lists every
 non-tape test and runs all remaining packages, including new ones. The Tests
 gate compares SHA-256 digests of sorted executed test names with the complete
 inventory. It requires zero cached verdicts, skips and refusals in each optimized

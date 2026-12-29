@@ -1,6 +1,10 @@
-# Arterial experimental baseline
+<a id="arterial-experimental-baseline"></a>
 
-Use synthetic data only. The default build is the [native Blood desktop](../web/native/README.md). It can include the [private Tor test network](#tor-communities). Standard communities exchange mail without an Arterial-operated server, and their members can see each other’s network addresses. Tor communities test IP separation between members through the Blood Tor client.
+# Community guide
+
+Use synthetic data only. The default build is the [native Blood desktop](../web/native/README.md). A build with a [Tor network configuration](#tor-communities) also supports Tor communities. Standard communities exchange mail without an Arterial-operated server, and their members can see each other’s network addresses. Tor communities test IP separation between members through the Blood Tor client.
+
+[Invite someone](#one-html-file-and-browser-mailboxes) · [Share files](#files-and-chat-attachments) · [Unlock a profile](#local-storage) · [Connect devices](introductions.md) · [Update the desktop](updates.md#check-for-updates)
 
 ## One HTML file and browser mailboxes
 

@@ -1,8 +1,24 @@
 # Live updates
 
-An open page can replace its conversation view. A native desktop with a separate signing key can also replace compatible versions of the core and desktop assets. There is no reload and no unlock. The profile, keys, connections, drafts and open conversation stay as they are.
+Open **Settings → Updates** to see what’s running in this tab. **Desktop** covers the workspace and core. **Conversations** covers the view inside Chat. Their release numbers advance independently.
 
-Only a page built with an update source and public key does this. Every other page asks nobody.
+## Check for updates
+
+1. Choose **Check for updates**. Keep the tab open while it checks the configured source.
+2. With automatic updates on, compatible desktop releases install as part of the check. With automatic updates off, choose **Update desktop** when offered.
+3. Look for the installation notice and confirm the new **Desktop** number in Settings. Each open tab activates its own update.
+
+Automatic checks run shortly after you unlock and every six hours. Reloading starts the copy built into the page. It can then pick up a newer signed release again.
+
+| If you see… | What to do |
+| --- | --- |
+| A different release in another window | Check the **Desktop** row in each window. One tab may still be downloading or waiting to install. |
+| A busy desktop | Let file writes or another installation finish, then check again. |
+| A request for a newer page | Open the trusted current page and unlock again. The running browser adapter cannot apply this change live. |
+
+The default offline build makes no update requests. A configured build checks the source chosen by its publisher. Standard uses browser HTTPS. [Tor communities](#desktop-delivery-for-tor-profiles) fetch desktop updates through Tor and skip conversation checks.
+
+**For publishers** · [Sign a desktop release](#signed-native-desktop-releases) · [Publish a conversation view](#publish-a-conversation-release) · [Check compatibility](#verification-and-activation)
 
 ## What a conversation key can replace
 
@@ -28,8 +44,6 @@ A release is a Wasm module built from [`view/`](../view). It imports nothing. Th
 If any step fails, the running release goes on and nothing was changed. If the new release stops later, the one before it takes over again. Choices made in between, such as a filter, are lost. Messages and drafts are not affected, because the view never holds them.
 
 A page checks four seconds after a profile opens and then every six hours. **Settings → Updates** shows the release, checks now, updates now, and switches automatic updates off or on. That switch is saved in the profile.
-
-After a reload the page starts with the release built into it and loads the later ones again.
 
 ## Versions
 

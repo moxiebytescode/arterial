@@ -1,6 +1,8 @@
 # Tor in the tab
 
-`tor/` is a Tor client written in Blood. It compiles to Wasm and runs inside a browser tab, with no Tor program on the visitor's computer. The desktop normally uses it with a private Tor network. The desktop and the native build have each passed a first test on the public network.
+`tor/` is a Tor client written in Blood. It compiles to Wasm and runs inside a browser tab, with no Tor program on the visitor's computer. The offline build omits the network configuration. A configured desktop can use a private test network or the public Tor network.
+
+A [Standard introduction](introductions.md) ends when the devices connect directly. In a [Tor community](tor-hosting.md), tabs keep using Tor for delivery. [Desktop update checks](updates.md#desktop-delivery-for-tor-profiles) use HTTPS through Tor to the configured GitHub source.
 
 > **Warning:** This client gives no anonymity assurance. Nobody has reviewed it, and it lacks protections that the standard Tor client has. Use it with test data only.
 

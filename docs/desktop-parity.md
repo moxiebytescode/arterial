@@ -1,6 +1,6 @@
 # Desktop parity
 
-What a Blood desktop on `experimental/blood-desktop` must keep from `0d86f99`, which tests hold it, and what is still unchecked.
+> **Historical results.** This comparison covers the revisions named below. For the current desktop, see [native browser coverage](native-ui-parity.md) and [verification](testing.md).
 
 The [full gate](#full-gate-on-5ff900e) **passed** on `5ff900e`. Nothing found in it blocks parity with `0d86f99` in headless Chrome and Firefox. **It does not cover later commits.** `980e3ac` adds small Blood apps and changes the page, so the gate has to run again there. [What it leaves open](#what-it-leaves-open) is listed below. The coverage tables come from reading, and the [first run](#first-run-of-the-gate) and the notes [after it](#after-the-first-run) are kept as history.
 

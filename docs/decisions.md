@@ -1,6 +1,6 @@
 # Open decisions
 
-Milestone 1 does not settle these. Each one needs an explicit design decision.
+These decisions remain open for the experimental desktop.
 
 | Decision | What it does today | What must be settled |
 | --- | --- | --- |
@@ -20,7 +20,7 @@ An invite fixes the policy to `Standard` or `TorOnly`. `Policy.route` gates mail
 
 ## Live updates
 
-- **Only the conversation view is replaced in an open page.** It is a separate Wasm module without imports. The core keeps live connections, keys and unsaved work in its own memory, and nothing can move those safely between two builds yet.
+- **Conversation and desktop updates have separate authority.** A conversation signer can change the view. A desktop signer can replace compatible Wasm code and assets, including the core. The [state handoff](updates.md#verification-and-activation) preserves live sessions. Changes to the browser script, security policy or network configuration require a new page.
 - **Updates are a choice of the build.** An ordinary page has no website and its policy allows none. The key in the page decides, not the website.
 - **Tor profiles never use browser networking for updates.** GitHub desktop checks use HTTPS through the active community’s Tor client with no direct fallback. Offline import is also available. Conversation updates stay disabled.
 - **End of support is signed by a person.** It informs and never locks a page. [updates.md](updates.md) has the rules.
