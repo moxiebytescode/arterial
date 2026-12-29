@@ -1,0 +1,243 @@
+/// The dialogs of one open community: invites, a friend who joins, linking a device, unlock keys, adding a community and
+/// Connections. Blood decides what each may do and when. The page carries out `DialogOrder`s and reports `DialogNews`.
+namespace arterial.native
+
+/// The page's two clocks in milliseconds. Sleep can stop the first one, and the person can turn the second one back.
+@derive(Copy, Eq)
+pub struct Moment { pub mono: u64 = 0, pub wall: u64 = 0 }
+
+/// Milliseconds since `then`, by the clock that says more.
+pub fn Moment.since(now: Moment, then: Moment) -> u32 {
+    let gone = std.num.max(std.u64.saturating_sub(now.mono, then.mono), std.u64.saturating_sub(now.wall, then.wall))
+    std.num.min(gone, 0xffff_ffff).to_u32()
+}
+
+priv fn clock_text(ms: u32) -> str {
+    let s = (ms.to_u64() + 999) / 1000
+    let rest = s % 60
+    "${s / 60}:${if rest < 10 { "0" } else { "" }}$rest"
+}
+
+/// What the page must do. Nothing else that it does here is its own decision. `run` is the attempt that asks, and every
+/// answer brings it back, so that what a cancelled link still says cannot touch the next one.
+@derive(Eq, Show, std.Json)
+pub struct DialogOrder { pub act: str, pub run: u32 = 0, pub tag: str = "", pub text: str = "", pub name: str = "", pub slot: u32 = 0, pub on: bool = false }
+
+/// What the page reports. `web/native/js/dialogs.js` lists each `what` and the fields it fills.
+@derive(Eq, std.Json)
+pub struct DialogNews { pub what: str, pub run: u32 = 0, pub tag: str = "", pub text: str = "", pub name: str = "", pub slot: u32 = 0, pub on: bool = false }
+
+@derive(Copy, Eq, Show)
+pub enum DialogPage { Closed, Invite, Friend, Devices, Keys, Add, Links }
+
+/// What the page tells people about its introducer. The words are from web/introduction_words.blood.
+@derive(Eq, std.Json)
+pub struct Introducing {
+    /// Empty if nobody can introduce two devices of a Standard community on this page.
+    pub by: str = ""
+    pub friend: str = ""
+    pub device: str = ""
+    pub approve: str = ""
+    pub delivered: str = ""
+    pub live: str = ""
+    pub host: str = ""
+    pub internet: str = ""
+    pub automatic: str = ""
+    pub remember: str = ""
+}
+
+/// The community on screen, as far as `Shell` does not know it.
+@derive(Eq, std.Json)
+pub struct DialogPlace {
+    /// Its name, with a part of its key if another one has that name.
+    pub title: str = ""
+    pub names: Vec<str> = []
+    /// This member's number in `names`, from 1. 0 for a volunteer.
+    pub slot: u32 = 0
+    /// The members whose invites this profile can share.
+    pub invites: Vec<u32> = []
+    pub manages: bool = false
+    pub space: bool = false
+    pub owner: bool = false
+    pub linked: bool = false
+    pub linkable: bool = false
+    pub rooms: bool = false
+    pub onion: bool = false
+    /// Whether an address of this page can carry an invite.
+    pub hosted: bool = false
+    pub page: str = ""
+    /// The creator's public listing and volunteer ticket.
+    pub listing: str = ""
+    pub ticket: str = ""
+    /// How many keys open the profile. 0 if a password does.
+    pub keys: u32 = 0
+    /// How a community that joins this profile connects.
+    pub add_note: str = ""
+    pub introducing: Introducing = Introducing {}
+}
+
+pub fn DialogPlace.name_of(p: DialogPlace, slot: u32) -> str {
+    if slot == 0 || slot.to_u64() > p.names.len() { "this member" } else { p.names[slot.to_u64() - 1].clone() }
+}
+
+pub struct Dialogs {
+    pub page: DialogPage = .Closed
+    pub place: DialogPlace = DialogPlace {}
+    pub now: Moment = Moment {}
+    /// The person points with a finger.
+    pub touch: bool = false
+    /// The community is on screen.
+    pub shown: bool = false
+    /// The number of the last attempt at anything. None is used again.
+    priv runs: u32 = 0
+    /// The attempt that reports direct connections and saved listings for as long as the community is open.
+    priv watch: u32 = 0
+    pub invite: Invites = Invites {}
+    /// Goes on in the background while another dialog is open.
+    pub friend: Option<FriendInvite> = .None
+    pub pairing: Option<Pairing> = .None
+    pub keys: KeyRing = KeyRing {}
+    pub adding: Adding = Adding {}
+    pub links: Links = Links {}
+    priv orders: Vec<DialogOrder> = []
+}
+
+/// All of them are `Also`: a friend link in the background goes on when another dialog closes. What ends says so with an
+/// order of its own, and `run` keeps its late answers out.
+pub fn Dialogs.take_orders(mut d: Dialogs) -> Vec<Ask<DialogOrder>> {
+    let out: Vec<Ask<DialogOrder>> = []
+    while d.orders.try_remove(0) is .Some(o) { out.push(.Also(o)) }
+    out
+}
+
+fn Dialogs.new_run(mut d: Dialogs) -> u32 { d.runs += 1; d.runs }
+
+fn Dialogs.ask(mut d: Dialogs, move o: DialogOrder) { d.orders.push(move o) }
+
+/// The community came on screen, or something about it changed while it was there.
+pub fn Dialogs.show(mut d: Dialogs, move place: DialogPlace, now: Moment) {
+    d.pass(now)
+    d.place = move place
+    d.shown = true
+    if d.watch == 0 {
+        d.watch = d.new_run()
+        d.ask(DialogOrder { act: "link-watch", run: d.watch })
+    }
+    if d.friend.is_some() && !d.place.manages { d.end_friend("") }
+    if d.pairing.is_some() && !d.place.linkable { d.end_pairing() }
+    d.check_invites()
+    d.check_links()
+    d.reconnect()
+    d.bring()
+}
+
+/// Another community came on screen. Invites and pairings end, because their dialogs speak of the community in front.
+/// Direct connections stay.
+pub fn Dialogs.hide(mut d: Dialogs, now: Moment) {
+    d.pass(now)
+    d.end_friend("")
+    d.end_pairing()
+    d.leave()
+    if d.shown { d.pause_links() }
+    d.shown = false
+}
+
+/// Time passed. The loop calls this every second.
+pub fn Dialogs.tick(mut d: Dialogs, now: Moment) {
+    d.pass(now)
+    d.bring()
+}
+
+/// Ends what is too old, but opens nothing: a press still belongs to the dialog that the person sees.
+fn Dialogs.pass(mut d: Dialogs, now: Moment) {
+    d.now = now
+    d.check_live()
+    if d.friend.clone() is .Some(f) && f.open() && d.friend_left() == 0 { d.end_friend("expired") }
+    if d.pairing.clone() is .Some(p) && p.open() && d.pairing_left() == 0 { d.lose_pairing() }
+    d.reconnect()
+}
+
+/// Shows what waits for the person, one thing at a time.
+fn Dialogs.bring(mut d: Dialogs) {
+    d.bring_friend()
+    if !(d.page is .Friend) { d.bring_pairing() }
+}
+
+/// The profile locks. Nothing may leave afterwards, and no device stays connected.
+pub fn Dialogs.lock(mut d: Dialogs, now: Moment) {
+    d.hide(now)
+    d.end_links(true)
+}
+
+/// A press or a change in a field, by the name in `Msg.Act`.
+pub fn Dialogs.act(mut d: Dialogs, name: str, arg: str, now: Moment) {
+    d.pass(now)
+    if !d.shown { return }
+    let what = if name.starts_with(DIALOG) { name.replace(DIALOG, "") } else { name.clone() }
+    match what {
+        "close" => d.close()
+        "invite" => d.open_invites(false)
+        "saved" => d.open_invites(true)
+        "devices" => d.open_devices()
+        // What the page still saves goes on, and its answer belongs here.
+        "keys" => if d.place.keys > 0 { d.leave(); if !d.keys.busy { d.keys = KeyRing {} }; d.page = .Keys }
+        "add" => { d.leave(); if !d.adding.busy { d.adding = Adding { run: d.new_run() } }; d.page = .Add }
+        "links" => { d.leave(); d.page = .Links }
+        _ => {
+            if what.starts_with("invite-") { d.invite_act(what, arg) }
+            if what.starts_with("friend-") { d.friend_act(what, arg) }
+            if what.starts_with("pair-") { d.pairing_act(what, arg) }
+            if what.starts_with("key-") { d.key_act(what) }
+            if what.starts_with("add-") { d.adding_act(what, arg) }
+            if what.starts_with("link-") { d.links_act(what, arg) }
+        }
+    }
+    d.bring()
+}
+
+/// The page did something, or something reached it. What nobody waits for any more changes nothing.
+pub fn Dialogs.tell(mut d: Dialogs, news: DialogNews, now: Moment) {
+    d.pass(now)
+    d.invite_news(news)
+    d.friend_news(news)
+    d.pairing_news(news)
+    d.key_news(news)
+    d.adding_news(news)
+    d.links_news(news)
+    d.bring()
+}
+
+/// Whether something goes on that would be lost or doubled if the dialog closed.
+fn Dialogs.busy(d: Dialogs) -> bool {
+    match d.page { .Invite => d.invite.busy, .Keys => d.keys.busy, .Add => d.adding.busy, _ => false }
+}
+
+fn Dialogs.close(mut d: Dialogs) {
+    if d.busy() { return }
+    match d.page {
+        // Closing the window keeps the wait, as long as nobody has asked yet.
+        .Friend => { d.leave_friend(); return }
+        .Devices => { d.leave_devices(); return }
+        _ => {}
+    }
+    d.leave()
+}
+
+/// Leaves whatever dialog is open for another one.
+fn Dialogs.leave(mut d: Dialogs) {
+    d.stop_invites()
+    d.page = .Closed
+}
+
+/// Draws the open dialog over the windows, or nothing.
+pub fn dialogs(d: Dialogs, mut v: ui.View<Msg>) {
+    match d.page {
+        .Closed => {}
+        .Invite => invites_view(d, mut v)
+        .Friend => friend_view(d, mut v)
+        .Devices => devices_view(d, mut v)
+        .Keys => keys_view(d, mut v)
+        .Add => adding_view(d, mut v)
+        .Links => links_view(d, mut v)
+    }
+}

@@ -1,0 +1,306 @@
+/// The inviter's side of a friend link. Whoever opens it asks to join, both read three words to each other, and only
+/// then the invite leaves. `arterial.web.friend_step` has the order of the steps and the 15 minutes.
+namespace arterial.native
+
+@derive(Copy, Eq, Show)
+pub enum FriendPart {
+    /// The link is on screen, or waits in the background.
+    Waiting
+    /// Somebody opened it. Their page still has to prove that it got our challenge.
+    Asking
+    /// Two people compare the words.
+    Comparing
+    /// Approved. In a Standard community the devices connect first.
+    Connecting
+    /// The new member is being saved.
+    Saving
+    Sending
+    Delivered
+    Over
+}
+
+pub struct FriendInvite {
+    pub run: u32
+    pub onion: bool
+    /// The member whose saved invite is sent again, or 0 for a new member.
+    pub existing: u32
+    pub since: Moment
+    pub part: FriendPart = .Waiting
+    /// What `friend_step` counts with.
+    priv stage: u32 = 0
+    pub link: str = ""
+    pub qr: QrCode = QrCode {}
+    pub said: str = ""
+    pub guest: str = ""
+    pub words: str = ""
+    /// The invite that may leave, once it is sure.
+    pub slot: u32 = 0
+    /// The member may have been added, whatever happens next.
+    pub saved: bool = false
+    pub ending: str = ""
+    /// It must be seen: somebody waits for an answer, or it ended.
+    priv due: bool = false
+}
+
+/// Whether it can still give anybody an invite.
+pub fn FriendInvite.open(f: FriendInvite) -> bool { !(f.part is .Delivered | .Over) }
+
+pub fn Dialogs.friend_left(d: Dialogs) -> u32 { if d.friend.clone() is .Some(f) { arterial.web.invite_left(d.now.since(f.since)) } else { 0 } }
+
+fn Dialogs.may_share_friend(d: Dialogs) -> bool {
+    d.place.manages && d.place.space && (d.place.onion || !d.place.introducing.by.is_empty()) && !(d.pairing.clone() is .Some(p) && p.open())
+}
+
+fn Dialogs.friend_route(d: Dialogs) -> str {
+    if d.place.onion { "Both of you connect through Tor. Keep this tab open and unlocked." } else { d.place.introducing.friend.clone() }
+}
+
+/// Opens a link for a new member, or for the saved invite of member `existing`.
+fn Dialogs.share_friend(mut d: Dialogs, existing: u32) {
+    if existing == 0 && !d.may_share_friend() { return }
+    if existing != 0 && !(d.place.onion && d.place.manages && d.place.invites.contains(existing)) { return }
+    d.leave()
+    d.end_pairing()
+    if d.friend.clone() is .Some(f) && f.open() && f.existing == existing {
+        if !(f.part is .Waiting) || d.friend_move(5, 0) { d.page = .Friend }
+        return
+    }
+    d.end_friend("")
+    d.friend = .Some(FriendInvite { run: d.new_run(), onion: d.place.onion, existing, since: d.now, slot: existing })
+    d.page = .Friend
+    d.ask(DialogOrder { act: "friend", run: d.runs, tag: if existing != 0 { "resend" } else if d.place.onion { "tor" } else { "standard" }, slot: existing })
+}
+
+/// Takes one step. `want` is the only stage that may follow. Anything else ends the invite.
+/// `friend_step` counts a resumed link, 5, and one that was never hidden, 0, the same.
+fn Dialogs.friend_move(mut d: Dialogs, event: u32, want: u32) -> bool {
+    let .Some(f) = d.friend.clone() else { return false }
+    if !f.open() { return false }
+    if event == 5 && f.stage == 0 { return true }
+    let same = d.shown && d.place.manages
+    let next = arterial.web.friend_step(f.stage, event, d.now.since(f.since), same)
+    if next != want { d.end_friend(if d.friend_left() == 0 { "expired" } else { "lost" }); return false }
+    f.stage = next
+    d.friend = .Some(f)
+    true
+}
+
+/// Ends it. `why` is what the person reads, or empty when they chose it themselves.
+fn Dialogs.end_friend(mut d: Dialogs, why: str) {
+    let .Some(f) = std.mem.replace(mut d.friend, .None) else { return }
+    if f.open() {
+        d.ask(DialogOrder { act: "friend-stop", run: f.run })
+        f.part = .Over
+        f.words = ""
+        f.link = ""
+        f.qr = QrCode {}
+        f.ending = why.clone()
+        if !why.is_empty() { f.due = true; d.friend = .Some(f); return }
+    }
+    if d.page is .Friend { d.page = .Closed }
+}
+
+/// The window closes. A link that nobody opened goes on waiting; anything later ends.
+fn Dialogs.leave_friend(mut d: Dialogs) {
+    if d.friend.clone() is .Some(f) && f.part is .Waiting {
+        if f.stage == 5 || d.friend_move(4, 5) { d.page = .Closed }
+        return
+    }
+    d.end_friend("")
+}
+
+/// Shows what waits for the person, unless the dialog on screen is saving something.
+fn Dialogs.bring_friend(mut d: Dialogs) {
+    let .Some(f) = d.friend.clone() else { return }
+    if !f.due || d.busy() { return }
+    d.leave()
+    f.due = false
+    d.friend = .Some(f)
+    d.page = .Friend
+}
+
+fn Dialogs.friend_act(mut d: Dialogs, what: str, _arg: str) {
+    let .Some(f) = d.friend.clone() else { return }
+    if !(d.page is .Friend) { return }
+    match what {
+        // Somebody may have opened the link just before the press.
+        "friend-hide" => if f.part is .Waiting { d.leave_friend() }
+        "friend-cancel" => d.end_friend("")
+        "friend-copy" => if f.part is .Waiting && !f.link.is_empty() { d.ask(DialogOrder { act: "copy", run: f.run, tag: "friend", text: f.link.clone() }) }
+        "friend-approve" => if f.part is .Comparing && d.friend_move(2, 2) {
+            let .Some(now) = d.friend.clone() else { return }
+            if !now.onion {
+                // Nobody is added if the devices cannot reach each other.
+                now.part = .Connecting
+                d.friend = .Some(now)
+                d.ask(DialogOrder { act: "friend-direct", run: f.run })
+            } else { d.admit_friend() }
+        }
+        "friend-dial" => if f.part is .Delivered && !f.onion && d.place.owner && d.place.invites.contains(f.slot) {
+            d.dial(f.slot)
+            d.end_friend("")
+        }
+        _ => {}
+    }
+}
+
+/// The words matched and the way is open. A new member is saved first, and a saved invite can leave.
+fn Dialogs.admit_friend(mut d: Dialogs) {
+    let .Some(f) = d.friend.clone() else { return }
+    if f.existing != 0 {
+        if d.place.invites.contains(f.existing) { d.release_friend() } else { d.end_friend("lost") }
+        return
+    }
+    if !d.place.space { d.end_friend("lost"); return }
+    f.part = .Saving
+    f.saved = true
+    d.ask(DialogOrder { act: "member", run: f.run, tag: "friend", name: f.guest.clone() })
+    d.friend = .Some(f)
+}
+
+/// The only place where an invite leaves for a friend.
+fn Dialogs.release_friend(mut d: Dialogs) {
+    if !d.friend_move(3, 4) { return }
+    let .Some(f) = d.friend.clone() else { return }
+    f.part = .Sending
+    d.ask(DialogOrder { act: "friend-release", run: f.run, slot: f.slot })
+    d.friend = .Some(f)
+}
+
+/// A name that somebody else typed, before it is on screen beside a button that lets them in.
+fn plain_name(name: str) -> bool {
+    if name.is_empty() || name.trim() != name { return false }
+    let n: u64 = 0
+    for c in std.text.chars(name) {
+        n += 1
+        if c < 0x20 || (c >= 0x7f && c <= 0x9f) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) { return false }
+    }
+    n <= 32
+}
+
+fn Dialogs.friend_news(mut d: Dialogs, news: DialogNews) {
+    let .Some(f) = d.friend.clone() else { return }
+    if !f.open() || news.run != f.run { return }
+    match news.what {
+        "friend-link" => if f.part is .Waiting && f.link.is_empty() {
+            f.link = news.text.clone()
+            d.ask(DialogOrder { act: "matrix", run: f.run, tag: "friend", text: news.text.clone() })
+            d.friend = .Some(f)
+        }
+        "matrix" => if f.part is .Waiting { f.qr = news.code(); d.friend = .Some(f) }
+        "friend-note" => { f.said = news.text.clone(); d.friend = .Some(f) }
+        "friend-lost" => d.end_friend("lost")
+        // Somebody opened the link. From here on nobody else can.
+        "friend-asked" => if d.friend_move(1, 6) {
+            let .Some(now) = d.friend.clone() else { return }
+            now.part = .Asking
+            now.link = ""
+            now.qr = QrCode {}
+            now.guest = if now.existing != 0 { d.place.name_of(now.existing) } else { news.name.clone() }
+            let known = if now.existing != 0 { news.name.is_empty() } else { plain_name(news.name) }
+            d.friend = .Some(now)
+            if !known { d.end_friend("lost") }
+        }
+        "friend-proved" => {
+            if news.text.split(" · ").len() != 3 { d.end_friend("lost"); return }
+            if d.friend_move(6, 1) {
+                let .Some(now) = d.friend.clone() else { return }
+                now.part = .Comparing
+                now.words = news.text.clone()
+                now.due = true
+                d.friend = .Some(now)
+            }
+        }
+        "friend-direct" => if f.part is .Connecting { d.admit_friend() } else { d.end_friend("lost") }
+        "added" => if f.part is .Saving {
+            if !d.place.invites.contains(news.slot) { d.end_friend("lost"); return }
+            f.slot = news.slot
+            d.friend = .Some(f)
+            d.release_friend()
+        }
+        "refused" => d.end_friend("lost")
+        "friend-delivered" => if f.part is .Sending {
+            f.part = .Delivered
+            f.words = ""
+            f.due = true
+            // `on`: the last message may still be on its way.
+            d.ask(DialogOrder { act: "friend-stop", run: f.run, on: true })
+            d.friend = .Some(f)
+        } else { d.end_friend("lost") }
+        "copied" => {
+            f.said = if news.on { "Link copied" } else { "Copy the selected link privately." }
+            d.friend = .Some(f)
+        }
+        _ => {}
+    }
+}
+
+priv fn friend_view(d: Dialogs, mut v: ui.View<Msg>) {
+    let .Some(f) = d.friend.clone() else { return }
+    let who = if f.existing != 0 { d.place.name_of(f.existing) } else { f.guest.clone() }
+    let title = match f.part {
+        .Waiting => if f.existing != 0 { "Invite for $who" } else { "Invite to ${d.place.title}" }
+        .Asking => "Somebody opened the link"
+        .Comparing | .Connecting | .Saving | .Sending => if f.existing != 0 { "Share the invite for $who?" } else { "Let $who in?" }
+        .Delivered => "Invite delivered"
+        .Over => if f.ending == "expired" { "Link expired" } else { "Invite interrupted" }
+    }
+    // Only a link that nobody opened has a harmless way to close. The others get a button that says what it does.
+    let close: Option<str> = if f.part is .Waiting { .None } else { .Some("${DIALOG}friend-cancel") }
+    if !f.open() {
+        dialog_sheet(mut v, "friend", title, close) { mut v, wide =>
+            dialog_say(mut v, "ending", friend_ending(d, f), wide)
+            if f.part is .Delivered && !f.onion && d.place.owner { dialog_button(mut v, "dial", "Connect to guest", .Stamp, dialog_act("${DIALOG}friend-dial")) }
+        }
+        return
+    }
+    dialog_sheet(mut v, "friend", title, .None) { mut v, wide =>
+        match f.part {
+            .Waiting => {
+                dialog_say(mut v, "how", "Share privately. Keep this tab unlocked. ${if f.existing != 0 { "Reopen through Saved invites." } else { "Reopen through + Invite." }}", wide)
+                dialog_say(mut v, "route", d.friend_route(), wide, .Small, .Soft)
+                dialog_state(mut v, "said", f.said, wide)
+                qr(mut v, "picture", "Scan in Arterial to request an invite", f.qr, wide)
+                if d.place.hosted && !f.link.is_empty() {
+                    shown_code(mut v, d.touch, "link", "Private link", f.link, wide)
+                    dialog_button(mut v, "copy", "Copy link", .Stamp, dialog_act("${DIALOG}friend-copy"))
+                }
+            }
+            .Asking => dialog_say(mut v, "wait", "Checking their page…", wide)
+            .Comparing => {
+                dialog_say(mut v, "call", "Call your friend or use a chat you already trust. Ask them to read all three words in order. Cancel if any differ.${if f.onion { "" } else { " ${d.place.introducing.approve}" }}", wide)
+                compare(mut v, "words", "Words to compare", f.words.split(" · "), wide)
+            }
+            .Connecting => dialog_state(mut v, "work", "Connecting directly…", wide)
+            .Saving => dialog_state(mut v, "work", "Saving membership…", wide)
+            .Sending => dialog_state(mut v, "work", "Sending the invite…", wide)
+            .Delivered | .Over => {}
+        }
+        dialog_say(mut v, "trust", friend_trust(d, f), wide, .Small, .Soft)
+        dialog_say(mut v, "time", "${clock_text(d.friend_left())} left on this link", wide, .Small, .Soft)
+        if f.part is .Comparing {
+            dialog_button(mut v, "decline", "Decline", .Plain, dialog_act("${DIALOG}friend-cancel"))
+            v.key(.Escape, ui.Mods {}, dialog_act("${DIALOG}friend-cancel"))
+            dialog_button(mut v, "approve", "Words match · Approve", .Stamp, dialog_act("${DIALOG}friend-approve"))
+        } else {
+            if f.part is .Waiting {
+                dialog_button(mut v, "hide", "Wait in background", .Plain, dialog_act("${DIALOG}friend-hide"))
+                v.key(.Escape, ui.Mods {}, dialog_act("${DIALOG}friend-hide"))
+            }
+            dialog_button(mut v, "cancel", "Cancel", .Quiet, dialog_act("${DIALOG}friend-cancel"))
+        }
+    }
+}
+
+priv fn friend_trust(d: Dialogs, f: FriendInvite) -> str {
+    if f.existing != 0 { return "Only approve the original recipient. They’ll be able to read and send messages as ${d.place.name_of(f.existing)}. This won’t add a member." }
+    "Approval adds a permanent member. You keep a copy of their keys and can read and send messages as them."
+}
+
+priv fn friend_ending(d: Dialogs, f: FriendInvite) -> str {
+    if f.part is .Delivered {
+        return if f.onion || !d.place.owner { "Your friend can now save their profile. The link has closed." } else { d.place.introducing.delivered.clone() }
+    }
+    if f.saved { "Check saved invites before trying again. The member may already have been added." }
+    else { "Ask for a new link or use a saved invite. Both tabs need to stay open." }
+}
