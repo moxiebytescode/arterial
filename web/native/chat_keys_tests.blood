@@ -1,0 +1,124 @@
+/// The keys of the composer, from the edits and keys that the page hands to Blood to the messages of the client.
+/// What a browser makes of a key before that is web/native/input/js/native.js, and e2e/native_enter.blood checks both
+/// together, up to somebody else's screen.
+namespace arterial.native
+
+/// What is typed, how many letters are before the caret, and what has been sent.
+@derive(Eq, Hash, Show)
+struct Typed { words: str, caret: u64, sent: Vec<str> }
+fn Typed.put(mut x: Typed, what: str) {
+    x.words = "${x.words[0..x.caret]}$what${x.words[x.caret..x.words.len]}"
+    x.caret += 1
+}
+
+@derive(Copy)
+struct Keys {}
+impl verify.Named<str> for Keys { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<Typed, str> for Keys {
+    fn init(_m: Self, mut out: Vec<Typed>) { out.push(Typed { words: "", caret: 0, sent: [] }) }
+    fn actions(_m: Self, x: Typed, mut out: Vec<str>) {
+        // One letter more shows what the browser and Blood think is in the field after a message.
+        if x.words.len < (if x.sent.is_empty() { 3 } else { 1 }) { for a in ["a", "space", "Shift+Enter"] { out.push(a.clone()) } }
+        if x.caret > 0 { out.push("Left") }
+        if x.sent.len() < 2 { out.push("Enter") }
+    }
+    fn step(_m: Self, x: Typed, a: str) -> Option<Typed> {
+        let n = x.clone()
+        match a {
+            // Nothing but blanks is no message, and stays where it is.
+            "Enter" => if x.words.contains("a") { n.sent.push(x.words.clone()); n.words = ""; n.caret = 0 }
+            "space" => n.put(" ")
+            "Shift+Enter" => n.put("\n")
+            "Left" => n.caret -= 1
+            _ => n.put(a)
+        }
+        .Some(n)
+    }
+}
+
+/// A person at the keyboard. `broken` names what the page or the composer does wrong.
+struct Typist { first: Glass, g: Glass, broken: str }
+
+fn Glass.composer(g: Glass) -> u64 {
+    let .Some(c) = g.controls().find({ c => c.0 == "Message to # general" }) else { return 0 }
+    c.1
+}
+/// Letters as the browser reports them: a change at the caret, for the text that Blood has.
+fn Glass.type_text(mut g: Glass, op: u32, words: str) -> bool {
+    let id = g.composer()
+    let d = g.drawn()
+    let a = d.t.draft(place("general").hex()).words.clone()
+    let at = a.selection()
+    let data = std.bytes.of_str(words)
+    g.now += 20_000_000
+    let ok = g.ui.edit_with(mut d, id, g.now, a.rev(), op, at.anchor.to_u32(), at.caret.to_u32(), data.view_of(), draw_chat, hear)
+    g.take(d)
+    ok
+}
+fn Glass.left(mut g: Glass) -> bool {
+    let d = g.drawn()
+    let a = d.t.draft(place("general").hex()).words.clone()
+    let to = (a.selection().caret - 1).to_u32()
+    let none: [u8; 0] = []
+    g.now += 20_000_000
+    let ok = g.ui.edit_with(mut d, g.composer(), g.now, a.rev(), ui.web.EDIT_SELECT, to, to, none, draw_chat, hear)
+    g.take(d)
+    ok
+}
+/// A key of the page. True if Blood used it. Otherwise the browser does with it what it always does.
+fn Glass.key(mut g: Glass, mods: u32) -> bool {
+    g.step(ui.engine.EV_KEY, mods, 13, 0)
+    g.ui.win.key_handled
+}
+fn Glass.sent(g: Glass) -> Vec<str> {
+    let .Some(c) = g.p.s.client else { return [] }
+    [i.text.clone() for i in c.items]
+}
+
+impl verify.Sut<Typed, str> for Typist {
+    fn reset(mut t: Self) { t.g = Glass { ui: ui.web.Surface.open<Msg>(900.0, 640.0, true), p: t.first.p.again(), size: t.first.size }; t.g.look(); t.g.focus_composer() }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        match a {
+            "Enter" => {
+                if t.broken == "the page keeps Enter to itself" { return }
+                if !t.g.key(0) { fail verify.Refused {} }
+                if t.broken == "a held key sends again" { for i in t.g.sent() { let _ = t.g.p.send(.Compose(i.clone())); break } }
+                if t.broken == "blanks are thrown away" { t.g.p.write("") }
+            }
+            "Shift+Enter" => {
+                let used = t.g.key(if t.broken == "Shift is not looked at" { 0 } else { 2 })
+                if used && t.broken.is_empty() { fail verify.Refused {} }
+                if t.broken == "a line goes to the end" { t.g.p.write("${t.g.p.t.draft(place("general").hex()).words.value()}\n") }
+                else if !used && !t.g.type_text(ui.web.EDIT_PASTE, "\n") { fail verify.Refused {} }
+            }
+            "Left" => if !t.g.left() { fail verify.Refused {} }
+            _ => {
+                if t.broken == "the last letter comes too late" && t.g.p.t.draft(place("general").hex()).words.value().len() > 0 { return }
+                if !t.g.type_text(ui.web.EDIT_TYPE, if a == "space" { " " } else { a }) { fail verify.Refused {} }
+            }
+        }
+        t.g.look()
+    }
+    fn observe(t: Self) -> Typed {
+        let a = t.g.p.t.draft(place("general").hex()).words.clone()
+        Typed { words: a.value(), caret: a.selection().caret, sent: t.g.sent() }
+    }
+}
+fn Glass.focus_composer(mut g: Glass) {
+    let id = g.composer()
+    g.step(ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_FOCUS, id.to_u32().to_i32(), (id >> 32).to_u32().to_i32())
+}
+
+test "Enter sends all that was typed once, Shift+Enter makes a line, and blanks are no message" {
+    let p = ChatPage.open()?
+    p.press("talk", place("general").hex())
+    let g = Glass.open(p, 900.0, 640.0)
+    let spec = verify.spec<Keys, Typed, str>(Keys {})
+    let space = spec.explore(.{ name: "composer keys", deadlock: false })
+    let t = Typist { first: Glass.open(p, 900.0, 640.0), g: move g, broken: "" }
+    spec.try_conform(space, mut t, .{ name: "composer keys" }).assert_proved()
+    for fault in ["the page keeps Enter to itself", "a held key sends again", "blanks are thrown away", "Shift is not looked at", "a line goes to the end", "the last letter comes too late"] {
+        t.broken = fault.clone()
+        verify.breaks(fault, spec.try_conform(space, mut t, .{ name: "composer keys" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

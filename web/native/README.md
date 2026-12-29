@@ -112,6 +112,9 @@ nothing. Members opens the room editor of the conversation that the deed names, 
 copies put a file into the wrong conversation, lose or repeat a message, publish a private room, take the creator out of
 one, let a late answer close the next editor, ask a hidden answer and leave a form open.
 
+`chat_keys_tests.blood` has a model of Enter, Shift+Enter and the caret in the composer. It begins with the keys and edits that
+Blood gets. Which keys the page passes on is up to `input/js/native.js`: `ui.web` alone keeps Enter in a field to itself.
+
 Only the newest 100 messages are drawn, and 100 more whenever somebody scrolls up to the first. `chat_place.blood` keeps
 what they read where it is, or the newest message in view. Best of five optimized native runs on a busy machine, in
 milliseconds. A browser was not measured.
