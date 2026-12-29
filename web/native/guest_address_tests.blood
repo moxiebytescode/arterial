@@ -1,0 +1,79 @@
+/// What becomes of an invite in the address of the page. It lets people in, so the address, the history, the storage and
+/// the log may not keep it, and a reload must not use it again. When the page stops before the invite did its work, the
+/// person has to hear that they need the original link.
+/// js/gate.js does this without Blood, since Blood may be what failed. gate_test.js walks it through every order of these steps.
+namespace arterial.native
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Address { Nothing, Join, Invite }
+/// `held` waits for the gate. `given` is how often the gate got the invite of the link that was opened last. `owed`: it
+/// has done nothing for the person yet. `told` is what the stopped page says about it.
+@derive(Copy, Eq, Hash, Show)
+priv struct Fragment { at: Address, runs: bool, held: bool = false, asked: bool = false, given: u32 = 0, owed: bool = false, stopped: bool = false, told: bool = false }
+
+/// `Open`: a link is opened, in a new page or in this one. `Run`: the script runs, before anything that can fail.
+@derive(Copy, Eq, Show)
+priv enum FragmentStep { Open(Address), Run, Ask, Save, Drop, Fail, Reload }
+
+@derive(Copy, Eq)
+priv enum FragmentRule { Right, TakesLate, Keeps, Silent, Nags }
+
+@derive(Copy)
+priv struct FragmentModel { rule: FragmentRule }
+impl verify.Named<FragmentStep> for FragmentModel { fn action_name(_m: Self, a: FragmentStep) -> str { "$a" } }
+impl verify.Model<Fragment, FragmentStep> for FragmentModel {
+    fn init(_m: Self, mut out: Vec<Fragment>) { for at in [Address.Nothing, .Join, .Invite] { out.push(Fragment { at, runs: false }) } }
+    fn actions(_m: Self, s: Fragment, mut out: Vec<FragmentStep>) {
+        for a in [FragmentStep.Open(.Invite), .Open(.Join), .Reload] { out.push(a) }
+        if !s.runs { out.push(.Run) }
+        if s.stopped { return }
+        // Before the script runs, the browser can only show the page without it.
+        if s.runs { out.push(.Fail); if s.asked { out.push(.Save); out.push(.Drop) } else { out.push(.Ask) } }
+    }
+    fn step(m: Self, s: Fragment, a: FragmentStep) -> Option<Fragment> {
+        let n = s
+        match a {
+            .Run => { n.runs = true; if !(m.rule is .TakesLate) { n = take(n) } }
+            .Ask => {
+                if m.rule is .TakesLate { n = take(n) }
+                n.asked = true
+                if n.held { n.held = m.rule is .Keeps; n.given += 1 }
+            }
+            .Save | .Drop => n.owed = false
+            .Fail => { n.stopped = true; n.told = if m.rule is .Silent { false } else if m.rule is .Nags { true } else { n.owed } }
+            .Open(at) => {
+                n.at = at
+                if s.stopped || !s.runs { return .Some(n) }
+                n = take(n)
+                if at is .Invite { n.given = if s.asked { 1 } else { 0 }; if s.asked { n.held = false } }
+            }
+            .Reload => {
+                n = Fragment { at: s.at, runs: false }
+                // A page that kept the invite would hand it out once more.
+                if m.rule is .Keeps && s.held { n.at = .Invite; n.given = s.given }
+            }
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Fragment, mut broken: Vec<verify.FailureId>) {
+        if s.runs && !s.stopped && s.at is .Invite { broken.push(verify.FailureId.invariant("the invite stays in the address", .Custom("broken"))) }
+        if s.given > 1 { broken.push(verify.FailureId.invariant("an invite is used again", .Custom("broken"))) }
+        // While it is still in the address, a reload brings it back.
+        if s.stopped && s.told != s.owed { broken.push(verify.FailureId.invariant("the person hears the wrong thing", .Custom("broken"))) }
+    }
+}
+priv fn take(s: Fragment) -> Fragment {
+    if s.at is .Nothing { return s }
+    let own = s.at is .Invite
+    Fragment { at: .Nothing, held: own, owed: s.owed || own, ..s }
+}
+
+test "an invite leaves the address at once, is used once, and is asked for again if the page stops" {
+    // `explore` fails if one of the three is broken.
+    let space = verify.spec<FragmentModel, Fragment, FragmentStep>(FragmentModel { rule: .Right }).explore(.{ name: "invite in the address", deadlock: false })
+    assert space.states_len() == 31
+    for (what, rule) in [("taken only once the gate asks", FragmentRule.TakesLate), ("kept for the next reload", .Keeps), ("a stop without a word", .Silent), ("a word without an invite", .Nags)] {
+        let wrong = verify.spec<FragmentModel, Fragment, FragmentStep>(FragmentModel { rule }).try_explore(.{ name: "invite in the address" }).verdict
+        verify.breaks(what, wrong, .{ kind: .Some(.Custom("broken")) }).assert_caught()
+    }
+}

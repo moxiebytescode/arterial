@@ -1,6 +1,7 @@
 // gate.js with a page of stand-ins. What Blood answers here is what gate_host_tests.blood says that it answers.
 const assert = require("node:assert"), {test} = require("node:test"), fs = require("node:fs"), vm = require("node:vm"), path = require("node:path");
 const source = fs.readFileSync(process.env.GATE || path.join(__dirname,"gate.js"),"utf8");
+const script = new vm.Script(source);
 Uint8Array.fromBase64 ??= text => new Uint8Array(Buffer.from(text,"base64"));
 Uint8Array.prototype.toBase64 ??= function() { return Buffer.from(this).toString("base64"); };
 Uint8Array.prototype.toHex ??= function() { return Buffer.from(this).toString("hex"); };
@@ -14,7 +15,7 @@ function page({blood = () => [],kind = "arterial-friend",tor = false,covers = tr
     outputs:{24:new Uint8Array(tor ? 96 : 32)},empty:new Uint8Array(),stopped:false,random:n => new Uint8Array(n),rsaLink:{name:"RSA-OAEP",hash:"SHA-256"},
     location:{hash:"",href:"http://localhost/"},history:{replaceState() {}},matchMedia:() => ({matches:false}),addEventListener:(name,f) => { on[name] = f; },
     introduction:() => ({by:"onion",stun:[],approve:"You see each other.",places:[]}),handle:BigInt,refusal:() => Error("refused"),durable:Promise.resolve(),
-    vault:{used:null},saved:new Map(),db:null,decoded:n => fields[n],
+    stop() {},vault:{used:null},saved:new Map(),db:null,decoded:n => fields[n],
     call(name,...args) {
       log.push(name);
       if (name === "app_gate_open") return 1n;
@@ -37,7 +38,7 @@ function page({blood = () => [],kind = "arterial-friend",tor = false,covers = tr
     navigator:{locks:{request:(_name,_how,f) => f({})},clipboard:{writeText:async () => { throw Error(); }},mediaDevices:{}},
     document:{createElement:() => ({play:async () => {},getContext:() => ({})})},...over};
   g.self = g;
-  vm.runInNewContext(source,g);
+  script.runInNewContext(g);
   g.guest = () => log.filter(x => !x.startsWith("app_"));
   return g;
 }
@@ -169,15 +170,93 @@ test("the clipboard's answer names its copy, and an order of the loop ends here"
   assert.deepEqual(plain(a.said),[{Copied:{id:4,done:false}}]);
   assert.deepEqual(b.said,[undefined]);
 });
-test("an invite leaves the address, at the start and later", async () => {
-  const wiped = [], at = hash => ({location:{hash,href:"http://localhost/" + hash},history:{replaceState:(_state,_title,url) => wiped.push(url)}});
-  const g = page(at("#join=arterial-rooms-1%2Eabc")), a = errand();
+// A page that was opened at `hash`. `stopped` is what it says when it ends.
+function opened(hash,over = {}) {
+  const wiped = [], ends = [], location = {hash,href:"http://localhost/" + hash};
+  const g = page({location,history:{replaceState:(_state,_title,url) => { wiped.push(url); location.hash = ""; }},
+    stop:(_title,words) => { ends.push(words); g.stopped = true; },...over});
+  return Object.assign(g,{wiped,ends});
+}
+const REOPEN = /open the original invite link again/;
+const SECRET = "arterial-rooms-1%2Eabc";
+
+test("an invite leaves the address before the gate asks, and the gate gets it once", async () => {
+  const g = opened("#join=" + SECRET), a = errand(), b = errand();
+  assert.deepEqual(g.wiped,["http://localhost/"]);
   g.nativeOrders.gate("Start",a);
   await rest();
-  assert.equal(a.said[1].Pasted[0],"#join=arterial-rooms-1%2Eabc");
+  assert.equal(a.said[1].Pasted[0],"#join=" + SECRET);
   assert.ok(a.said.at(-1).Ready[0].joining && a.said.at(-1).Ready[0].approve_note === "You see each other.");
+  g.nativeOrders.gate("Start",b);
+  await rest();
+  assert.ok(!b.said.some(x => x.Pasted) && !b.said.at(-1).Ready[0].joining);
   g.location.hash = "#friend=x";
   g.on.hashchange();
   assert.ok(g.log.includes("pasted #friend=x"));
-  assert.deepEqual(wiped,["http://localhost/","http://localhost/"]);
+  assert.equal(g.wiped.length,2);
+});
+test("a link that comes before the gate asks takes the place of the first", async () => {
+  const g = opened("#join=" + SECRET), a = errand();
+  g.location.hash = "#live=later";
+  g.on.hashchange();
+  assert.ok(!g.log.some(x => x.startsWith("pasted")));
+  g.nativeOrders.gate("Start",a);
+  await rest();
+  assert.deepEqual(plain(a.said.filter(x => x.Pasted)),[{Pasted:{0:"#live=later"}}]);
+});
+// The steps of guest_address_tests.blood in every order, four deep, each checked against what that model says.
+test("whatever stops the page says so if an invite is lost, and only then", async () => {
+  const steps = ["ask","save","drop","open","join"];
+  const walk = async (first,path) => {
+    const from = path.indexOf("ask"), early = from < 0 ? path : path.slice(0,from);
+    if (early.includes("save") || early.includes("drop") || path.lastIndexOf("ask") !== from) return;
+    const logged = [], note = (...words) => logged.push(words.join());
+    const g = opened(first,{console:{error:note,warn:note,log:note},indexedDB:null});
+    let owed = first.length > 5, given = 0, n = 0;
+    for (const step of path) {
+      if (step === "ask") {
+        const a = errand();
+        g.nativeOrders.gate("Start",a);
+        await rest(0);
+        await new Promise(setImmediate);
+        given += a.said.filter(x => x.Pasted).length;
+      } else if (step === "save") {
+        g.nativeOrders.gate(enter({}),errand());
+        await rest(0);
+        await new Promise(setImmediate);
+        owed = false;
+      } else if (step === "drop") { g.nativeOrders.gate("Forget",errand()); owed = false; }
+      else {
+        g.location.hash = step === "open" ? "#join=" + SECRET + n++ : "#join";
+        g.location.href = "http://localhost/" + g.location.hash;
+        // Blood drops an invite that is there before it reads the next.
+        g.on.hashchange();
+        if (step === "open") owed = true;
+      }
+      assert.equal(g.location.hash,"",first + " " + path);
+    }
+    g.stop("Something went wrong","Reload.");
+    assert.equal(g.ends.length,1);
+    assert.equal(REOPEN.test(g.ends[0]),owed,first + " " + path + ": " + g.ends[0]);
+    assert.ok(![...g.ends,...logged,...g.wiped].some(words => words.includes(SECRET)),"the invite is written down");
+    const pasted = g.log.filter(x => x.startsWith("pasted"));
+    assert.equal(new Set(pasted).size,pasted.length);
+    assert.ok(given <= 1);
+    return true;
+  };
+  let paths = [[]], all = [];
+  for (let depth = 0; depth < 4; depth++) { all.push(...paths); paths = paths.flatMap(path => steps.map(step => [...path,step])); }
+  all.push(...paths);
+  const done = await Promise.all(["","#join","#join=" + SECRET].flatMap(first => all.map(path => walk(first,path))));
+  assert.ok(done.filter(Boolean).length > 500);
+});
+test("a new link that ends the one before is still owed", () => {
+  const g = opened("#join=" + SECRET,{nativePasted:() => g.nativeOrders.gate("Forget",errand())});
+  g.nativeOrders.gate("Start",errand());
+  return rest().then(() => {
+    g.location.hash = "#friend=x";
+    g.on.hashchange();
+    g.stop("x","Reload.");
+    assert.match(g.ends[0],REOPEN);
+  });
 });

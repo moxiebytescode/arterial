@@ -31,7 +31,17 @@ fault "a Tor client that nobody ends" "if (tor && !tor.kept) tor.client.end();" 
 fault "a key prompt after the press" "asked = entry.key === \"No\" ? null : askKey(make);" "asked = entry.key === \"No\" ? null : Promise.resolve().then(() => askKey(make));"
 fault "a profile for whoever left" "        if (answer.over()) return;
         try {" "        try {"
-fault "an invite that stays in the address" "    history.replaceState(null,\"\",location.href.split(\"#\")[0]);
-    nativePasted" "    nativePasted"
+fault "an invite that stays in the address" "    history.replaceState(null,\"\",location.href.split(\"#\")[0]);" ""
+fault "an invite that is taken only once the gate asks" "  invite = takeInvite();" "  addEventListener(\"late\",() => { invite = takeInvite(); });"
+fault "an invite that is given twice" "    invite = \"\";" ""
+fault "a page that stops without a word about the invite" "owed ? words +" "false ? words +"
+fault "a word about an invite that did its work" "          owed = false;" ""
+fault "a word about an invite that the person dropped" "forget(); owed = false; answer();" "forget(); answer();"
+fault "a new link that counts as dropped with the old" "      nativePasted(found);
+      // The gate just dropped the invite before this one.
+      owed = true;" "      owed = true;
+      nativePasted(found);"
+fault "a link that comes before the gate and is lost" "    if (!started) invite = found;
+    else if" "    if"
 wait
 [ "$(ls "$all"/*/caught | wc -l)" = "$n" ]

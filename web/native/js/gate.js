@@ -13,6 +13,32 @@
   }
   addEventListener("pagehide",forget);
 
+  // An invite in the address lets people in, so it leaves the address and the history before anything else can fail. It is
+  // nowhere but in memory then, and a page that stops has to say that a reload does not bring it back.
+  // `invite` waits for `start`, once. `owed` lasts until a profile is saved or the person drops the invite.
+  let invite = "", owed = false, started = false;
+  function takeInvite() {
+    const found = location.hash;
+    if (stopped || !/^#(join$|join=|friend=|live=)/.test(found)) return "";
+    history.replaceState(null,"",location.href.split("#")[0]);
+    if (found !== "#join") owed = true;
+    return found;
+  }
+  invite = takeInvite();
+  // A link that is opened while the page is already here.
+  addEventListener("hashchange",() => {
+    const found = takeInvite();
+    if (!found) return;
+    if (!started) invite = found;
+    else if (found !== "#join") {
+      nativePasted(found);
+      // The gate just dropped the invite before this one.
+      owed = true;
+    }
+  });
+  const end = stop;
+  stop = (title,words) => end(title,owed ? words + " Your invite was not kept. After that, open the original invite link again." : words);
+
   // A talk with whoever holds the other end of a link. Blood says what, and this carries it.
   async function meet({link,name},answer) {
     forget();
@@ -155,12 +181,10 @@
     await openDatabase().catch(() => {});
     const some = prefix => profiles(prefix).then(ids => ids.length > 0,() => false);
     const [passwords,keys,able] = await Promise.all([some("peer-v3/"),some("peer-pk1/"),supportsPasskeys().catch(() => false)]);
-    const invite = location.hash;
-    const joining = /^#(join|friend=|live=)/.test(invite);
-    if (joining) {
-      history.replaceState(null,"",location.href.split("#")[0]);
-      if (invite !== "#join") answer.more({Pasted:{0:invite}});
-    }
+    const joining = !!invite;
+    if (joining && invite !== "#join") answer.more({Pasted:{0:invite}});
+    invite = "";
+    started = true;
     const kind = call("app_tor",utf8.encode(torNetwork)), words = introduction();
     const place = id => words.places?.find(place => place.id === id)?.text ?? "";
     answer({Ready:{0:{joining,passwords,keys,can_use_keys:able,tor:[null,"Private","Public"][Number(kind)] ?? null,
@@ -218,6 +242,7 @@
           const ats = decoded(23).trim().split("\n").map(handle);
           answer.more({Step:{0:"Opening your workspace…"}});
           await durable;
+          owed = false;
           if (vault.used) rememberKey(vault.used);
           // The Tor client that brought the invite goes on for the community.
           if (entry.action === "device") takeTor(linked);
@@ -297,7 +322,7 @@
 
   const orders = {
     Start: start,
-    Forget(answer) { forget(); answer(); },
+    Forget(answer) { forget(); owed = false; answer(); },
     Meet: meet,
     Agree(answer) { talk?.agree(); answer(); },
     Enter: enter,
@@ -308,14 +333,6 @@
       answer({Copied:{id,done}});
     },
   };
-  // A link that is opened while the page is already here. It must not stay in the address or the history.
-  addEventListener("hashchange",() => {
-    const invite = location.hash;
-    if (stopped || !/^#(join=|friend=|live=)/.test(invite)) return;
-    history.replaceState(null,"",location.href.split("#")[0]);
-    nativePasted(invite);
-  });
-
   // An order without a value is its name. One with a value is {name: {0: value}} or {name: {link, name}}.
   nativeOrders.gate = (order,answer) => {
     if (call("app_gate_answer",gate(),utf8.encode(JSON.stringify(order)),network(),random(32))) return answer(JSON.parse(decoded(30)));
