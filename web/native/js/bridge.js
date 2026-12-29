@@ -649,7 +649,7 @@ async function stageNativeGeneration(bytes) {
     const layout = await nativeReplacement(original,copy).catch(() => null);
     if (!layout && !nativeInterface(original,base,copy,module)) return restart;
     const test = nativeFresh(layout ? base : module,nativeDirectory());
-    if (!layout) test.viewModule = await embeddedModule("view");
+    test.viewModule = await embeddedModule("view");
     const trial = test.core;
     const canvas = trial.app_native_open(800,600,0);
     const candidate = layout ? new WebAssembly.Instance(layout,{env:test.env,live:trial}).exports : trial;
@@ -673,26 +673,27 @@ async function stageNativeGeneration(bytes) {
       activate() {
         if (!pending || stopped || inside || nativeUi.stepping || wasm !== previous) return false;
         pending = false;
+        if (!nativeUi.canvas || !layout && nativeUi.frames && !nativeUi.rebind) return false;
+        // The gate probe cannot exercise the unlocked workspace. Both paths
+        // must refresh the latest roots with candidate code on disposable memory
+        // before any new instance can attach to the live heap.
+        test.core = candidate;
+        test.roots.entries.clear();
+        test.roots.next = oldRoots.next;
+        try {
+          nativeMigrate(previous,test);
+          test.core.app_native_changed(nativeUi.canvas);
+          nativeSmoke(test.core,nativeUi.canvas);
+        } catch { return false; }
+        finally {
+          new Uint8Array(test.core.memory.buffer).fill(0);
+          if (test.view) new Uint8Array(test.view.memory.buffer).fill(0);
+        }
         if (layout) {
           replacement = new WebAssembly.Instance(layout,{env,live:previous}).exports;
         } else {
-          if (nativeRoots.entries.size === 0 || nativeUi.frames && !nativeUi.rebind) return false;
           let target;
           try {
-            // Exercise the actual unlocked drawing too. Nothing it requests
-            // can escape or consume a pending order in the selected instance.
-            if (nativeUi.canvas) {
-              test.roots.entries.clear();
-              test.roots.next = oldRoots.next;
-              try {
-                nativeMigrate(previous,test);
-                test.core.app_native_changed(nativeUi.canvas);
-                nativeSmoke(test.core,nativeUi.canvas);
-              } finally {
-                new Uint8Array(test.core.memory.buffer).fill(0);
-                if (test.view) new Uint8Array(test.view.memory.buffer).fill(0);
-              }
-            }
             target = nativeFresh(module,nativeDirectory(oldRoots.next));
             nativeMigrate(previous,target);
             replacement = target.core;

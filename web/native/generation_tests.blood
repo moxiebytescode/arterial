@@ -8,12 +8,12 @@ priv struct Handoff {
     staged: bool = false, compatible: bool = false, inside: bool = false
     edited: bool = false, visible: bool = false, saved: bool = false
     running: bool = false, assets: bool = false
-    fresh: bool = false, shared: bool = false, borrowed: bool = false
+    refresh_failed: bool = false, fresh: bool = false, shared: bool = false, borrowed: bool = false
 }
 @derive(Copy, Eq, Show)
-priv enum Change { Stage, Migrate, WrongSignature, Unsupported, Busy, TrialFailure, Reject, Enter, Edit, Leave, Activate, Abort }
+priv enum Change { Stage, Migrate, WrongSignature, Unsupported, Busy, TrialFailure, BodyTrialFailure, Reject, Enter, Edit, Leave, Activate, Abort }
 @derive(Copy, Eq)
-priv enum Fault { None, Snapshot, Partial, Unchecked, Reenter, Reuse, Leak }
+priv enum Fault { None, Snapshot, Partial, Unchecked, Reenter, Reuse, Leak, SkipRefresh }
 @derive(Copy)
 priv struct Changes { fault: Fault }
 
@@ -21,14 +21,15 @@ impl verify.Named<Change> for Changes { fn action_name(_m: Self, a: Change) -> s
 impl verify.Model<Handoff, Change> for Changes {
     fn init(_m: Self, mut out: Vec<Handoff>) { out.push(Handoff {}) }
     fn actions(_m: Self, _s: Handoff, mut out: Vec<Change>) {
-        for a in [Change.Stage, .Migrate, .WrongSignature, .Unsupported, .Busy, .TrialFailure, .Reject, .Enter, .Edit, .Leave, .Activate, .Abort] { out.push(a) }
+        for a in [Change.Stage, .Migrate, .WrongSignature, .Unsupported, .Busy, .TrialFailure, .BodyTrialFailure, .Reject, .Enter, .Edit, .Leave, .Activate, .Abort] { out.push(a) }
     }
     fn step(m: Self, before: Handoff, a: Change) -> Option<Handoff> {
         let s = before
         match a {
-            .Stage | .Migrate | .WrongSignature | .Unsupported | .Busy | .TrialFailure | .Reject => if !s.running {
+            .Stage | .Migrate | .WrongSignature | .Unsupported | .Busy | .TrialFailure | .BodyTrialFailure | .Reject => if !s.running {
                 s.staged = true
-                s.fresh = a != .Stage
+                s.fresh = a != .Stage && a != .BodyTrialFailure
+                s.refresh_failed = a == .TrialFailure || a == .BodyTrialFailure
                 s.compatible = a == .Stage || a == .Migrate
                 s.saved = s.visible
             }
@@ -37,8 +38,9 @@ impl verify.Model<Handoff, Change> for Changes {
             .Leave => s.inside = false
             .Activate | .Abort => if s.staged && (!s.inside || m.fault == .Reenter) {
                 s.staged = false
-                s.borrowed = s.fresh && m.fault == .Leak
-                if s.compatible || m.fault == .Unchecked {
+                s.borrowed = m.fault == .Leak
+                if (s.compatible || m.fault == .Unchecked && !s.refresh_failed) ||
+                    (m.fault == .SkipRefresh && !s.fresh && s.refresh_failed) {
                     s.assets = a == .Activate
                     s.running = s.assets || m.fault == .Partial
                     s.shared = s.running && (!s.fresh || m.fault == .Reuse)
@@ -49,6 +51,7 @@ impl verify.Model<Handoff, Change> for Changes {
         .Some(s)
     }
     fn check(_m: Self, s: Handoff, mut broken: Vec<verify.FailureId>) {
+        if s.running && s.refresh_failed { broken.push(verify.FailureId.invariant("generation", .Custom("failed refresh"))) }
         if s.fresh && s.shared { broken.push(verify.FailureId.invariant("generation", .Custom("heap reused"))) }
         if s.borrowed { broken.push(verify.FailureId.invariant("generation", .Custom("loan retained"))) }
         if s.running != s.assets { broken.push(verify.FailureId.invariant("generation", .Custom("partial"))) }
@@ -64,7 +67,7 @@ priv fn generations(fault: Fault) -> verify.Proof<Change> {
 
 test "native generation changes only between calls and keeps the latest edit" {
     generations(.None).assert_proved()
-    for (fault, why) in [(Fault.Snapshot, "lost edit"), (.Partial, "partial"), (.Unchecked, "wrong layout"), (.Reenter, "during call"), (.Reuse, "heap reused"), (.Leak, "loan retained")] {
+    for (fault, why) in [(Fault.Snapshot, "lost edit"), (.Partial, "partial"), (.Unchecked, "wrong layout"), (.Reenter, "during call"), (.Reuse, "heap reused"), (.Leak, "loan retained"), (.SkipRefresh, "failed refresh")] {
         verify.breaks(why, generations(fault), .{ op: .Some("generation"), kind: .Some(.Custom(why.clone())) }).assert_caught()
     }
 }
