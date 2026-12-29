@@ -22,6 +22,9 @@ function snowflake(config, Peer) {
       peer.onconnectionstatechange = () => {
         if (["failed","disconnected"].includes(peer.connectionState)) step(4,id);
       };
+      peer.onicecandidate = e => {
+        if (e.candidate?.type === "srflx") step(8,id,utf8.encode(peer.localDescription?.sdp || ""));
+      };
       peer.onicegatheringstatechange = () => { if (peer.iceGatheringState === "complete") offer(id,peer); };
       await peer.setLocalDescription();
     }

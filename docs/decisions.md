@@ -30,7 +30,13 @@ An invite fixes the policy to `Standard` or `TorOnly`. `Policy.route` gates mail
 
 - **Tor and Standard never share a profile.** All communities of a profile are connected at once in one window. An open direct connection would show the network address of someone who uses Tor beside it. So a profile takes only communities of the kind it started with. [`profile.blood`](../mailbox/profile.blood) refuses the other kind and says to make a separate profile in a new tab.
 - **A community is named by its key.** A profile takes each one once. A volunteer’s profile holds one mailbox and takes no community.
-- **Not decided:** leaving a community, their order, muting, search across them, and notifications.
+- **Not decided:** leaving a community, their order, muting, and search across them.
+
+## Notifications
+
+- **Worked out from saved items.** The drawer keeps no copy of a message, file name or poll. [`alerts.blood`](../web/alerts.blood) derives its rows from what the open profile holds, so an answered, withdrawn or removed item leaves by itself, and a lock leaves nothing behind. Only the names of dismissed questions are saved, in the encrypted profile.
+- **A row only opens a place.** Accepting a file or voting takes a press on the item itself.
+- **Browser notifications are off by default,** with one choice for each community. The browser is asked only when someone turns them on. The text is fixed and names nobody, because the operating system may keep or show it outside the profile. The page makes them itself while it is open and unlocked. There is no push service or service worker, so nothing new connects to a server and a closed tab stays silent.
 
 ## Encryption policy
 

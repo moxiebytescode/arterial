@@ -1,7 +1,7 @@
 // The thin browser side of web/wasm/exports.blood. It moves bytes between the Wasm core, IndexedDB and
 // the DOM, and decides nothing about the workspace.
 
-const PANES = ["status", "nav", "people", "thread", "composer", "notice", "announce", "dock", "titlebar", "account", "asking", "communities"];
+const PANES = ["status", "nav", "people", "thread", "composer", "notice", "announce", "dock", "titlebar", "account", "asking", "bell", "alerts", "communities"];
 const TICK_MS = 1000;
 
 const $ = (id) => document.getElementById(id);
@@ -21,6 +21,7 @@ let tab = 0n;
 function stop(title, words) {
   if (stopped) return;
   stopped = true;
+  clearBanners();
   const box = document.createElement("div");
   box.id = "stopped";
   box.setAttribute("role", "alert");
@@ -246,10 +247,8 @@ const mobileView = matchMedia("(max-width: 720px), (pointer: coarse) and (max-he
 function fitPhone() {
   const view = window.visualViewport, root = document.documentElement;
   if (!view || !mobileView.matches || Math.abs(view.scale - 1) > .01) return;
-  const covered = innerHeight - view.height;
   root.style.setProperty("--visible-height",view.height+"px");
   root.style.setProperty("--visible-top",Math.max(0,view.offsetTop)+"px");
-  root.style.setProperty("--visible-bottom",Math.max(0,covered-view.offsetTop)+"px");
   root.toggleAttribute("data-short",view.height < 520);
 }
 window.visualViewport?.addEventListener("resize",fitPhone);
@@ -381,6 +380,7 @@ function paint(pane, html) {
   const editing = el.querySelector("#file-value");
   const editMode = el.querySelector(".file-editor")?.dataset.mode;
   const chosen = spotOf(el.querySelector("[data-selected=true] .entry"));
+  const row = active && el.id === "alerts" ? [...el.querySelectorAll("li")].indexOf(active.closest("li")) : -1;
   const caret = focused === "#file-search" ? document.activeElement.selectionStart : null;
   keepDrafts(el);
   const thread = el.id === "thread";
@@ -408,7 +408,7 @@ function paint(pane, html) {
   }
   if (el === titlebar || el.id === "dock") wireExplorer();
   // What had the focus may be gone: a file was accepted, or its details closed.
-  if (active) land(active,focused,editMode ? "[data-act=files-edit][data-arg=" + editMode + "]" : "",chosen,
+  if (active) land(active,focused,row < 0 ? "" : [...el.querySelectorAll(".drop")].slice(0,row+1).at(-1),el.id === "alerts" ? "#alertsTitle" : "",editMode ? "[data-act=files-edit][data-arg=" + editMode + "]" : "",chosen,
     el.id === "account" ? "#me > summary" : "",el.id === "dock" ? ".crumbs button:last-child" : "",el.id === "thread" ? el : "","#titlebar");
   if (caret !== null) $("file-search")?.setSelectionRange(caret, caret);
   if (thread && (atEnd || peer !== el.querySelector("ol")?.dataset.peer)) toNewest();
@@ -437,6 +437,96 @@ new ResizeObserver(([{target:el}]) => {
   if (mobileView.matches && threadHeight && nearEnd(el)) atNewest = true;
   if (atNewest) el.scrollTop = el.scrollHeight;
 }).observe($("thread"));
+
+// The drawer is a native popover: Escape and a press outside close it. What it shows, and where a row leads, is Blood's.
+$("alerts").addEventListener("beforetoggle", event => {
+  // It gives the focus back to what has it now.
+  if (event.newState === "open") land("#openAlerts");
+});
+$("alerts").addEventListener("toggle", event => {
+  if (event.newState === "open") { $("alerts").scrollTop = 0; land("#alertsTitle"); }
+  else if (document.activeElement === document.body) land("#openAlerts");
+});
+// Nothing may cover the place that a row or a notification leads to.
+function closePanels() {
+  closeMenu();
+  $("links").open = false;
+  $("torPanel").hidePopover();
+}
+// Puts open dialogs away as their own Hide or Escape does. False if one has to stay: it is saving, or a pairing would end.
+function clearDialogs() {
+  for (const open of document.querySelectorAll("dialog[open]")) {
+    const hide = open.querySelector("#hideDevice, #friendHide");
+    if (hide?.checkVisibility()) hide.click();
+    else if (!hide && open.dispatchEvent(new Event("cancel",{cancelable:true}))) open.close();
+    if (open.open) return false;
+  }
+  return true;
+}
+function reach(spot) {
+  $("alerts").hidePopover();
+  closePanels();
+  land(spot,"#thread","#titlebar");
+  // A message row leads to the newest one, also in a conversation left open further up.
+  if (spot === "#text") toNewest();
+  if (!spot.startsWith("#item-") || !document.querySelector(spot)) return;
+  document.querySelector(spot).scrollIntoView({block:"center"});
+  atNewest = nearEnd($("thread"));
+}
+
+// Browser notifications, one for each community. Blood decides when, and what they say. They exist only in this tab.
+const banners = new Map();
+let pageRefused = false;
+const canNotify = () => !pageRefused && isSecureContext && !!globalThis.Notification;
+function presence(tab) {
+  if (tab) call("app_presence",tab,Number(document.hidden || !document.hasFocus()),utf8.encode(canNotify() ? Notification.permission : "unsupported"));
+}
+const presences = () => { for (const home of homes.values()) if (!stopped) presence(home.tab); };
+for (const [target,names] of [[document,["visibilitychange"]],[window,["focus","blur"]]])
+  for (const name of names) target.addEventListener(name,presences);
+function banner(at, id, words) {
+  const old = banners.get(at);
+  banners.delete(at);
+  old?.close();
+  if (!id || stopped) return;
+  let shown;
+  try { shown = new Notification("Arterial",{body:words}); }
+  catch {
+    // Chrome on Android has the name, and refuses a page without a service worker.
+    pageRefused = true;
+    return queueMicrotask(presences);
+  }
+  banners.set(at,shown);
+  const current = () => !stopped && banners.get(at) === shown;
+  shown.onclose = () => { if (current()) { banners.delete(at); call("app_banner_shut",homes.get(at).tab); } };
+  shown.onclick = event => {
+    event.preventDefault();
+    if (!current()) return;
+    const home = homes.get(at);
+    // Otherwise the bell still has the row.
+    if (!clearDialogs()) return window.focus();
+    showHome(home);
+    // While the page is still away, so that the row is there to open.
+    const spot = $("open-" + id)?.dataset.spot;
+    act("alert-open",id);
+    window.focus();
+    presence(home.tab);
+    if (spot) reach(spot);
+    else { closePanels(); $("alerts").showPopover(); }
+  };
+}
+function clearBanners() {
+  for (const shown of banners.values()) shown.close();
+  banners.clear();
+}
+addEventListener("pagehide",clearBanners);
+// The browser may ask only when the member presses the button.
+async function allowNotifications(at) {
+  if (canNotify() && Notification.permission === "default") await Notification.requestPermission();
+  if (stopped) return;
+  presences();
+  call("app_act",at,utf8.encode("outside-on"),utf8.encode(""));
+}
 
 // Puts a community on screen. Every pane is emptied first, because `paint` carries things over from what it
 // replaces.
@@ -635,6 +725,7 @@ const env = {
     const bytes = view(frame, n).slice();
     sends.push(() => homes.get(at).transport(tag, bulk, bytes));
   },
+  host_banner: (at, id, n, words, wn) => banner(at, string(id, n), string(words, wn)),
   host_paint: (pane, html, n) => paint(pane, string(html, n)),
   host_file(at,kind,len,name,n,place,p,count,peer,k) {
     const args = [at,string(kind,len),string(name,n),string(place,p),Number(count),string(peer,k)];
@@ -678,9 +769,11 @@ document.addEventListener("click", (event) => {
   }
   const button = event.target.closest("[data-act]");
   if (!button) return;
+  if (id === "alertSettings") $("alerts").hidePopover();
   const before = titlebar.firstElementChild;
   const action = button.dataset.act;
   if (action === "poll-close") clearPoll();
+  if (action === "outside-on") return allowNotifications(tab).catch(crash);
   const arg = id === "file-confirm" ? $("file-value")?.value ?? "" : button.dataset.arg ?? "";
   act(action, arg);
   if (action === "files-edit" && arg) {
@@ -705,6 +798,7 @@ document.addEventListener("click", (event) => {
   }
   if (action === "files-open") land(".inspector .primary");
   if (action === "talk") $("text")?.focus();
+  if (action === "alert-open") reach(button.dataset.spot);
 });
 
 document.addEventListener("change", (event) => {
@@ -785,6 +879,7 @@ document.addEventListener("submit", async (event) => {
 function launch(at, invite, onion, network, pair) {
   const tab = call("app_open", at, switcher, utf8.encode(invite), Number(onion), utf8.encode(network), pair);
   if (!tab) return stop("Cannot open profile", onion ? "This Tor invite is damaged or for another Tor network. No connection was made." : "This saved community could not be read.");
+  presence(tab);
   return tab;
 }
 

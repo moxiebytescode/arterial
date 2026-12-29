@@ -15,6 +15,8 @@ extern service Host {
     fn send(at: u64, tag: u64, bulk: u32, frame: [u8]) = "host_send";
     fn onion(at: u64, tag: u64, bulk: u32, frame: [u8]) = "host_onion";
     fn paint(pane: u32, html: [u8]) = "host_paint";
+    /// Shows the one browser notification of community `at`, about row `id`. Without an `id` it goes.
+    fn banner(at: u64, id: [u8], words: [u8]) = "host_banner";
     fn file(tab: u64, kind: [u8], name: [u8], place: [u8], count: u64, peer: [u8]) = "host_file";
     // The releases of the conversation view, each a Wasm module of its own in a numbered slot. An answer is its
     // length, or -1 if the release gave none or trapped. `view_answer` copies it.
@@ -88,8 +90,8 @@ layer arterial.port.Transport.Browser(at: u64): arterial.port.Transport needs { 
 /// One open community: its workspace and what each pane last showed. `space` starts the names of its entries.
 struct Tab { cursor: u64 = 0, at: u64, space: str, switcher: u64, pairs: Option<Vec<(arterial.Key, arterial.Key)>> = .None, kem: Option<arterial.Key>, shell: arterial.web.Shell, painted: Vec<str> }
 
-/// The list of open communities, and how it last looked. `views` draws the conversations of all of them, and
-/// `noted` is what the profile has saved about its updates, and `told` the last notice from them.
+/// The list of open communities, and how it last looked. `views` draws the conversations of all of them. `noted` is
+/// what the profile has saved about its updates, and `told` the last notice from them.
 priv struct Switcher { window: arterial.web.Window, views: arterial.web.Views, painted: str = "", noted: str = "", told: str = "" }
 
 priv fn Switcher.paint(mut f: Switcher) needs { Host } {
@@ -120,7 +122,7 @@ priv fn Switcher.keep(mut f: Switcher) needs { Host } {
     Host.put(UPDATES, f.noted)
 }
 
-priv fn fetch(what: Option<arterial.web.Fetch>) needs { Host } {
+priv fn fetch(what: Option<arterial.web.UpdateFetch>) needs { Host } {
     match what {
         .Some(.List(attempt)) => Host.view_fetch(attempt, "", arterial.web.MOST_LIST)
         .Some(.Module { attempt, name, size }) => Host.view_fetch(attempt, name, size)
@@ -140,7 +142,7 @@ priv enum Turn {
 priv fn turn(tab: u64, what: Turn) needs { Host } {
     let t = std.hot.box_take<Tab>(tab)
     let f = std.hot.box_take<Switcher>(t.switcher)
-    let next: Option<arterial.web.Fetch> = provide { arterial.web.Modules.Browser } {
+    let next: Option<arterial.web.UpdateFetch> = provide { arterial.web.Modules.Browser } {
         match what {
             .Act(arg) => { f.views.act(t.at, arg); .None }
             .Press(name) => f.views.press(name, Host.now())
@@ -227,6 +229,11 @@ fn Tab.paint(mut t: Tab) needs { Host } {
         }
     }
     std.hot.box_put<Switcher>(t.switcher, move f)
+    match t.shell.ring() {
+        .Same => {}
+        .Show(id) => Host.banner(t.at, id, arterial.web.BANNER)
+        .Clear => Host.banner(t.at, "", "")
+    }
     if !shown { return }
     for i in 0..arterial.web.PANES.len() {
         let html = match arterial.web.PANES[i] {
@@ -332,6 +339,20 @@ pub fn app_reply(tab: u64, tag: u64, bytes: [u8]) -> bool needs { Host, Provider
 @export("app_lost")
 pub fn app_lost(tab: u64, tag: u64) -> bool needs { Host, Provider } { run(tab, .Lost(tag)) }
 
+/// The page came to the front or left it, and what the browser says about notifications.
+@export("app_presence")
+pub fn app_presence(tab: u64, away: bool, permission: [u8]) needs { Host } {
+    let t = std.hot.box_take<Tab>(tab)
+    t.shell.shown = in_front(t)
+    t.shell.presence(away, std.text.from_utf8_lossy(permission))
+    t.paint()
+    std.hot.box_put<Tab>(tab, move t)
+}
+
+/// The browser notification of this community was closed.
+@export("app_banner_shut")
+pub fn app_banner_shut(tab: u64) { std.hot.with_box_mut<Tab, ()>(tab, { mut t => t.shell.outside.shut() }) }
+
 /// Handles one event and repaints. True only when a message was composed.
 priv fn run(handle: u64, event: arterial.web.Event) -> bool needs { Host, Provider } {
     let tab = std.hot.box_take<Tab>(handle)
@@ -350,6 +371,11 @@ priv fn run(handle: u64, event: arterial.web.Event) -> bool needs { Host, Provid
             // Unreachable: a failed browser store stops the page in host.js.
             arterial.port.Unavailable { .. } => { assert false; arterial.web.Outcome.Nothing }
         }
+        if outcome is .Reveal(peer) {
+            let f = std.hot.box_take<Switcher>(tab.switcher)
+            provide { arterial.web.Modules.Browser } { f.views.reveal(tab.at, peer) }
+            std.hot.box_put<Switcher>(tab.switcher, move f)
+        }
         tab.paint()
         std.hot.box_put<Tab>(handle, move tab)
         match outcome {
@@ -364,7 +390,7 @@ priv fn run(handle: u64, event: arterial.web.Event) -> bool needs { Host, Provid
                 Host.file(handle, kind, name, copy.place.hex(), copy.count(), peer)
                 false
             }
-            .Nothing => false
+            .Nothing | .Reveal(_) => false
         }
     }
 }
@@ -824,7 +850,7 @@ priv fn tell(tab: u64, news: Vec<arterial.mailbox.News>) -> bool needs { Host, P
         }
         t.shell.client = .Some(c)
     }
-    if news.any({ n => n is .Lost(_) }) { t.shell.mark_seen() }
+    t.shell.mark_seen()
     // An answer changes the screen only when `app_reply` brings it.
     if news.any({ n => n is .Other(_) | .Lost(_) | .Letters(_) }) { t.paint() }
     std.hot.box_put<Tab>(tab, move t)

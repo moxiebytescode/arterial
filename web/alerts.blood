@@ -1,0 +1,235 @@
+/// What the drawer under the bell shows. Rows are worked out from the items this device already has, so nothing is
+/// told twice and a row goes when its reason does. Opening one only leads to the place where the member decides.
+namespace arterial.web
+
+/// What a row is about. A question stays until it is answered or dismissed, also after a reload.
+@derive(Copy, Eq)
+enum Topic {
+    /// New messages in one conversation.
+    Talk(arterial.Id)
+    /// A file offer or a poll.
+    Ask(arterial.ItemKey)
+    /// A download that ended.
+    File(arterial.ItemKey)
+}
+
+struct Alert {
+    topic: Topic, order: u64, icon: str, title: str
+    /// Who sent it and to which room, where the title does not say so.
+    who: str = "", words: str, cue: str, at_ms: u64
+    /// How many messages are new. For anything else 1 or 0.
+    fresh: u64
+    /// The download did not finish.
+    stopped: bool = false
+}
+
+/// A download that ended while nobody was looking at it. `order` is its place among the items.
+@derive(Copy)
+pub struct Landing { key: arterial.ItemKey, order: u64, fresh: bool = true }
+
+const WORDS_SHOWN: u64 = 160
+
+fn Topic.id(t: Topic) -> str {
+    match t { .Talk(peer) => "talk-${peer.hex()}", .Ask(key) => "ask-${key.path()}", .File(key) => "file-${key.path()}" }
+}
+
+/// Whether the sender waits for a yes or no before this file is fetched.
+fn asks_first(item: arterial.Item) -> bool {
+    item.file is .Some(f) && !f.shared && (f.ask || f.epoch == 0)
+}
+
+fn my_votes(c: arterial.Client) -> Vec<(arterial.Id, arterial.Id)> {
+    let out: Vec<(arterial.Id, arterial.Id)> = []
+    for i in c.items {
+        if i.key.from_id == c.me.id && c.acts.lookup(i.key) is .Some(.Vote(v)) { out.push((v.author, v.poll)) }
+    }
+    out
+}
+
+/// Who sent `item`, and the room if it was sent to one. Nothing once the member can no longer open the conversation.
+fn sent_from(c: arterial.Client, item: arterial.Item) -> Option<str> {
+    let place = c.destination(item.peer)?
+    let who = if c.person(item.key.from_id) is .Some(p) { p.name } else { "Someone" }
+    .Some(if c.room(item.peer).is_some() { "$who in $place" } else { who })
+}
+
+fn excerpt(text: str) -> str {
+    if text.len() <= WORDS_SHOWN { return text.clone() }
+    "${text[..text.floor_char_boundary(WORDS_SHOWN)]}…"
+}
+
+/// Newest first. `c` comes separately because an event holds the client while it runs.
+fn Shell.alerts(s: Shell, c: arterial.Client) -> Vec<Alert> {
+    let out: Vec<Alert> = []
+    if !c.joined { return out }
+    let voted = my_votes(c)
+    for item in c.items {
+        if item.key.from_id == c.me.id || c.is_vote(item) || (item.file is .Some(f) && f.shared) { continue }
+        let fresh: u64 = if item.order >= (s.seen.lookup(item.peer) ?? s.opened_at) { 1 } else { 0 }
+        let poll = c.poll(item)
+        if poll.is_some() || asks_first(item) {
+            let answered = if poll is .Some(p) { voted.contains((item.key.from_id, p.id)) } else { s.explorer.copy_for(item).is_some() }
+            if answered || c.link is .Removed || s.dismissed.contains(item.key) { continue }
+            let .Some(from) = sent_from(c, item) else { continue }
+            let row = Alert { topic: .Ask(item.key), order: item.order, icon: "document", title: "File offer", who: from, words: "", cue: "Accept or decline", at_ms: item.at_ms, fresh }
+            if poll is .Some(p) {
+                if !can_send(c, item.peer) { continue }
+                row.icon = "Chat"
+                row.title = "Poll"
+                row.words = p.question.clone()
+                row.cue = "Vote"
+            } else if item.file is .Some(f) { row.words = "${f.name} · ${size_text(f.size)}" }
+            out.push(row)
+            continue
+        }
+        if item.order < (s.cleared.lookup(item.peer) ?? s.opened_at) { continue }
+        let .Some(place) = c.destination(item.peer) else { continue }
+        let row = Alert { topic: .Talk(item.peer), order: item.order, icon: "Chat", title: place, words: "", cue: "Reply", at_ms: item.at_ms, fresh }
+        if c.room(item.peer).is_some() && c.person(item.key.from_id) is .Some(p) { row.who = p.name }
+        row.words = if item.state is .Broken { "This could not be opened." } else if !item.text.is_empty() { excerpt(item.text) }
+            else if item.file is .Some(f) { f.name.clone() } else { "" }
+        if out.find_index({ a => a.topic == row.topic }) is .Some(i) {
+            row.fresh += out[i].fresh
+            out[i] = row
+        } else { out.push(row) }
+    }
+    for l in s.landed {
+        let .Some(item) = c.items.find({ i => i.key == l.key }) else { continue }
+        let .Some(f) = item.file else { continue }
+        let .Some(from) = sent_from(c, item) else { continue }
+        let whole = ready(s.explorer, item)
+        out.push(Alert {
+            topic: .File(l.key), order: l.order, icon: "Files", title: if whole { "Download finished" } else { "Download stopped" }
+            who: from, stopped: !whole, words: f.name.clone(), cue: if whole { "Open" } else { "Free some space and try again" }, at_ms: 0, fresh: if l.fresh { 1 } else { 0 }
+        })
+    }
+    out.sort_by { a, b => b.order.cmp(a.order) }
+    out
+}
+
+fn Shell.sees(s: Shell, item: arterial.Item) -> bool {
+    if !s.looking() { return false }
+    match s.front {
+        .Chat => s.peer == .Some(item.peer) && !(item.file is .Some(f) && f.shared)
+        .Utility(.Files) => s.explorer.selected == file_key(item)
+        _ => false
+    }
+}
+
+/// Notices which downloads ended since the last look. One that the member is looking at needs no row.
+fn Shell.watch_files(mut s: Shell, c: arterial.Client) {
+    let ended: Vec<arterial.ItemKey> = []
+    let fetching: Vec<arterial.ItemKey> = []
+    for f in s.explorer.copies {
+        let was = s.fetching.find({ k => k.from_id == f.owner && c.items.any({ i => i.key == k && i.file is .Some(e) && e.id == f.file.id }) })
+        if f.waiting() {
+            if was is .Some(k) { fetching.push(k) }
+            else if c.items.find({ i => i.key.from_id == f.owner && i.file is .Some(e) && e.id == f.file.id }) is .Some(item) { fetching.push(item.key) }
+        } else if was is .Some(k) && !f.declined { ended.push(k) }
+    }
+    s.fetching = fetching
+    let next = next_order(c)
+    for key in ended { s.landed.push(Landing { key, order: next }) }
+    let left: Vec<Landing> = []
+    for l in s.landed {
+        if s.fetching.contains(l.key) { continue }
+        if c.items.find({ i => i.key == l.key }) is .Some(item) && !s.sees(item) { left.push(l) }
+    }
+    s.landed = left
+}
+
+/// A press in the drawer. None of these accepts, declines, votes or sends.
+fn Shell.alert_action(mut s: Shell, c: arterial.Client, name: str, arg: str) -> Outcome needs { arterial.port.Store } fails { arterial.port.Unavailable } {
+    let rows = s.alerts(c)
+    if name == "alerts-read" {
+        for a in rows {
+            if a.fresh == 0 { continue }
+            match a.topic {
+                .Talk(peer) => s.seen.insert(peer, next_order(c))
+                .Ask(key) => if c.items.find({ i => i.key == key }) is .Some(item) { s.seen.insert(item.peer, next_order(c)) }
+                .File(key) => for l in mut s.landed { if l.key == key { l.fresh = false } }
+            }
+        }
+        return .Nothing
+    }
+    let found = rows.find({ a => a.topic.id() == arg })
+    if name == "alert-dismiss" {
+        let .Some(a) = found else { return .Nothing }
+        match a.topic {
+            .Talk(peer) => s.cleared.insert(peer, next_order(c))
+            .Ask(key) => { s.dismissed.push(key); arterial.port.Store.put("alerts", arterial.pack(s.dismissed))? }
+            .File(key) => s.landed.retain({ l => l.key != key })
+        }
+        return .Nothing
+    }
+    if name != "alert-open" { return .Nothing }
+    let .Some(a) = found else { s.notice = "That notification is out of date."; return .Nothing }
+    match a.topic {
+        .Talk(peer) => { s.talk_to(.Some(peer)); return .Reveal(peer) }
+        .Ask(key) => if c.items.find({ i => i.key == key }) is .Some(item) { s.talk_to(.Some(item.peer)); return .Reveal(item.peer) }
+        .File(key) => if c.items.find({ i => i.key == key }) is .Some(item) { s.open_file(item) }
+    }
+    .Nothing
+}
+
+fn bell(s: Shell, mut m: arterial.view.Markup) {
+    let .Some(c) = s.client else { return }
+    if !c.joined { return }
+    let fresh = s.alerts(c).count({ a => a.fresh > 0 })
+    let label = if fresh == 0 { "Notifications" } else { "Notifications, $fresh new" }
+    m.raw("<button id='openAlerts' class='signal' popovertarget='alerts' title='$label' aria-label='$label'>")
+    icon(mut m, "bell")
+    if fresh > 0 { m.raw("<b aria-hidden='true'>${if fresh > 99 { "99+" } else { "$fresh" }}</b>") }
+    m.raw("</button>")
+}
+
+fn drawer(s: Shell, mut m: arterial.view.Markup) {
+    let .Some(c) = s.client else { return }
+    if !c.joined { return }
+    let rows = s.alerts(c)
+    m.raw("<header><div><h2 id='alertsTitle' tabindex='-1'>Notifications</h2><p>")
+    m.name(c.invite.workspace_name)
+    m.raw("${s.mark}</p></div>")
+    m.raw("<button id='closeAlerts' popovertarget='alerts' popovertargetaction='hide' aria-label='Close notifications' title='Close'>")
+    icon(mut m, "close")
+    m.raw("</button></header>")
+    if rows.is_empty() {
+        m.raw("<div class='quiet'>")
+        icon(mut m, "bell")
+        m.raw("<h3>Nothing new</h3><p>New messages, file offers, polls and finished downloads appear here.</p></div>")
+    } else {
+        m.raw("<ul>")
+        for a in rows { alert_row(a, mut m) }
+        m.raw("</ul>")
+    }
+    m.raw("<p class='more'><button id='alertSettings' data-act='dock' data-arg='Settings'>Browser notifications: ${if s.outside.is_on() { "on" } else { "off" }}</button></p>")
+    if rows.any({ a => a.fresh > 0 }) { m.raw("<footer><button id='readAlerts' data-act='alerts-read'>Mark all as read</button></footer>") }
+}
+
+fn alert_row(a: Alert, mut m: arterial.view.Markup) {
+    let id = a.topic.id()
+    // Where the keyboard goes once the app is open.
+    let spot = match a.topic {
+        .Talk(_) => "#text"
+        .Ask(key) => "#item-${key.path()}"
+        .File(_) => if a.stopped { ".inspector [data-act=files-take]" } else { ".inspector .primary" }
+    }
+    m.raw("<li data-alert='$id' data-new='${a.fresh > 0}'><button id='open-$id' class='open' data-act='alert-open' data-arg='$id' data-spot='$spot'>")
+    icon(mut m, a.icon)
+    m.raw("<span class='what'>")
+    if a.fresh > 0 { m.raw("<span class='sr'>New: </span>") }
+    m.raw("<strong>")
+    m.name(a.title)
+    m.raw("</strong>")
+    if !a.who.is_empty() { m.raw("<span class='from'>"); m.name(a.who); m.raw("</span>") }
+    if !a.words.is_empty() { m.raw("<span class='words' dir='auto'>"); m.text(a.words); m.raw("</span>") }
+    m.raw("<span class='foot'><span class='cue'>${a.cue}</span>")
+    if a.topic is .Talk(_) && a.fresh > 0 { m.raw("<span>${if a.fresh == 1 { "1 new message" } else { "${a.fresh} new messages" }}</span>") }
+    if a.at_ms > 0 { m.raw("<time data-ms='${a.at_ms}'></time>") }
+    m.raw("</span></span></button><button id='drop-$id' class='drop' data-act='alert-dismiss' data-arg='$id' title='Dismiss' aria-label='Dismiss: ")
+    m.text(a.title)
+    if !a.who.is_empty() { m.text(", ${a.who}") }
+    m.raw("'>")
+    icon(mut m, "close")
+    m.raw("</button></li>")
+}

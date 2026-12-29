@@ -25,7 +25,7 @@ A release is a Wasm module built from [`view/`](../view). It imports nothing. Th
 3. The release starts beside the running one. It takes a copy of the running one’s state, migrates it, reads back what it would save, and draws the open conversation.
 4. Only then do new calls go to it. The release before stays loaded with its own state.
 
-If any step fails, the running release goes on and nothing was changed. If the new release stops later, the one before it takes over again. Choices made in between, such as a filter, are lost. Messages and drafts are not affected, because the view never holds them.
+If any step fails, the running release goes on and nothing was changed. If the new release stops later, the one before it takes over again. Choices made in between, such as a filter, are lost. Opening a notification sets its conversation back to **All**, so a filter cannot hide what it was about. Messages and drafts are not affected, because the view never holds them.
 
 A page checks four seconds after a profile opens and then every six hours. **Settings → Updates** shows the release, checks now, updates now, and switches automatic updates off or on. That switch is saved in the profile.
 
@@ -61,7 +61,7 @@ The repository has three releases. Release 1 is built into every page. Release 2
 
 - **Tor profiles never ask.** The website would see the person’s network address. A page with a Tor network and a website asks only for a Standard profile.
 - A check tells the website the network address and the time. It sends no cookie, account or referrer. A browser may add the address of the page’s own site.
-- The signer decides what conversations look like. A bad release can show wrong text or buttons. It cannot read keys or connect, and the page’s policy stops images, forms and requests in what it draws. Protect the key like the page itself.
+- The signer decides what conversations look like. A bad release can show wrong text or buttons. It cannot read keys or connect, and the page’s policy stops images, forms and requests in what it draws. It could still draw a link or a redirect that carries the open conversation to another site. Protect the key like the page itself.
 - A release that loops forever freezes the page, because it runs in the page’s main thread. Opening the page again starts with the built-in release. The page may then load the bad one again, so publish a list without it at once.
 - The website can hold back a new list. A page cannot tell that from having no news.
 - Ed25519 is not post-quantum.

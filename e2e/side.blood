@@ -1,0 +1,236 @@
+/// The drawer on a phone: it stands at the right edge, only its list scrolls, and closing it gives the focus back.
+/// A small model says what every step must leave on screen, and each browser goes through all of its transitions.
+namespace arterial.e2e.alerts
+
+@derive(Copy, Eq, Hash, Show)
+enum Side { Shut, First, Last }
+@derive(Copy, Eq, Show)
+enum Hand { Bell, Escape, Cross, Beside, Down, Up, Behind, News }
+const HANDS: [Hand; 8] = [.Bell, .Behind, .Escape, .Cross, .Beside, .Down, .Up, .News]
+
+fn moved(s: Side, a: Hand) -> Option<Side> {
+    match (s, a) {
+        (.Shut, .Bell) => .Some(.First)
+        (.Shut, .News) => .Some(.Shut)
+        (.Shut, _) | (_, .Bell) => .None
+        (_, .Escape) | (_, .Cross) | (_, .Beside) => .Some(.Shut)
+        (_, .Down) => .Some(.Last)
+        (_, .Up) => .Some(.First)
+        (_, .Behind) | (_, .News) => .Some(s)
+    }
+}
+
+@derive(Copy)
+struct Drawer {}
+impl verify.Named<Hand> for Drawer { fn action_name(_m: Self, a: Hand) -> str { "$a" } }
+impl verify.Model<Side, Hand> for Drawer {
+    fn init(_m: Self, mut out: Vec<Side>) { out.push(.Shut) }
+    fn actions(_m: Self, s: Side, mut out: Vec<Hand>) { for a in HANDS { if moved(s, a).is_some() { out.push(a) } } }
+    fn step(_m: Self, s: Side, a: Hand) -> Option<Side> { moved(s, a) }
+}
+
+/// The shortest way to each state.
+fn ways() -> Vec<Vec<Hand>> { [[], [Hand.Bell], [Hand.Bell, .Down]] }
+
+fn end(way: Vec<Hand>) -> Side {
+    let s = Side.Shut
+    for a in way { s = moved(s, a) ?? s }
+    s
+}
+
+test "the ways through the side drawer reach every state and take every transition" {
+    let spec = verify.spec<Drawer, Side, Hand>(Drawer {})
+    let found = spec.try_explore(.{ name: "side drawer", deadlock: false })
+    found.verdict.assert_proved()
+    let edges: u64 = 0
+    let ends: Vec<Side> = []
+    for way in ways() {
+        let s = end(way)
+        assert !ends.contains(s)
+        ends.push(s)
+        for a in HANDS { if moved(s, a).is_some() { edges += 1 } }
+    }
+    assert found.space.states_len() == ends.len()
+    assert found.space.generated_edges() == edges
+}
+
+/// What is on screen in the model's words. Anything else is told in full. A control counts only if a finger can reach it.
+const SEEN: str = r#"(() => {
+    const drawer = document.querySelector('#alerts'), box = drawer.getBoundingClientRect();
+    for (const move of drawer.getAnimations()) move.finish();
+    const at = document.querySelector('#thread').scrollTop, still = Math.abs(at-500)<1 && scrollY===0;
+    if (!drawer.matches(':popover-open')) return still && document.activeElement.id==='openAlerts' ? 'Shut' : 'shut '+at+' '+document.activeElement.id;
+    const head = drawer.querySelector(':scope > header').getBoundingClientRect(), foot = drawer.querySelector(':scope > footer').getBoundingClientRect();
+    const reach = (el, top, bottom) => {
+        const r = el.getBoundingClientRect(), x = r.left+r.width/2, y = r.top+r.height/2;
+        return r.width>=44 && r.height>=44 && r.left>=box.left && r.right<=innerWidth && r.top>=top-1 && r.bottom<=bottom+1 && el.contains(document.elementFromPoint(x,y));
+    };
+    const place = Math.abs(box.right-innerWidth)<1 && box.left>=40 && box.top===0 && Math.abs(box.bottom-innerHeight)<1 && drawer.scrollWidth<=drawer.clientWidth;
+    const fixed = [...drawer.querySelectorAll(':scope > header button')].every(el => reach(el,0,head.bottom)) && [...drawer.querySelectorAll(':scope > footer button')].every(el => reach(el,foot.top,innerHeight));
+    // With large text a row can be higher than the list. Then the part in view must do.
+    const part = el => {
+        const r = el.getBoundingClientRect(), top = Math.max(r.top,head.bottom), bottom = Math.min(r.bottom,foot.top);
+        return bottom-top>=44 && el.contains(document.elementFromPoint(r.left+r.width/2,(top+bottom)/2));
+    };
+    const row = li => window.large ? part(li.querySelector('.open')) : [...li.querySelectorAll('button')].every(el => reach(el,head.bottom,foot.top));
+    const rows = drawer.querySelectorAll('li'), first = row(rows[0]), last = row(rows[rows.length-1]);
+    return place && fixed && still && first!==last ? first ? 'First' : 'Last' : JSON.stringify({place,fixed,at,first,last});
+})()"#
+
+fn wheel(mut b: arterial.e2e.Browser, x: u32, y: i64) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = if b.firefox {
+        b.call("input.performActions", "{\"context\":${arterial.e2e.quote(b.session)},\"actions\":[{\"type\":\"wheel\",\"id\":\"wheel\",\"actions\":[{\"type\":\"scroll\",\"x\":$x,\"y\":300,\"deltaX\":0,\"deltaY\":$y}]}]}")?
+    } else { b.call("Input.dispatchMouseEvent", "{\"type\":\"mouseWheel\",\"x\":$x,\"y\":300,\"deltaX\":0,\"deltaY\":$y}")? }
+}
+
+/// A real press on the strip of the page beside the drawer. It must do nothing but close.
+fn beside(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    if b.firefox {
+        let _ = b.call("input.performActions", "{\"context\":${arterial.e2e.quote(b.session)},\"actions\":[{\"type\":\"pointer\",\"id\":\"finger\",\"actions\":[{\"type\":\"pointerMove\",\"x\":15,\"y\":300},{\"type\":\"pointerDown\",\"button\":0},{\"type\":\"pointerUp\",\"button\":0}]}]}")?
+        return
+    }
+    for kind in ["mousePressed", "mouseReleased"] { let _ = b.call("Input.dispatchMouseEvent", "{\"type\":\"$kind\",\"x\":15,\"y\":300,\"button\":\"left\",\"clickCount\":1}")? }
+}
+
+/// Goes through the model from a closed drawer. Returns the first step that went wrong, if any.
+fn walk(mut b: arterial.e2e.Browser) -> Option<str> needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    // Chat notes on the next frame that the reader left the newest message.
+    let _ = b.eval("document.querySelector('#thread').scrollTop=500; 0")?
+    b.idle(100)?
+    for way in ways() {
+        for last in HANDS {
+            if moved(end(way), last).is_none() { continue }
+            let s = Side.Shut
+            let told = ""
+            let _ = b.eval("document.querySelector('#alerts').hidePopover(); document.querySelector('#openAlerts').focus(); document.querySelector('#thread').scrollTop=500; 0")?
+            let steps = way.clone()
+            steps.push(last)
+            for a in steps {
+                s = moved(s, a) ?? s
+                told = "$told $a"
+                match a {
+                    .Bell => b.click("#openAlerts")?
+                    .Escape => escape(mut b)?
+                    .Cross => b.click("#closeAlerts")?
+                    .Beside => beside(mut b)?
+                    .Down => wheel(mut b, 200, 9000)?
+                    .Up => wheel(mut b, 200, -9000)?
+                    .Behind => wheel(mut b, 15, 400)?
+                    .News => { let _ = b.eval("repaint(manyRows()); 0")? }
+                }
+                // A page that moves needs a moment to show it.
+                if a is .Behind | .Down { b.idle(150)? }
+                let want = match s { .Shut => "Shut", .First => "First", .Last => "Last" }
+                let seen = ""
+                for _ in 0..20 {
+                    seen = b.text(SEEN)?
+                    if seen == want { break }
+                    b.idle(50)?
+                }
+                if seen != want { return .Some("$told: expected $want, got $seen") }
+            }
+        }
+    }
+    .None
+}
+
+/// A broken drawer must fail, and for its own reason.
+fn caught(mut b: arterial.e2e.Browser, name: str, why: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let got = walk(mut b)? ?? "nothing"
+    if !got.contains(why) { fail arterial.e2e.Problem { what: "the check should have caught $name, and found$got" } }
+}
+
+fn style(mut b: arterial.e2e.Browser, css: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.eval("(sheet => { sheet.replaceSync(${arterial.e2e.quote(css)}); document.adoptedStyleSheets=[sheet]; })(new CSSStyleSheet()); 0")?
+}
+
+/// Ada has one new message in #general. That conversation is open behind the drawer, which has more rows than a tall,
+/// narrow phone can show. The page is a copy that offers its `paint` for the drawer as `repaint`.
+fn side(mut b: arterial.e2e.Browser) needs { std.sys.Clock, std.sys.Stdio } fails { arterial.e2e.Problem } {
+    b.foreground()?
+    size(mut b, 320, 740)?
+    // The page's own paint draws a real row fourteen times over, with a name and words that hardly fit.
+    let _ = b.eval(r#"window.manyRows = () => {
+        if (window.drawn) return drawn;
+        const drawer = document.querySelector('#alerts').cloneNode(true), list = drawer.querySelector('ul'), row = list.firstElementChild;
+        row.querySelector('strong').textContent = 'W'.repeat(24);
+        row.querySelector('.what').lastElementChild.insertAdjacentHTML('beforebegin','<span class="words" dir="auto">'+'long words '.repeat(15)+'</span>');
+        list.innerHTML = Array.from({length:14},(_,i) => { const one = row.cloneNode(true); for (const el of one.querySelectorAll('[id]')) el.id += '-'+i; return one.outerHTML; }).join('');
+        return window.drawn = drawer.innerHTML;
+    };
+    manyRows(); 0"#)?
+    b.click("#nav-chat")?
+    b.click(".rooms [data-name=general]")?
+    b.wait_for("the conversation", "document.querySelector('#thread ol')")?
+    let _ = b.eval("document.querySelector('#thread ol').style.paddingBottom='3000px'; repaint(manyRows()); 0")?
+    if walk(mut b)? is .Some(why) { fail arterial.e2e.Problem { what: "the side drawer$why" } }
+    // Text at twice its size, on the shortest phone.
+    size(mut b, 320, 568)?
+    let large = "#alerts :is(h2,p,button,strong,span,time) { font-size: 26px !important; } #alertsTitle { font-size: 30px !important; }"
+    style(mut b, large)?
+    let _ = b.eval("window.large=true; 0")?
+    if walk(mut b)? is .Some(why) { fail arterial.e2e.Problem { what: "the side drawer with large text$why" } }
+    let _ = b.eval("window.large=false; if (!$OPEN) document.querySelector('#openAlerts').click(); 0")?
+    b.wait_for("both ends of the list can be dismissed", r#"[...document.querySelectorAll('#alerts .drop')].filter((_,i,all) => i===0 || i===all.length-1).every(el => {
+        el.scrollIntoView({block:'center'});
+        const r = el.getBoundingClientRect();
+        return r.height>=44 && el.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2));
+    })"#, 2000)?
+    size(mut b, 320, 740)?
+    for (name, css, why) in [
+        ("a bottom sheet", "#alerts { inset: auto 0 0 !important; width: 100% !important; height: 60% !important; }", "\"place\":false")
+        ("a header that scrolls away", "#alerts > header { position: static !important; }", "Hand.Down: expected Last, got {\"place\":true,\"fixed\":false")
+        ("a list that does not scroll", "#alerts { overflow: hidden !important; }", "expected Last, got First")
+        ("a page that moves behind it", "#desktop { pointer-events: auto !important; }", "Hand.Behind: expected")
+        ("small targets", "#alerts .drop { min-width: 0 !important; min-height: 0 !important; }", "\"first\":false")
+    ] {
+        style(mut b, css)?
+        caught(mut b, name, why)?
+    }
+    style(mut b, "")?
+    let _ = b.eval("document.querySelector('#alerts').addEventListener('toggle',window.forget=event => { if (event.newState==='closed') document.activeElement.blur(); }); 0")?
+    caught(mut b, "a drawer that forgets the focus", "expected Shut, got shut 500")?
+    let _ = b.eval("document.querySelector('#alerts').removeEventListener('toggle',forget); document.querySelector('#alerts').hidePopover(); 0")?
+    b.click("#home")?
+    size(mut b, 1280, 800)?
+    std.sys.Stdio.eprintln("ok   on a phone the drawer stands at the side, its first and last rows are in reach, the page behind stays, and six broken copies are caught")
+}
+
+fn size(mut b: arterial.e2e.Browser, w: u32, h: u32) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = if b.firefox { b.call("browsingContext.setViewport", "{\"context\":${arterial.e2e.quote(b.session)},\"viewport\":{\"width\":$w,\"height\":$h}}")? }
+        else { b.call("Emulation.setDeviceMetricsOverride", "{\"width\":$w,\"height\":$h,\"deviceScaleFactor\":1,\"mobile\":false}")? }
+    b.wait_for("a window of $w × $h", "innerWidth===$w && innerHeight===$h")?
+    b.idle(200)?
+}
+
+/// The bar of a Tor community that shows `23` members. Every control must be whole, apart from the others and in reach of a
+/// finger, and the name of the community must be readable.
+const BAR: str = r#"(() => {
+    const all = [...document.querySelectorAll('#bar > button, #bar .signal, #links > summary, #me > summary')].filter((el,i,list) => el.checkVisibility() && list.indexOf(el)===i);
+    const box = el => el.getBoundingClientRect(), name = document.querySelector('.workspace');
+    const apart = (a,b) => box(a).right<=box(b).left+.5 || box(b).right<=box(a).left+.5;
+    const bad = all.filter(el => {
+        const r = box(el);
+        return r.width<(el.id==='torState' ? 44 : 36) || r.height<44 || r.left<0 || r.right>innerWidth+.5 || !el.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)) || [...all,name].some(other => other!==el && !apart(el,other));
+    }).map(el => el.id || el.parentNode.id);
+    return [all.length===7 ? '' : 'count '+all.length, bad.length ? 'controls '+bad : '', box(name).width>=40 && box(name).height<=44 ? '' : 'name '+box(name).width].filter(Boolean).join('; ') || 'good';
+})()"#
+
+fn bar(mut b: arterial.e2e.Browser) needs { std.sys.Clock, std.sys.Stdio } fails { arterial.e2e.Problem } {
+    b.foreground()?
+    let _ = b.eval("(el => { el.hidden=false; el.dataset.count='23'; })(document.querySelector('#torState')); document.querySelector('.workspace').textContent='Friends of the lab'; 0")?
+    for w in [320u32, 360, 393, 420, 421, 600] {
+        size(mut b, w, 640)?
+        let seen = b.text(BAR)?
+        if seen != "good" { fail arterial.e2e.Problem { what: "the bar of a Tor community at $w pixels: $seen" } }
+    }
+    size(mut b, 320, 640)?
+    // The sizes from before the bell came.
+    style(mut b, "#bar { gap: 2px !important; padding-inline: 6px !important; } #bar .brand { display: flex !important; } #status { margin-inline-start: 8px !important; } #bar > button:not([hidden]), #links > summary, #me > summary, #bar .signal { width: 40px !important; } #bar > #torState { width: auto !important; min-width: 44px !important; padding-inline: 6px !important; gap: 7px !important; }")?
+    let wide = b.text(BAR)?
+    if !wide.contains("controls") || !wide.contains("torState") { fail arterial.e2e.Problem { what: "the check missed a bar that is too wide: $wide" } }
+    style(mut b, "")?
+    let _ = b.eval("document.querySelector('#torState').hidden=true; 0")?
+    size(mut b, 1280, 800)?
+    std.sys.Stdio.eprintln("ok   the bar of a Tor community fits from 320 pixels, and one that is too wide is caught")
+}

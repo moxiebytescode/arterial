@@ -1,0 +1,60 @@
+/// A notification after a live update. The page runs the real policy with the real release 3, whose state came from
+/// release 2, and gets real letters from Grace.
+namespace arterial.web
+
+/// Slot 1 has release 3 in the box `at`.
+layer Modules.Third(at: u64): Modules {
+    fn about(_slot: u32) -> Option<str> { .Some(std.json.encode(arterial.view.Release.about<arterial.view.Three>())) }
+    fn opened(_slot: u32, community: u64, order: u64) -> bool { std.hot.with_box_mut<arterial.view.Three, ()>(at, { mut r => r.opened(community, order) }); true }
+    fn act(_slot: u32, community: u64, arg: str) -> bool { std.hot.with_box_mut<arterial.view.Three, ()>(at, { mut r => r.act(community, arg) }); true }
+    fn draw(_slot: u32, pane: u32, model: str) -> Option<str> {
+        let c = (try std.json.decode<arterial.view.Conversation>(model)).ok()?
+        .Some(std.hot.with_box<arterial.view.Three, str>(at, { r => r.draw(pane, c) }))
+    }
+    fn save(_slot: u32) -> Option<str> { .Some(std.hot.with_box<arterial.view.Three, str>(at, { r => r.save() })) }
+    fn take(_slot: u32, _form: u64, _state: str) -> bool { false }
+    fn stop(_slot: u32) {}
+}
+
+test "opening a notification shows what it is about, whatever was filtered before the update" {
+    let general = secret("general").to_id()
+    let other = secret("development").to_id()
+    for (event, topic) in [
+        (Event.Compose("Something to read"), "talk")
+        (act("poll", "${general.hex()}\u{1f}Something to answer\u{1f}Yes\u{1f}No"), "ask")
+    ] {
+        for hidden in ["files", "links"] {
+            // Without the page's step for a notification, the message must stay hidden here.
+            for reveals in [true, false] {
+                let post = letters([act("talk", general.hex()), act("poll-open", ""), event.clone()])?
+                let b = Bench.new()
+                let s = b.desktop()?
+                for letter in post { b.arrives(mut s, letter) }
+                let .Some(c) = s.client else { assert false; return }
+                let .Some(row) = s.alerts(c).find({ a => a.topic.id().starts_with(topic) }) else { assert false; return }
+
+                // `files` was chosen for the whole community in release 2, and `links` later for two rooms in release 3.
+                let two: arterial.view.Two = arterial.view.Release.fresh()
+                two.opened(1, 0)
+                if hidden == "files" { two.act(1, "${general.hex()}/files") }
+                let three = arterial.view.Three.after(two)
+                if hidden == "links" { three.act(1, "${general.hex()}/links"); three.act(1, "${other.hex()}/links") }
+                provide { Modules.Third(std.hot.box_new<arterial.view.Three>(three)) } {
+                    let .Some(views) = Views.start(1, true) else { assert false; return }
+                    let outcome = b.send(mut s, act("alert-open", row.topic.id()))?
+                    let shown = s.conversation(1)
+                    assert shown.peer == general.hex()
+                    let item = "id='item-${shown.messages[0].path}'"
+                    assert !views.draw(arterial.view.THREAD, std.json.encode(shown)).contains(item)
+                    if reveals && outcome is .Reveal(peer) { views.reveal(1, peer) }
+                    assert views.draw(arterial.view.THREAD, std.json.encode(shown)).contains(item) == reveals
+                    // The other room keeps its choice.
+                    let beside = shown.clone()
+                    beside.peer = other.hex()
+                    assert !views.draw(arterial.view.THREAD, std.json.encode(beside)).contains(item)
+                }
+                assert b.send(mut s, act("alert-open", "talk-nobody"))? is .Nothing
+            }
+        }
+    }
+}

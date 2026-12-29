@@ -6,7 +6,7 @@ let slots = 0, viewAnswer;
 
 // Throws if the module is no release. Nothing of it is on screen before Blood says so.
 async function startView(module) {
-  if (WebAssembly.Module.imports(module).length) throw Error("A release may not import anything.");
+  // It gets nothing to import, so a module that wants something fails here.
   const exports = (await WebAssembly.instantiate(module,{})).exports;
   exports.__wasm_call_ctors?.();
   running.set(++slots,{exports,at:exports.view_start()});
@@ -50,7 +50,7 @@ Object.assign(env,{
   },
 });
 
-// A file of the website, or an error. It gets no cookie, no address of this page and no way to send the request on.
+// A file of the website, or an error. The request has no cookie and no referrer, and may not be sent on elsewhere.
 async function websiteFile(name, most) {
   const answer = await fetch(releaseSite.url + name,{
     cache:"no-store", credentials:"omit", redirect:"error", referrerPolicy:"no-referrer", signal:AbortSignal.timeout(60000)

@@ -7,7 +7,27 @@ const WATCH: str = r#"
 {
     const ahead=NOW*1000-Date.now(), real=Date.now.bind(Date);
     Date.now=()=>real()+ahead;
-    window.tor={got:0,busy:0,longest:0,starts:0,failures:[],bytes:()=>0};
+    window.tor={prior:0,got:0,busy:0,longest:0,starts:0,failures:[],bytes:()=>0};
+    // A fast volunteer can beat the local read. Hold only this decryption until
+    // the client starts. Nothing in the network startup may wait on storage.
+    let started;
+    const running=new Promise(resolve=>started=resolve);
+    const decrypt=crypto.subtle.decrypt.bind(crypto.subtle);
+    crypto.subtle.decrypt=async (algorithm,...args)=>{
+        const plain=await decrypt(algorithm,...args);
+        if (algorithm.additionalData && new TextDecoder().decode(algorithm.additionalData).startsWith("tor-microdescriptors-v1/")) {
+            await running;
+            window.tor.returned=true;
+        }
+        return plain;
+    };
+    const put=IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put=function(value,key) {
+        if (this.name==='parts' && key?.[1]==='tor-microdescriptors-v1' && value?.data?.byteLength && value?.iv?.length===12) {
+            this.transaction.addEventListener('complete',()=>window.tor.persisted=true);
+        }
+        return put.apply(this,arguments);
+    };
     const instantiate=WebAssembly.instantiate;
     WebAssembly.instantiate=async (...args) => {
         const env=args[1]?.env, event=env?.host_event;
@@ -19,7 +39,14 @@ const WATCH: str = r#"
         if (!t?.tor_host) return made;
         window.tor.memory=t.memory;
         window.tor.starts++;
-        return {exports:{...t,tor_receive:(...a) => {
+        return {exports:{...t,tor_start:(...a)=>{
+            const handle=t.tor_start(...a);
+            started();
+            return handle;
+        },tor_prepare_relays:(...a)=>{
+            window.tor.prior=a[2];
+            return t.tor_prepare_relays(...a);
+        },tor_receive:(...a) => {
             const from=performance.now(), ok=t.tor_receive(...a), took=performance.now()-from;
             window.tor.got+=a[2]; window.tor.busy+=took; window.tor.longest=Math.max(window.tor.longest,took);
             return ok;
@@ -72,6 +99,23 @@ fn measure(program: str, page: str, time: str, limit: str, dir: str)
     if !(b.eval(done)?.as_bool() ?? false) { fail arterial.e2e.Problem { what: "the page did not connect" } }
     if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "the page reported ${b.errors}" } }
     std.sys.Stdio.eprintln("ok   the page read the list and is connected")
+    let cold = b.count("tor.got")?
+    // Wait for the optional asynchronous write before closing this fixture.
+    b.wait_for("saved encrypted relay details", "tor.persisted")?
+    b.visit("about:blank")?
+    b.visit("file://$page")?
+    b.wait_for("returning profile", "document.body?.dataset.ready==='yes' && document.querySelector('#resume').checkVisibility()")?
+    let _ = b.eval(WATCH.replace("NOW", time))?
+    b.type_into("#pass", "synthetic vault only")?
+    let _ = b.eval("window.first=performance.now()")?
+    b.click("#resume")?
+    b.wait_for("the same directory", done, wait ?? 60_000)?
+    let warm = b.count("tor.got")?
+    let prior = b.count("tor.prior")?
+    let ms = b.count("Math.round(performance.now()-first)")?
+    std.sys.Stdio.eprintln("     returning profile $ms ms, $warm bytes over the volunteer, $prior local bytes")
+    if !(b.eval("tor.returned === true")?.as_bool() ?? false) { fail arterial.e2e.Problem { what: "the saved record did not decrypt after startup" } }
+    if prior == 0 || warm >= cold || !b.errors.is_empty() { fail arterial.e2e.Problem { what: "the returning profile did not reduce transfer for the same directory" } }
 }
 
 /// The most memory in KiB that the largest process of a tab ever had. The browser's other processes do not count.
