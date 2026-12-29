@@ -121,3 +121,15 @@ At 1 Mbit/s with one device each, chat during a file took 2.4 s in the middle an
 - Traffic and memory with several Tor communities, and simultaneous delivery in more than two. The limits above are checked in Blood tests.
 - General member removal. Competing guest invites can change who holds a place.
 - Reaching a member who just left can take a while, because their old descriptor remains for up to three hours. Nobody else waits for that.
+
+## Live invites and device linking
+
+The inviter publishes one short-lived address with a fresh key on the open profile’s Tor client. Only the designated caller key is admitted. The address occupies the last slot and has no saved revision stamp. Closing removes its introduction, publication and answer circuits. If another community needs to start hosting, the invitation ends first.
+
+The recipient signs an outgoing call without publishing a temporary service. Once the ticket passes preview, the tab closes the pairing circuits. It may keep the Tor entry connection and its verified directory for up to two minutes while saving that exact ticket. Profile storage completes before any community address starts. The profile uses fresh community circuits on the same entry connection, so these phases are linkable at the entry. The browser discards the held client on preview change, page exit or link loss. Mismatched tickets, elapsed time, clock rollback before handoff or an expired directory require a new Tor connection. Standard never takes over a Tor transfer.
+
+### Private measurements
+
+In three Chrome runs per version on the same local eight-relay test network with one Snowflake volunteer, median time from starting a live friend invite to first received chat fell from 33.53 s to 13.42 s. Median Save to first delivery fell from 12.41 s to 2.89 s. The guest went from two Tor starts to one. The baseline was `f297401`. The new runs used the same test harness and file-based pages. Automation entered the name, compared the words and approved the request. There was no human think time.
+
+The new runs took 4.40, 13.42 and 14.36 s overall. The latter two needed an extra volunteer offer. These figures describe the local fixture only. A saved code pasted directly into Join already starts Tor just once.

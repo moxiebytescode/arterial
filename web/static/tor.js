@@ -8,19 +8,52 @@ const PORT = 80;
 // `changed` runs whenever Tor becomes ready or is lost. web/static/peers.js sets `heard(what, line,
 // bytes)`, which gets the events 1 to 5 and 7 of tor/wasm/exports.blood, and 0 once a second.
 let torLine = null;
+function newTorLine(carrier) {
+  const line = {up:false,paused:false,carrier,changed:new Set(),heard() {}};
+  line.client = torClient(torNetwork,carrier,ready => {
+    line.up = ready;
+    line.paused = false;
+    for (const hears of line.changed) hears(ready);
+  },(kind,id,data) => {
+    if (!line.invite?.receive(kind,id,data)) line.heard(kind,id,data);
+  }, paused => {
+    line.paused = paused;
+    line.onPause?.();
+  });
+  return line;
+}
+
+// Only the receiving tab has a caller-only link. While the user saves the
+// verified ticket, retain its entry connection without any pairing callbacks.
+// Replacing the preview, leaving the page or losing the link ends the hold.
+let pendingTor;
+function discardTor() {
+  const pending = pendingTor;
+  if (!pending) return;
+  pendingTor = null;
+  clearTimeout(pending.timer);
+  pending.line.client.end();
+}
+function holdTor(line,ticket) {
+  discardTor();
+  const drop = () => { if (pendingTor?.line === line) discardTor(); };
+  line.changed.add(drop);
+  line.onPause = drop;
+  pendingTor = {line,ticket,start:performance.now(),timer:setTimeout(drop,120000)};
+}
+function takeTor(ticket) {
+  if (!pendingTor) return;
+  const {line,ticket:expected,start,timer} = pendingTor;
+  pendingTor = null;
+  clearTimeout(timer);
+  line.changed.clear();
+  line.onPause = null;
+  const elapsed = BigInt(Math.ceil(performance.now()-start));
+  if (!torLine && !stopped && line.up && !line.paused && line.client.takePair(ticket === expected,elapsed)) torLine = line;
+  else line.client.end();
+}
 function torOpen(changed) {
-  if (!torLine) {
-    const line = torLine = {up:false,paused:false,changed:new Set(),heard() {}};
-    line.carrier = snowflake(torNetwork,globalThis.RTCPeerConnection);
-    line.client = torClient(torNetwork,line.carrier,ready => {
-      line.up = ready;
-      line.paused = false;
-      for (const hears of line.changed) hears(ready);
-    },(...event) => line.heard(...event), paused => {
-      line.paused = paused;
-      line.onPause?.();
-    });
-  }
+  torLine ??= newTorLine(snowflake(torNetwork,globalThis.RTCPeerConnection));
   torLine.changed.add(changed);
   return torLine;
 }
@@ -159,6 +192,11 @@ function torClient(config, carrier, changed, heard, paused) {
     callers: (address, keys) => ask("tor_callers",address,keys),
     // Returns the line, or 0n when nothing can be dialed now.
     dial: (address, key, factor) => ask("tor_dial",address,key,factor,PORT,now()) || 0n,
+    invite: (seed,factor,caller) => ask("tor_invite",seed,factor,caller,PORT,now()) || 0n,
+    endInvite: address => ask("tor_end_invite",address),
+    pair: (seed,key,factor) => ask("tor_pair",seed,key,factor,PORT,now()) || 0n,
+    finishPair: line => !!ask("tor_finish_pair",line,now()),
+    takePair: (same,elapsed) => !!ask("tor_take_pair",Number(same),elapsed,now()),
     send: (line, bytes) => !!ask("tor_send",line,bytes),
     pause: (line, on) => ask("tor_pause",line,on),
     close: line => ask("tor_close",line),

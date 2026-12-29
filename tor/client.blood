@@ -148,6 +148,8 @@ pub struct Client {
     priv directory_wait: u64 = 0
     /// There is no volunteer now, so a silent relay is not to blame.
     priv adrift: bool = false
+    /// A completed one-way pairing call can yield the entry link once.
+    priv paired_ms: Option<u64> = .None
     priv tls: Tls
     priv tx: std.bytes.Bytes
     priv cells: Vec<u8>
@@ -175,6 +177,8 @@ pub struct Client {
     priv tunnel: Option<Tunnel>
     /// The addresses that this client hosts.
     priv service: Vec<Service>
+    /// While present the last service is disposable and admits only this caller.
+    priv invite_caller: Option<[u8; 32]> = .None
 }
 
 /// Starts a client. `seed` must be 32 fresh bytes from a cryptographic random source.
@@ -368,6 +372,32 @@ pub fn Client.pause(mut c: Client, conn: u64, on: bool) {
             c.make_room(i, s)
         }
     }
+}
+
+/// The receiving browser only calls. Signing a call does not require an onion
+/// service of our own. Never use an existing community client for this path.
+pub fn Client.pair(mut c: Client, seed: [u8; 32], to: Onion, port: u16, now_ms: u64) -> u64 {
+    if !c.is_ready() || !c.service.is_empty() || !c.conns.is_empty() || c.paired_ms.is_some() || port == 0 { return 0 }
+    c.connect(to, port, now_ms, 1, .Some(Pass.of(seed, to)))
+}
+
+/// Close the pairing circuits and remove the disposable caller before the
+/// browser can start any community work. A failed handoff discards the client.
+pub fn Client.finish_pair(mut c: Client, id: u64, now_ms: u64) -> bool {
+    if c.paired_ms.is_some() || !c.is_ready() || c.adrift || !c.service.is_empty() ||
+        c.conns.len() != 1 || c.conns[0].id != id || !c.conns[0].is_open || c.conns[0].pass.is_none() ||
+        c.waiting(id) != 0 || (try c.check_time(now_ms)).is_err() { return false }
+    c.close(id)
+    c.paired_ms = .Some(now_ms)
+    true
+}
+
+/// The ticket comparison is local to the browser. Check wall and elapsed time
+/// again here because browser timers can stop while a phone is suspended.
+pub fn Client.take_pair(mut c: Client, same: bool, elapsed_ms: u64, now_ms: u64) -> bool {
+    let .Some(start) = std.mem.take(mut c.paired_ms) else { return false }
+    same && elapsed_ms < 120_000 && now_ms >= start && now_ms - start < 120_000 &&
+        c.is_ready() && !c.adrift && c.conns.is_empty() && c.service.is_empty() && (try c.check_time(now_ms)).is_ok()
 }
 
 pub fn Client.close(mut c: Client, conn: u64) {

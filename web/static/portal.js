@@ -655,6 +655,7 @@ async function accessProfile(action,selectedId,reuse) {
     await durable;
     if (vault.used) rememberKey(vault.used);
     const dial = action === "accept" && !$("joinAuto").hidden && $("dialOwner").checked;
+    if (action === "accept") takeTor(link || first);
     clearDevice();
     openProfile(ats,link ? "device" : action);
     if (dial) front.dial(1,true);

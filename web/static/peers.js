@@ -45,6 +45,8 @@ function openPeers() {
   function follow({kind,at,about,flag,rev,ticket,bytes,name}) {
     const {client} = tor, home = joined.get(at);
     if (kind === 1) {
+      // Only the final address can be temporary. End it before adding a community.
+      if (tor.invite?.address) tor.invite.fail();
       const address = client.host(name,bytes.subarray(0,32),bytes.subarray(32),BigInt(joined.size),at);
       name.fill(0);
       step(11,address,empty,at);

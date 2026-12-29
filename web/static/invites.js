@@ -1,5 +1,5 @@
 // The fragment is local to the browser. Never follow a pasted URL.
-const guestCode = /^arterial-(rooms-1|pair-2|tor-1)\./;
+const guestCode = /^arterial-(rooms-1|pair-2|tor-1|admins-1)\./;
 function inviteFromHash(hash) {
   if (!hash.startsWith("#join=") || hash.length > 1000000) return "";
   try {
@@ -31,6 +31,8 @@ function prepareInvite(code) {
   const link = guestCode.test(code) && call("app_invite_links",Number(hosted),Number(front.tor),Number(!!introductionBroker));
   $("guestLink").value = link ? inviteURL(code) : "";
   $("liveShare").dataset.available = String(link === 2);
+  $("torShort").hidden = !front.tor || !front.auth.manages;
+  $("shareSavedTor").textContent = hosted ? "Make 2-minute link" : "Make 2-minute QR code";
   $("formats").querySelector('[data-format="link"]').disabled = !link;
   selectFormat(link ? "link" : "code");
 }
@@ -318,6 +320,7 @@ addEventListener("pagehide",stopTransfer);
 const devicePrefix = "art-device-1.";
 let pendingDevice, deviceTicket, sendingDevice;
 function clearDevice() {
+  discardTor();
   cancelPhone();
   pendingDevice = null;
   deviceTicket?.fill(0);

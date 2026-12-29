@@ -30,6 +30,14 @@ Use throwaway profiles. The inviter creates and retains the guest’s keys and c
 
 Standard requires an online build, uses EMQX for signaling and Cloudflare STUN, and exposes IP addresses. Direct connections can fail on restrictive networks. Tor invitations use a temporary onion service on the configured Tor network. Both sides need compatible builds. Use the saved invite flow above if you cannot be online together.
 
+### Resend a Tor invite to its original recipient
+
+On the hosted site open **Chat → Saved invites**, select the person and choose **Make 2-minute link**. The button is above the format choices, even when Code is selected. A local file offers a two-minute QR code. Only a profile that holds the saved invite and still manages the community can share it.
+
+Send the link privately. The recipient opens it and chooses **Request invite**. Compare all three words with the original recipient over a separate trusted channel. Approve only if they match. This sends the same membership and keys. It adds no new member and cannot revoke a previous copy. Use **Invite a friend** for someone new.
+
+Keep both tabs open and unlocked. The website loads from its host before Tor connects. The two-minute transfer uses Tor and never uses the Standard invitation broker. If time runs out, make another link for the same person.
+
 ### Using several devices
 
 Use up to three devices for the same identity, including the creator. A member or admin can still reuse a personal invite.
