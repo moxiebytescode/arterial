@@ -136,7 +136,7 @@ Build the page from reviewed sources. The example has no Tor configuration. The 
 web/bundle native updates github scene.pub.pem desktop desktop.pub.pem
 ```
 
-A Standard profile checks the latest stable GitHub Release in `moxiebytescode/arterial` four seconds after opening and then every six hours when automatic updates are on. **Settings → Updates → Check for updates** shares one discovery with the scene check. With automatic updates off, choose **Update desktop** to apply the offer. GitHub discovery is limited to once a minute and backs off on rate limits. Tor profiles skip requests. A check can reveal the IP address, time, browser origin and requested public filenames to GitHub. It sends no profile data, cookie, token or referrer. A configured HTTPS folder also works in place of `github`.
+A Standard profile checks the latest stable GitHub Release in `moxiebytescode/arterial` four seconds after opening and then every six hours when automatic updates are on. **Settings → Updates → Check for updates** shares one discovery with the scene check. With automatic updates off, choose **Update desktop** to apply the offer. GitHub discovery is limited to once a minute and backs off on rate limits. Tor profiles skip these GitHub and HTTPS update requests. A check can reveal the IP address, time, browser origin and requested public filenames to GitHub. It sends no profile data, cookie, token or referrer. A configured HTTPS folder also works in place of `github`.
 
 ### Offline desktop delivery for Tor profiles
 
@@ -172,6 +172,15 @@ If a file write is active, the page retries activation for up to 30 seconds with
 The host verifies both files before staging either. It commits both changes in one browser turn and reverses a partial activation before returning control. A failed check leaves the running generation in place. If Settings asks for a newer copy, open a verified new page and unlock normally. No forced restart or persistent installation occurs. A bug after a successful desktop activation needs a corrected release with a higher number or a fresh page. An older manifest cannot undo it. Turn automatic updates off before reopening if necessary.
 
 ### Prepare and publish
+
+To pin an optional onion mirror for Tor profiles, set `MIRROR` to the service’s lowercase v3 hostname including `.onion`. Use the same mirror, network file and signing pins for the distributed page and the page you sign for updates. Changing the mirror changes the script hash and requires distributing a new page.
+
+```sh
+web/native/preview updates github scene.pub.pem desktop desktop.pub.pem onion "$MIRROR" client.conf desktop.html
+web/native/check-handoff desktop.html client.conf public updates github scene.pub.pem desktop desktop.pub.pem onion "$MIRROR"
+```
+
+The equivalent bundle command is `web/bundle native updates github scene.pub.pem desktop desktop.pub.pem onion "$MIRROR" public client.conf desktop.html`. For a private test network, use `web/native/preview test` and omit `public` from the handoff check or bundle. The build checks the hostname’s encoding, version and checksum. Schemes, paths and ports are rejected. The mirror uses the embedded Tor client on service port 80. The browser’s connection policy grants no direct access to the mirror. Omit `onion "$MIRROR"` to keep Tor updates local. Offline file import remains available with either configuration. When signing the example preview below, substitute `desktop.html` for `build/native.html`.
 
 1. Reproduce the reviewed native build on a second machine. Check the page, its embedded public network settings and its hashes. Transfer the reviewed page to the offline signer with a trusted copy of this checkout and the matching `build/embed` executable built from `arterial.embed.main`. No signing key belongs on GitHub or in CI.
 2. On the offline machine run the following command. It creates a new directory. Use a unique number greater than the built-in release and all previous offers. The optional last argument is the host interface, currently 1.
