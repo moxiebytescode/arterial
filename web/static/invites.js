@@ -365,17 +365,30 @@ function endDevice() {
   $("linkSecret").textContent = $("offlineCode").value = "";
   $("devicesDialog").close();
 }
+function togglePairHint(button, expanded) {
+  button.setAttribute("aria-expanded",String(expanded));
+  $(button.getAttribute("aria-controls")).hidden = !expanded;
+}
+for (const hint of document.querySelectorAll(".pairHint")) {
+  hint.onclick = () => togglePairHint(hint,hint.getAttribute("aria-expanded") !== "true");
+}
 $("linkDevice").onclick = () => {
   const {auth} = front;
   if (!auth.linkable) return;
+  if (sendingDevice?.resume) {
+    $("links").open = false;
+    return sendingDevice.resume();
+  }
   $("links").open = false;
   $("linkIdentity").textContent = auth.names[auth.slot-1] + " · " + auth.community;
-  $("makeDevice").hidden = false;
+  $("pairChoices").hidden = false;
+  for (const hint of document.querySelectorAll(".pairHint")) togglePairHint(hint,false);
+  $("liveChoice").hidden = !front.tor && !introductionBroker;
+  $("devicesTitle").textContent = "Link a device";
   $("deviceFrames").hidden = $("deviceOptions").hidden = true;
   $("copyDevice").textContent = "Copy encrypted code";
-  $("liveDevice").hidden = !front.tor && !introductionBroker;
   $("deviceQR").hidden = false;
-  $("deviceHelp").textContent = front.tor ? "Live linking uses Tor on both devices. If Tor is slow, use offline transfer." : "Live linking shares your IP with the other device, EMQX and Cloudflare STUN.";
+  $("deviceHelp").textContent = front.tor ? "QR linking uses Tor on both devices." : introductionBroker ? "QR linking shares your IP with the other device, EMQX and Cloudflare STUN." : "";
   sendingDevice = {at:auth.at};
   $("devicesDialog").showModal();
 };
@@ -383,7 +396,8 @@ $("makeDevice").onclick = async () => {
   const state = sendingDevice;
   if (!state || state.at !== front.auth.at || !call("app_device_ticket",state.at)) return;
   const ticket = outputs[24];
-  $("liveDevice").hidden = $("makeDevice").hidden = true;
+  $("pairChoices").hidden = true;
+  $("devicesTitle").textContent = "Offline transfer";
   try {
     const raw = random(16), iv = random(12);
     const key = await crypto.subtle.importKey("raw",raw,"AES-GCM",false,["encrypt"]);
@@ -421,5 +435,12 @@ $("showDeviceKey").onclick = () => {
   $("deviceHelp").textContent = "Enter this key on your phone, then close this window.";
   $("linkSecret").textContent = sendingDevice.secret;
 };
-$("closeDevice").onclick = $("devicesDialog").onclose = endDevice;
+$("closeDevice").onclick = endDevice;
+$("devicesDialog").oncancel = event => {
+  event.preventDefault();
+  if (sendingDevice?.hide) sendingDevice.hide();
+  else endDevice();
+};
+$("hideDevice").onclick = () => sendingDevice?.hide?.();
+$("resumePair").onclick = () => sendingDevice?.resume?.();
 addEventListener("pagehide", () => { endDevice(); clearDevice(); });
