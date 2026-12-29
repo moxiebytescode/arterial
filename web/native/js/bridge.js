@@ -163,13 +163,19 @@ function nativeSecond() {
 }
 
 // A trap in Blood ends the session like everywhere else. A lost graphics device only takes the picture, so the canvas
-// starts again with what Blood holds. One that keeps failing would do so forever.
+// starts again with what Blood holds. After a second loss it does without WebGPU: some browsers offer one that never
+// lasts. What still fails then would do so forever.
+function nativeMayRetry(error) {
+  if (error instanceof WebAssembly.RuntimeError || ++nativeUi.lost > 3) return false;
+  console.warn(error);
+  return true;
+}
+// render.js asks this before it takes WebGPU.
+const nativeGpu = () => nativeUi.lost < 2;
 function nativeFailed(error) {
   if (stopped) return;
   nativeUi.frames = null;
-  if (error instanceof WebAssembly.RuntimeError || ++nativeUi.lost > 3) return crash(error);
-  console.warn(error);
-  startNative().catch(crash);
+  if (nativeMayRetry(error)) startNative().catch(crash); else crash(error);
 }
 
 // Elements of the page that lie where Blood left room for them, by the number of the place.
@@ -247,7 +253,18 @@ const NATIVE_FONTS = ['400 14px "OpenMono Kinky"','700 14px "OpenMono Kinky"','5
 async function startNative() {
   // Text is painted once, not again when its font arrives.
   await Promise.all(NATIVE_FONTS.map(font => document.fonts.load(font)));
-  nativeUi.frames = await native_host.start({exports:nativeExports(),fail:nativeFailed,painted:nativePainted,captureScroll:true});
+  // The device can also be lost before the first picture. If nativeFailed hears of it, another start is under way.
+  for (let frames; !frames;) {
+    const lost = nativeUi.lost;
+    try { frames = await native_host.start({exports:nativeExports(),fail:nativeFailed,painted:nativePainted,captureScroll:true}); }
+    catch (error) {
+      if (nativeUi.lost !== lost) return;
+      if (stopped || !nativeMayRetry(error)) throw error;
+      continue;
+    }
+    if (nativeUi.lost !== lost) return;
+    nativeUi.frames = frames;
+  }
   for (const words of nativeSaid.splice(0)) nativeAnnounce(words);
 }
 
