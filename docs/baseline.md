@@ -21,7 +21,7 @@ Run `./web/bundle` from the project root. Open `build/arterial.html` in recent d
 
 ### Invite a friend while you’re both online
 
-Use throwaway profiles. The inviter creates and retains the guest’s keys and can read and send messages as the guest. Members cannot be removed. The five-minute limit applies to the link only. A saved membership survives expiry and disconnects.
+Use throwaway profiles. The inviter creates and retains the guest’s keys and can read and send messages as the guest. Members cannot be removed. The 15-minute limit applies to the link only. A saved membership survives expiry and disconnects.
 
 1. In Chat or Directory choose **+ Invite → Invite a friend**. Send the short link privately or let your friend scan the single QR code through **Join → Scan QR Code**. A local HTML file offers only the QR. Keep your tab open and unlocked. **Wait in background** hides the code. Reopen it through **+ Invite → Resume friend invite**.
 2. Your friend opens the link, enters their display name and chooses **Request to join**. Both screens show three words. Have your friend read them back on a call or chat you already trust. The display name alone proves nothing.
@@ -32,11 +32,11 @@ Standard requires an online build, uses EMQX for signaling and Cloudflare STUN, 
 
 ### Resend a Tor invite to its original recipient
 
-On the hosted site open **Chat → Saved invites**, select the person and choose **Make 2-minute link**. The button is above the format choices, even when Code is selected. A local file offers a two-minute QR code. Only a profile that holds the saved invite and still manages the community can share it.
+On the hosted site open **Chat → Saved invites**, select the person and choose **Make 15-minute link**. The button is above the format choices, even when Code is selected. A local file offers a 15-minute QR code. Only a profile that holds the saved invite and still manages the community can share it.
 
 Send the link privately. The recipient opens it and chooses **Request invite**. Compare all three words with the original recipient over a separate trusted channel. Approve only if they match. This sends the same membership and keys. It adds no new member and cannot revoke a previous copy. Use **Invite a friend** for someone new.
 
-Keep both tabs open and unlocked. The website loads from its host before Tor connects. The two-minute transfer uses Tor and never uses the Standard invitation broker. If time runs out, make another link for the same person.
+Keep both tabs open and unlocked. The website loads from its host before Tor connects. The 15-minute transfer uses Tor and never uses the Standard invitation broker. If time runs out, make another link for the same person.
 
 ### Using several devices
 
@@ -580,7 +580,7 @@ The creator chooses **Connect to guest** and keeps the tab open. Within two minu
 
 Each pair derives a separate signaling key from its existing shared key. Each side authenticates encrypted, direction-bound setup messages, requiring its fresh random challenge before accepting SDP. The broker subscription ends on connection, timeout or cancellation. Chat and file packets never use MQTT. If discovery fails, retry or exchange codes manually.
 
-**Make 2-minute link** is available under Link for Standard communities in the hosted online build. Keep the invitation open while the guest opens the short URL and chooses **Retrieve private invite**. Both browsers contact the test broker. The random secret stays in the fragment and the response is encrypted for its holder. Closing the dialog, switching formats or expiry stops new replies. Anyone with the link during that time can take the invite. Expiry cannot revoke a code already received. Use the full link or code for asynchronous delivery.
+**Make 15-minute link** is available under Link for Standard communities in the hosted online build. Keep the invitation open while the guest opens the short URL and chooses **Retrieve private invite**. Both browsers contact the test broker. A community with admins works the same way. An invite above 200,000 characters gets no live link. The random secret stays in the fragment and the response is encrypted for its holder. Closing the dialog, switching formats or expiry stops new replies. The limit also counts time while the computer sleeps. Anyone with the link during that time can take the invite. Expiry cannot revoke a code already received. Use the full link or code for asynchronous delivery.
 
 ### Remember a Standard connection
 

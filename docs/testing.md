@@ -40,9 +40,15 @@ blood=.toolchain/blood-0.0.24/blood
 
 ### Exhaustive checks
 
+- **Live links** in `replay/live_link_tests.blood`. A model of who may be handed what, without formats or
+  records, is replayed on real invites: before and after the first admin, made by an admin, for Tor, volunteer
+  tickets, damaged and forged ones, and one above the size limit. The sender’s offer, its answer and the
+  receiver’s preview must name the same invite. It catches a receiver that goes by the old prefix, a rule that
+  ignores the signed transport and one that ignores the size. `web/live_invite_tests.blood` checks the 15-minute
+  window at its last and first moment and catches an end that is too late or too early.
 - **Invite a friend** in `web/friend_tests.blood`. The independent model checks the challenge,
-  comparison, local approval, expiry, replacement and single release. It catches implementations
-  that skip proof or approval. The `linktest` scenario below uses a fragment with local WebRTC
+  comparison, local approval, expiry at 15 minutes, replacement and single release. It catches implementations
+  that skip proof or approval, or that end too late or too early. The `linktest` scenario below uses a fragment with local WebRTC
   and one scanned QR with simulated Tor. It checks hide and resume, matching words, a declined
   Standard request, receipt, and saving a guest profile without management rights.
   These fixtures exercise browser behavior with synthetic data. They do not validate public
@@ -346,7 +352,11 @@ same checks in Firefox, apart from passkeys, because only Chrome can simulate a 
 community in Chrome and Firefox. [Verification](baseline.md#verification) lists what each one covers.
 
 The admins part of both runs checks appointments in Directory, an invite and a private room while the creator
-is away, the creator’s return, competing invites from two admins, an invite lost during a save and a change that missed removal. With
+is away, the creator’s return, competing invites from two admins, an invite lost during a save and a change that missed removal. A second
+profile then makes live links after the first admin, for a saved invite and a new one. The broker is a channel between its tabs.
+Each link works in its last minute, with the clock moved on as sleep does, and sends nothing at 15 minutes.
+When only the receiver sleeps, the test also requires a broken page that counts awake time alone to accept
+the exact expired invite. With
 `EARLIER` set to a bundle from before admins it checks an old invite, a queued message through reload and the earlier
 page refusing the new record and invite. The old live page has no warning for unknown updates.
 

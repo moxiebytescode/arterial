@@ -28,11 +28,11 @@ function inviteURL(code) {
 function prepareInvite(code) {
   $("guestKey").value = code;
   const hosted = location.protocol === "https:" || (location.protocol === "http:" && isSecureContext);
-  const link = guestCode.test(code) && call("app_invite_links",Number(hosted),Number(front.tor),Number(!!introductionBroker));
+  const link = guestCode.test(code) && call("app_invite_links",Number(hosted),Number(front.tor),Number(!!introductionBroker),utf8.encode(code),utf8.encode(torNetwork));
   $("guestLink").value = link ? inviteURL(code) : "";
   $("liveShare").dataset.available = String(link === 2);
   $("torShort").hidden = !front.tor || !front.auth.manages;
-  $("shareSavedTor").textContent = hosted ? "Make 2-minute link" : "Make 2-minute QR code";
+  $("shareSavedTor").textContent = hosted ? "Make 15-minute link" : "Make 15-minute QR code";
   $("formats").querySelector('[data-format="link"]').disabled = !link;
   selectFormat(link ? "link" : "code");
 }
@@ -240,16 +240,36 @@ function stopTransfer() {
   liveTransfer?.abort();
   liveTransfer = null;
 }
-function liveWindow(expire) {
+// The age of a temporary invite. Computer sleep can stop one clock, and the user can turn back the other.
+// Blood holds the limit, and every use asks again: timers do not run in a suspended tab.
+function inviteClock() {
+  const start = performance.now(), wall = Date.now();
+  const age = () => Math.min(0xffffffff,Math.floor(Math.max(performance.now()-start,Date.now()-wall)));
+  const left = () => call("app_invite_left",age());
+  return {age,left,words() {
+    const seconds = Math.ceil(left()/1000);
+    return Math.floor(seconds/60)+":"+String(seconds%60).padStart(2,"0")+" left on this link";
+  }};
+}
+function watchInvite(signal,tick) {
+  const timer = setInterval(tick,1000);
+  signal.addEventListener("abort",() => clearInterval(timer),{once:true});
+  document.addEventListener("visibilitychange",tick,{signal});
+  tick();
+}
+function liveWindow(clock,expire,show = () => {}) {
   stopTransfer();
-  const control = liveTransfer = new AbortController();
-  const timer = setTimeout(() => { stopTransfer(); expire(); },120000);
-  control.signal.addEventListener("abort",() => clearTimeout(timer),{once:true});
-  return control.signal;
+  const {signal} = liveTransfer = new AbortController();
+  watchInvite(signal,() => {
+    if (clock.left()) return show();
+    stopTransfer();
+    expire();
+  });
+  return signal;
 }
 $("shortLink").onclick = async () => {
-  if (!introductionBroker || front.tor || !$("guestLink").value) return;
-  const code = $("guestKey").value, start = performance.now();
+  if (front.tor || $("liveShare").dataset.available !== "true") return;
+  const code = $("guestKey").value, clock = inviteClock();
   const capability = crypto.getRandomValues(new Uint8Array(32));
   function done() {
     stopTransfer();
@@ -258,7 +278,7 @@ $("shortLink").onclick = async () => {
     $("shortState").textContent = "Live link ended. Make another or copy the full link.";
     $("shortLink").disabled = false;
   }
-  const signal = liveWindow(done);
+  const signal = liveWindow(clock,done,() => { $("shortTime").textContent = clock.words(); });
   $("shortLink").disabled = true;
   $("shortState").textContent = "Starting…";
   try {
@@ -267,13 +287,13 @@ $("shortLink").onclick = async () => {
       const now = performance.now();
       if (signal.aborted || now-last < 1500) return;
       if (!call("app_live_invite",Number($("invitations").open && code === $("guestKey").value),
-        Number(/^[a-f0-9]{32}$/.test(request?.challenge)),Math.floor(now-start),code.length)) return;
+        Number(/^[a-f0-9]{32}$/.test(request?.challenge)),clock.age(),utf8.encode(code),utf8.encode(torNetwork))) return;
       last = now;
       await send({challenge:request.challenge,code});
     },done);
     if (signal.aborted) return;
     $("shortValue").value = location.origin + location.pathname + "#live=" + capability.toHex();
-    $("shortState").textContent = "Keep this invite open. Link works for two minutes.";
+    $("shortState").textContent = "Keep this invite open. Link works for 15 minutes.";
     $("shortResult").hidden = false;
   } catch { if (!signal.aborted) done(); }
 };
@@ -290,17 +310,17 @@ function offerLive(hash) {
   $("retrieveLink").onclick = async () => {
     if (phonePair) return;
     const challenge = crypto.getRandomValues(new Uint8Array(16)).toHex();
-    const start = performance.now();
+    const clock = inviteClock();
     function failed() {
       stopTransfer();
       $("ticketStatus").textContent = "Invite unavailable. Ask for a new link or the full code.";
     }
-    const signal = liveWindow(failed);
+    const signal = liveWindow(clock,failed);
     $("ticketStatus").textContent = "Waiting for the sender…";
     try {
       const send = await signalBox(Uint8Array.fromHex(match[1]),"live-invite",2,signal,response => {
-        if (signal.aborted || typeof response?.code !== "string" || !response.code.startsWith("arterial-rooms-1.")) return;
-        if (!call("app_live_invite",Number(!$("join").hidden),Number(response.challenge === challenge),Math.floor(performance.now()-start),response.code.length)) return;
+        if (signal.aborted || typeof response?.code !== "string") return;
+        if (!call("app_live_invite",Number(!$("join").hidden),Number(response.challenge === challenge),clock.age(),utf8.encode(response.code),utf8.encode(torNetwork))) return;
         stopTransfer();
         $("ticket").value = response.code;
         inspectInvite();

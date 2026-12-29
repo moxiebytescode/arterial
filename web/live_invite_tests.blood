@@ -23,7 +23,10 @@ impl verify.Model<WindowState, LinkEvent> for LiveModel {
             sent: a == .Ask && s.open && !s.expired })
     }
 }
-priv struct LiveDesk { state: WindowState, broken: bool }
+/// The window as the implementation should keep it, or cut off too late or too early.
+@derive(Copy, Eq)
+priv enum WindowSlip { Nothing, Late, Early }
+priv struct LiveDesk { state: WindowState, slip: WindowSlip }
 impl verify.Sut<WindowState, LinkEvent> for LiveDesk {
     fn reset(mut d: Self) { d.state = fresh_window() }
     fn apply(mut d: Self, a: LinkEvent) fails { verify.Refused } {
@@ -31,21 +34,31 @@ impl verify.Sut<WindowState, LinkEvent> for LiveDesk {
         match a {
             .Close => { d.state.open = false }
             .Expire => { d.state.expired = true }
-            _ => { d.state.sent = live_invite(d.state.open, a == .Ask, if d.state.expired && !d.broken { 120000 } else { 119999 }, 17453) }
+            _ => { d.state.sent = live_invite(d.state.open, a == .Ask, window_age(d.state.expired, d.slip)) }
         }
     }
     fn observe(d: Self) -> WindowState { d.state }
+}
+/// The first moment after 15 minutes, or the last one before. A slip moves what the code is told.
+priv fn window_age(expired: bool, slip: WindowSlip) -> u32 {
+    let age: u32 = if expired { 900_000 } else { 899_999 }
+    match slip { .Nothing => age, .Late => age - 1, .Early => age + 1 }
 }
 test "live invite expires and close stops serving" {
     let spec = verify.spec<LiveModel, WindowState, LinkEvent>(LiveModel {})
     let space = spec.explore(.{ name: "live", deadlock: false })
     assert space.states_len() == 5
-    let d = LiveDesk { state: fresh_window(), broken: false }
+    let d = LiveDesk { state: fresh_window(), slip: .Nothing }
     spec.try_conform(space, mut d, .{ name: "live" }).assert_proved()
-    d.broken = true
-    verify.breaks("late reply", spec.try_conform(space, mut d, .{ name: "live" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
-    assert !live_invite(true, true, 1, 200001)
-    assert !live_invite(true, true, 1, 0)
+    for (slip, why) in [(WindowSlip.Late, "a reply after the end"), (.Early, "an end before 15 minutes")] {
+        d.slip = slip
+        verify.breaks(why, spec.try_conform(space, mut d, .{ name: "live" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+test "the time left counts down to nothing and never starts again" {
+    for (age, left) in [(0u32, 900_000u32), (300_000, 600_000), (899_999, 1), (900_000, 0), (900_001, 0), (4_294_967_295, 0)] {
+        assert invite_left(age) == left
+    }
 }
 
 /// All eight combinations of secure hosting, Tor membership and broker availability.

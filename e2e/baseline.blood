@@ -17,7 +17,7 @@ pub fn main() -> u8 {
                 arterial.e2e.communities.isolation(a[0], a[1], a[2])?
                 return 0
             }
-            if a[3] == "admins" { arterial.e2e.admins.run(a[0], a[2])?; return 0 }
+            if a[3] == "admins" { arterial.e2e.admins.run(a[0], a[2])?; arterial.e2e.admins.live_links(a[0], a[1], a[2])?; return 0 }
             if a[3] == "keyless" { keyless(a[0],a[1],a[2])?; return 0 }
             if a[3] == "rules" || a[3] == "signatures" || a[3] == "durability" || a[3] == "revision" {
                 arterial.e2e.rules.run(a[0], a[1], "${a[2]}/rules", a[3])?
@@ -1021,14 +1021,8 @@ fn linked_phone(s: Lab, page: str, tor: bool = true) needs { std.sys.Clock, std.
     // an in-browser rendezvous for the public broker.
     let tag = if tor { "onion" } else { "standard" }
     if !tor {
-        patched = arterial.e2e.rules.swap(source, "const introductionBroker = \"\";", "const introductionBroker = 'local';")?
+        patched = arterial.e2e.rules.with_local_broker(source)?
         patched = arterial.e2e.rules.swap(patched, "boot().catch(crash);", r#"
-            signalBox = async (secret,scope,side,signal,receive) => {
-                const bus = new BroadcastChannel(secret.toHex());
-                bus.onmessage = e => receive(e.data);
-                signal.addEventListener('abort',()=>bus.close());
-                return async msg => bus.postMessage(msg);
-            };
             const Local = RTCPeerConnection;
             window.RTCPeerConnection = class extends Local { constructor() { super({iceServers:[]}); } };
             boot().catch(crash);"#)?
@@ -1117,7 +1111,8 @@ fn linked_phone(s: Lab, page: str, tor: bool = true) needs { std.sys.Clock, std.
     }
     if !tor {
         b.switch_tab(primary)
-        friend_invite(mut b, url, tor, true)?
+        friend_invite(mut b, url, tor, .Decline)?
+        friend_invite(mut b, url, tor, .Expire)?
         friend_invite(mut b, url, tor)?
         std.sys.Stdio.eprintln("ok   one QR and desktop approval over local WebRTC")
         return
@@ -1148,6 +1143,7 @@ fn linked_phone(s: Lab, page: str, tor: bool = true) needs { std.sys.Clock, std.
     b.switch_tab(primary)
     b.wait_for("phone post", "[...document.querySelectorAll('#thread .text')].filter(x=>x.textContent==='hello from phone').length===1")?
     resend_tor(mut b, url)?
+    friend_invite(mut b, url, tor, .Expire)?
     friend_invite(mut b, url, tor)?
     std.sys.Stdio.eprintln("ok   creator QR, wrong key, linked profile after unlock and a message from the phone")
 }
@@ -1172,9 +1168,11 @@ fn resend_tor(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.
     let words = b.text("document.querySelector('#friendWords').textContent")?
     let guest = b.session.clone()
     b.switch_tab(primary)
+    let _ = b.eval(arterial.e2e.rules.sleeps(arterial.e2e.rules.NEARLY_OVER))?
     b.wait_for("approval for the selected original guest", "document.querySelector('#friendTitle').textContent.includes('Grace') && document.querySelector('#friendWords').textContent==='$words'")?
     b.click("#friendAction")?
     b.wait_for("saved invite delivered", "document.querySelector('#friendTitle').textContent==='Invite delivered'")?
+    let _ = b.eval(arterial.e2e.rules.sleeps(0))?
     b.click("#friendCancel")?
     b.switch_tab(guest)
     b.wait_for("saved guest preview", "document.querySelector('#joinName').textContent==='Grace' && !document.querySelector('#joinRoute').hidden")?
@@ -1182,10 +1180,13 @@ fn resend_tor(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.
     b.click("#replaceInvite")?
     b.wait_for("discard pending Tor", "document.querySelector('#preview').hidden && sky.ended")?
     b.switch_tab(primary)
-    std.sys.Stdio.eprintln("ok   two-minute Tor link recovered the selected saved membership")
+    std.sys.Stdio.eprintln("ok   15-minute Tor link recovered the selected saved membership")
 }
 
-fn friend_invite(mut b: arterial.e2e.Browser, url: str, tor: bool, decline: bool = false) needs { std.sys.Clock, std.sys.Stdio } fails { arterial.e2e.Problem } {
+@derive(Copy, Eq)
+enum FriendEnd { Join, Decline, Expire }
+
+fn friend_invite(mut b: arterial.e2e.Browser, url: str, tor: bool, end: FriendEnd = .Join) needs { std.sys.Clock, std.sys.Stdio } fails { arterial.e2e.Problem } {
     b.click("#inviteSomeone")?
     b.click("#friendInvite")?
     if tor { let _ = b.eval("sky.ready(true); 0")? }
@@ -1221,9 +1222,25 @@ fn friend_invite(mut b: arterial.e2e.Browser, url: str, tor: bool, decline: bool
     let guest = b.session.clone()
     b.switch_tab(primary)
     b.wait_for("background friend approval", "document.querySelector('#friendDialog').matches(':modal') && document.querySelector('#friendTitle').textContent.includes('River') && document.querySelector('#friendWords').textContent==='$words' && !document.querySelector('#inviteSelect').textContent.includes('River')")?
-    if decline {
+    if end is .Expire {
+        // The approval comes at 15 minutes, before the page could notice the time.
+        let _ = b.eval(arterial.e2e.rules.sleeps(arterial.e2e.rules.OVER))?
+        let _ = b.eval("document.querySelector('#friendAction').click(); 0")?
+        b.wait_for("an approval that is too late", "document.querySelector('#friendTitle').textContent==='Link expired' && !document.querySelector('#friendURL').value")?
+        let _ = b.eval(arterial.e2e.rules.sleeps(0))?
+        b.click("#friendCancel")?
+        arterial.e2e.communities.truth(mut b, "nobody was added", "!document.body.innerText.includes('River') && !document.querySelector('#inviteSelect').textContent.includes('River')")?
+        b.switch_tab(guest)
+        b.wait_for("no ticket after the end", "document.querySelector('#friendTitle').textContent==='Invite interrupted' && document.querySelector('#preview').hidden && !document.querySelector('#ticket').value")?
+        b.switch_tab(primary)
+        std.sys.Stdio.eprintln("ok   an approval at 15 minutes adds nobody and sends nothing")
+        return
+    }
+    let _ = b.eval(arterial.e2e.rules.sleeps(arterial.e2e.rules.NEARLY_OVER))?
+    if end is .Decline {
         b.click("#friendCancel")?
         b.wait_for("decline leaves roster empty", "!document.querySelector('#friendDialog').open && !document.body.hasAttribute('data-invites') && !document.querySelector('#friendURL').value")?
+        let _ = b.eval(arterial.e2e.rules.sleeps(0))?
         b.switch_tab(guest)
         b.wait_for("declined request has no ticket", "document.querySelector('#friendTitle').textContent==='Invite interrupted' && document.querySelector('#preview').hidden && !document.querySelector('#ticket').value")?
         b.switch_tab(primary)
@@ -1239,6 +1256,7 @@ fn friend_invite(mut b: arterial.e2e.Browser, url: str, tor: bool, decline: bool
     b.wait_for("guest has no management", "!document.body.dataset.manages && !document.querySelector('#role').textContent.includes('Linked device')")?
     b.switch_tab(primary)
     b.wait_for("receipt closes link", "document.querySelector('#friendTitle').textContent==='Invite delivered' && !document.querySelector('#friendURL').value")?
+    let _ = b.eval(arterial.e2e.rules.sleeps(0))?
     if !tor { b.click("#friendAction")? }
     std.sys.Stdio.eprintln("ok   short friend invite with matching words, background approval and guest profile")
 }
