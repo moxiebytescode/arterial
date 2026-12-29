@@ -474,8 +474,10 @@ The same scenario checks the drawer on a phone, in `e2e/side.blood`. A model wit
 view) gives the expected result of each press, key, scroll and repaint. Both browsers take every transition at 320 × 740 with
 fourteen long rows, and at 320 × 568 with text about twice as large. After each step the drawer must stand at the right edge, Close and
 **Mark all as read** must be in reach, the first or last row must be in reach, and the conversation behind must not have moved. Closing must
-give the focus back to the bell. Six broken copies must each fail for their own reason: a bottom sheet, a header that scrolls away, a
-list that does not scroll, a page that moves behind the drawer, small targets and a forgotten focus. Chrome also checks reduced motion.
+give the focus back to the bell. Seven broken copies must each fail for their own reason: a bottom sheet, a header that scrolls away, a
+list that does not scroll, a page that moves behind the drawer, the same page with frames of 200 ms, small targets and a forgotten focus.
+After each turn of the wheel the check waits until nothing has scrolled for twelve of the page’s own frames, so the slow page is caught
+at the same step as the fast one. Chrome also checks reduced motion.
 
 Run `onion` and `alerts` in full headless Chrome as well as the headless shell when changing these checks.
 `switch_tab` only selects where the driver sends commands. Use `foreground` before measuring a resized panel or scrolling
