@@ -2,7 +2,7 @@
 
 What a Blood desktop on `experimental/blood-desktop` must keep from `0d86f99`, which tests hold it, and what is still unchecked.
 
-The coverage below comes from reading. [G3 and G4](#g3-and-g4-on-the-present-page) have since run against the present page. Nothing here has run against the new shell. The [full run](#the-gate) comes after the implementation.
+The coverage below comes from reading. The first [run of the gate](#first-run-of-the-gate) on the new shell tested `334538a` and **did not pass**. It has to run again on the finished branch.
 
 ## Evidence for the baseline
 
@@ -37,7 +37,73 @@ These must be settled before G3 and G4 count for the new shell:
 | R3 | The three broken layouts are compared with one reading each, and never go through the tour. “Both panes hidden” expects an empty answer, which any covered page gives | Read the good layout at the same size before and after each fault |
 | R4 | `reveal_tests` checks the filter against real code, and `outside_tests` models notifications in one community. No model holds the filter, two communities and a notification together | Add that model, or state the gap when the work is called complete |
 
+These notes describe `f526134`. `1a11f7c` settles R1 to R4, as [the run below](#first-run-of-the-gate) confirms.
+
+## First run of the gate
+
+29 December 2026, by an agent that wrote neither the shell nor the checks, on `334538a` against `0d86f99`. Isolated copies, with only the ports 17912 and 17913 changed. Other agents kept the computer busy, with a load of 5 to 54 on 8 cores.
+
+| Check | Result |
+| --- | --- |
+| `blood check`, `blood lint` | Passed. Lint gives advice only |
+| Blood tests | 442 optimized and 1 with `tape`, all passed. The 436 test names of `0d86f99` are all still there |
+| `./check` | **Failed** at Chrome `windows`, “a place outlives a reload”. The other 19 Chrome parts passed. It stopped before Firefox |
+| `windows` alone in Chrome, four at once | Passed four times, so the failure comes and goes |
+| `web/check firefox --built` | Passed, all 19 parts, with the synthetic profile below |
+| `updates` with `EARLIER`, Chrome | **Failed** at “waited for the open profile”: `chat_on_phones` left three more profiles with the same password. With the two steps swapped in a private copy it passed |
+| `onion` and `alerts` in full Chrome 159 | `onion` passed. `alerts` **failed**, on the old page too |
+| `web/check tor "rooms tabs two admins"` | `tabs` and `two` passed in both browsers. `rooms` and `admins` **failed** in both, see F4. With only that wait corrected, in a private copy, both passed in both browsers |
+| Page size | 1,895,208 bytes before, 1,920,835 now |
+| Click on Chat to its window, Chrome | 13 to 41 ms before, 13 to 62 ms now, on a busy computer |
+
+`01ebc64` gives the profile that goes back and forth its own browser. Its page is the same, byte for byte, so the other results hold for it too. There `updates` with `EARLIER` passed in Chrome and Firefox.
+
+`7af7b1d` changes the page, so **the results above do not hold for it**, and the gate has to run again. Only this ran there: the probe for F1, `windows` in Chrome and Firefox, and `alerts` as `f4bb925` has it. All passed. The author of the change also reports both `windows` runs as passed. A review of `7af7b1d` is still to come.
+
+`f4bb925` changes only the check. All 7 lines of `alerts` passed on the page of `7af7b1d` in full Chrome 159, headless Chrome and Firefox, and on the page of `0d86f99` in full Chrome. That includes its broken copies. The author reports the same.
+
+**Findings**
+
+| | Finding | Kind |
+| --- | --- | --- |
+| F1 | A window taken hold of while it opens is saved too small, and shrinks each time: Files went from 1040 to 1009, 979 and 950 pixels. `boundsOf` measures with the `scale` of the opening animation. An arrow key at once does the same. The old page keeps its size | Regression, fixed in `7af7b1d`: 1040 three times |
+| F2 | The last move can be lost if the page is left before it is saved. Seen once in 16 tries, with the processor slowed 8 times, and not in 16 tries on the old page. That write path is unchanged. It may explain the failure of `windows`, but this is not shown | Open. Since `7af7b1d` the check waits for the save. A page that is left still does not |
+| F3 | In full Chrome the page of `alerts` is 780 × 380. The middle of a tall offer lies under the title bar, so `VISIBLE`, new in `1a11f7c`, fails. The older check passes there. `alerts` needs to set a size | Fault of the check, fixed in `f4bb925` |
+| F4 | `rooms` over Tor waits until `#torState` is gone, but `7e0404b` made it a fixed part of the page. By reading, this fails on `0d86f99` too. `admins` stops at the same wait | Older fault of the check |
+| F5 | In Settings at 844 × 390 the text starts at the left edge. It used to stand in a column in the middle | Appearance |
+| F6 | On a desktop as short as 780 × 380 the messages and the answers to an offer are covered or out of reach. F3 came from this, and a larger page in the check does not mend it. The old page has it too | Open, being worked on |
+
+**R1 to R4**
+
+- **R1.** The check asks for Chat in front and finds the message with `elementFromPoint`. Settings over Chat, and a cover over everything, both fail it.
+- **R2.** The copy that ignores `Reveal` is compared at 1280 and 360 pixels, like the good page. **Links** must still be pressed and the message absent, and **All** must then show it.
+- **R3.** Four broken layouts take the tour. Each must stop at its own step with its own finding, and the same place must be right before and after the fault.
+- **R4.** `notices_tests` holds two communities, the filter and the notification in one model, with four broken copies that must fail at the press itself.
+
+**G1 and G2 on both pages.** `windows.blood` needs `data-window`, so it cannot run on the old page. A separate probe with a real pointer in Chrome did, without a broken copy.
+
+| | `0d86f99` | `334538a` |
+| --- | --- | --- |
+| Edges | Stops 6 pixels from the left and right, and at the bar and dock | Stops at all four edges, and at the community list |
+| Another app, a changed size | Back to the middle | Keeps its place, and fits a smaller desktop |
+| Another community | Not run | Each keeps its own places, also if a window is held during the switch |
+| Phone | Fills the page, does not drag, no offset afterwards | The same, and the place returns |
+| Maximized | Does not drag. Double click maximizes | The same |
+| Minimize and Close | Both show the desktop and focus the launcher. Close empties Files and Settings | The same, and Close empties Directory too. Other windows stay open |
+| Reload | Saves only maximized | Saves the place too, see F2 |
+
+**Touch.** In Chrome with a simulated finger, taps opened Chat, Directory, Files and Settings over the whole page at 393 × 852 and 844 × 390. A drag moved nothing there. A room opened, and **Back** returned to the list. At 1180 × 820 a finger moved and sized a window. This was a probe, not a check in the repository.
+
+**By eye**, at the four sizes: apart from F5, the frame around a title bar that the probe opened from a script, and the marks in the dock, no app looked different.
+
+**Not covered:** a real phone or tablet, touch in Firefox, the system’s own notification, G5, `web/check files`, `web/check tor hidden`, plain Firefox without the synthetic profile, and messages between a page of `0d86f99` and the new one.
+
+Logs and the probe are on this computer only, in `~/.cache/arterial-verify`: `logs/check.log`, `firefox.log`, `tor.log`, `win-1.log` to `win-4.log`, `earlier-*-updates.log`, `head2-*-updates.log`, `head3-*-windows.log`, `f4-*-alerts.log`, `tor-fixed-*.log`, `full-alerts-*.log`, `probe-*.log`, and `probe.py`.
+
 ## What decides what today
+
+This describes `0d86f99`. On the branch, [`windows.blood`](../web/windows.blood) decides where windows are and how they lie over each other.
+
 
 | Layer | Holds |
 | --- | --- |
@@ -113,7 +179,7 @@ Keep these while the shell changes:
 
 ## Gaps to close
 
-Write these against the present page first, so that they describe the baseline and not the new code. G3 and G4 are written and passed there. G1, G2 and G5 are open.
+Write these against the present page first, so that they describe the baseline and not the new code. G3 and G4 are written and passed there. G1 and G2 have [`windows.blood`](../e2e/windows.blood) and two models in [`windows_tests.blood`](../web/windows_tests.blood), for the new shell only. There a place is kept where G1 asks to recenter. G5 is open.
 
 | | Check | Broken copy that must fail |
 | --- | --- | --- |
@@ -163,8 +229,8 @@ web/check files                                      # if Files or storage chang
 
 Pass means:
 
-- [ ] Every part of `browser-plan` says `ok`: 19 in Chrome, 18 in Firefox. `./check` only prints a warning when it finds no Firefox, so look for both `PASS peers` and `PASS firefox`
-- [ ] At least 437 Blood tests, none skipped, and none of today’s removed
+- [ ] Every part of `browser-plan` says `ok`: 20 in Chrome, 19 in Firefox. `./check` only prints a warning when it finds no Firefox, so look for both `PASS peers` and `PASS firefox`
+- [ ] At least 443 Blood tests, one of them with `tape`, none skipped, and none of today’s removed
 - [ ] G1 to G4 pass on the old page and on the new one, with R1 to R3 fixed and R4 answered
 - [ ] A page from `0d86f99` and the new page exchange messages, and each opens the other’s profile
 - [ ] Releases 2 and 3, as built from `0d86f99`, install in the new page
@@ -208,9 +274,10 @@ exec "$HOME/.cache/arterial-browsers/firefox.sh" "$@"
 ## Pending
 
 - [x] G3 and G4 on the present page, within the [limits above](#g3-and-g4-on-the-present-page)
-- [ ] G1 and G2 on the present page, before the new shell replaces it
-- [ ] R1 to R4
-- [ ] G3 and G4 on the finished shell, in both browsers
-- [ ] Back and a hidden message’s notification with real touch, and with the system’s own notification
-- [ ] The gate on the finished branch, by someone who did not write it
+- [x] G1 and G2 on the present page, by a probe
+- [x] R1 to R4
+- [ ] F2 and F4 to F6 of the [first run](#first-run-of-the-gate)
+- [ ] G1 to G4 on the finished shell, in both browsers. They passed on `334538a`, apart from the reload in F2
+- [ ] A hidden message’s notification with touch, and with the system’s own notification. **Back** passed with simulated touch
+- [ ] The gate on the finished branch, by someone who did not write it. The first run failed
 - [ ] Not covered by any run here: Safari and iPhone keyboards, screen readers, real cameras and security keys
