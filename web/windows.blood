@@ -27,6 +27,8 @@ pub const LEAST_HEIGHT: i64 = 240
 /// A hand that rests on a title bar trembles. Below this it moves nothing.
 priv const STILL: i64 = 4
 priv const NUDGE: i64 = 24
+/// How many places there are for windows that were never moved.
+const STEPS: u64 = 3
 
 priv fn bound(v: i64, low: i64, high: i64) -> i64 { std.num.max(low, std.num.min(v, high)) }
 
@@ -60,6 +62,8 @@ pub struct Screen {
     height: i64 = 0
     /// A phone shows the app in front alone, over the whole screen.
     phone: bool = false
+    /// What a phone shows while no window has the focus.
+    alone: Option<Program> = .None
     /// Only the apps opened so far. The last one lies on top.
     windows: Vec<AppWindow> = []
     grip: Option<Grip> = .None
@@ -88,6 +92,11 @@ pub fn Screen.measure(mut s: Screen, width: i64, height: i64, phone: bool) {
     s.width = std.num.max(width, 0)
     s.height = std.num.max(height, 0)
     if phone { s.drop(false) }
+    // Turning into a phone must not hide everything. Without a window in front, the top one shows, still without the focus.
+    if phone && !s.phone {
+        s.alone = .None
+        for w in s.windows { if w.showing is .Open { s.alone = .Some(w.app) } }
+    }
     s.phone = phone
 }
 
@@ -98,18 +107,28 @@ pub fn Screen.raise(mut s: Screen, app: Program, wide: bool) {
         w = s.windows[i]
         s.windows.retain({ o => o.app != app })
     }
-    if !(w.showing is .Open) { w.step = s.windows.count({ o => o.showing is .Open }) % 3 }
+    // Back to the step it had, or else to the first one that the fewest stand on.
+    if !(w.showing is .Open) {
+        let least = s.on_step(w.step)
+        for step in 0..STEPS { if least > 0 && s.on_step(step) < least { least = s.on_step(step); w.step = step } }
+    }
     w.showing = .Open
     s.windows.push(w)
+    s.alone = .None
 }
+
+/// How many windows on screen stand on a step. One with a place of its own is on none.
+priv fn Screen.on_step(s: Screen, step: u64) -> u64 { s.windows.count({ w => w.showing is .Open && w.place.is_none() && w.step == step }) }
 
 pub fn Screen.put_away(mut s: Screen, app: Program, close: bool) {
     if s.grip is .Some(g) && g.app == app { s.drop(false) }
+    s.alone = .None
     for w in mut s.windows { if w.app == app { w.showing = if close { .Closed } else { .Minimized } } }
 }
 
 pub fn Screen.clear(mut s: Screen) {
     s.drop(false)
+    s.alone = .None
     for w in mut s.windows { if w.showing is .Open { w.showing = .Minimized } }
 }
 
@@ -181,10 +200,11 @@ priv fn stretch(p: Bounds, edge: str, dx: i64, dy: i64, width: i64, height: i64)
 pub fn Screen.style(s: Screen, front: Option<Program>) -> str {
     let out = ""
     let any = false
+    let only = if front.is_some() { front } else { s.alone }
     for app in PROGRAMS { if !s.windows.any({ w => w.app == app }) { out.push(rule(app, "display:none")) } }
     for i in 0..s.windows.len() {
         let w = s.windows[i]
-        if !(w.showing is .Open) || (s.phone && front != .Some(w.app)) { out.push(rule(w.app, "display:none")); continue }
+        if !(w.showing is .Open) || (s.phone && only != .Some(w.app)) { out.push(rule(w.app, "display:none")); continue }
         any = true
         let how = "display:flex;z-index:${i + 1}"
         if s.phone { out.push(rule(w.app, how)); continue }
@@ -193,9 +213,10 @@ pub fn Screen.style(s: Screen, front: Option<Program>) -> str {
             let p = if s.width == 0 || s.height == 0 { place } else { place.within(s.width, s.height) }
             how.push(";top:${p.y}px;left:${p.x}px;right:auto;bottom:auto;width:${p.w}px;height:${p.h}px;max-height:none;margin:0")
         } else if w.step > 0 {
-            // Twice the distance, because the margins share it. Every size in style.css leaves at least this much room.
-            let far = w.step * 56
-            how.push(";inset:min(${far}px,6%,32px) 0 0 min(${far}px,4%)")
+            // The margins share what is left, so a window narrower than that goes half as far to the right.
+            let top = "min(${w.step * 40}px,${w.step * 6}%)"
+            let left = "min(${w.step * 56}px,${w.step * 4}%)"
+            how.push(";inset:$top 0 0 $left;max-height:calc(100% - $top - 12px);max-width:calc(100% - $left)")
         }
         out.push(rule(w.app, how))
     }

@@ -40,17 +40,33 @@ blood=.toolchain/blood-0.0.24/blood
 
 ### Exhaustive checks
 
-- **Windows** in `web/windows_tests.blood`. Two models, each replayed through the buttons and the style sheet the
-  real shell draws. The first follows three of the five apps through open, focus, minimize, close and the desktop button, in all
-  62 states and for two choices of three apps. It says which windows lie where, which has the focus and what the
-  dock marks. Broken copies keep a closed window, ignore a press on a window behind, or hand the focus to the
-  next window. The second puts one window on a coarse grid and walks it one cell at a time until something stops it. The
-  shell computes the same place at once. It covers moving, sizing, maximizing, a smaller and larger browser
-  window, a phone and a reload, in 2,610 states. Broken copies leave the desktop, use the place on a phone,
-  forget it, or keep it from the browser window. Another test pulls all eight edges every way. Three apps are
-  enough to see an order, but all five together are not explored. `e2e/windows.blood` (`windows`, in Chrome and
-  Firefox) uses a real pointer and keys, and checks that Close empties every app and Minimize keeps its contents. Six
-  broken copies of the page are caught. Not covered: touch dragging, and placement after a switch of community.
+- **Windows** in `web/windows_tests.blood`. Four models, each replayed on the real shell and the style sheet it draws.
+  - *Order* follows three of the five apps through open, focus, minimize, close, the desktop button and turning into
+    a phone and back, in all 148 states and for two choices of three apps. It says which windows lie where, which has the
+    focus, what the dock marks and which single window a phone shows. The title of a window can be reached by the
+    keyboard exactly when the window can move. Broken copies keep a closed window, ignore a press on a window
+    behind, hand the focus to the next one, show every window on a phone, or show none after a minimize.
+  - *Steps* says where windows without a place of their own stand. Three open ones never share a step. A broken copy
+    counts the open windows instead, and gives one step twice.
+  - *Yard* puts one window on a coarse grid and walks it one cell at a time until something stops it. The shell
+    computes the same place at once. It covers moving, sizing, maximizing, a smaller and larger browser window, a phone
+    and a reload, in 2,610 states. Broken copies leave the desktop, use the place on a phone, forget it, or keep one that
+    was canceled. Another test pulls all eight edges every way.
+  - *Held key* says what the profile has while an arrow key repeats: the old place until the key is up or something
+    else is saved. Broken copies save at every repeat, or never.
+
+  `e2e/windows.blood` (`windows`, in Chrome and Firefox) uses a real pointer and keys, and checks that Close empties every
+  app and Minimize keeps its contents. Thirteen broken copies of the page must each fail at their own step. Among them: two
+  steps in one place, a window measured while it opens at 97% of its size, a double press on an edge that maximizes,
+  and a save at every key repeat. The model in `e2e/window_keys.blood` gives the way of Tab and Shift+Tab through a title
+  bar and into the window behind, and the page takes all 12 transitions. Copies whose title cannot be reached, or whose window
+  does not come forward, are caught. That tour needs a browser window with the focus, so headless Firefox leaves it
+  out. It ran there once with the preference `focusmanager.testmode`.
+
+  A move is written to the encrypted profile in the background. The check waits for the end of that write before it
+  reloads, and a copy with a slow disk must pass too. Leaving the page before the write has ended can lose the last move.
+  The profile then opens with the place before it, and the check accepts only those two. Not covered: touch dragging,
+  placement after a switch of community, and all five apps in one model.
 - **Live updates** in `web/updates_tests.blood`, `web/releases_tests.blood`, `web/release_site_tests.blood`
   and `view/migration_tests.blood`. A model that knows only numbers follows checks, late and forged answers,
   damaged files, releases that fail to start, to take the state or to draw, Tor profiles and restarts. It is

@@ -272,14 +272,16 @@ mobileView.addEventListener("change",measure);
 const appOf = el => el?.closest?.("[data-window]")?.dataset.window;
 const frontApp = () => $("titlebar")?.dataset.app;
 function boundsOf(app) {
-  const base = yard.getBoundingClientRect(), at = document.querySelector("[data-window=" + app + "]").getBoundingClientRect();
-  return [at.left-base.left,at.top-base.top,at.width,at.height].map(n => BigInt(Math.round(n)));
+  // Not its box on screen, which is smaller while the window opens. #desktop lies exactly over #yard.
+  const at = document.querySelector("[data-window=" + app + "]");
+  return [at.offsetLeft,at.offsetTop,at.offsetWidth,at.offsetHeight].map(BigInt);
 }
 const whole = (...values) => values.map(n => BigInt(Math.round(n)));
 function choose(app) { if (tab && app && app !== frontApp()) act("window","front " + app); }
-let holding = null;
+let holding = null, pressed;
 $("desktop").addEventListener("pointerdown", event => {
   const edge = event.target.closest("button, [data-edge]")?.dataset.edge, app = appOf(event.target);
+  pressed = edge;
   if (event.button || !edge || !app || holding) return;
   choose(app);
   // Its parts are painted again while it moves. The header they are in stays.
@@ -300,9 +302,22 @@ function letGo(keep) {
 for (const [name,keep] of [["pointerup",true],["pointercancel",false],["lostpointercapture",true]])
   document.addEventListener(name, event => { if (event.pointerId === holding?.id) letGo(keep); });
 $("desktop").addEventListener("dblclick", event => {
+  // The header held the pointer, so it is the target whichever part was pressed. A maximized one has no edge to hold.
   const app = appOf(event.target.closest("[data-window] > header"));
-  if (app && !event.target.closest("button")) act("window","resize " + app);
+  if (app && (pressed ?? "move") === "move" && !event.target.closest("button")) act("window","resize " + app);
 });
+// A held arrow key moves a window many times. Its place is saved once, when the key is up or cannot be heard any more.
+let nudged = 0n;
+function settle() {
+  if (!nudged) return;
+  const at = nudged;
+  nudged = 0n;
+  call("app_settle",at);
+}
+document.addEventListener("keyup", event => { if (event.key.startsWith("Arrow")) settle(); });
+document.addEventListener("focusout", () => queueMicrotask(settle));
+document.addEventListener("visibilitychange", settle);
+for (const name of ["blur","pagehide"]) window.addEventListener(name,settle);
 // A press anywhere in a window brings it forward before the press does anything. Buttons of a title bar act on their
 // own window and leave the order alone. The keyboard brings a window forward by going into it.
 $("desktop").addEventListener("click", event => {
@@ -847,7 +862,7 @@ document.addEventListener("input", event => {
 document.addEventListener("keydown", (event) => {
   if (event.target.id === "titlebar" && event.key.startsWith("Arrow") && !event.ctrlKey && !event.metaKey && !event.altKey) {
     const app = appOf(event.target);
-    if (call("app_nudge",tab,utf8.encode(app),utf8.encode(event.key),Number(event.shiftKey),...boundsOf(app))) event.preventDefault();
+    if (call("app_nudge",tab,utf8.encode(app),utf8.encode(event.key),Number(event.shiftKey),...boundsOf(app))) { nudged = tab; event.preventDefault(); }
     return;
   }
   if (event.key === "Escape" && holding) return letGo(false);

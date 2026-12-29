@@ -1,11 +1,15 @@
-/// Two models of the desktop, each replayed against the real shell through the buttons and the style sheet it draws.
-/// `StackRule` says which windows lie where and which has the focus. `YardLimits` says where a window may be: it walks
-/// one cell at a time and stops at the first obstacle, where the shell computes the place at once.
+/// Models of the desktop, each replayed against the real shell through the buttons and the style sheet it draws.
+/// `StackRule` says which windows lie where, which has the focus and what a phone shows of them. `Cascade` says which
+/// step each window without a place of its own takes. `YardLimits` says where a window may be: it walks one cell at a
+/// time and stops at the first obstacle, where the shell computes the place at once.
 namespace arterial.web
 
-/// `over` lists what is on screen, the topmost last. `small` lists what is minimized. `front` is empty for the desktop.
+/// `over` lists what is open, the topmost last. `small` lists what is minimized. `front` is empty for the desktop.
+/// `alone` is the one window a phone shows, if any.
 @derive(Eq, Hash, Show)
-struct Stack { over: Vec<str>, small: Vec<str>, front: str }
+struct Stack { over: Vec<str>, small: Vec<str>, front: str, phone: bool, alone: str }
+
+fn Stack.clear(phone: bool) -> Stack { Stack { over: [], small: [], front: "", phone, alone: "" } }
 
 struct StackRule { apps: Vec<str> }
 
@@ -15,32 +19,46 @@ impl verify.Named<str> for StackRule {
     fn action_name(_m: Self, a: str) -> str { a.clone() }
 }
 impl verify.Model<Stack, str> for StackRule {
-    fn init(_m: Self, mut out: Vec<Stack>) { out.push(Stack { over: [], small: [], front: "" }) }
+    fn init(_m: Self, mut out: Vec<Stack>) { out.push(Stack.clear(false)) }
     fn actions(m: Self, s: Stack, mut out: Vec<str>) {
         for n in m.apps { out.push("open $n") }
-        for n in s.over { for verb in ["front", "minimize", "close"] { out.push("$verb $n") } }
+        // Only what is on screen can be pressed.
+        for n in s.over { if !s.phone || s.alone == n { for verb in ["front", "minimize", "close"] { out.push("$verb $n") } } }
+        out.push(if s.phone { "wide" } else { "phone" })
         out.push("home")
         out.push("unlock")
     }
     fn step(_m: Self, s: Stack, a: str) -> Option<Stack> {
-        if a == "unlock" { return .Some(Stack { over: [], small: [], front: "" }) }
+        if a == "unlock" { return .Some(Stack.clear(s.phone)) }
         let small = s.small.clone()
+        if a == "phone" || a == "wide" {
+            // Turning into a phone never hides everything while something is open. Nobody chose what it shows, so it
+            // has no focus.
+            let alone = if a == "wide" { "" } else if s.front != "" { s.front.clone() } else if s.over.is_empty() { "" } else { s.over[s.over.len() - 1].clone() }
+            return .Some(Stack { over: s.over.clone(), small, front: s.front.clone(), phone: a == "phone", alone })
+        }
         if a == "home" {
             for n in s.over { small.push(n.clone()) }
             small.sort()
-            return .Some(Stack { over: [], small, front: "" })
+            return .Some(Stack { over: [], small, front: "", phone: s.phone, alone: "" })
         }
         let (verb, name) = (a.split(" ")[0].clone(), a.split(" ")[1].clone())
         let over = but(s.over, name)
         small = but(small, name)
-        if verb == "open" || verb == "front" { over.push(name.clone()); return .Some(Stack { over, small, front: name }) }
+        if verb == "open" || verb == "front" { over.push(name.clone()); return .Some(Stack { over, small, front: name.clone(), phone: s.phone, alone: if s.phone { name } else { "" } }) }
         if verb == "minimize" { small.push(name.clone()); small.sort() }
         // Nothing else gets the focus: a conversation that nobody chose would count as read.
-        .Some(Stack { over, small, front: if s.front == name { "" } else { s.front.clone() } })
+        // A phone goes back to its desktop, and not to a window that nobody chose.
+        .Some(Stack { over, small, front: if s.front == name { "" } else { s.front.clone() }, phone: s.phone, alone: "" })
     }
 }
 
-struct StackCheck { bench: Bench, shell: Shell, slip: str }
+struct StackCheck { bench: Bench, shell: Shell, phone: bool, slip: str }
+
+fn StackCheck.measure(mut t: StackCheck) {
+    if t.phone { t.shell.screen.measure(390, 700, t.slip != "crowd") } else { t.shell.screen.measure(1280, 648, false) }
+    if t.slip == "blank" { t.shell.screen.alone = .None }
+}
 
 /// What the sheet says about one window, or nothing if it is hidden.
 fn laid(sheet: str, name: str) -> str {
@@ -55,13 +73,17 @@ impl verify.Sut<Stack, str> for StackCheck {
         t.bench = Bench.new()
         let .Some(s) = (try t.bench.joined("Grace")).ok() else { assert false; return }
         t.shell = s
+        t.phone = false
+        t.measure()
     }
     fn apply(mut t: Self, a: str) fails { verify.Refused } {
         if a == "unlock" {
             let .Some(s) = (try t.bench.start("")).ok() else { assert false; return }
             t.shell = s
+            t.measure()
             return
         }
+        if a == "phone" || a == "wide" { t.phone = a == "phone"; t.measure(); return }
         let event = act("home", "")
         if a != "home" {
             let (verb, name) = (a.split(" ")[0].clone(), a.split(" ")[1].clone())
@@ -84,14 +106,23 @@ impl verify.Sut<Stack, str> for StackCheck {
     fn observe(t: Self) -> Stack {
         let s = t.shell
         let sheet = s.render(.Windows)
-        let seen = Stack { over: [], small: [], front: "" }
-        for z in 1..9 { for p in PROGRAMS { if laid(sheet, p.label()).contains("z-index:$z") { seen.over.push(p.label()) } } }
-        assert sheet.contains("#desktop{display:none}") == seen.over.is_empty()
+        let seen = Stack.clear(t.phone)
+        let shows: Vec<str> = []
+        for z in 1..9 { for p in PROGRAMS { if laid(sheet, p.label()).contains("z-index:$z") { shows.push(p.label()) } } }
+        assert sheet.contains("#desktop{display:none}") == shows.is_empty()
+        for w in s.screen.windows { if w.showing is .Open { seen.over.push(w.app.label()) } }
+        if !t.phone { assert shows == seen.over }
+        else {
+            for n in shows { seen.alone = if seen.alone == "" { n.clone() } else { "${seen.alone} and $n" } }
+        }
         for p in PROGRAMS {
             let name = p.label()
             let title = s.render(.Title(p))
             let shown = seen.over.contains(name)
             assert shown == title.contains("data-app='$name'")
+            // The keyboard reaches the title of every window it can move, and no other.
+            assert title.contains("tabindex='0'") == (shown && !s.screen.wide(p) && !s.screen.phone)
+            assert title.contains("tabindex='0'") == title.contains("data-edge='move'")
             if title.contains("id='titlebar'") { assert seen.front == ""; seen.front = name.clone() }
             let full = !s.render(.Inside(p)).is_empty()
             if s.screen.showing(p) is .Minimized { seen.small.push(name.clone()) }
@@ -113,16 +144,96 @@ test "windows lie in the order they were chosen, and putting one away gives the 
     for apps in [["Chat", "Files", "Settings"], ["Directory", "Files", "Pulse"]] {
         let spec = verify.spec<StackRule, Stack, str>(StackRule { apps: [a.clone() for a in apps] })
         let space = spec.explore(.{ name: "stack", deadlock: true })
-        // 8, 24, 24 and 6 with none, one, two or three on screen. With all three there, one was just chosen.
-        assert space.states_len() == 62
+        // Wide: 8 with nothing open, 30 with a window in front, and 24 with one or two open and none in front.
+        // A phone has the same, and 24 more: with none in front it shows either the top one or its desktop.
+        assert space.states_len() == 62 + 86
         let bench = Bench.new()
-        let t = StackCheck { bench, shell: bench.joined("Grace")?, slip: "" }
+        let t = StackCheck { bench, shell: bench.joined("Grace")?, phone: false, slip: "" }
         spec.try_conform(space, mut t, .{ name: "stack" }).assert_proved()
-        for slip in ["keeps", "flat", "next"] {
+        for slip in ["keeps", "flat", "next", "crowd", "blank"] {
             t.slip = slip.clone()
             verify.breaks(slip, spec.try_conform(space, mut t, .{ name: "stack" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
         }
     }
+}
+
+const STEPPERS: [Program; 3] = [.Chat, .Files, .Settings]
+
+/// The step of each of three apps, and whether it is open. A window keeps its step while it is away.
+@derive(Copy, Eq, Hash, Show)
+struct Steps { at: [u64; 3], open: [bool; 3] }
+
+@derive(Copy, Eq, Show)
+enum StepMove { Open(u64), Minimize(u64), Close(u64) }
+
+fn taken(s: Steps, step: u64) -> bool { s.open[0] && s.at[0] == step || s.open[1] && s.at[1] == step || s.open[2] && s.at[2] == step }
+
+@derive(Copy)
+struct Cascade {}
+impl verify.Named<StepMove> for Cascade { fn action_name(_m: Self, a: StepMove) -> str { "$a" } }
+impl verify.Model<Steps, StepMove> for Cascade {
+    fn init(_m: Self, mut out: Vec<Steps>) { out.push(Steps { at: [0, 0, 0], open: [false, false, false] }) }
+    fn actions(_m: Self, s: Steps, mut out: Vec<StepMove>) {
+        for i in 0..3u64 { if s.open[i] { out.push(.Minimize(i)); out.push(.Close(i)) } else { out.push(.Open(i)) } }
+    }
+    fn step(_m: Self, s: Steps, a: StepMove) -> Option<Steps> {
+        let n = s
+        match a {
+            .Minimize(i) | .Close(i) => n.open[i] = false
+            .Open(i) => {
+                // Back to where it was, or else to the first step that nobody stands on.
+                if taken(s, s.at[i]) { n.at[i] = if !taken(s, 0) { 0 } else if !taken(s, 1) { 1 } else { 2 } }
+                n.open[i] = true
+            }
+        }
+        .Some(n)
+    }
+}
+
+struct CascadeCheck { bench: Bench, shell: Shell, slip: str }
+
+impl verify.Sut<Steps, StepMove> for CascadeCheck {
+    fn reset(mut t: Self) {
+        let .Some(s) = (try t.bench.joined("Grace")).ok() else { assert false; return }
+        t.shell = s
+        t.shell.screen.measure(1280, 648, false)
+    }
+    fn apply(mut t: Self, a: StepMove) fails { verify.Refused } {
+        match a {
+            .Open(i) => {
+                t.shell.bring(STEPPERS[i])
+                // The step was once the number of open windows, which gives one twice after a window is put away.
+                let last = t.shell.screen.windows.count({ o => o.showing is .Open }) - 1
+                if t.slip == "count" { for w in mut t.shell.screen.windows { if w.app == STEPPERS[i] { w.step = last } } }
+            }
+            .Minimize(i) => t.shell.put_away(STEPPERS[i], false)
+            .Close(i) => t.shell.put_away(STEPPERS[i], true)
+        }
+    }
+    fn observe(t: Self) -> Steps {
+        let sheet = t.shell.render(.Windows)
+        let s = Steps { at: [0, 0, 0], open: [false, false, false] }
+        for i in 0..3u64 {
+            s.open[i] = t.shell.screen.showing(STEPPERS[i]) is .Open
+            for w in t.shell.screen.windows { if w.app == STEPPERS[i] { s.at[i] = w.step } }
+            // What is drawn is the step it holds.
+            if s.open[i] { assert laid(sheet, STEPPERS[i].label()).contains("inset:") == (s.at[i] > 0) }
+        }
+        for i in 0..3u64 { for j in 0..i { if s.open[i] && s.open[j] && t.slip == "" {
+            assert laid(sheet, STEPPERS[i].label()).split(";inset")[1..] != laid(sheet, STEPPERS[j].label()).split(";inset")[1..]
+        } } }
+        s
+    }
+}
+
+test "windows without a place stand on different steps, and each comes back to its own" {
+    let spec = verify.spec<Cascade, Steps, StepMove>(Cascade {})
+    let space = spec.explore(.{ name: "cascade", deadlock: true })
+    let bench = Bench.new()
+    let t = CascadeCheck { bench, shell: bench.joined("Grace")?, slip: "" }
+    spec.try_conform(space, mut t, .{ name: "cascade" }).assert_proved()
+    t.slip = "count"
+    verify.breaks("a step given twice", spec.try_conform(space, mut t, .{ name: "cascade" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
 }
 
 const YARD_CELL: i64 = 40
@@ -321,6 +432,88 @@ test "the arrow keys move and size a window, and other keys are left to the page
     assert s.nudge(.Pulse, "ArrowLeft", false, at) && s.keep()[0].place == .Some(Bounds { x: 76, ..at })
     assert s.nudge(.Pulse, "ArrowDown", true, at) && s.keep()[0].place == .Some(Bounds { h: 324, ..at })
     assert !s.nudge(.Pulse, "Tab", false, at) && !s.nudge(.Files, "ArrowLeft", false, at)
+}
+
+/// How often a held arrow key moved a window, and what the profile has of that.
+@derive(Copy, Eq, Hash, Show)
+struct Repeats { at: i64, saved: i64 }
+
+@derive(Copy, Eq, Show)
+enum RepeatMove { Press, Release, Another, Reload }
+
+@derive(Copy)
+struct HeldKey {}
+impl verify.Named<RepeatMove> for HeldKey { fn action_name(_m: Self, a: RepeatMove) -> str { "$a" } }
+impl verify.Model<Repeats, RepeatMove> for HeldKey {
+    fn init(_m: Self, mut out: Vec<Repeats>) { out.push(Repeats { at: 0, saved: 0 }) }
+    fn actions(_m: Self, s: Repeats, mut out: Vec<RepeatMove>) {
+        if s.at < 4 { out.push(.Press) }
+        for a in [RepeatMove.Release, .Another, .Reload] { out.push(a) }
+    }
+    fn step(_m: Self, s: Repeats, a: RepeatMove) -> Option<Repeats> {
+        match a {
+            .Press => .Some(Repeats { at: s.at + 1, ..s })
+            // Whatever else is saved takes the place with it.
+            .Release | .Another => .Some(Repeats { saved: s.at, ..s })
+            .Reload => .Some(Repeats { at: s.saved, ..s })
+        }
+    }
+}
+
+struct HeldCheck { bench: Bench, shell: Shell, slip: str }
+
+fn HeldCheck.save(mut t: HeldCheck) { provide { arterial.port.Store.InMemory(t.bench.store) } { assert (try t.shell.save_windows()).is_ok() } }
+
+impl verify.Sut<Repeats, RepeatMove> for HeldCheck {
+    fn reset(mut t: Self) {
+        provide { arterial.port.Store.InMemory(t.bench.store) } { assert (try arterial.port.Store.remove("windows")).is_ok() }
+        let .Some(s) = (try t.bench.start("")).ok() else { assert false; return }
+        t.shell = s
+        t.shell.screen.measure(1280, 648, false)
+        t.shell.bring(.Files)
+    }
+    fn apply(mut t: Self, a: RepeatMove) fails { verify.Refused } {
+        match a {
+            .Press => {
+                let at = Bounds { x: 100, y: 50, w: 400, h: 300 }
+                for k in t.shell.screen.keep() { if k.place is .Some(p) { at = p } }
+                assert t.shell.screen.nudge(.Files, "ArrowRight", false, at)
+                if t.slip == "every" { t.save() }
+            }
+            .Release => if t.slip != "never" { t.save() }
+            .Another => assert (try t.bench.send(mut t.shell, act("show", "directory"))).is_ok()
+            .Reload => {
+                let .Some(s) = (try t.bench.start("")).ok() else { assert false; return }
+                t.shell = s
+                t.shell.screen.measure(1280, 648, false)
+                t.shell.bring(.Files)
+            }
+        }
+    }
+    fn observe(t: Self) -> Repeats {
+        let s = Repeats { at: 0, saved: 0 }
+        for k in t.shell.screen.keep() { if k.app is .Files && k.place is .Some(p) { s.at = (p.x - 100) / 24 } }
+        provide { arterial.port.Store.InMemory(t.bench.store) } {
+            if ((try arterial.port.Store.get("windows")).ok() ?? .None) is .Some(b) {
+                let list: Vec<KeptWindow> = (try arterial.unpack<Vec<KeptWindow>>(b)).ok() ?? []
+                for k in list { if k.app is .Files && k.place is .Some(p) { s.saved = (p.x - 100) / 24 } }
+            }
+        }
+        s
+    }
+}
+
+test "a held arrow key moves the window each time and is saved once it is up, or with anything else" {
+    let spec = verify.spec<HeldKey, Repeats, RepeatMove>(HeldKey {})
+    let space = spec.explore(.{ name: "held key", deadlock: true })
+    assert space.states_len() == 15
+    let bench = Bench.new()
+    let t = HeldCheck { bench, shell: bench.joined("Grace")?, slip: "" }
+    spec.try_conform(space, mut t, .{ name: "held key" }).assert_proved()
+    for slip in ["every", "never"] {
+        t.slip = slip.clone()
+        verify.breaks(slip, spec.try_conform(space, mut t, .{ name: "held key" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
 }
 
 test "saved places that cannot be read leave the windows in the middle and the profile open" {
