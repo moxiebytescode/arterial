@@ -274,4 +274,6 @@ The numbers are in `message.blood`: composer 1, source editor 2, picture 3, came
   opens with a passkey and in one on Tor. PREVIEW comes from `check-preview`. Blood opens no dialog before the page said
   what it knows of the community. It says so while the gate is still there, and `Canvas.known` keeps it until the gate is
   gone. The check stops the clock that would say it again a second later. Deaf buttons have to be noticed.
+- `CHROME=... web/native/js/fault-check [PAGE]` makes the drawing fail. The canvas starts again up to three times. `ui.web`
+  would let the old one go on beside it, and both would hear each press, so the adapter ends the old one first.
 - `web/native/js/chrome.js` drives Chrome for these checks.

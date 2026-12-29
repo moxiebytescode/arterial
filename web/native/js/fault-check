@@ -1,0 +1,64 @@
+#!/usr/bin/env node
+// A canvas that fails starts again, with every control there once and in use. That holds with a dialog open too. One that
+// always fails ends the page with a way to reload. A copy whose first canvas goes on beside the second has to be noticed,
+// because both would hear each press.
+//   CHROME=... web/native/js/fault-check [PAGE]
+const fs = require("node:fs"), {tmpdir} = require("node:os"), {join,resolve} = require("node:path"), {pathToFileURL} = require("node:url"), {drive,pause} = require("./chrome.js");
+const page = resolve(process.argv[2] ?? join(__dirname,"../../../build/native.html"));
+const FAULT = `{ const draw = CanvasRenderingContext2D.prototype.fillText; window.faults = 0; window.failed = 0;
+  CanvasRenderingContext2D.prototype.fillText = function (...a) { if (faults > 0) { faults--; failed++; throw Error("a fault for the check"); } return draw.apply(this,a); }; }`;
+
+const walk = (name,file) => drive(name,async b => {
+  await b.call("Page.setBypassCSP",{enabled:true});
+  await b.call("Page.addScriptToEvaluateOnNewDocument",{source:FAULT});
+  await b.call("Page.navigate",{url:pathToFileURL(file).href});
+  for (const [field,words] of [["Community name","Lab"],["Your display name","Ada"],["Choose a password","synthetic look pass"]]) await b.fill(field,words);
+  // A page with a network lets the person choose, and has nothing chosen.
+  if ((await b.ask(`document.querySelectorAll("#surface input[type=radio]").length`)) > 1) await b.press(/^Standard/,"input");
+  await b.press("Create community");
+  await b.place("Your profile");
+  const stopped = () => b.ask(`document.getElementById("stopped")?.innerText ?? ""`);
+  const once = async when => {
+    const twice = await b.ask(`(() => { const ids = [...document.querySelectorAll("#surface [id]")].map(e => e.id); return ids.filter((id,i) => ids.indexOf(id) !== i).length; })()`);
+    if (twice) throw Error(twice + " controls are there twice " + when);
+  };
+  // `do` makes the page draw, and the drawing fails once.
+  const fail = async act => {
+    const before = await b.ask("failed");
+    await b.ask("faults = 1");
+    await act();
+    await pause(1000);
+    if (await b.ask("failed") !== before + 1) throw Error("the canvas did not fail");
+    if (await stopped()) throw Error("one fault ended the page");
+  };
+  await b.press("Chat");
+  await b.place("Chat window");
+  await fail(() => b.press("Help"));
+  await once("after a fault");
+  await b.key("Escape",27);
+  await b.press("Connections");
+  await b.place("Close");
+  await fail(() => b.key("Tab",9));
+  await once("after a fault behind a dialog");
+  await b.key("Escape",27);
+  if (await b.ask(`document.getElementById("access").inert`)) throw Error("nothing can be used once the dialog is closed");
+  await b.press("Files");
+  await b.place("Files window","button",5000);
+  await b.ask("faults = 1e9");
+  await b.press("Apps").catch(() => {});
+  for (let i = 0; i < 50 && !await stopped(); i++) await pause(100);
+  if (!/Reload/.test(await stopped())) throw Error("a canvas that always fails does not end the page");
+},{size:"1200,1200",dense:1});
+
+(async () => {
+  const dir = fs.mkdtempSync(join(tmpdir(),"fault-")), two = join(dir,"two.html");
+  try {
+    const text = fs.readFileSync(page,"utf8"), old = "    teardown()\n    opts.fail(err)";
+    if (text.split(old).length !== 2) throw Error("nothing to break");
+    fs.writeFileSync(two,text.replace(old,"    clearSchedule()\n    opts.fail(err)"));
+    await walk("page",page);
+    const noticed = await walk("two",two).then(() => "",error => error.message);
+    if (!/there twice/.test(noticed)) throw Error("a page with two canvases was not noticed: " + noticed);
+    console.log("ok: a fault of the canvas leaves every control there once and in use, and a page with two canvases is noticed");
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+})().catch(error => { console.error("fault-check: " + error.message); process.exitCode = 1; });
