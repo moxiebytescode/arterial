@@ -69,3 +69,46 @@ test "desktop release recovery conforms and a forgotten revision is caught" {
     let broken = Receiver { forget: true }
     verify.breaks("reload loses history", spec.try_conform(space, mut broken, .{ name: "forgetful" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
 }
+
+/// Two different authenticated manifests in one mutable folder. Discovery and
+/// pressing Install are serialized, but the publisher can advance between them.
+@derive(Copy, Eq, Hash, Show)
+priv struct DesktopConsent { published: u64 = 2, shown: u64 = 0, accepted: u64 = 0, installed: u64 = 1 }
+@derive(Copy)
+priv struct ManualRelease { broken: bool }
+impl verify.Named<str> for ManualRelease { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<DesktopConsent, str> for ManualRelease {
+    fn init(_m: Self, mut out: Vec<DesktopConsent>) { out.push(DesktopConsent {}) }
+    fn actions(_m: Self, s: DesktopConsent, mut out: Vec<str>) {
+        out.push("publish")
+        if s.published > s.installed { out.push("check") }
+        if s.shown != 0 { out.push("install"); out.push("offline") }
+    }
+    fn step(m: Self, s: DesktopConsent, a: str) -> Option<DesktopConsent> {
+        let n = s
+        match a {
+            "publish" => n.published = 3
+            "check" => n.shown = s.published
+            "offline" => n.shown = 0
+            _ => if s.shown == s.published || m.broken {
+                n.accepted = s.shown
+                n.installed = s.published
+                n.shown = 0
+            } else { n.shown = s.published }
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: DesktopConsent, mut broken: Vec<verify.FailureId>) {
+        if s.installed > 1 && s.installed != s.accepted {
+            broken.push(verify.FailureId.invariant("manual install", .Custom("unconfirmed release")))
+        }
+    }
+}
+
+test "desktop release manual install requires a fresh press after republication" {
+    let good = verify.spec<ManualRelease, DesktopConsent, str>(ManualRelease { broken: false })
+    good.try_explore(.{ name: "manual install" }).verdict.assert_proved()
+    let broken = verify.spec<ManualRelease, DesktopConsent, str>(ManualRelease { broken: true })
+    verify.breaks("install latest", broken.try_explore(.{ name: "manual install" }).verdict,
+        .{ op: .Some("manual install"), kind: .Some(.Custom("unconfirmed release")) }).assert_caught()
+}

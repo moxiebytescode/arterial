@@ -1,6 +1,6 @@
 // Only included in pages with a dedicated privileged pin. The lock covers checks from
 // other tabs on this origin too. Keep the highest authenticated offer even on failure.
-let desktopRunning;
+let desktopRunning, desktopOffered;
 
 async function checkDesktopUpdate(readFile, apply) {
   const home = front;
@@ -12,6 +12,10 @@ async function checkDesktopUpdate(readFile, apply) {
   try {
     return await navigator.locks.request(key,async () => {
       if (!allowed()) return result("failed");
+      // A press consents to the exact signed body last offered in this page.
+      // The shared high-water mark can advance independently in another tab.
+      const accepted = desktopOffered;
+      desktopOffered = undefined;
       desktopRunning ??= call("app_native_builtin");
       if (!desktopRunning) return result("failed");
       const body = await signedText(await readFile("desktop.txt",2048),releaseSite.desktopKey);
@@ -20,10 +24,14 @@ async function checkDesktopUpdate(readFile, apply) {
       const offer = call("app_native_offer",body,utf8.encode(seen),desktopRunning);
       if (!offer) return result("failed");
       target = Math.abs(offer);
-      localStorage.setItem(key,text.decode(body));
+      const manifest = text.decode(body);
+      localStorage.setItem(key,manifest);
       if (offer < 0) return result("restart-required");
       if (offer === desktopRunning) return result("current");
-      if (!apply) return result("available");
+      if (!apply || (accepted !== undefined && accepted !== manifest)) {
+        desktopOffered = manifest;
+        return result("available");
+      }
 
       async function part(name,assets) {
         if (!allowed()) throw Error("Profile changed");

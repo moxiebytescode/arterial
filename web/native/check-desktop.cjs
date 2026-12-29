@@ -54,7 +54,7 @@ async function check() {
     return checkDesktopUpdate;
   `)({},site,home,{locks:{request:(_,fn) => fn()}},storage,wasm,stage("core"),stage("assets"));
   let run = page(), reads = [];
-  const ask = async (status,changes = {},apply = true) => {
+  const ask = async (status,changes = {},apply = true,target = 2) => {
     reads = [];
     const result = await run(async (name,most) => {
       reads.push(name);
@@ -63,7 +63,7 @@ async function check() {
       return new Uint8Array(data);
     },apply);
     assert.equal(result.status,status);
-    if (status === "available") assert.deepEqual([result.release,result.target],[1,2]);
+    if (status === "available") assert.deepEqual([result.release,result.target],[1,target]);
     if (status === "failed" && reads.length < 2) assert.equal(result.target,0);
   };
   const signed = (text,key = privateKey) => ({"desktop.txt":Buffer.from("signature " + sign(null,Buffer.from(text),key).toString("base64") + "\n" + text)});
@@ -77,6 +77,18 @@ async function check() {
   assert.equal(history.size,0);
   await ask("available",{},false);
   assert.deepEqual(reads,["desktop.txt"]);
+  // A mutable folder can serve a different, valid release between check and press.
+  const newer = signed(body.replace("release 2","release 3"));
+  await ask("available",newer,true,3);
+  assert.deepEqual(reads,["desktop.txt"]);
+  assert.equal(stageCount,0);
+  await ask("updated",newer);
+  assert.deepEqual(reads,["desktop.txt","desktop.wasm","desktop.assets"]);
+  history.clear();
+  active.clear();
+  stageCount = 0;
+  run = page();
+  await ask("available",{},false);
   await ask("failed",signed(body.replace("interface 1","interface 2")));
   for (const name of ["desktop.wasm","desktop.assets"]) {
     const corrupt = Buffer.from(publicFiles.get(name));
