@@ -64,8 +64,9 @@ blood=.toolchain/blood-0.0.24/blood
   and a save at every key repeat. The model in `e2e/window_keys.blood` gives the way of Tab and Shift+Tab through a title
   bar and into the window behind, and the page takes all 12 transitions. Copies whose title cannot be reached, or whose window
   does not come forward, are caught. A held arrow key must also be saved when Tab takes the focus
-  away before it comes up, and a copy that does not listen for that is caught. All this needs a browser window with
-  the focus. Headless Firefox never has it, and prints which steps and copies it skipped. They have only run in Chrome.
+  away before it comes up, and a copy that does not listen for that is caught. All this needs a page with the focus, and
+  the check fails without it. Firefox starts on a small `data:` page for that reason: on `about:blank` it puts the focus
+  into its address bar, and no page opened after that has it, not even in a visible window.
 
   The page also saves a held key at `blur`, `visibilitychange` and `pagehide`. Both browsers send it these events by hand, one
   at a time and before the key comes up. Each must start one write, and further events or the key coming up no other. Three
@@ -82,6 +83,20 @@ blood=.toolchain/blood-0.0.24/blood
   and leaving with an arrow key down can lose the whole run of repeats. The profile then opens with the place before it,
   and the check accepts only those two. Not covered: touch dragging,
   placement after a switch of community, and all five apps in one model.
+- **Calls that are cut off** in `e2e/cut_off.blood`, part of `windows`. When Firefox shuts down the process of a page that
+  was left, it ends the running script without even running `finally`. A call into Blood then never returns, and the
+  next event used to run into the workspace that it had taken out. The page now lets nothing enter Blood while a call has
+  not returned. The first event it turns away stops the page with the usual message, but in a task of its own, which a
+  page on its way out never reaches. The model has every order of events, calls, their ends and leaving. It proves
+  that Blood is never entered in the middle of a call, that a sound page turns nothing away, that a page on its way out
+  reports nothing, and that any other page says that it stopped. For the last one it assumes that events keep coming,
+  that tasks and leaving are not held up for ever, and that a page is kept after leaving at most once. Five broken rules
+  are caught: no flag, silence, a report at once, a flag that stays up and one that comes down too early.
+
+  The page takes five ways through the model. Firefox really ends two calls of a page that is left, and Chrome one of a page
+  that stays, with `Runtime.terminateExecution`. In both, an event comes from inside a call and a call fails, and the
+  profile opens again after each. A silent copy is caught in both, and one without the flag and one that reports at once
+  in Firefox. Not covered: a script that Firefox ends in a page that stays, for which there is no command.
 - **Live updates** in `web/updates_tests.blood`, `web/releases_tests.blood`, `web/release_site_tests.blood`
   and `view/migration_tests.blood`. A model that knows only numbers follows checks, late and forged answers,
   damaged files, releases that fail to start, to take the state or to draw, Tor profiles and restarts. It is
@@ -510,7 +525,7 @@ These checks use browser emulation. Test Safari focus zoom and the keyboard on a
 `e2e/onion.blood`, part of both runs, drives the onion in the system bar. Only the Tor client is a stand-in, so two tabs meet through
 the page’s real connections. It checks each state, the elapsed time, the panel’s focus and Escape, and in Chrome the
 layout at 1280 and 360 pixels. One copy never refreshes, one repeats unchanged words to a screen reader, one ignores a lost
-volunteer and one sends Join before a peer has answered. Each must fail at its own step. Headless Firefox never focuses its window, so real key presses are tried only in Chrome.
+volunteer and one sends Join before a peer has answered. Each must fail at its own step. Real key presses are tried only in Chrome. In Firefox a click stands in for them.
 
 `web/check peers` also plants an inline script and an `onerror` handler in the finished page. Neither may run, because the
 page's policy names one script by its hash. In a copy without that rule both run, so the rule is what stops them. The edited

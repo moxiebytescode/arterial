@@ -60,12 +60,26 @@ function lend(exports, name, args) {
   return result;
 }
 
+// A browser can end a script in the middle, without even running `finally`. Firefox does that when it shuts down the
+// process of a page that was left. `inside` then stays up, and Blood holds a workspace that was never put back, so
+// nothing may enter it again. Blood cannot say so itself, because the call that would is the one that ended.
+let inside = false;
+let refused = false;
+
 /** Calls the core, then saves and sends what it asked for. */
 function call(name, ...args) {
   if (stopped) return false;
+  if (inside) {
+    // Whatever asked for this is lost, so the page has to stop. One that is going away never gets to this task.
+    if (!refused) setTimeout(() => crash(Error("Blood was asked in the middle of a call: " + name)));
+    refused = true;
+    return false;
+  }
+  inside = true;
   try {
     const result = lend(wasm, name, args);
     commit();
+    inside = false;
     return result;
   } catch (error) {
     crash(error);

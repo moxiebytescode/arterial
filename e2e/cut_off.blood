@@ -1,0 +1,215 @@
+/// Calls into Blood that never come back. Firefox ends the running script when it shuts down the process of a page that
+/// was left, and then not even `finally` runs. Blood had taken the workspace out and never put it back, so nothing may
+/// enter it again. The page cannot tell such a call from one that is still running. The model says when it must speak
+/// up, and both browsers walk its paths with calls that really end like that.
+namespace arterial.e2e.windows
+
+@derive(Copy, Eq, Hash, Show)
+enum Where { Here, Leaving, Gone }
+
+/// What Blood is doing. `Cut`: it holds a workspace that nobody will put back.
+@derive(Copy, Eq, Hash, Show)
+enum Core { Idle, Busy, Cut }
+
+/// `flag` is all the page knows of `core`. `due`: a task will report the failure. `told`: the page has stopped and says so.
+/// The rest are the mistakes: Blood was entered while it was not idle, an event was turned away though nothing was
+/// wrong, or a page on its way out reported what the browser did to it. `back`: the page was left and kept once.
+@derive(Copy, Eq, Hash, Show)
+struct Cutting { place: Where, core: Core, flag: bool, due: bool, told: bool, broke: bool, dropped: bool, noise: bool, back: bool }
+
+/// `Nested` is an event in the middle of a call. `Kill` is the browser ending the script.
+@derive(Copy, Eq, Show)
+enum Blow { Event, Return, Trap, Nested, Kill, Task, Leave, Stay, Go }
+
+const BLOWS: [Blow; 9] = [.Event, .Return, .Trap, .Nested, .Kill, .Task, .Leave, .Stay, .Go]
+
+/// `Kept` is the page's rule. The others are mistakes: no flag, a flag that nobody hears of, a report at once, a flag that
+/// stays up after a call that returned, and one that comes down although the call did not.
+@derive(Copy, Eq, Show)
+enum Guard { Kept, Missing, Mute, Hasty, Stuck, Swept }
+
+const WHOLE: Cutting = Cutting { place: .Here, core: .Idle, flag: false, due: false, told: false, broke: false, dropped: false, noise: false, back: false }
+
+fn struck(guard: Guard, s: Cutting, a: Blow) -> Option<Cutting> {
+    let n = s
+    // A script runs to its end before the next event, and a page that stopped or is gone hears none.
+    let hears = s.place != .Gone && !s.told
+    match a {
+        .Event => {
+            if !hears || s.core is .Busy { return .None }
+            if guard is .Missing || !s.flag {
+                n.flag = true
+                if s.core is .Idle { n.core = .Busy } else { n.broke = true; n.told = true }
+            } else { n.refuse(guard) }
+        }
+        .Nested => {
+            if !hears || !(s.core is .Busy) { return .None }
+            if guard is .Missing { n.broke = true; n.told = true } else { n.refuse(guard) }
+        }
+        .Return => {
+            if !(s.core is .Busy) { return .None }
+            n.core = .Idle
+            n.flag = guard is .Stuck
+        }
+        .Trap => { if !hears || !(s.core is .Busy) { return .None }; n.core = .Cut; n.told = true }
+        .Kill => { if !(s.core is .Busy) { return .None }; n.core = .Cut }
+        // The task of a page that is being left never comes, unless the page is kept after all.
+        .Task => { if !s.due || !hears || s.core is .Busy || !(s.place is .Here) { return .None }; n.due = false; n.told = true }
+        .Leave => { if !(s.place is .Here) || s.core is .Busy { return .None }; n.place = .Leaving }
+        .Stay => { if !(s.place is .Leaving) || s.core is .Busy || s.back { return .None }; n.place = .Here; n.back = true }
+        .Go => { if !(s.place is .Leaving) || s.core is .Busy { return .None }; n.place = .Gone }
+    }
+    .Some(n)
+}
+
+fn Cutting.refuse(mut s: Cutting, guard: Guard) {
+    if s.core is .Idle && !s.due { s.dropped = true }
+    match guard {
+        .Mute => {}
+        .Hasty => { s.told = true; if s.place is .Leaving { s.noise = true } }
+        .Swept => { s.due = true; s.flag = false }
+        _ => s.due = true
+    }
+}
+
+@derive(Copy)
+struct CutOff { guard: Guard }
+impl verify.Named<Blow> for CutOff { fn action_name(_m: Self, a: Blow) -> str { "$a" } }
+impl verify.Model<Cutting, Blow> for CutOff {
+    fn init(_m: Self, mut out: Vec<Cutting>) { out.push(WHOLE) }
+    fn actions(m: Self, s: Cutting, mut out: Vec<Blow>) { for a in BLOWS { if struck(m.guard, s, a).is_some() { out.push(a) } } }
+    fn step(m: Self, s: Cutting, a: Blow) -> Option<Cutting> { struck(m.guard, s, a) }
+    fn check(_m: Self, s: Cutting, mut broken: Vec<verify.FailureId>) {
+        if s.broke { broken.push(verify.FailureId.invariant("Blood is entered in the middle of a call", .Custom("broken"))) }
+        if s.dropped { broken.push(verify.FailureId.invariant("a sound page turns an event away", .Custom("broken"))) }
+        if s.noise { broken.push(verify.FailureId.invariant("a page that goes away reports a failure", .Custom("broken"))) }
+    }
+}
+
+@derive(Copy)
+enum CutGoal { Wrong, Over }
+/// Events go on, because the page has a clock. Calls end, tasks run, and whoever leaves is gone at some point.
+impl verify.Temporal<Cutting, Blow, CutGoal, u8> for CutOff {
+    fn law(_m: Self, a: Blow) -> Option<u8> { match a { .Event => .Some(0), .Return => .Some(1), .Task => .Some(2), .Go => .Some(3), _ => .None } }
+    fn law_bit(_m: Self, law: u8) -> u8 { law }
+    fn properties(_m: Self, mut props: Vec<verify.Property<CutGoal>>, mut fair: Vec<verify.Fairness<u8>>) {
+        props.push(.LeadsTo { trigger: .Wrong, response: .Over })
+        for law in [0u8, 1] { fair.push(.Weak { law }) }
+        // Calls in between hold these two up, but no browser lets events overtake them for ever.
+        for law in [2u8, 3] { fair.push(.Strong { law }) }
+    }
+    fn holds(_m: Self, p: CutGoal, s: Cutting) -> bool { if p is .Wrong { s.core is .Cut || s.due } else { s.told || s.place is .Gone } }
+}
+
+test "a page whose call was cut off says so, unless it is gone" {
+    for (guard, rule) in [
+        (Guard.Kept, ""), (.Mute, "")
+        (.Missing, "Blood is entered in the middle of a call"), (.Swept, "Blood is entered in the middle of a call")
+        (.Hasty, "a page that goes away reports a failure"), (.Stuck, "a sound page turns an event away")
+    ] {
+        let spec = verify.spec<CutOff, Cutting, Blow>(CutOff { guard })
+        let found = spec.try_explore(.{ name: "cut off", deadlock: false })
+        if rule != "" { verify.breaks("$guard", found.verdict, .{ op: .Some(rule.clone()) }).assert_caught(); continue }
+        found.verdict.assert_proved()
+        let ends = spec.try_liveness(found.space, .{ name: "cut off" })
+        if guard is .Kept { ends.assert_proved() } else { verify.breaks("$guard", ends, .{ kind: .Some(.Liveness) }).assert_caught() }
+    }
+}
+
+/// A hook in the page: it runs `window.during` once, in the middle of a call, while Blood saves something.
+const HOOK: str = "    const value = view(v, vn).slice();"
+/// Works for four seconds, and says when that begins and whether it ever ended. Firefox shuts the process of a page that
+/// was left down after about two and a half.
+const LONG: str = "(() => { console.error('LONG BEGINS'); for (const end=performance.now()+4000; performance.now()<end;); console.error('LONG ENDS'); })"
+
+/// Ways through the model that a browser can be made to take.
+const IN_ORDER: [Blow; 4] = [.Event, .Return, .Event, .Return]
+const FROM_INSIDE: [Blow; 4] = [.Event, .Nested, .Return, .Task]
+const FAILED: [Blow; 2] = [.Event, .Trap]
+const CUT_HERE: [Blow; 4] = [.Event, .Kill, .Event, .Task]
+const CUT_LEAVING: [Blow; 5] = [.Leave, .Event, .Kill, .Event, .Go]
+
+/// Whether the model lets the page report a failure at the end of `way`.
+fn tells(way: [Blow]) -> bool fails { arterial.e2e.Problem } {
+    let s = WHOLE
+    for a in way { s = struck(.Kept, s, a) ?? fail arterial.e2e.Problem { what: "the model cannot take $a" } }
+    s.told
+}
+
+fn cut_off(browser: str, source: str, dir: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let hooked = arterial.e2e.rules.swap(source, HOOK, "$HOOK\n    const once = window.during; window.during = null; once?.();")?
+    let b = arterial.e2e.Browser.start(browser, "$dir/profile", "Cut off")?
+    defer b.quit()
+    let wrong = cut_walk(mut b, hooked, dir, "sound")?
+    if wrong != "" { fail arterial.e2e.Problem { what: "a call that is cut off: $wrong" } }
+    // Only Firefox ends a script by itself, so only there does a page that is left show the difference. A flag that stays
+    // up needs no copy here: that page does not even open.
+    for (name, old, new, step, firefox) in [
+        ("unguarded", "if (inside) {", "if (false) {", "leave in the middle of a call", true)
+        ("hasty", "setTimeout(() => crash(", "(f => f())(() => crash(", "leave in the middle of a call", true)
+        ("mute", "if (!refused) setTimeout(() => crash(Error(\"Blood was asked in the middle of a call: \" + name)));", "", if b.firefox { "an event from inside a call" } else { "stay after a call was cut off" }, false)
+    ] {
+        if firefox && !b.firefox { continue }
+        let got = cut_walk(mut b, arterial.e2e.rules.swap(hooked, old, new)?, dir, name)?
+        if got != step { fail arterial.e2e.Problem { what: "the copy $name should fail at “$step” and got “$got”" } }
+    }
+    std.sys.Stdio.eprintln("ok   a call that never comes back stops a page that stays, and a page that is left goes quietly")
+}
+
+/// The first path on which the page does not do what the model says, or nothing.
+fn cut_walk(mut b: arterial.e2e.Browser, source: str, dir: str, name: str) -> str
+    needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    std.sys.Fs.write("$dir/$name.html", std.bytes.of_str(source))?
+    let url = "file://$dir/$name.html"
+    let stopped = "document.querySelector('#stopped')"
+    enter(mut b, url, name, true)?
+    b.click("#nav-Files")?
+    b.click("#nav-Settings")?
+    b.idle(1500)?
+    if tells(IN_ORDER)? != (b.eval("Boolean($stopped)")?.as_bool() ?? true) { return "calls in order" }
+
+    if b.firefox {
+        // Not every leave ends a process, and one may end before the long call begins. Two have to end it in the middle.
+        let cut: u64 = 0
+        for _ in 0..8 {
+            if cut == 2 { break }
+            let from = b.errors.len()
+            b.click("#nav-Files")?
+            if !holds(mut b, "focused('#titlebar') && front()==='Files'")? { return "Files opens in front" }
+            let _ = b.eval("window.was=shape('Files')[0]; 0")?
+            key(mut b, RIGHT, true)?
+            if !holds(mut b, "shape('Files')[0]===was+24")? { return "a held key moves it" }
+            let _ = b.eval("addEventListener('pagehide', () => { window.during = $LONG; }, true); 0")?
+            b.visit("about:blank")?
+            b.idle(4300)?
+            let said = b.errors[from..].to_vec()
+            if said.any({ e => !e.contains("LONG BEGINS") && !e.contains("LONG ENDS") }) != tells(CUT_LEAVING)? { return "leave in the middle of a call" }
+            if said.any({ e => e.contains("LONG BEGINS") }) && !said.any({ e => e.contains("LONG ENDS") }) { cut += 1 }
+            enter(mut b, url, name, false)?
+            key(mut b, RIGHT, false)?
+        }
+        if cut < 2 { fail arterial.e2e.Problem { what: "Firefox cut off $cut calls of the 2 that this needs" } }
+    } else {
+        let from = b.errors.len()
+        b.cut_off("window.during = $LONG; document.querySelector('#connection').click()")?
+        let said = b.errors[from..].to_vec()
+        if !said.any({ e => e.contains("LONG BEGINS") }) || said.any({ e => e.contains("LONG ENDS") }) { fail arterial.e2e.Problem { what: "Chrome did not cut the call off" } }
+        if holds(mut b, "$stopped")? != tells(CUT_HERE)? { return "stay after a call was cut off" }
+        enter(mut b, url, name, false)?
+    }
+
+    // Each opens an app for the first time, because only that is sure to save something.
+    for (what, app, inside, way) in [
+        ("an event from inside a call", "#nav-chat", "() => document.dispatchEvent(new Event('visibilitychange'))", FROM_INSIDE[..])
+        ("a call that fails", "#nav-directory", "() => { throw Error('made up') }", FAILED[..])
+    ] {
+        let from = b.errors.len()
+        let _ = b.eval("window.during = $inside; document.querySelector('$app').click(); 0")?
+        if holds(mut b, "$stopped")? != tells(way)? || b.errors.len() == from { return what.clone() }
+        enter(mut b, url, name, false)?
+        if !holds(mut b, "!$stopped && document.querySelector('.launchers')")? { return "$what, and the profile opens again" }
+    }
+    ""
+}
