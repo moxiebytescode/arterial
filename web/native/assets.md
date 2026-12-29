@@ -28,8 +28,9 @@ Run `.toolchain/blood-0.0.24/blood test arterial.native -k 'desktop assets' --en
 The finite model covers two generations, one job and one connection, including
 a reversal that deliberately leaves the new provider installed.
 
-With Playwright available to Node and `CHROME` naming the browser, run
-`node web/native/check-assets.cjs PAGE.html` on bundles with and without Tor.
+`web/native/check-pieces` runs `node web/native/check-assets.cjs PAGE.html`
+with the native Chrome driver on bundles with and without Tor. Set `CHROME`
+to the browser executable if it is outside the driver’s default locations.
 The isolated page uses the production loaders and distinct Wasm builds marked
 by a custom section. It exercises an evaluator worker, real provider calls,
 computed style, rollback, stale activation and incompatible packages. With Tor

@@ -1,5 +1,5 @@
-// Run with CHROME and Playwright on NODE_PATH. The fixture never connects, even with a Tor bundle.
-const {chromium} = require("playwright");
+// Run with the native Chrome harness. The fixture never connects, even with a Tor bundle.
+const {drive} = require("./js/chrome.js");
 const {readFileSync,writeFileSync,mkdtempSync,rmSync} = require("node:fs");
 const {createHash} = require("node:crypto");
 const {gunzipSync,gzipSync} = require("node:zlib");
@@ -102,19 +102,23 @@ const script = [
      return done(...args);
    }`,
   ...["native/js/assets","static/embedded","static/guest","static/crypto","static/tor"].map(name => read("web/"+name+".js")),
-  'window.exercise = '+exercise.toString()
+  exercise.toString(),
+  'window.checkAssets = () => exercise(JSON.parse($("assets").textContent));'
 ].join("\n");
 const digest = createHash("sha256").update(script).digest("base64");
 const dir = mkdtempSync(require("node:os").tmpdir()+"/arterial-assets-");
-(async () => {
-  const browser = await chromium.launch({executablePath:process.env.CHROME});
-  try {
-    const page = await browser.newPage();
-    page.on("pageerror",e => console.error(e));
-    page.on("console",msg => console.log(msg.text()));
-    writeFileSync(dir+"/test.html",`<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-${digest}' 'wasm-unsafe-eval'; worker-src blob:"><style>body {color: blue}</style><body>${tags.join("")}<script type="module">${script}</script>`);
-    await page.goto(pathToFileURL(dir+"/test.html").href);
-    await page.evaluate(data => window.exercise(data),{next:candidate,wrongType:gzipSync(wrong).toString("base64")});
-    console.log("Desktop asset cutover passed");
-  } finally { await browser.close(); }
-})().finally(() => rmSync(dir,{recursive:true,force:true}));
+drive("desktop assets",async browser => {
+  const data = JSON.stringify({next:candidate,wrongType:gzipSync(wrong).toString("base64")});
+  writeFileSync(dir+"/test.html",`<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-${digest}' 'wasm-unsafe-eval'; worker-src blob:"><style>body {color: blue}</style><body>${tags.join("")}<script type="application/json" id="assets">${data}</script><script type="module">${script}</script>`);
+  await browser.call("Page.navigate",{url:pathToFileURL(dir+"/test.html").href});
+  while (!await browser.ask("typeof window.checkAssets === 'function'")) {
+    if (browser.errors.length) throw Error(browser.errors.join("\n"));
+    await browser.pause(50);
+  }
+  await browser.ask("window.checkAssets()");
+  if (browser.errors.length) throw Error(browser.errors.join("\n"));
+  console.log("Desktop asset cutover passed",candidate.tor ? "with Tor" : "offline");
+}).finally(() => rmSync(dir,{recursive:true,force:true})).catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});
