@@ -127,10 +127,12 @@ blood=.toolchain/blood-0.0.24/blood
   of two writes that finish, are cut off or fail, and both kinds of save in between. It proves that half a call never reaches the
   disk, that a finished call does, and that a refusal is reported. Four broken rules are caught.
 
-  In the page a call is ended right after its first write: Chrome cuts it off, and in both browsers one fails there. Forgetting
-  a listing, Disconnect, withdrawing consent and a change of keys that waits for the disk must then leave the disk as it was, and the
-  profile must open again with everything. Whole calls and the same saves in a sound page must reach the disk. Copies without either
-  guard, one that never saves by itself and, in Chrome, a silent one are caught. Not covered: a real security key,
+  In the page a call is ended right after its first write: Chrome cuts it off, and in both browsers one fails there.
+  Forgetting a listing, Disconnect, withdrawing consent and a change of keys that waits for the disk must then leave the
+  disk as it was, and the profile must open again with everything. Whole calls and the same saves in a sound page must reach
+  the disk. A later call saves everything too, so a save of the page's own counts only if its write is queued before the
+  change returns. Copies without either guard, one that never saves by itself, one that leaves it to a later save and, in
+  Chrome, a silent one and one where only another refused call stops the page are caught. Not covered: a real security key,
   and Forget for a paired device, which needs a broker. It shares its code with Disconnect.
 - **Opening again in the same tab** in `e2e/reopen.blood`, part of `windows`. Firefox can keep a page's profile lock for a moment
   after the next page is ready, if the page that was left is still busy. The checks in `windows` wait up to 10 seconds for it before they press

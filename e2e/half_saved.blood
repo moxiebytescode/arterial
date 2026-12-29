@@ -88,10 +88,13 @@ fn left_by(way: [Put]) -> (bool, bool) fails { arterial.e2e.Problem } {
 
 /// Runs `window.after` once in the middle of a call, right after the first write that changes anything.
 const WROTE: str = "    writes.push([key, value]);"
-/// In the page. `still` holds the page's clock back, so that nothing asks Blood before the save does.
+/// In the page. `still` holds the page's clock back, and `frozen` its other timers, so that nothing asks Blood before the
+/// save does.
 const SAVES: str = r#"
 const every = window.setInterval;
 window.setInterval = (f,ms) => every(() => { if (!window.still) f(); },ms);
+const later = window.setTimeout;
+window.setTimeout = (f,ms,...rest) => later(() => { if (!ms || !window.frozen) f(...rest); },ms);
 const listed = entries => JSON.stringify([...entries].sort(([a],[b]) => a < b ? -1 : 1));
 window.memory = () => listed([...saved].map(([k,v]) => [k,v.toBase64()]));
 window.onDisk = async (id = vault.id, key = vault.key) => {
@@ -99,31 +102,47 @@ window.onDisk = async (id = vault.id, key = vault.key) => {
   const record = await transaction(id);
   return record ? listed(await readSnapshot(id,record,key)) : "nothing";
 };
+// Until no save has come for a while and the disk has everything. Calls from the opening may still be on their way.
+const quiet = async () => {
+  for (let i=0;i<40;i++) {
+    const last = durable;
+    await new Promise(done => later(done,150));
+    if (durable === last && await onDisk() === memory() && durable === last) return true;
+  }
+  return false;
+};
+// Whether `change` saves by itself: its write is queued before it returns, and the disk then has everything. A call that
+// comes later saves everything too, and must not pass for it.
+window.itself = async change => {
+  if (!await quiet()) return false;
+  const last = durable;
+  change();
+  if (durable === last) return false;
+  return await onDisk() === memory();
+};
 window.ready = async () => {
   window.still = true;
+  window.frozen = false;
   if (![...saved.keys()].some(k => k.includes("listing/"))) {
     $("listing-input").value = document.querySelector('#publish-list textarea').value;
-    $("import-list").click();
+    if (!await itself(() => $("import-list").click())) return false;
   }
-  saved.set("standard-reconnect/v1/" + front.auth.workspace,Uint8Array.of(2,...new Uint8Array(32)));
-  persist();
-  // Calls from the opening may still be on their way.
-  for (let i=0;i<40;i++) {
-    window.before = window.start = await onDisk();
-    if (before === memory()) break;
-    await new Promise(done => setTimeout(done,50));
-  }
+  const device = "standard-reconnect/v1/" + front.auth.workspace;
+  // A new value each time, or one that is on the disk already would do.
+  if (!await itself(() => { saved.set(device,Uint8Array.of(2,...random(32))); persist(); })) return false;
+  window.before = window.start = await onDisk();
   const used = random(16), id = "half-saved/" + used.toHex();
   const material = await crypto.subtle.importKey("raw",random(32),"HKDF",false,["deriveKey"]);
   window.other = {id,record:vault.record,used,material};
   window.hands = {listing:$("catalog").querySelector(".forget"),disconnect:$("disconnect"),consent:$("consent")};
+  window.frozen = true;
   return before === memory();
 };
 // A change of keys that waits for a slow disk.
 window.begin = async () => {
   durable = durable.then(() => new Promise(done => { window.go = done; }));
   window.changing = changeKeys(other,[other.used.toBase64()],[{id:other.used,material:other.material}]).then(() => "changed",() => "refused");
-  while (!saved.has(EARLIER)) await new Promise(done => setTimeout(done,20));
+  while (!saved.has(EARLIER)) await new Promise(done => later(done,20));
   window.start = memory();
   return true;
 };
@@ -154,10 +173,14 @@ fn half_saved(browser: str, source: str, dir: str) needs { std.sys.Clock, std.sy
         ("bare", "if (!cutShort(\"a save\")) save();", "save();", "$way, then $first: the disk")
         ("bare-keys", "if (cutShort(\"a change of keys\")) throw Error(\"The page stopped.\");", "", "$way, then keys: the disk")
         ("idle", "if (!cutShort(\"a save\")) save();", "cutShort(\"a save\");", "the page's own change is saved")
+        // Here the change reaches the disk after all, with a later save that is not its own.
+        ("late", "if (!cutShort(\"a save\")) save();", "if (!cutShort(\"a save\")) setTimeout(save,100);", "the page's own change is saved")
         ("quiet", "if (!cutShort(\"a save\")) save();", "if (!inside) save();", "$way, then listing: the page stops")
+        // Here somebody else asks Blood and is refused, so the page does stop, but not for the save.
+        ("covered", "if (!cutShort(\"a save\")) save();", "if (!inside) save(); else setTimeout(() => call(\"app_tick\",tab));", "$way, then listing: the page stops")
     ] {
         // Firefox cannot end a script in a page that stays, and a call that fails has already said so.
-        if b.firefox && name == "quiet" { continue }
+        if b.firefox && (name == "quiet" || name == "covered") { continue }
         let got = half_walk(mut b, arterial.e2e.rules.swap(hooked, old, new)?, dir, name)?
         if got != step { fail arterial.e2e.Problem { what: "the copy $name should fail at “$step” and got “$got”" } }
     }
@@ -183,11 +206,15 @@ fn half_walk(mut b: arterial.e2e.Browser, source: str, dir: str, name: str) -> s
             // The save has to come before anything else notices.
             if what != "keys" && is_true(mut b, "Boolean($stopped)")? != (cut is .Fail) { return "$step: the page stands" }
             let (kept, told) = if what == "keys" { left_by([.Change, .Write, cut, .Changed])? } else { left_by([.Write, cut, .Forget])? }
+            let from = b.errors.len()
             let said = b.text("forgets('$what')")?
             if is_true(mut b, "onDisk().then(d => d === before)")? != kept { return "$step: the disk" }
             if what == "keys" && (said != "refused" || !is_true(mut b, "onDisk(other.id).then(d => d === 'nothing',() => false)")?) { return "$step: the disk" }
             // `told` is false while the task that tells is still to come.
             if !holds(mut b, "$stopped")? || told != (cut is .Fail) { return "$step: the page stops" }
+            // Anyone else who asks Blood stops the page too, so the report has to name the save.
+            let own = "into Blood: ${if what == "keys" { "a change of keys" } else { "a save" }}"
+            if cut is .Cut && !b.errors[from..].any({ e => e.contains(own) }) { return "$step: the page stops" }
             enter(mut b, url, name, false)?
             if !is_true(mut b, "[...disk().saved.keys()].some(k => k.includes('listing/')) && [...disk().saved.keys()].some(k => k.startsWith('standard-reconnect/'))")? { return "$step: the profile opens as it was" }
         }
@@ -198,11 +225,11 @@ fn half_walk(mut b: arterial.e2e.Browser, source: str, dir: str, name: str) -> s
     if !holds(mut b, "window.part && part !== memory()")? { return "a call writes more than once" }
     b.idle(300)?
     if !is_true(mut b, "onDisk().then(d => d === memory())")? { return "a finished call is saved" }
-    if !is_true(mut b, "begin().then(() => forgets('keys')).then(async w => w === 'changed' && await onDisk(other.id,other.key) === memory())")? { return "a change of keys is saved" }
     for (what, key) in [("listing", "listing/"), ("disconnect", "standard-reconnect/")] {
-        let _ = b.text("forgets('$what')")?
-        if !is_true(mut b, "onDisk().then(d => !d.includes('$key') && d === memory())")? { return "forgetting is saved: $what" }
+        if !is_true(mut b, "itself(() => forgets('$what')).then(async own => own && !(await onDisk()).includes('$key'))")? { return "forgetting is saved: $what" }
     }
+    // Last, because it writes a record of its own and leaves the profile's behind the page's memory.
+    if !is_true(mut b, "begin().then(() => forgets('keys')).then(async w => w === 'changed' && await onDisk(other.id,other.key) === memory())")? { return "a change of keys is saved" }
     if is_true(mut b, "Boolean($stopped)")? { return "a sound page goes on" }
     ""
 }
