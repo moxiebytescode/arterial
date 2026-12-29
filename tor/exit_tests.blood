@@ -1,0 +1,130 @@
+namespace tor
+
+/// One potential exit, one middle, a pinned entry. After a refusal a
+/// corrected directory or destination can allow the next attempt.
+@derive(Copy, Eq, Hash, Show)
+enum ExitCase { Api, Raw, Pages, Tenant, Suffix, Other, Port, Zero, NoFlag, Bad, Middle, Neighbour, Family, Missing, Deny, Omitted, Invalid, Duplicate }
+
+@derive(Copy)
+struct ExitModel {}
+impl verify.Named<ExitCase> for ExitModel { fn action_name(_m: Self, a: ExitCase) -> str { "$a" } }
+impl verify.Model<bool, ExitCase> for ExitModel {
+    fn init(_m: Self, mut out: Vec<bool>) { out.push(false) }
+    fn actions(_m: Self, _s: bool, mut out: Vec<ExitCase>) {
+        for a in [ExitCase.Api, .Raw, .Pages, .Tenant, .Suffix, .Other, .Port, .Zero, .NoFlag, .Bad, .Middle, .Neighbour, .Family, .Missing, .Deny, .Omitted, .Invalid, .Duplicate] { out.push(a) }
+    }
+    fn step(_m: Self, _s: bool, a: ExitCase) -> Option<bool> { .Some(a is .Api | .Raw | .Pages) }
+}
+
+struct ExitTrial { accepted: bool, ignore_deny: bool }
+impl verify.Sut<bool, ExitCase> for ExitTrial {
+    fn reset(mut t: Self) { t.accepted = false }
+    fn apply(mut t: Self, a: ExitCase) fails { verify.Refused } {
+        let host = match a {
+            .Pages => "moxiebytescode.github.io", .Tenant => "another.github.io",
+            .Raw => "raw.githubusercontent.com", .Suffix => "api.github.com.example", .Other => "github.com",
+            .Port => "api.github.com:80", .Zero => "api.github.com\0.example", _ => "api.github.com"
+        }
+        let flags = match a { .Bad => " Exit BadExit", .NoFlag => "", .Middle => " Exit MiddleOnly", _ => " Exit" }
+        let policy = match a {
+            .Missing => "", .Raw => "p reject 1-442,444-65535\n", .Omitted => "p accept 80,444-500\n",
+            .Deny if !t.ignore_deny => "p reject 443-445\n", .Invalid => "p reject 80,500-30\n",
+            .Duplicate => "p accept 443\np reject 80\n", _ => "p accept 80,440-443\n"
+        }
+        let odd: PathOdd = match a { .Neighbour => PathOdd.SameNet, .Family => .SharedId, _ => .Nothing }
+        let p = PathCase { odd, one: if a is .Neighbour { 0 } else { 1 }, two: 2, spare: false, end: .Descriptor }
+        let trial = PathTrial { slip: .Nothing, seen: PathSeen { asked: .None, paths: [] } }
+        let c = (try trial.client(p, policy, flags)).ok() ?? fail verify.Refused {}
+        let now = c.now_ms
+        let id = c.connect_github(host, now)
+        t.accepted = id != 0
+        if t.accepted {
+            let path = c.circuits[c.circuits.len() - 1].path
+            assert path.len() == 3 && path[0].rsa == path_id(0) && path[1].rsa == path_id(1) && path[2].rsa == path_id(2)
+        } else { assert c.circuits.all({ x => x.dead }) }
+    }
+    fn observe(t: Self) -> bool { t.accepted }
+}
+
+test "GitHub exits require an exact host and a separate eligible path to port 443" {
+    let spec = verify.spec<ExitModel, bool, ExitCase>(ExitModel {})
+    let space = spec.explore(.{ name: "exit admission" })
+    assert space.states_len() == 2 && space.generated_edges() == 36
+    let t = ExitTrial { accepted: false, ignore_deny: false }
+    spec.try_conform(space, mut t, .{ name: "exit admission" }).assert_proved()
+    t.ignore_deny = true
+    verify.breaks("ignored rejection of 443", spec.try_conform(space, mut t, .{ name: "exit admission" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+/// Exercise the wire through the same simulated relays as onion calls.
+/// Only the last relay should receive BEGIN, with a name instead of an IP.
+test "GitHub exits carry independent named streams, failures and retries" {
+    let t = calls_town(5)
+    let e = t.enter()
+    t.list(e, CALLS_LIST, [])?
+    t.settle()?
+    let now = t.now
+    t.ends[e].c.relays[3].position = 2
+    t.ends[e].c.relays[3].https = true
+    let id = t.ends[e].c.connect_github("api.github.com", now)
+    assert id != 0 && !t.ends[e].c.send(id, "too early")
+    t.settle()?
+    assert t.circuits.len() == 1 && t.circuits[0].at.len() == 3 && t.circuits[0].at[2] == 3
+    assert t.circuits[0].stream == 1 && t.circuits[0].request == std.bytes.of_str("api.github.com:443\0")
+    t.circuits[0].request = []
+    t.last_says(0, 4, 1, [1u8, 2, 3, 4])?
+    assert t.ends[e].heard.contains(.Connected(id))
+    assert t.ends[e].c.send(id, "hello")
+    t.settle()?
+    assert t.circuits[0].request == std.bytes.of_str("hello")
+    t.last_says(0, 2, 1, "reply")?
+    assert t.ends[e].heard.contains(.Data { conn: id, bytes: std.bytes.of_str("reply") })
+    let second = t.ends[e].c.connect_github("raw.githubusercontent.com", now)
+    assert second > id
+    t.settle()?
+    assert t.circuits.len() == 2 && t.circuits[1].request == std.bytes.of_str("raw.githubusercontent.com:443\0")
+    t.last_says(1, 3, 1, [4u8])?
+    t.settle()?
+    assert t.ends[e].heard.any({ event => event is .Failed { conn, why: _ } && conn == second })
+    assert t.circuits.len() == 1 && t.ends[e].c.send(id, "again")
+    t.settle()?
+    t.last_says(0, 3, 1, [6u8])?
+    t.settle()?
+    assert t.ends[e].heard.contains(.Closed(id)) && !t.ends[e].c.send(id, "late")
+    let retry = t.ends[e].c.connect_github("api.github.com", now)
+    t.wait(6)?
+    assert t.ends[e].heard.any({ event => event is .Failed { conn, why: _ } && conn == retry })
+    let cancel = t.ends[e].c.connect_github("api.github.com", t.now)
+    t.ends[e].c.close(cancel)
+    t.settle()?
+    assert cancel > retry && t.circuits.is_empty() && !t.ends[e].c.send(cancel, "late")
+    let pages = t.ends[e].c.connect_github("moxiebytescode.github.io", t.now)
+    t.settle()?
+    assert pages > cancel && t.circuits.len() == 1
+    assert t.circuits[0].request == std.bytes.of_str("moxiebytescode.github.io:443\0")
+    t.ends[e].c.close(pages)
+    assert t.ends[e].c.is_ready()
+}
+
+test "GitHub exits use signed exit weights and fail closed without a current directory" {
+    assert path_weights("bandwidth-weights Wed=20 Wee=75 Wme=0 Wmd=0", 100, true) == [0, 0, 7500, 2000]
+    assert path_weights("bandwidth-weights Wee=60 Wee=80 Wed=100", 100, true) == [10_000; 4]
+    let t = calls_town(5)
+    let e = t.enter()
+    assert t.ends[e].c.connect_github("api.github.com", t.now) == 0
+    t.list(e, CALLS_LIST, [])?
+    t.ends[e].c.relays[3].position = 2
+    t.ends[e].c.relays[3].https = true
+    let id = t.ends[e].c.connect_github("api.github.com", t.now)
+    assert id != 0
+    assert t.ends[e].c.pair([2; 32], calls_onion(), 80, t.now) == 0
+    t.ends[e].c.close(id)
+    assert t.ends[e].c.pair([2; 32], calls_onion(), 80, t.now) != 0
+    assert t.ends[e].c.connect_github("api.github.com", t.now) == 0
+    let other = t.enter()
+    t.list(other, CALLS_LIST, [])?
+    t.ends[other].c.relays[3].position = 2
+    t.ends[other].c.relays[3].https = true
+    assert t.ends[other].c.connect_github("api.github.com", t.now + 4 * 3600 * 1000) == 0
+    assert !t.ends[other].c.is_ready()
+}

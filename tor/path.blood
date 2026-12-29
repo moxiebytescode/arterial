@@ -1,5 +1,5 @@
 /// Which relays a circuit goes through (path-spec). The first is always the configured entry, so every relay
-/// chosen here is in the middle or at the end of a path that never leaves the Tor network.
+/// chosen here is in the middle or at the end, including the dedicated GitHub exit.
 namespace tor
 
 /// What each relay's family entries say. Two relays are of one family if both list each other, or share an id.
@@ -8,18 +8,20 @@ struct Family { listed: Vec<[u8; 20]> = [], ids: Vec<str> = [] }
 /// Where a relay stands that this client chooses. `Long` is a middle of a circuit that has to last. An `End` is
 /// an introduction or meeting point.
 @derive(Copy, Eq)
-enum Spot { Middle, Long, End }
+enum Spot { Middle, Long, End, Exit }
 
 /// How much the bandwidth of a relay counts here: without the Guard and Exit flags, with Guard, with Exit and with
 /// both. The authorities sign these so that guards and exits keep room for what only they can do. `scale` is the
-/// number that means all of it. If any of the four is missing or wrong, bandwidth counts in full.
-fn middle_weights(line: str, scale: u64) -> [u64; 4] requires scale > 0 {
+/// number that means all of it. If any required weight is missing or wrong, bandwidth counts in full.
+fn path_weights(line: str, scale: u64, exits: bool = false) -> [u64; 4] requires scale > 0 {
     let full: [u64; 4] = [10_000; 4]
     let out: [Option<u64>; 4] = [.None; 4]
-    let names = ["Wmm", "Wmg", "Wme", "Wmd"]
+    let names: Vec<str> = if exits { ["Wee", "Wed"] } else { ["Wmm", "Wmg", "Wme", "Wmd"] }
+    if exits { out[0] = .Some(0); out[1] = .Some(0) }
     for word in line.split(" ") {
         let pair = word.split("=")
-        let .Some(i) = names.find_index({ name => name == pair[0] }) else { continue }
+        let .Some(index) = names.find_index({ name => name == pair[0] }) else { continue }
+        let i = if exits { index + 2 } else { index }
         if pair.len() != 2 || out[i].is_some() { return full }
         let n = parsed(pair[1]) ?? return full
         if n > scale { return full }
@@ -52,14 +54,15 @@ fn Client.pick(mut c: Client, path: Vec<Relay>, spot: Spot, not: Vec<[u8; 20]> =
     let open: Vec<u64> = []
     let best = 0u64
     let weights: [u64; 4] = [10_000; 4]
-    if c.consensus is .Some(d) { weights = d.weights }
+    if c.consensus is .Some(d) { weights = if spot is .Exit { d.exit_weights } else { d.weights } }
     let total = 0u64
     for i in 0..c.relays.len() {
         let r = c.relays[i]
         // Relays without a weight hold descriptors, but no path uses them.
         if r.weight == 0 || spot is .End && r.middle_only || not.contains(r.rsa) { continue }
+        if spot is .Exit && (r.position < 2 || r.middle_only || !r.https) { continue }
         let rank = if c.silent.any({ x => x.0 == r.rsa }) { 0u64 } else { 2 }
-        if r.fast && (r.stable || spot is .Middle) { rank += 1 }
+        if r.fast && (r.stable || spot is .Middle | .Exit) { rank += 1 }
         if rank < best || !path.all({ p => c.apart(p, r) }) { continue }
         if rank > best { open.clear(); total = 0; best = rank }
         open.push(i)
