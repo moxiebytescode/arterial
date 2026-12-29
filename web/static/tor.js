@@ -29,6 +29,21 @@ function torEnd() {
   line?.client.end();
 }
 
+// One optional encrypted record per profile. Read while the volunteer is
+// connecting. A blocked or failed database must never gate the Tor client.
+const relayRecord = "tor-microdescriptors-v1";
+const relayContext = profile => relayRecord + "/" + profile.id + "/" + torNetwork;
+async function loadRelayRecord(profile) {
+  const record = await recordPart(relayRecord,0);
+  if (!record || profile !== vault || record.data.byteLength > 16*1024*1024+16) return;
+  const plain = await crypto.subtle.decrypt({name:"AES-GCM",iv:record.iv,additionalData:utf8.encode(relayContext(profile))},profile.key,record.data);
+  return new Uint8Array(plain);
+}
+async function saveRelayRecord(profile,bytes) {
+  const record = await sealSnapshot(relayContext(profile),profile.key,bytes);
+  if (profile === vault && !stopped) await recordPart(relayRecord,0,record);
+}
+
 // Runs the Blood Tor client in this tab over a carrier, and knows no other way out. web/reconnect.blood
 // decides when to try again. A lost carrier ends every connection. The caller decides what to send again.
 function torClient(config, carrier, changed, heard, paused) {
@@ -55,6 +70,9 @@ function torClient(config, carrier, changed, heard, paused) {
   }
   function attempt(n) {
     let tor, handle, gone = false;
+    const profile = vault;
+    let savedRelays = empty;
+    loadRelayRecord(profile).then(data => { if (!gone && !handle && data) savedRelays = data; }).catch(() => {});
     const lost = () => { if (!gone) step(3,n); };
     const usable = () => !gone && current === self;
     const bytes = (p,size) => new Uint8Array(tor.memory.buffer, p >>> 0, size);
@@ -80,6 +98,7 @@ function torClient(config, carrier, changed, heard, paused) {
     }
     function event(kind,id,data) {
       if (gone) return;
+      if (kind === 8) return saveRelayRecord(profile,data).catch(() => {});
       if (kind === 0) return step(2,n);
       if (kind === 4 && !id) return lost();
       if (kind !== 6) heard(kind,id,data);
@@ -106,6 +125,8 @@ function torClient(config, carrier, changed, heard, paused) {
       tor.__wasm_call_ctors?.();
       handle = invoke("tor_start",utf8.encode(config),random(32),now());
       if (!handle) return lost();
+      invoke("tor_prepare_relays",handle,savedRelays);
+      savedRelays = empty;
     }
     const link = carrier({
       opened: () => step(1,n),

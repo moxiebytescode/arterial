@@ -168,6 +168,9 @@ pub struct Client {
     priv wanted: Set<str>
     /// Microdescriptors by `digest_name`.
     priv known: Map<str, Micro>
+    priv saved_relays: Option<Map<str, Micro>> = .None
+    priv collect_relays: bool = false
+    priv relay_copy: Vec<u8> = []
     priv relays: Vec<Relay>
     /// Which relays may belong to one owner. `Relay.family` points here.
     priv families: Vec<Family>
@@ -807,11 +810,20 @@ fn Client.document(mut c: Client, i: u64, job: Job, body: [u8]) fails { Bad } {
         .Authorities => c.authorities = read_authorities(body, c.config.authorities, now)?
         .Consensus => {
             c.loading = .Some(read_consensus(body, c.authorities, c.config.authorities, now)?)
+            c.restore_relays()
             c.load_relays(i)
         }
         .Relays => {
-            for (digest, micro) in read_microdescriptors(body)? {
-                if c.wanted.remove(digest_name(digest)) { c.known.insert(digest_name(digest), micro.clone()) }
+            for (digest, micro) in read_microdescriptors(body, c.collect_relays)? {
+                let name = digest_name(digest)
+                if !c.wanted.remove(name) { continue }
+                if c.collect_relays {
+                    if c.relay_copy.len() + micro.source.len() > MAX_DOCUMENT {
+                        c.collect_relays = false
+                        c.relay_copy = []
+                    } else { c.relay_copy.push_bytes(micro.source) }
+                }
+                c.known.insert(name, Micro { source: "", ..micro.clone() })
             }
         }
         .Descriptor(conn) => {
@@ -832,6 +844,33 @@ fn Client.document(mut c: Client, i: u64, job: Job, body: [u8]) fails { Bad } {
         .Connection(_) => {}
     }
     if c.circuits[i].goal is .Directory && c.loading.is_some() && c.circuits[i].streams.is_empty() { c.use_directory(i)? }
+}
+
+/// Public microdescriptors only. Parsing the old bytes confers no trust.
+/// Only a complete match to the new signed directory can suppress requests.
+/// A partial hit must not reveal the prior directory through a custom request.
+pub fn Client.prepare_relays(mut c: Client, body: [u8]) {
+    if c.consensus.is_some() || c.loading.is_some() || c.collect_relays { return }
+    c.collect_relays = true
+    if body.len == 0 || body.len > MAX_DOCUMENT { return }
+    let .Ok(entries) = try read_microdescriptors(body) else { return }
+    let saved: Map<str, Micro> = Map.new()
+    for (digest, micro) in entries { saved.insert(digest_name(digest), micro.clone()) }
+    c.saved_relays = .Some(move saved)
+}
+
+pub fn Client.take_relays(mut c: Client) -> Vec<u8> {
+    if !c.is_ready() || !c.collect_relays { return [] }
+    c.collect_relays = false
+    std.mem.take(mut c.relay_copy)
+}
+
+fn Client.restore_relays(mut c: Client) {
+    let .Some(saved) = std.mem.take(mut c.saved_relays) else { return }
+    let .Some(d) = c.loading else { return }
+    if d.listed.is_empty() || !d.listed.all({ l => saved.contains(digest_name(l.digest)) }) { return }
+    c.known = move saved
+    c.collect_relays = false
 }
 
 /// Asks for the relays the new consensus lists that this client has no keys for.

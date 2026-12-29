@@ -151,7 +151,19 @@ The Tor client's memory grows to 19 MB. The tab's process needs up to 60 MB more
 - The client requests the bridge description (when applicable), authority certificates and consensus on separate streams of the same directory circuit. If the consensus arrives first, only that circuit holds it. The client checks it after the other replies succeed and before requesting microdescriptors. A retry starts with an empty batch. `tor/loading_tests.blood` checks both orders of the certificate and consensus replies, a failed bridge and a deliberately dropped early reply.
 - The client asks for compressed documents. It gives up after a minute in which no document grows, and after ten minutes in any case.
 - An open tab replaces its list once, at a random time as dir-spec says, but in the first half of the time standard Tor allows, because a volunteer can be slow or leave. For a list from 1:00 that is between 2:45 and 3:22. If the bridge has no newer one yet, the client asks again after one to three minutes, then after up to ten. `tor/refresh_tests.blood` checks this.
-- Every visit loads the whole list again. If the page saved it, about 0.9 MB would be left, because the signed list is new every hour and 300 to 650 relays change their details each day. That is not built.
+- Each visit still fetches and checks the signed consensus, authority certificates and bridge. The browser retains up to 16 MiB of accepted public relay microdescriptors in one encrypted IndexedDB record per profile. It binds the record to the profile and network. No private circuit state, relay choices or member addresses are saved in it. A returning client rehashes the documents and skips the microdescriptor download only if every digest in the new signed list is present. Otherwise the same requests go out as on a cold start. This avoids sending a list of missing relays specific to the previous session. A bridge can still distinguish a full download from a hit.
+- Reading starts alongside volunteer discovery. A late read, damaged record or storage failure leaves the normal network path available. `tor/directory_limit_tests.blood` models complete and partial sets, catches selective downloads and checks that only requested documents are retained. `tor/check-list` now reopens the same profile against the same test directory and checks the returning transfer.
+
+### Returning profile experiment
+
+On 29 December 2026 two synthetic Chrome profiles on one computer exchanged messages over public Tor. After closing the guest page and unlocking the same profile again, the sender delivered a new message. Counts are bytes passed to the Tor client up to the ready screen, excluding browser transport overhead.
+
+| Guest operation | Tor bytes | Tor ready | First delivery |
+| --- | ---: | ---: | ---: |
+| Join | 3,076,727 | 29.17 s | 40.45 s |
+| Unlock | 1,202,082 | 4.42 s | 16.67 s |
+
+The return parsed 4,810,593 saved bytes in 103 ms. These two operations differ in volunteer availability and membership setup, so the times cannot establish a causal speedup. A separate three-open test downloaded 3.08, 3.49 and 1.27 MB. Only the last opening reused the saved set. In another Chrome run, changing one byte of the encrypted record before decryption caused a complete download and a successful connection.
 
 ## Measuring startup
 

@@ -58,3 +58,78 @@ test "loading a public-sized directory asks for every relay within a relay's req
     t.batch = 90
     verify.breaks("ask for 90 relays at a time", spec.try_conform(space, mut t, .{ name: "directory requests" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
 }
+
+/// Three current descriptors and one unrelated one. The only permitted
+/// request patterns are the whole initial set or none.
+@derive(Copy, Eq, Hash, Show)
+struct ReuseView { saved: u8, asked: u64, ready: bool }
+@derive(Copy)
+struct ReuseRules {}
+impl verify.Named<u8> for ReuseRules { fn action_name(_m: Self, a: u8) -> str { "saved subset $a" } }
+impl verify.Model<ReuseView, u8> for ReuseRules {
+    fn init(_m: Self, mut out: Vec<ReuseView>) { out.push(ReuseView { saved: 16, asked: 0, ready: false }) }
+    fn actions(_m: Self, s: ReuseView, mut out: Vec<u8>) {
+        if s.saved == 16 { for n in 0..16u8 { out.push(n) } }
+    }
+    fn step(_m: Self, s: ReuseView, a: u8) -> Option<ReuseView> {
+        if s.saved != 16 { return .None }
+        .Some(ReuseView { saved: a, asked: if a & 7 == 7 { 0 } else { 3 }, ready: false })
+    }
+}
+
+struct ReuseTrial { view: ReuseView, partial: bool }
+impl verify.Sut<ReuseView, u8> for ReuseTrial {
+    fn reset(mut t: Self) { t.view = ReuseView { saved: 16, asked: 0, ready: false } }
+    fn apply(mut t: Self, a: u8) fails { verify.Refused } {
+        let c = ready_fixture()
+        let .Some(d) = std.mem.take(mut c.consensus) else { fail verify.Refused {} }
+        let blank = Relay { rsa: [0; 20], ed: [0; 32], ntor: [0; 32], addr: [0; 4], port: 1, hsdir: false, weight: 1 }
+        let saved = ""
+        for n in 0..4u8 {
+            let raw = "onion-key\nntor-onion-key ${path_name([n; 32])}\nid ed25519 ${path_name([n; 32])}\n"
+            if n < 3 { d.listed.push(Listed { relay: blank, digest: std.crypto.sha256(raw) }) }
+            if a & (1u8 << n) != 0 { saved.push(raw) }
+        }
+        c.prepare_relays(saved)
+        assert !c.is_ready() && c.take_relays().is_empty()
+        c.tls.stage = .Open
+        c.link = .Open
+        c.load_directory()
+        c.circuits[0].hops.push(Hop.relay(std.rand.stream_bytes(1, 72)))
+        c.loading = .Some(move d)
+        if t.partial {
+            if std.mem.take(mut c.saved_relays) is .Some(cache) { c.known = move cache }
+        } else { c.restore_relays() }
+        c.load_relays(0, 1)
+        t.view = ReuseView { saved: a, asked: c.circuits[0].streams.len(), ready: c.is_ready() }
+    }
+    fn observe(t: Self) -> ReuseView { t.view }
+}
+
+test "a partial saved directory never reveals a profile-specific list of missing relays" {
+    let spec = verify.spec<ReuseRules, ReuseView, u8>(ReuseRules {})
+    let space = spec.explore(.{ name: "relay reuse", deadlock: false })
+    assert space.states_len() == 17
+    let t = ReuseTrial { view: ReuseView { saved: 16, asked: 0, ready: false }, partial: false }
+    spec.try_conform(space, mut t, .{ name: "relay reuse" }).assert_proved()
+    t.partial = true
+    verify.breaks("request only the missing keys", spec.try_conform(space, mut t, .{ name: "relay reuse" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "only requested relay documents survive a round trip and the output is one-shot" {
+    let c = ready_fixture()
+    let d = std.mem.take(mut c.consensus)
+    c.prepare_relays([255u8])
+    assert c.saved_relays.is_none()
+    c.tls.stage = .Open
+    c.link = .Open
+    c.load_directory()
+    let accepted = "onion-key\nntor-onion-key ${path_name([1; 32])}\nid ed25519 ${path_name([2; 32])}\n"
+    let extra = "onion-key\nntor-onion-key ${path_name([3; 32])}\nid ed25519 ${path_name([4; 32])}\n"
+    let _ = c.wanted.insert(digest_name(std.crypto.sha256(accepted)))
+    c.document(0, .Relays, "$extra$accepted$accepted")?
+    assert c.take_relays().is_empty()
+    c.consensus = move d
+    assert c.take_relays() == std.bytes.of_str(accepted)
+    assert c.take_relays().is_empty()
+}
