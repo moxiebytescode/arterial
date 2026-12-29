@@ -84,6 +84,9 @@ saved here and nothing to press that would reach the community. The window of an
 `Client.kept` that there was one before and no refusal since. A refusal ends both at once and is saved: the dock and
 every window go, late answers count for nothing, and nothing can be read after the next unlock either. Models: `waiting_tests.blood` and `desktop_rooms_tests.blood`.
 
+Help dims everything on the layer of the dialogs, because the browser draws the text of fields above the canvas under it.
+Nothing behind Help can be reached, and a notice waits until it closes.
+
 `desktop_over` closes with Escape or a press beside it, and the menu with any choice.
 
 A window that comes forward moves to the end of the Tab order, because that is the order of drawing. Tab goes from the

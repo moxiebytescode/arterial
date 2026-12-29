@@ -66,3 +66,89 @@ test "a notice can be dismissed over everything, and leaves the rest of the desk
     let .Some(files) = p.controls().find({ c => c.name.starts_with("Settings") }) else { assert false; return }
     assert p.over_press(files.at.x + files.at.w / 2.0, files.at.y + files.at.h / 2.0).len() == 1
 }
+
+// Help over the fields of the gate
+
+struct VeilDrawn { room: GateRoom, size: ui.Size, old: bool, heard: Vec<Msg> }
+priv fn draw_veil(a: VeilDrawn, mut v: ui.View<Msg>) {
+    v.stack("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        gate_room(a.room, mut v, a.size)
+        // The veil as it was: black, and on the layer of what it covers.
+        if a.old { let dark = v.style(ui.Style { corners: .Sharp, bg: .Some(ui.Color.from_rgb(0, 0.73)) }); v.stack("old", ui.Box { w: .Fill, h: .Fill, style: dark }) { mut v => v.space() } }
+    }
+}
+priv fn hear_veil(mut a: VeilDrawn, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> { a.heard.push(move m); move c }
+struct Veiled { page: VeilDrawn, ui: ui.web.Surface<Msg>, now: u64 }
+fn Veiled.step(mut t: Veiled, kind: u32, a: i32 = 0, b: i32 = 0) -> Vec<Msg> {
+    t.page.heard = []
+    t.page.room.desk.fit_alone(t.page.size, Facts {})
+    t.now += 100_000_000
+    t.ui.win.invalidate()
+    let h = t.ui.step_with(mut t.page, t.now, kind, 0, a, b, draw_veil, hear_veil)
+    arterial.native.input.semantics(mut t.ui, mut h)
+    t.page.heard.clone()
+}
+fn Veiled.press(mut t: Veiled, x: f32, y: f32) -> Vec<str> {
+    let (a, b) = ((x * 16.0).to_i64().to_i32(), (y * 16.0).to_i64().to_i32())
+    let heard = t.step(ui.engine.EV_DOWN, a, b)
+    heard.append_move(t.step(ui.engine.EV_UP, a, b))
+    [if m is .Act { name, .. } { name.clone() } else { "gate" } for m in heard]
+}
+/// How many fields the page shows, how many of them have a part cut out, and how many can be used.
+fn Veiled.fields(t: Veiled) -> (u64, u64, u64) {
+    let all = t.ui.controls
+    let shown = [n.id for n in all if n.role == arterial.native.input.DRESS]
+    (shown.len(), shown.count({ id => all.any({ n => n.id == id && n.role == arterial.native.input.PIECE }) }), shown.count({ id => t.ui.win.a11y.node(ui.Id { bits: id }) is .Some(_) }))
+}
+fn Veiled.open(w: f32, h: f32) -> Veiled {
+    let t = Veiled { page: VeilDrawn { room: GateRoom.new(7), size: ui.Size { w, h }, old: false, heard: [] }, ui: ui.web.Surface.open<Msg>(w, h, true), now: 0 }
+    t.page.room.tell(.Ready(GateFacts { tor: .Some(.Private) }))
+    t.page.room.gate.community.set("The Lab")
+    t.page.room.gate.name.set("Ada")
+    let _ = t.step(0)
+    let _ = t.step(0)
+    t
+}
+
+test "Help dims the fields behind it and cuts nothing out of them, and they cannot be used" {
+    for (w, h) in [(1200.0f32, 1600.0f32), (390.0, 1600.0)] {
+        let t = Veiled.open(w, h)
+        let (all, cut, usable) = t.fields()
+        if all < 3 || cut != 0 || usable != all { std.test.fail_msg("$w before: $all $cut $usable") }
+        let .Some(field) = t.ui.controls.find({ n => n.role == ui.engine.Role.TextField.raw() }) else { assert false; return }
+        t.page.room.desk.over = .Help("Privacy")
+        let _ = t.step(0)
+        let _ = t.step(0)
+        if t.fields() != (all, 0, 0) { std.test.fail_msg("$w behind Help: ${t.fields()}, wanted $all, 0, 0") }
+        // A press on a field beside Help, or on a phone beside both, closes Help, and one inside Help does nothing.
+        let r = t.page.room.desk.over_place()
+        let x = if field.x + 6.0 < r.x { field.x + 6.0 } else { r.x / 2.0 }
+        assert t.press(x, field.y + 6.0) == ["desk-over"]
+        assert t.press(r.x + 3.0, r.y + 3.0) == []
+        let gone = t.step(ui.engine.EV_KEY, ui.engine.HOST_KEY_ESCAPE)
+        assert gone.len() == 1 && gone[0] is .Act { name, .. } && name == "desk-over"
+        t.page.room.desk.over = .Nothing
+        let _ = t.step(0)
+        let _ = t.step(0)
+        assert t.fields() == (all, 0, all)
+        // The veil as it was cuts every one of them.
+        t.page.old = true
+        let _ = t.step(0)
+        assert t.fields().1 == all
+    }
+}
+
+test "a notice waits until Help closes, and Help can be used meanwhile" {
+    let p = DeskPage.open(1200.0, 800.0)?
+    p.s.notice = "Saved."
+    p.look()
+    p.d.over = .Help("Desktop")
+    let _ = p.over_step(0)
+    let _ = p.over_step(0)
+    assert p.find("Dismiss").is_none() && p.find("Close help").is_some()
+    p.d.over = .Nothing
+    let _ = p.over_step(0)
+    let _ = p.over_step(0)
+    let .Some(c) = p.find("Dismiss") else { assert false; return }
+    assert p.over_press(c.at.x + 4.0, c.at.y + 4.0) == [("dismiss", "")]
+}
