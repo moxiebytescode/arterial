@@ -1,5 +1,5 @@
 /// What a scene may say. Release 3 says the same in HTML and was written first, so for thousands of conversations the
-/// words and actions of both are compared. The model below has its own table of what a person can do with a message.
+/// words, actions, names, states, shares and times of both are compared. The model below has its own table of what a person can do with a message.
 /// The page's reading of a scene is checked against it, also when a release answers with something else.
 namespace arterial.view
 
@@ -30,64 +30,93 @@ priv fn talk_of(messages: Vec<Message>, room: u64) -> Conversation {
     }
 }
 
-/// The words of a page without its tags, and what its buttons do.
-priv fn from_html(html: str) -> (str, Vec<str>) {
-    let words = ""
-    let acts: Vec<str> = []
-    let parts = html.split("<")
-    let hidden = false
-    for i in 0..parts.len() {
-        if i == 0 { words.push(parts[0]); continue }
-        let end = parts[i].find(">") ?? 0
-        let tag = parts[i][..end].clone()
-        if tag == "style" || tag == "/style" { hidden = tag == "style" }
-        if !hidden { words.push(parts[i][end + 1..]) }
-        if tag.ends_with(" disabled") { continue }
-        if tag.contains("data-act='") { acts.push("${tag.split("data-act='")[1].split("'")[0]} ${tag.split("data-arg='")[1].split("'")[0]}") }
-        if tag.contains("roomAccess") { acts.push("members ${tag.split("data-room='")[1].split("'")[0]}") }
-    }
-    for (code, plain) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&amp;", "&")] { words = words.replace(code, plain) }
-    (words, acts)
+/// What a person meets: the words with each time as [ms], what the buttons do, and how a screen reader names every
+/// button, with whether it is pressed, its share of the votes and whether it works.
+@derive(Eq, Show)
+priv struct Met { words: str = "", acts: Vec<str> = [], buttons: Vec<str> = [] }
+
+priv fn attribute(tag: str, name: str, close: str = "'") -> str {
+    let parts = tag.split(name)
+    if parts.len() < 2 { "" } else { parts[1].split(close)[0].clone() }
+}
+priv fn plain(html: str) -> str {
+    let out = html.clone()
+    for (code, sign) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&amp;", "&")] { out = out.replace(code, sign) }
+    out
+}
+/// The signs between the parts of a name differ, and so do the invisible ones around the names of people.
+priv fn spoken_as(name: str) -> str {
+    let out = name.clone()
+    for sign in [" ", ",", ":", "\u{2068}", "\u{2069}"] { out = out.replace(sign, "") }
+    out
 }
 
-priv fn from_buttons(c: Conversation, path: str, buttons: Vec<Button>, mut words: str, mut acts: Vec<str>) {
-    for b in buttons {
-        // In the page this one is an icon with a label.
-        if !(b.act is .Back) { words.push(b.label) }
-        if b.act is .OpenFile | .SaveFile { words.push(" a<i>.txt") }
-        if b.on { if deed(c, path, b.act) is .Some(d) { acts.push("${d.0} ${d.1}") } }
+priv fn from_html(html: str) -> Met {
+    let met = Met {}
+    let parts = html.split("<")
+    let hidden = false
+    let name = ""
+    let state = ""
+    for i in 0..parts.len() {
+        if i == 0 { met.words.push(parts[0]); continue }
+        let end = parts[i].find(">") ?? 0
+        let tag = parts[i][..end].clone()
+        let text = plain(parts[i][end + 1..].clone())
+        if tag == "style" || tag == "/style" { hidden = tag == "style" }
+        if tag.starts_with("time ") { met.words.push("[${attribute(tag, "data-ms='")}]") }
+        if !hidden { met.words.push(text) }
+        if tag == "/button" { met.buttons.push("${spoken_as(name)} $state") }
+        if !tag.starts_with("button") { name.push(text); continue }
+        let act = attribute(tag, "data-act='")
+        let on = !tag.ends_with(" disabled")
+        // An icon has its name in the tag. "Accept" does not say what, and a scene adds the file.
+        name = "${attribute(tag, "aria-label='")}$text${if act == "files-take" || act == "files-decline" { "a<i>.txt" } else { "" }}"
+        state = "${attribute(tag, "aria-pressed='")} ${attribute(tag, "--share:", "%")} $on"
+        if on { met.acts.push(if tag.contains("roomAccess") { "members ${attribute(tag, "data-room='")}" } else { "$act ${attribute(tag, "data-arg='")}" }) }
     }
+    met
+}
+
+priv fn Met.button(mut met: Met, c: Conversation, path: str, b: Button, share: str) {
+    // In the page this one is an icon with a label.
+    if !(b.act is .Back) { met.words.push(b.label) }
+    if b.act is .OpenFile | .SaveFile { met.words.push(" a<i>.txt") }
+    let pressed = if b.pressed is .Some(p) { "$p" } else { "" }
+    met.buttons.push("${spoken_as(if b.name.is_empty() { b.label.clone() } else { b.name.clone() })} $pressed $share ${b.on}")
+    if b.on { if deed(c, path, b.act) is .Some(d) { met.acts.push("${d.0} ${d.1}") } }
 }
 
 /// The same from a scene, in the order of the page.
-priv fn from_scene(c: Conversation, s: Scene) -> (str, Vec<str>) {
-    let words = ""
-    let acts: Vec<str> = []
+priv fn from_scene(c: Conversation, s: Scene) -> Met {
+    let met = Met {}
     if s.head is .Some(h) {
-        let back = h.buttons.filter({ b => b.act is .Back })
-        from_buttons(c, "", back, mut words, mut acts)
-        words.push("${h.title}${h.mark}${h.detail}")
-        if !h.names.is_empty() { words.push(" · ${std.text.join(h.names, ", ")}") }
-        from_buttons(c, "", h.buttons.filter({ b => !(b.act is .Back) }), mut words, mut acts)
+        for b in h.buttons { if b.act is .Back { met.button(c, "", b, "") } }
+        met.words.push("${h.title}${h.mark}${h.detail}")
+        if !h.names.is_empty() { met.words.push(" · ${std.text.join(h.names, ", ")}") }
+        for b in h.buttons { if !(b.act is .Back) { met.button(c, "", b, "") } }
     }
-    from_buttons(c, "", s.tools, mut words, mut acts)
-    words.push(s.tally)
+    for b in s.tools { met.button(c, "", b, "") }
+    met.words.push(s.tally)
     for e in s.entries {
-        if c.messages.any({ m => m.path == e.path && m.mine }) { words.push("You: ") }
+        let about = c.messages.find({ m => m.path == e.path }) ?? Message { id: "", path: "", mine: false, at_ms: 0, state: "" }
+        if about.mine { met.words.push("You: ") }
         for p in e.parts {
             match p {
-                .Words { role: _, text } => words.push(text)
-                .Time => {}
-                .File { name, size, note, buttons } => { words.push("$name$size$note"); from_buttons(c, e.path, buttons, mut words, mut acts) }
-                .Choice { button, share: _, count, voters } => {
-                    from_buttons(c, e.path, [button.clone()], mut words, mut acts)
-                    words.push("$count ${if count == 1 { "vote" } else { "votes" }}${std.text.join(voters, ", ")}")
+                .Words { role: _, text } => met.words.push(text)
+                .Time => met.words.push("[${about.at_ms}]")
+                .File { name, size, note, buttons } => {
+                    met.words.push("$name$size$note")
+                    for b in buttons { met.button(c, e.path, b, "") }
+                }
+                .Choice { button, share, count, voters } => {
+                    met.button(c, e.path, button, "$share")
+                    met.words.push("$count ${if count == 1 { "vote" } else { "votes" }}${std.text.join(voters, ", ")}")
                 }
             }
         }
     }
-    words.push(s.empty)
-    (words, acts)
+    met.words.push(s.empty)
+    met
 }
 
 priv fn drawn(r: Ten, c: Conversation) -> Option<Scene> {
@@ -99,7 +128,7 @@ priv fn agree(ten: Ten, three: Three, c: Conversation) -> bool {
     from_scene(c, s) == from_html(three.draw(THREAD, c))
 }
 
-test "a scene has the words and actions of the page in HTML, for every kind of message" {
+test "a scene has the words, actions, names and states of the page in HTML, for every kind of message" {
     let cases: u64 = 0
     for pick in ["all", "files", "polls", "links"] {
         let ten: Ten = Release.fresh()
@@ -125,14 +154,84 @@ test "a scene has the words and actions of the page in HTML, for every kind of m
         for c in [Conversation { at: 7 }, Conversation { at: 7, chat: true }] { assert agree(ten, three, c) }
     }
     assert cases == 4 * 3 * 2 * (60 + 32)
-    // The comparison notices one word and one action.
+}
+
+/// A release that gets one thing wrong. Each of these would leave the words and actions as they are.
+priv const SLIPS: [str; 9] = ["filter pressed", "answer pressed", "share", "file name", "answer name", "no name", "no time", "disabled", "back"]
+priv fn slipped(what: str, s: Scene) -> Scene {
+    let out = s.clone()
+    if what == "filter pressed" { for b in mut out.tools { if b.pressed is .Some(p) { b.pressed = .Some(!p) } } }
+    if what == "no name" { for b in mut out.tools { b.name = "Filter" } }
+    if out.head is .Some(h) {
+        if what == "back" { let head = h.clone(); for b in mut head.buttons { if b.act is .Back { b.label = "Back" } }; out.head = .Some(head) }
+    }
+    let entries: Vec<Entry> = []
+    for e in s.entries {
+        let parts: Vec<Part> = []
+        for p in e.parts {
+            match p {
+                .Time if what == "no time" => {}
+                .File { name, size, note, buttons } => {
+                    let all = buttons.clone()
+                    if what == "file name" { for b in mut all { b.name = "Wrong" } }
+                    parts.push(.File { name: name.clone(), size: size.clone(), note: note.clone(), buttons: all })
+                }
+                .Choice { button, share, count, voters } => {
+                    let b = button.clone()
+                    if what == "answer pressed" { if b.pressed is .Some(yes) { b.pressed = .Some(!yes) } }
+                    if what == "answer name" { b.name = b.label.clone() }
+                    if what == "disabled" { b.on = false }
+                    parts.push(.Choice { button: b, share: if what == "share" { 100 - share } else { share }, count, voters: voters.clone() })
+                }
+                _ => parts.push(p.clone())
+            }
+        }
+        entries.push(Entry { path: e.path.clone(), parts })
+    }
+    out.entries = entries
+    out
+}
+
+test "the comparison notices one wrong word, action, name, state, share and time" {
     let ten: Ten = Release.fresh()
-    let c = talk_of([with_file("ready", false, "sent", false)], 0)
+    let c = talk_of([with_file("ready", false, "sent", false), with_poll(false, "sent", 3, true)], 2)
     let .Some(s) = drawn(ten, c) else { assert false; return }
     let html = Release.fresh<Three>().draw(THREAD, c)
     assert from_scene(c, s) == from_html(html)
-    assert from_scene(c, s) != from_html(html.replace("2 KB", "3 KB")) && from_scene(c, s) != from_html(html.replace("KB", "KB "))
-    assert from_scene(c, s) != from_html(html.replace("'files-open'", "'files-take'"))
+    for what in SLIPS { assert from_scene(c, slipped(what, s)) != from_html(html) }
+    for (from, to) in [("2 KB", "3 KB"), ("'files-open'", "'files-take'"), ("data-ms='5'", "data-ms='6'"), ("--share:75%", "--share:74%"), ("aria-pressed='true'", "aria-pressed='false'")] {
+        assert html.contains(from) && from_scene(c, s) != from_html(html.replace(from, to))
+    }
+}
+
+/// What a screen reader gets from each, as order and words without the invisible signs. Empty is silence.
+priv fn heard(ten: Ten, three: Three, c: Conversation) -> (str, str) {
+    let html = three.draw(ANNOUNCE, c)
+    let met = from_html(html).words
+    let answer = ten.draw(ANNOUNCE, c)
+    let scene = if Spoken.read(answer, c) is .Some(.Some(s)) { "${s.order} ${s.text.replace("\u{2068}", "").replace("\u{2069}", "")}" } else { answer }
+    (scene, if html.is_empty() { "" } else { "${attribute(html, "data-order='")} $met" })
+}
+
+test "a screen reader hears the same as from the page in HTML" {
+    let spoken: u64 = 0
+    for opened in [Option<u64>.None, .Some(8), .Some(9), .Some(10)] {
+        let ten: Ten = Release.fresh()
+        let three: Three = Release.fresh()
+        if opened is .Some(order) { ten.opened(7, order); three.opened(7, order) }
+        for mine in [false, true] { for poll in [false, true] { for from in ["", "Gr<ace & \"Bob\"", "Ada"] {
+            let c = Conversation { newest: .Some(Newest { order: 9, mine, poll, from: from.clone() }), ..talk_of([], 1) }
+            let (scene, html) = heard(ten, three, c)
+            assert scene == html
+            if !html.is_empty() { spoken += 1 }
+            let other = heard(ten, three, Conversation { newest: .Some(Newest { order: 9, mine, poll: !poll, from: from.clone() }), ..c.clone() })
+            assert html.is_empty() || other.0 != html
+        } } }
+        let none = heard(ten, three, Conversation { newest: .None, ..talk_of([], 0) })
+        assert none.0.is_empty() && none.1.is_empty()
+    }
+    // Only where the community was open before the message.
+    assert spoken == 2 * 2 * 3
 }
 
 /// One message with a file and one with a poll. `offers` has a bit for each thing a person can do now.

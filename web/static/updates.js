@@ -79,8 +79,10 @@ async function bringUpdate(attempt, name, most) {
   // Blood asks nothing for a Tor profile. Neither does this.
   if (!releaseSite || front?.tor) return;
   const none = new Uint8Array();
-  const bytes = await websiteFile(name || "releases.txt",name ? most : most + 128).catch(error => { console.warn(error); return none; });
-  if (!name) {
+  // Blood names the list of this kind of page. The signature comes before the text that it measures.
+  const listed = name.endsWith(".txt");
+  const bytes = await websiteFile(name,listed ? most + 128 : most).catch(error => { console.warn(error); return none; });
+  if (listed) {
     const signed = bytes.length ? await signedText(bytes).catch(() => null) : null;
     call("app_update_heard",tab,attempt,signed ? 2 : bytes.length ? 1 : 0,signed ?? none);
     return;

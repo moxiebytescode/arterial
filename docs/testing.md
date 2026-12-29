@@ -163,12 +163,16 @@ blood=.toolchain/blood-0.0.24/blood
   with the real release 3 and state from release 2. Not covered: a release that loops forever, and a real
   website. See [updates.md](updates.md).
 - **Scenes**, which releases for the canvas desktop give in place of HTML, in `view/scene_tests.blood` and
-  `web/scene_updates_tests.blood`. For 2,208 conversations a scene has the same words and actions as the HTML of
-  release 3. A model with its own table of what can be done with a file and a poll checks what the page offers. A page
-  that takes any answer and one that keeps old buttons are caught. A second model lets pages of both kinds read the
-  same signed lists. Pages that forget the interface, start a release without reading its scene, or leave an earlier
-  answer on screen are caught. The list `three` in `e2e/updates-fixture` also names release 10, and the HTML page of
-  the browser check passes over it. Not covered here: how the canvas draws a scene.
+  `web/scene_updates_tests.blood`. For 2,208 conversations a scene has the same words, times, actions, button names,
+  pressed states and vote shares as the HTML of release 3, and a screen reader hears the same. Nine releases with one
+  of these wrong are noticed. A model with its own table of what can be done with a file and a poll checks what the page
+  offers. A page that takes any answer and one that keeps old buttons are caught.
+  A second model follows both kinds of pages, each with its own signed list. It has the wrong list served in its
+  place, the end of support, the chosen filter, rollback, and a release that cannot be shown and has none to go back to.
+  Pages that read the other kind's list, take a list for a newer page, start a release unread, leave an earlier answer
+  on screen, lose the choice, or do not notice that nothing can be shown are caught.
+  In `updates` a page with the real release 10 goes to a real release 11 (`e2e/eleventh`) and back when its scene is
+  bad. A copy that asks for the list for HTML is caught. That page has no canvas. What the canvas shows is not covered here.
 - **Live links** in `replay/live_link_tests.blood`. A model of who may be handed what, without formats or
   records, is replayed on real invites: before and after the first admin, made by an admin, for Tor, volunteer
   tickets, damaged and forged ones, and one above the size limit. The sender’s offer, its answer and the

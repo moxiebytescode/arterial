@@ -20,7 +20,7 @@ A tab opened before this feature existed has nothing that could load a release. 
 
 A release is a Wasm module built from [`view/`](../view). It imports nothing. The page gives it a description of the open conversation and gets HTML back, or a scene for a page that draws by itself. So it holds no key, profile or connection. As in Erlang, the old and the new code are loaded together, and calls move over.
 
-1. The page fetches `releases.txt` and checks its Ed25519 signature against the key it was built with.
+1. The page fetches the list for its kind, `releases.txt` or `scenes.txt`, and checks its Ed25519 signature against the key it was built with.
 2. It picks the newest release that fits, fetches it and compares its size and SHA-256 with the list.
 3. The release starts beside the running one. It takes a copy of the running one’s state, migrates it, reads back what it would save, and draws the open conversation.
 4. Only then do new calls go to it. The release before stays loaded with its own state.
@@ -45,7 +45,16 @@ The repository has three releases for pages that show HTML, and one for pages th
 
 **Two kinds of pages.** Interface 1 answers with HTML. Interface 2 is for the desktop that draws on a canvas, and answers with a *scene*: text, and buttons from a fixed set of actions, as JSON ([`view/scene.blood`](../view/scene.blood)). A scene has no markup, address, colour or position. A button names no person, file or message. It belongs to the message it stands in, and the page looks up the rest. The page refuses a scene that is too long for its conversation, nests too deep, names a message that is not there, or offers what cannot be done. For the page, a release with such an answer has stopped, so it does not take over, or the one before it returns.
 
-One signed list serves both kinds. A page only ever loads releases of its own interface, and pages from before scenes read such a list as they always did. Releases for HTML have the numbers and forms below 10, and those with scenes start at 10. A list needs the newest number and the highest interface first, so the gap leaves room for later fixes in HTML. Release 10 is built into the page that draws scenes, says what release 3 says, and takes no state from the others.
+Each kind has a signed list of its own, with its own revisions, floor and releases:
+
+| Page | List | First line of the signed text | Kept in the profile as |
+| --- | --- | --- | --- |
+| Shows HTML | `releases.txt` | `arterial view releases 1` | `updates` |
+| Draws scenes | `scenes.txt` | `arterial scene releases 1` | `updates-scenes` |
+
+So ending a release for one kind, or publishing one, says nothing to the other. Both lists have the same key and lie in the same folder. The first line is part of what is signed. A page that gets the other kind of list ignores it before it reads a revision or floor. The switch for automatic updates is also separate for each kind. Pages from before scenes know only `releases.txt`, which keeps its name and format.
+
+Release 10 is built into the page that draws scenes. It says what release 3 says and takes no state from the releases for HTML. Its number only keeps people from mixing up the two kinds.
 
 **Migrations.** Each release contains the ordered steps from every form it reads. Release 3 takes form 1 to form 2 to form 3. The original state stays with the running release until the new one has proved that it works, so an interrupted migration starts again from the original. A state that a release cannot read is refused before anything changes.
 
@@ -97,9 +106,15 @@ The address must start with `https://` and end with `/`. It becomes part of the 
 web/release FOLDER/updates /secure/release-key.pem REVISION FLOOR 3 "Show only files, polls or links."
 ```
 
-It builds the releases, signs the list, and writes `releases.txt` and one `view-SHA256.wasm` for each release. Name several releases, newest first, if some pages need one in between. If there are pages of both kinds, name the newest release for each: `10 "…" 3 "…"`. A page whose kind is missing keeps the release it has. Two clean builds of one commit on Linux x86-64 were the same byte for byte. Before publishing, build again on a second machine and compare the hashes in the list.
+For pages that draw scenes, put the word `scenes` first. The revision and floor are those of `scenes.txt`, and `releases.txt` stays as it is:
 
-**Publish the folder.** The names of the releases contain their hashes, so they never change and can be cached forever. Do not cache `releases.txt` for long. GitHub Pages may serve the old one for about ten minutes, which is harmless. Add new releases before or together with the list. Keep the files of earlier lists for some days.
+```sh
+web/release scenes FOLDER/updates /secure/release-key.pem REVISION FLOOR 10 "What is new."
+```
+
+It builds the releases, signs the list, and writes `releases.txt` or `scenes.txt` and one `view-SHA256.wasm` for each release. Name several releases, newest first, if some pages need one in between. Two clean builds of one commit on Linux x86-64 were the same byte for byte. Before publishing, build again on a second machine and compare the hashes in the list.
+
+**Publish the folder.** The names of the releases contain their hashes, so they never change and can be cached forever. Do not cache `releases.txt` and `scenes.txt` for long. GitHub Pages may serve the old one for about ten minutes, which is harmless. Add new releases before or together with the list. Keep the files of earlier lists for some days.
 
 **Check it.** Open the site with a test profile, then choose **Settings → Updates → Check for updates**.
 
