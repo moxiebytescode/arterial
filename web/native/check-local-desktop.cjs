@@ -53,6 +53,17 @@ async function check() {
     // A controlled onion endpoint. Keep a good copy outside the cache,
     // then damage the cache so a silent local fallback cannot pass.
     globalThis.mirrorReads = [];
+    const lockKey = "arterial.desktop.1." + releaseSite.desktopKey;
+    globalThis.holdDesktop = () => new Promise(acquired => {
+      navigator.locks.request(lockKey,() => new Promise(release => {
+        globalThis.releaseDesktop = release;
+        acquired(true);
+      }));
+    });
+    globalThis.desktopLocks = async () => {
+      const {held,pending} = await navigator.locks.query();
+      return [held,pending].map(list => list.filter(lock => lock.name === lockKey).length);
+    };
     globalThis.mirror = async envelope => {
       const files = await desktopCache("arterial.desktop.1." + releaseSite.desktopKey);
       files["desktop.txt"] = Uint8Array.fromBase64(envelope);
@@ -148,6 +159,16 @@ async function check() {
     assert.deepEqual(await b.ask("mirrorReads"),[]);
     await b.ask("connectMirror()");
     await result("automatic","updated",4);
+    assert.deepEqual(await b.ask("mirrorReads"),["desktop.txt","desktop.wasm","desktop.assets"]);
+    // The second caller must finish before the first releases the lock.
+    await b.ask("holdDesktop()");
+    await b.ask("advance()");
+    for (let i = 0; i < 100 && !(await b.ask("desktopLocks()"))[1]; i++) await pause(100);
+    assert.deepEqual(await b.ask("desktopLocks()"),[1,1]);
+    await b.press("Update automatically: on");
+    await result("automatic","cancelled",4);
+    assert.deepEqual(await b.ask("desktopLocks()"),[1,0]);
+    await b.ask("releaseDesktop()");
     assert.deepEqual(await b.ask("mirrorReads"),["desktop.txt","desktop.wasm","desktop.assets"]);
     assert.deepEqual(b.errors,[]);
   },{size:"1200,1600",dense:1});

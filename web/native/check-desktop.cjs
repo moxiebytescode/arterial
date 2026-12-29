@@ -49,7 +49,7 @@ async function check() {
   let contended = false;
   const locks = {async request(key,options,fn) {
     assert(!held);
-    if (fn && contended) {
+    if (options.ifAvailable && contended) {
       assert(options.ifAvailable);
       contended = false;
       return fn(null);

@@ -53,26 +53,41 @@ async function localDesktopReader(files,key) {
   };
 }
 
+// A live line can be temporarily reserved for pairing or its carrier paused
+// without another Tor connection event. Leave the peer callbacks untouched.
+function observeDesktopLine(line,changed) {
+  line.changed.add(changed);
+  line.desktopAvailability = changed;
+  return () => {
+    line.changed.delete(changed);
+    if (line.desktopAvailability === changed) delete line.desktopAvailability;
+  };
+}
+
+function desktopLineReady(line) {
+  return line?.up && !line.paused && !line.invite;
+}
+
 // A cold automatic check leaves no lock or download pending. Only the
 // original session may request another decision from Blood on first connect.
 let stopDesktopRetry;
 function retryDesktopOnConnect(line,valid) {
+  const unwatch = observeDesktopLine(line,ready);
   const stop = () => {
-    line.changed.delete(ready);
+    unwatch();
     if (stopDesktopRetry === stop) stopDesktopRetry = undefined;
     if (cancelDesktopAutomatic === stop) cancelDesktopAutomatic = undefined;
   };
-  function ready(up) {
-    if (!up || line.paused || line.invite) return;
-    line.changed.delete(ready);
+  function ready() {
+    if (!valid()) return stop();
+    if (!desktopLineReady(line)) return;
     queueMicrotask(() => {
-      if (stopDesktopRetry !== stop) return;
+      if (stopDesktopRetry !== stop || !desktopLineReady(line)) return;
       stop();
-      if (valid() && line.up && !line.paused && !line.invite) act("update-connected","");
+      if (valid()) act("update-connected","");
     });
   }
   stopDesktopRetry = cancelDesktopAutomatic = stop;
-  line.changed.add(ready);
 }
 
 async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
@@ -91,13 +106,13 @@ async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
   const line = onion ? torLine : null, client = line?.client, address = releaseSite.onion;
   const controller = new AbortController();
   const abort = () => controller.abort();
-  const changed = up => { if (!up) abort(); };
+  let unwatch;
   const valid = () => allowed() && !controller.signal.aborted &&
     (!onion || (line === torLine && client === line?.client && address === releaseSite.onion));
-  const ready = () => valid() && (!onion || (line?.up && !line.paused && !line.invite));
+  const ready = () => valid() && (!onion || desktopLineReady(line));
   const cancelled = () => !ready() || (intent === "automatic" && consent !== desktopOptOut);
   const close = () => {
-    line?.changed.delete(changed);
+    unwatch?.();
     if (cancelDesktopAutomatic === abort) cancelDesktopAutomatic = undefined;
   };
   const key = "arterial.desktop.1." + releaseSite.desktopKey;
@@ -109,8 +124,7 @@ async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
         retryDesktopOnConnect(line,valid);
         return result("connecting");
       }
-      line.changed.add(changed);
-      if (intent === "automatic") cancelDesktopAutomatic = abort;
+      unwatch = observeDesktopLine(line,() => { if (!ready()) abort(); });
       readFile = async (name,most) => {
         if (cancelled() || !["desktop.txt","desktop.wasm","desktop.assets"].includes(name)) throw Error("Invalid onion request");
         const bytes = await client.readRelease(address,name,most,controller.signal);
@@ -120,7 +134,9 @@ async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
     }
     const files = intent === "import" ? await chooseDesktopFiles() : null;
     if (intent === "import" && !files) return result("cancelled");
-    const checked = await navigator.locks.request(key,async () => {
+    if (cancelled()) return result("cancelled");
+    if (intent === "automatic") cancelDesktopAutomatic = abort;
+    const checked = await navigator.locks.request(key,{signal:controller.signal},async () => {
       if (cancelled()) return result("cancelled");
       // A press consents to the exact signed body last offered in this page.
       // The shared high-water mark can advance independently in another tab.
@@ -210,7 +226,8 @@ async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
         await new Promise(resolve => setTimeout(resolve,250));
       }
     } finally { rollback(); }
-  } catch {
+  } catch (error) {
+    if (controller.signal.aborted && error === controller.signal.reason) return result("cancelled");
     return result(intent === "automatic" && consent !== desktopOptOut ? "cancelled" : "failed");
   } finally {
     // Keep observing the connection only while a manual offer is visible.

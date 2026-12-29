@@ -171,11 +171,13 @@ async function pairTransport(session,tor,seed,remote,factor,desktop,open,receive
         return true;
       }
     };
+    route.desktopAvailability?.();
     control.signal.addEventListener("abort",() => {
       route.changed.delete(ready);
       if (route.invite !== invite) return;
       route.invite = null;
       if (invite.address) client.endInvite(invite.address);
+      route.desktopAvailability?.();
     },{once:true});
     if (route.up) ready(true);
     return;

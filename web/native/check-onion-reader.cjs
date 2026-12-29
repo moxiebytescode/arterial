@@ -58,3 +58,84 @@ async function test() {
   console.log("Onion release stream isolation and cancellation passed");
 }
 test().catch(error => { console.error(error); process.exitCode = 1; });
+
+// Exercise the real line and pairing callbacks without opening a connection.
+// The lock owner stays active until after the queued check has returned.
+async function scheduling() {
+  const read = path => readFileSync(path,"utf8");
+  const env = {}, events = [];
+  let pause, ready, queued, exclusive = false;
+  const locks = {request(_key,options) {
+    assert(exclusive);
+    queued = options.signal;
+    return new Promise((_,reject) => queued?.addEventListener("abort",() => reject(queued.reason)));
+  }};
+  const client = (_network,_carrier,changed,_heard,paused) => {
+    ready = changed;
+    pause = paused;
+    return {invite:() => 1n,endInvite() {},readRelease() { events.push("read"); }};
+  };
+  const page = Function("$","asBytes","text","call","env","navigator","releaseSite","client","act",`
+    const front = {tor:true}, stopped = false, vault = {}, utf8 = new TextEncoder();
+    ${source}
+    ${read("web/static/device.js")}
+    ${read("web/static/updates.js")}
+    ${read("web/native/js/desktop_release.js")}
+    torClient = client;
+    torLine = newTorLine(null);
+    return {
+      check:() => checkDesktopUpdate(null,"automatic"),
+      pair:control => pairTransport({control,active:() => true,note() {}},true,null,null,null,true)
+    };
+  `)(() => ({}),() => utf8.encode("test"),text,() => 1,env,{locks},{onion,desktopKey:"desktop"},client,name => events.push(name));
+  ready(true);
+  for (const block of ["carrier","invite","both"]) {
+    for (const cancel of [false,true]) {
+      events.length = 0;
+      const pairing = new AbortController();
+      if (block !== "carrier") await page.pair(pairing);
+      if (block !== "invite") pause(true);
+      assert.equal((await page.check()).status,"connecting");
+      if (cancel) env.host_desktop_fetch(8);
+      if (block !== "invite") pause(false);
+      if (block === "both") { await Promise.resolve(); assert.deepEqual(events,[]); }
+      pairing.abort();
+      await Promise.resolve();
+      assert.deepEqual(events,cancel ? [] : ["update-connected"],block);
+      pause(false);
+      await Promise.resolve();
+      assert.equal(events.length,cancel ? 0 : 1);
+    }
+  }
+  // Readiness can change again before the queued callback gets its turn.
+  pause(true);
+  await page.check();
+  pause(false);
+  pause(true);
+  await Promise.resolve();
+  assert.deepEqual(events,[]);
+  pause(false);
+  pause(false);
+  await Promise.resolve();
+  assert.deepEqual(events,["update-connected"]);
+  events.length = 0;
+  for (const cancel of ["disconnect","opt out","pause","pairing"]) {
+    exclusive = true;
+    const check = page.check();
+    assert(queued && !queued.aborted,"queued request needs an abort signal");
+    const pairing = new AbortController();
+    if (cancel === "pairing") await page.pair(pairing);
+    else if (cancel === "disconnect") ready(false);
+    else if (cancel === "pause") pause(true);
+    else env.host_desktop_fetch(8);
+    assert(queued.aborted,cancel);
+    assert.equal((await check).status,"cancelled");
+    assert(exclusive);
+    exclusive = false;
+    pairing.abort();
+    ready(true);
+  }
+  assert.deepEqual(events,[]);
+  console.log("Onion desktop availability and lock cancellation passed");
+}
+scheduling().catch(error => { console.error(error); process.exitCode = 1; });

@@ -795,3 +795,58 @@ test "onion desktop scheduling retries cold checks once and respects opt-out" {
     verify.breaks("cold Tor leaks a public check", spec.try_conform(space, mut page, .{ name: "public fallback" }),
         .{ kind: .Some(.ConformDrift) }).assert_caught()
 }
+
+/// One automatic check is due. Carrier and pairing can block a connected
+/// line independently. A lock grant is external and need never arrive.
+@derive(Copy, Eq, Hash, Show)
+priv enum MirrorPhase { Waiting, Queued, Reading, Cancelled }
+@derive(Copy, Eq, Hash, Show)
+priv struct MirrorJob {
+    phase: MirrorPhase = .Waiting, paused: bool = false, pairing: bool = false
+    online: bool = false, enabled: bool = true
+}
+@derive(Copy)
+priv struct MirrorAvailability { miss_resume: bool = false, keep_lock: bool = false }
+impl verify.Named<str> for MirrorAvailability { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<MirrorJob, str> for MirrorAvailability {
+    fn init(_m: Self, mut out: Vec<MirrorJob>) { out.push(MirrorJob {}) }
+    fn actions(_m: Self, s: MirrorJob, mut out: Vec<str>) {
+        if s.phase is .Reading | .Cancelled { return }
+        for a in ["carrier", "invite", "connection", "opt out"] { out.push(a.clone()) }
+        if s.phase is .Queued { out.push("grant") }
+    }
+    fn step(m: Self, s: MirrorJob, a: str) -> Option<MirrorJob> {
+        let n = s
+        match a {
+            "carrier" => n.paused = !s.paused
+            "invite" => n.pairing = !s.pairing
+            "connection" => n.online = !s.online
+            "opt out" => n.enabled = false
+            _ => n.phase = .Reading
+        }
+        if !n.enabled || (s.phase is .Queued && (!n.online || n.paused || n.pairing)) {
+            if !m.keep_lock || !(s.phase is .Queued) { n.phase = .Cancelled }
+        } else if s.phase is .Waiting && n.online && !n.paused && !n.pairing {
+            if !m.miss_resume || a == "connection" { n.phase = .Queued }
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: MirrorJob, mut broken: Vec<verify.FailureId>) {
+        let available = s.online && !s.paused && !s.pairing && s.enabled
+        if s.phase is .Waiting && available {
+            broken.push(verify.FailureId.invariant("mirror availability", .Custom("missed retry")))
+        }
+        if s.phase is .Queued && !available {
+            broken.push(verify.FailureId.invariant("mirror availability", .Custom("stale lock request")))
+        }
+    }
+}
+test "a due onion check wakes on availability and leaves the lock queue on cancellation" {
+    let good = verify.spec<MirrorAvailability, MirrorJob, str>(MirrorAvailability {})
+    good.try_explore(.{ name: "availability", deadlock: false }).verdict.assert_proved()
+    for (fault, why) in [(MirrorAvailability { miss_resume: true }, "missed retry"), (MirrorAvailability { keep_lock: true }, "stale lock request")] {
+        let bad = verify.spec<MirrorAvailability, MirrorJob, str>(fault)
+        verify.breaks(why, bad.try_explore(.{ name: "availability", deadlock: false }).verdict,
+            .{ op: .Some("mirror availability"), kind: .Some(.Custom(why.clone())) }).assert_caught()
+    }
+}

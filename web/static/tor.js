@@ -20,6 +20,7 @@ function newTorLine(carrier) {
   }, paused => {
     line.paused = paused;
     line.onPause?.();
+    line.desktopAvailability?.();
   });
   return line;
 }
@@ -61,6 +62,7 @@ function torOpen(changed) {
 function torEnd() {
   const line = torLine;
   torLine = null;
+  line?.desktopAvailability?.();
   line?.client.end();
 }
 
