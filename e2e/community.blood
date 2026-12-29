@@ -24,7 +24,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         try {
             let a = std.os.args()
-            if a.len() != 6 { fail arterial.e2e.Problem { what: "usage: arterial.e2e.community rooms | mesh | tabs | two | admins | hidden | change CHROME PAGES STUN_PORT BROKER_PORT WORK_DIR" } }
+            if a.len() != 6 { fail arterial.e2e.Problem { what: "usage: arterial.e2e.community rooms | mesh | tabs | two | admins | hidden | change | handoff | resend CHROME PAGES STUN_PORT BROKER_PORT WORK_DIR" } }
             std.sys.Fs.make_dir_all(a[5])?
             let s = Setup { chrome: a[1].clone(), pages: a[2].clone(), stun: a[3].clone(), port: a[4].clone(), dir: a[5].clone() }
             match a[0] {
@@ -35,6 +35,8 @@ pub fn main() -> u8 {
                 "admins" => admins(s)?
                 "hidden" => hidden(s)?
                 "change" => change(s)?
+                "handoff" => handoff(s)?
+                "resend" => handoff(s, true)?
                 part => fail arterial.e2e.Problem { what: "no part $part" }
             }
             std.sys.Stdio.eprintln("PASS ${a[0]}")
@@ -66,14 +68,15 @@ fn load(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock } fails { a
 
 const WATCH: str = r#"
 window.dialed=[]; window.other=[];
-// Keep these timings in the fixture only. Measure from the actual click,
-// including failed attempts, until the first message appears in the recipient UI.
-window.milestones = {};
-window.markStartup = name => {
-    if (milestones.click !== undefined) milestones[name] ??= Math.round(performance.now()-milestones.click);
+window.stages=[]; window.milestones={};
+window.stage=name=>{
+    const now=performance.now();
+    if (stages.length<48) stages.push([name,Math.round(now-first)]);
+    if (["accept","friendAction","resume","create"].includes(name)) window.milestones={click:now};
+    if (milestones.click !== undefined) milestones[name] ??= Math.round(now-milestones.click);
 };
-document.addEventListener('click', e => {
-    if (e.target.closest('#create,#accept,#resume')) window.milestones = {click:performance.now()};
+document.addEventListener("click",e=>{
+    if (["accept","friendAction","resume","create","send"].includes(e.target.id)) stage(e.target.id);
 },true);
 window.answers=new Set(); window.stuns=[]; window.peers=[]; window.starts=0; window.replaced=0; window.failures=[]; window.moved=0; window.first=performance.now();
 window.RTCPeerConnection=class extends RTCPeerConnection {
@@ -81,6 +84,7 @@ window.RTCPeerConnection=class extends RTCPeerConnection {
         super(config);
         stuns.push(...config.iceServers.map(i=>i.urls).flat());
         peers.push(this);
+        stage("gather");
     }
     setRemoteDescription(desc) {
         if(desc.type!=='answer' || !answers.has(desc.sdp)) other.push('unmatched answer');
@@ -89,11 +93,11 @@ window.RTCPeerConnection=class extends RTCPeerConnection {
     createDataChannel(name,...args) {
         if(name!=='snowflake') other.push(name);
         const c=super.createDataChannel(name,...args), send=c.send.bind(c);
+        c.addEventListener('open',()=>stage("channel"));
         c.send=data=>{
             if(window.failWrite){window.failWrite=false;throw new DOMException("Write failed","OperationError")}
             send(data); moved+=data.byteLength;
         };
-        c.addEventListener('open',()=>markStartup('carrier'));
         c.addEventListener('message',e=>moved+=e.data.byteLength);
         return c;
     }
@@ -102,12 +106,13 @@ for (const n of ['WebSocket','BroadcastChannel','EventSource','XMLHttpRequest'])
 {
     const real=window.fetch;
     window.fetch=async(url,init)=>{
-        markStartup('offer');
         dialed.push(url);
+        stage("broker");
         // Every address here is on this computer, and those must stay out. web/check-offer has a public one.
         if(init.body.includes('candidate:') || init.redirect!=='error') other.push('offer');
         const response=await real(url,init);
-        const answer=(await response.clone().json()).answer;
+        const {answer,error}=await response.clone().json();
+        stage(answer?"answer":error==="no snowflake proxies currently available"?"empty":"broker error");
         if(answer) answers.add(JSON.parse(answer).sdp);
         return response;
     };
@@ -119,7 +124,9 @@ window.hosted=0; window.mute=false; window.gap=0; window.given=0;
     WebAssembly.instantiate=async (...args) => {
         const env=args[1]?.env, event=env?.host_event;
         if (event) env.host_event=(kind,id,p,size)=>{
-            if(kind===0) markStartup('directory');
+            if (kind===0) stage("directory");
+            if (kind===1 || kind===5) stage("peer");
+            if (kind===6) stage(new Uint8Array(heap.buffer,p,1)[0]?"published":"withdrawn");
             if(kind===4 && !id) failures.push(new TextDecoder().decode(new Uint8Array(heap.buffer,p,size)));
             event(kind,id,p,size);
         };
@@ -127,9 +134,9 @@ window.hosted=0; window.mute=false; window.gap=0; window.given=0;
         const made=await real.apply(WebAssembly,args), tor=made.exports;
         if (!tor?.tor_host) return made;
         return {exports:{...tor,
-            tor_start:(...a) => { starts++; window.heap=tor.memory; return tor.tor_start(...a); },
+            tor_start:(...a) => { starts++; stage("start"); window.heap=tor.memory; return tor.tor_start(...a); },
             tor_replace:(...a) => { const ok=tor.tor_replace(...a); if (ok) replaced++; return ok; },
-            tor_host:(...a) => { const address=tor.tor_host(...a); if (address) hosted++; return address; },
+            tor_host:(...a) => { stage("host"); const address=tor.tor_host(...a); if (address) hosted++; return address; },
             tor_dial:(...a) => mute ? 0n : tor.tor_dial(...a),
             tor_send:(...a) => { given+=a[3]; return tor.tor_send(...a); },
             tor_receive:(...a) => {
@@ -256,6 +263,7 @@ fn rooms(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sy
         join(mut dee, s, second)?
         grace.wait_for("the full room", "document.querySelector('.room-heading').innerText.includes('Dee')")?
         check("three separate profiles met with no pairing", true)?
+        for b in [met(mut ada, 2)?, met(mut grace, 2)?, met(mut dee, 2)?] { check("the onion counts the two other members", b)? }
 
         let bytes = std.rand.stream_bytes(83, 400_000)
         std.sys.Fs.write("$dir/room.bin", bytes)?
@@ -582,6 +590,11 @@ fn reopen(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock } fails {
     b.wait_for("Tor", "document.querySelector('#loading').hidden && document.querySelector('#torState[data-state=connected]')", 60_000)?
 }
 
+fn met(mut b: arterial.e2e.Browser, others: u64) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.wait_for("$others other members on the onion", "document.querySelector('#torState').dataset.count==='$others'", 60_000)?
+    true
+}
+
 fn lost(mut b: arterial.e2e.Browser) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
     b.wait_for("the lost route", "document.querySelector('#torState').dataset.state==='waiting'", 60_000)?
     true
@@ -706,6 +719,81 @@ fn admins(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.s
     check("no page errors", ada.errors.is_empty() && grace.errors.is_empty() && dee.errors.is_empty() && sam.errors.is_empty())?
 }
 
+/// Measure the complete live invitation and the second wait after saving separately.
+/// A real message must cross the new community connection after the invite is closed.
+fn handoff(s: Setup, resend: bool = false) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let ada = arterial.e2e.Browser.start(s.chrome, "${s.dir}/ada", "Ada")?
+    defer ada.quit()
+    let grace = arterial.e2e.Browser.start(s.chrome, "${s.dir}/grace", "Grace")?
+    defer grace.quit()
+    let proxy = s.volunteer()?
+    defer proxy.stop()
+    let hosted = s.pages.starts_with("http://127.0.0.1:")
+    let url = if hosted { s.pages.clone() } else { s.page() }
+    create(mut ada, url)?
+    connected(mut ada)?
+    let original = ""
+    if resend {
+        original = invite(mut ada, "Grace")?
+        ada.click("#closeInvite")?
+    }
+    load(mut grace, url)?
+    grace.click("[data-mode=join]")?
+    let start = std.sys.Clock.now()
+    if resend {
+        ada.click("#savedInvites")?
+        ada.wait_for("Tor sharing without a broker", "document.querySelector('#shareSavedTor').checkVisibility() && document.querySelector('#liveShare').hidden")?
+        if hosted { ada.wait_for("15-minute link", "document.querySelector('#shareSavedTor').textContent==='Make 15-minute link'")? }
+        ada.click("#shareSavedTor")?
+    } else {
+        ada.click("#inviteSomeone")?
+        ada.click("#friendInvite")?
+    }
+    let hash = ada.text("document.querySelector('#friendURL').value")?
+    grace.type_into("#ticket",hash)?
+    if resend {
+        grace.wait_for("reuse the existing membership", "document.querySelector('#friendLabel').hidden && document.querySelector('#friendAction').checkVisibility()")?
+    } else { grace.type_into("#friendName","Grace")? }
+    check("no guest connection before consent", grace.count("peers.length")? == 0)?
+    grace.click("#friendAction")?
+    grace.wait_for("comparison on guest", "document.querySelector('#friendWords').textContent.length>0", 90_000)?
+    let words = grace.text("document.querySelector('#friendWords').textContent")?
+    ada.wait_for("matching comparison on inviter", "document.querySelector('#friendWords').textContent==='$words'", 20_000)?
+    ada.click("#friendAction")?
+    grace.wait_for("Tor guest preview", "document.querySelector('#joinRoute').checkVisibility() && !document.querySelector('#friendDialog').open")?
+    ada.wait_for("guest receipt", "document.querySelector('#friendTitle').textContent==='Invite delivered'")?
+    if resend {
+        check("identical guest ticket", grace.text("document.querySelector('#ticket').value")? == original)?
+    }
+    ada.click("#friendCancel")?
+    if resend {
+        ada.click("#savedInvites")?
+        check("exactly one saved member", ada.count("document.querySelector('#inviteSelect').options.length")? == 1)?
+        ada.click("#closeInvite")?
+    }
+    general(mut ada)?
+    grace.type_into("#pass","synthetic guest pass")?
+    let offers = grace.count("dialed.length")?
+    let before = grace.count("moved")?
+    let save = std.sys.Clock.now()
+    grace.click("#accept")?
+    connected(mut grace)?
+    let ready = std.sys.Clock.now()
+    let bytes = grace.count("moved")? - before
+    general(mut grace)?
+    say(mut grace, HELLO)?
+    hears(mut ada, HELLO)?
+    let end = std.sys.Clock.now()
+    std.sys.Stdio.eprintln("     guest stages (ms) ${grace.text("JSON.stringify(stages)")?}")
+    std.sys.Stdio.eprintln("     host stages (ms) ${ada.text("JSON.stringify(stages)")?}")
+    std.sys.Stdio.eprintln("     invite to first delivery ${(end-start)/1_000_000} ms, save to ready ${(ready-save)/1_000_000} ms, save to delivery ${(end-save)/1_000_000} ms")
+    std.sys.Stdio.eprintln("     guest ${grace.text("JSON.stringify({starts,hosted,offers:dialed.length,failures})")?}, $bytes bytes from save to ready")
+    check("only Snowflake", only_tor(mut ada, s)? && only_tor(mut grace, s)?)?
+    check("no page errors", ada.errors.is_empty() && grace.errors.is_empty())?
+    check("the inviter keeps the original connection", ada.count("starts")? == 1)?
+    check("a single guest bootstrap and no temporary guest service", grace.eval("starts===1 && hosted===1 && dialed.length===$offers")?.as_bool() ?? false)?
+}
+
 fn change(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
     let ada = arterial.e2e.Browser.start(s.chrome, "${s.dir}/ada", "Ada")?
     defer ada.quit()
@@ -725,7 +813,7 @@ fn change(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.s
         join(mut grace, s, ticket)?
         say(mut ada, HELLO)?
         hears(mut grace, HELLO)?
-        let elapsed = grace.text("JSON.stringify({offer:milestones.offer, carrier:milestones.carrier, directory:milestones.directory, firstMessage:Math.round(performance.now()-milestones.click), attempts:dialed.length})")?
+        let elapsed = grace.text("JSON.stringify({offer:milestones.broker, carrier:milestones.channel, directory:milestones.directory, firstMessage:Math.round(performance.now()-milestones.click), attempts:dialed.length})")?
         std.sys.Stdio.eprintln("     ms since Join, including retries and browser automation $elapsed")
         let _ = ada.eval("window.idleAt=performance.now(); window.initial=moved; 0")?
         ada.wait_for("an idle keepalive interval", "performance.now()-idleAt>=10000 && moved>initial")?

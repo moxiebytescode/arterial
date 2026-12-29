@@ -14,15 +14,17 @@ function connect(at) {
   const network = utf8.encode(torNetwork);
   const delivery = call("app_delivery",at);
   if (!delivery) throw Error("Could not open this tab’s mailbox.");
-  let tab = 0n, route = "connecting";
+  let tab = 0n;
   const signed = (...packet) => isSigned(auth,...packet);
   // Which request of this tab an answer belongs to.
   const asked = new Map();
   const revision = () => link.tor ? String(auth.rev) : auth.rev;
   const policy = () => ({id:roomPacket,reply:true,rev:revision(),bytes:auth.packet});
-  function publishPolicy() {
-    if (!auth.rooms || stopped) return;
-    link.send(0,policy());
+  // A change is in force here at once, but other tabs may learn of it only once it is saved. The packet is
+  // taken now, as a later change may be waiting for its own save by then.
+  function publish(send) {
+    const packet = policy();
+    return durable.then(() => { if (!stopped) send(packet); }, () => {});
   }
   // `outcome` is what Blood answered to a change. It has already put a good one into the core, the mailbox
   // and the saved entries together.
@@ -33,32 +35,32 @@ function connect(at) {
     auth = membership(at);
     const applied = auth;
     link.admit();
+    if (auth.rooms) publish(packet => link.send(0,packet));
     await durable;
+    if (stopped) return;
     if (front === home) showRole(home);
-    publishPolicy();
     return applied;
   }
   // Negotiate the signed roster before processing application frames. Revision
   // hints are untrusted. Blood checks what the other tab knows and says which of the two is behind.
+  // Returns nothing for an application frame that may go on, and otherwise true or the work still to be done.
   function sync(data, respond) {
-    if (!auth.rooms) return false;
+    if (!auth.rooms) return;
     if (data.id === roomPacket) {
       if (data.rev === revision()) return true;
       const outcome = call("app_follow",at,tab,delivery,data.bytes,network);
-      if (outcome === 3) respond(policy());
+      if (outcome === 3) return publish(respond);
       // Invalid and unrelated announcements change nothing.
-      else if (outcome) changed(outcome).catch(crash);
+      if (outcome) changed(outcome).catch(crash);
       return true;
     }
-    if (data.rev !== revision()) {
-      respond(policy());
-      return true;
-    }
-    return false;
+    if (data.rev !== revision()) return publish(respond);
   }
   // Another tab asked for something or answered. The link hears when the work on it is done.
   function receive(data, respond) {
-    if (stopped || sync(data,respond)) return;
+    if (stopped) return;
+    const synced = sync(data,respond);
+    if (synced) return synced;
     if (data.reply) {
       const tag = asked.get(data.id);
       if (tag === undefined && tab) return files.answer(data).catch(crash);
@@ -94,14 +96,11 @@ function connect(at) {
     pass(tag,call("app_end",tab,delivery,tag));
   }
   const names = {at,room:(auth.rooms ? "arterial-rooms-1/" : "arterial-pair-2/") + auth.workspace,workspace:auth.workspace};
-  const link = communityLink({record:auth.tor,names,at},receive,state => {
-    route = state;
-    if (front === home) showRoute(state);
-  });
+  const link = communityLink({record:auth.tor,names,at},receive,() => { if (front === home) showOnion(); });
   const files = fileLink(link,() => auth,() => tab,delivery,revision);
   const lost = tag => call("app_lost",tab,tag);
   const home = {
-    at, member, tor:link.tor, signed, dial:link.dial,
+    at, member, tor:link.tor, signed, dial:link.dial, onion:link.onion,
     get auth() { return auth; },
     get tab() { return tab; },
     // The core hands Tor work only to onionSend, so the other path has nothing to carry it.
@@ -127,7 +126,7 @@ function connect(at) {
     show() {
       link.show(true);
       showConnections(home);
-      if (link.tor) showRoute(route);
+      showOnion();
       if (member) return;
       $("status").textContent = auth.community;
       $("people").innerHTML = "<div class='gate'><h1>Mailbox running</h1><p>Keep this tab open for offline delivery. Lock the profile to stop.</p></div>";
@@ -145,20 +144,42 @@ function titleOf(home) {
   return decoded(15);
 }
 
-function showRoute(state) {
+// The onion button and its panel, for the community in front. web/onion.blood has the words.
+function showAttempt(line,stage,button) {
+  const words = line?.client?.stage || "";
+  if (stage.textContent !== words) stage.textContent = words;
+  stage.hidden = !words;
+  button.hidden = !line?.client?.canRetry;
+  button.onclick = () => {
+    if (stopped || line !== torLine || line.up) return;
+    line.client.retry();
+    showAttempt(line,stage,button);
+  };
+}
+function showOnion() {
+  const now = !stopped && front?.onion();
+  if (!now) return;
   const chip = $("torState");
-  chip.dataset.state = state;
-  const words = {connected:"Tor connected",connecting:"Connecting to Tor",waiting:"Reconnecting to Tor"}[state];
-  chip.title = words;
-  chip.setAttribute("aria-label",words);
-  chip.querySelector("use").setAttribute("href",{connected:"#icon-tor",connecting:"#icon-tor-wait",waiting:"#icon-tor-off"}[state]);
+  if (chip.dataset.state !== now.icon) {
+    chip.dataset.state = now.icon;
+    chip.querySelector("use").setAttribute("href",{connected:"#icon-tor",connecting:"#icon-tor-wait",waiting:"#icon-tor-off"}[now.icon]);
+  }
+  showAttempt(torLine,$("torStage"),$("retryTor"));
+  chip.dataset.count = now.count;
+  chip.title = now.title;
+  // An unchanged line is left alone, or a screen reader would say it every second.
+  for (const [id,words] of [["torLabel",now.label],["torTitle",now.title],["torDetail",now.detail],["torRetry",now.retry],["torTime",now.time]])
+    if ($(id).textContent !== words) $(id).textContent = words;
 }
 
 // The Connections panel and the invitations, for the community in front.
 function showConnections(home) {
   const {auth, member, tor} = home, title = titleOf(home);
   $("links").open = false;
-  $("role").textContent = title + (auth.owner ? " · Creator" : member ? " · Member" : " · Volunteer");
+  if (friend && (friend.home !== home || !auth.manages)) endFriend();
+  if (sendingDevice && (sendingDevice.at !== auth.at || !auth.linkable)) endDevice();
+  $("linkDevice").hidden = !auth.linkable;
+  $("role").textContent = title + (auth.linked ? " · Linked device" : auth.owner ? " · Creator" : member ? " · Member" : " · Volunteer");
   $("connectNote").textContent = tor
     ? "This community only uses Tor. Members can join from any device that can open this page. Every open tab helps deliver. If nobody else is here, messages wait."
     : member && !auth.rooms ? "This is an earlier two-person community. Create a new community to use rooms."
@@ -187,8 +208,10 @@ function showRole({auth, tor}) {
   else delete document.body.dataset.manages;
   $("backup").hidden = tor || !auth.owner || auth.names.length < 2;
   if (auth.owner) $("hostKey").value = text.decode(saved.get(auth.place + "host"));
+  document.body.toggleAttribute("data-invites", auth.manages && auth.invites.length > 0);
   $("existingInvite").hidden = !auth.invites.length;
   $("anotherGuest").hidden = !auth.space || !auth.manages;
+  if ($("devicesDialog").open) return;
   const shown = Number($("inviteSelect").value);
   if (auth.invites.includes(shown)) showInvite(shown);
   else if (shown) {
@@ -225,7 +248,7 @@ function manageInvites() {
       $("consent").focus();
     }
   });
-  function openInvites(share) {
+  function openInvites(share, savedCode = false) {
     const {auth} = front;
     const page = call("app_invite_page", Number(auth.invites.length > 0), Number(auth.space), Number(share));
     if (!page) return;
@@ -233,19 +256,29 @@ function manageInvites() {
     stopFrames();
     $("share").hidden = page !== 2;
     $("addGuest").hidden = page !== 1;
+    $("friendOption").hidden = !auth.manages || !auth.space || (!front.tor && !introductionBroker) || !!sendingDevice;
+    $("friendInvite").textContent = friend ? "Resume friend invite" : "Invite a friend";
+    $("friendRoute").textContent = friendRoute(front.tor);
     $("inviteTitle").textContent = page === 2 ? "Invite ready" : "Invite someone";
     $("inviteError").textContent = "";
     $("guest").value = "";
     if (page === 2) showInvite(Number($("inviteSelect").value) || auth.invites.at(-1));
+    if (page === 2 && savedCode) selectFormat("code");
     if (!dialog.open) dialog.showModal();
     dialog.scrollTop = 0;
     (page === 1 ? $("guest") : $("copyGuest")).focus();
   }
-  $("inviteSelect").onchange = () => showInvite(Number($("inviteSelect").value));
-  $("existingInvite").onclick = () => openInvites(true);
+  $("inviteSelect").onchange = () => {
+    const format = $("formats").querySelector('[aria-pressed="true"]')?.dataset.format;
+    showInvite(Number($("inviteSelect").value));
+    if (format === "code" || format === "qr") selectFormat(format);
+  };
+  $("existingInvite").onclick = () => openInvites(true,true);
   $("anotherGuest").onclick = () => openInvites(false);
   document.addEventListener("click", event => {
-    if (front.auth.manages && event.target.closest("#inviteSomeone,#inviteFromChat")) openInvites(false);
+    if (!front.auth.manages) return;
+    if (event.target.closest("#savedInvites") && front.auth.invites.length) openInvites(true,true);
+    else if (event.target.closest("#inviteSomeone,#inviteFromChat")) openInvites(false);
   });
   $("guest").oninput = () => { $("inviteError").textContent = ""; };
   $("guest").onkeydown = event => {
@@ -275,7 +308,9 @@ function manageInvites() {
       if (stopped) return;
       $("inviteError").textContent = error.message;
       land("#guest");
-    } finally { $("makeInvite").disabled = $("closeInvite").disabled = $("existingInvite").disabled = false; }
+    } finally {
+      if (!stopped) $("makeInvite").disabled = $("closeInvite").disabled = $("existingInvite").disabled = false;
+    }
   };
   $("copyGuest").onclick = async () => {
     const box = selectedInvite(), selected = box.value;
@@ -332,8 +367,11 @@ function manageCommunities() {
       dialog.close();
       showHome(home);
       $("communities").querySelector("[aria-current]").focus();
-    } catch (error) { crash(error); }
-    finally { busy = $("addSave").disabled = $("closeAdding").disabled = false; }
+    } catch (error) { if (!stopped) crash(error); }
+    finally {
+      busy = false;
+      if (!stopped) $("addSave").disabled = $("closeAdding").disabled = false;
+    }
   }
   document.addEventListener("click", event => {
     const button = event.target.closest("button");
@@ -370,12 +408,10 @@ function openProfile(ats, action) {
   if (first.tor) {
     // Nothing else in this tab may open a peer connection either.
     globalThis.RTCPeerConnection = undefined;
-    const chip = document.createElement("button");
-    chip.id = "torState";
-    chip.className = "signal";
-    chip.dataset.help = "Connection";
-    chip.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#icon-tor-wait"/></svg>';
-    $("status").after(chip);
+    $("status").after($("torState"),$("torPanel"));
+    $("torState").hidden = false;
+    // Time passes and members come and go without a change in the link.
+    setInterval(showOnion,TICK_MS);
     $("pair").remove();
     $("deviceNote").textContent = "This invite works on up to three devices at once. Open this same address on each and choose Join.";
   }
@@ -389,6 +425,8 @@ function openProfile(ats, action) {
     }
   });
   $("lock").onclick = async () => {
+    endFriend();
+    endDevice();
     for (const home of homes.values()) home.close();
     stopped = true;
     document.body.replaceChildren();
@@ -506,11 +544,13 @@ function loading(title, detail) {
 function connectingScreen(action) {
   const line = torLine, since = performance.now();
   const detail = action === "create" ? "Community saved on this device."
+    : action === "device" ? "Your profile is saved. Use Unlock next time."
     : action === "accept" ? "Invite and profile saved on this device." : "Your profile is open.";
   loading("Connecting to Tor",detail + " This can take a minute or more.");
   const clock = $("routeElapsed"), skip = $("backgroundTor");
   function tick() {
     if (stopped || !clock.isConnected) return finish(true);
+    showAttempt(line,$("loadStage"),$("loadRetry"));
     const seconds = Math.floor((performance.now() - since) / 1000);
     clock.textContent = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2,"0");
     if (seconds >= 60) $("loadDetail").textContent = detail + " Still trying Tor. You can reopen this profile with Unlock.";
@@ -521,6 +561,8 @@ function connectingScreen(action) {
     clearInterval(timer);
     line.changed.delete(finish);
     if (stopped) return;
+    $("loadStage").hidden = $("loadRetry").hidden = true;
+    $("loadRetry").onclick = null;
     clock.hidden = skip.hidden = true;
     skip.onclick = null;
     loading();
@@ -544,7 +586,7 @@ function networkStart() {
   return answer;
 }
 
-async function enter(action, selectedId = null) {
+async function enter(action, selectedId = null, reuse = false) {
   const gate = $("gate"), pressed = document.activeElement;
   if (gate.inert) return;
   clearChoices();
@@ -553,7 +595,7 @@ async function enter(action, selectedId = null) {
   gate.setAttribute("aria-busy","true");
   $("problem").textContent = "";
   try {
-    await accessProfile(action,selectedId);
+    await accessProfile(action,selectedId,reuse);
   } catch (error) {
     if ($("problem")) problem(error.message);
   } finally {
@@ -570,20 +612,26 @@ async function enter(action, selectedId = null) {
   }
 }
 
-async function accessProfile(action,selectedId) {
+async function accessProfile(action,selectedId,reuse) {
+  const link = action === "accept" && deviceTicket;
+  if (reuse && !link) return;
   const start = networkStart();
-  const usingKey = !$("keyInfo").hidden;
+  const usingKey = reuse || !$("keyInfo").hidden;
   const invited = action === "volunteer" ? !$("volunteer").hidden : !$("preview").hidden;
   const facts = [field("community"),field("myname"),invited,usingKey,generated,$("kept").checked,selectedId];
   const step = call("app_gate",utf8.encode(action),facts.reduce((bits,fact,i) => bits | (fact ? 1 << i : 0),0),start,$("pass").value.length);
   if (!step) return problem(decoded(31));
-  const title = {create:"Creating community",accept:"Joining community",resume:"Unlocking Arterial",volunteer:"Opening mailbox"}[action];
+  const title = {create:"Creating community",accept:link ? "Saving this device" : "Joining community",resume:"Unlocking Arterial",volunteer:"Opening mailbox"}[action];
   loading(title, usingKey ? "Waiting for your passkey…" : step === 1 ? "Preparing your keys…" : "Checking your profile…");
   let id = selectedId;
   let pass = $("pass").value;
   if (usingKey) {
-    pass = await askKey(step === 1);
+    pass = await askKey(step === 1 && !reuse);
     if (step === 1) {
+      if (reuse) {
+        await openDatabase();
+        if (!call("app_link_key_available",await savedKeys(),pass.id)) return problem(decoded(31));
+      }
       call("app_key_slot",pass.id);
       id = decoded(24);
     } else {
@@ -607,20 +655,38 @@ async function accessProfile(action,selectedId) {
   const onion = Number($("useTor").checked);
   loading(title, step === 1 ? "Setting up your encrypted profile…" : "Opening your encrypted profile…");
   return unlock(id, pass, step === 1, async () => {
-    const entered = call("app_enter",utf8.encode(action),utf8.encode(first),utf8.encode(field("myname")),onion,utf8.encode(torNetwork));
+    const entered = call("app_enter",utf8.encode(link ? "device" : action),link || utf8.encode(first),utf8.encode(field("myname")),onion,utf8.encode(torNetwork));
     if (!entered) throw refusal();
     loading(title, "Opening your workspace…");
     const ats = decoded(23).trim().split("\n").map(handle);
     await durable;
     if (vault.used) rememberKey(vault.used);
     const dial = action === "accept" && !$("joinAuto").hidden && $("dialOwner").checked;
-    openProfile(ats,action);
+    if (action === "accept") takeTor(link || first);
+    clearDevice();
+    openProfile(ats,link ? "device" : action);
     if (dial) front.dial(1,true);
   });
 }
+function deviceSetup(linked) {
+  $("welcome").textContent = linked ? "Finish linking this device" : "Open Arterial";
+  $("intro").hidden = $("modes").hidden = linked;
+  $("existingDeviceKey").hidden = !linked || $("switchMethod").hidden;
+  $("replaceInvite").textContent = linked ? "Cancel" : "Change";
+  $("accept").textContent = linked ? "Save profile and open" : "Join community";
+  if (!$("switchMethod").hidden && $("keyInfo").hidden)
+    $("switchMethod").textContent = linked ? "Create a new passkey" : "Use a passkey or security key";
+  if (linked) {
+    $("welcome").tabIndex = -1;
+    $("welcome").focus();
+  }
+}
+$("existingDeviceKey").onclick = () => enter("accept",null,true);
 // Check a pasted ticket before asking the guest to create a profile. Keep the
 // input local and recheck on submit.
-function inspectInvite() {
+function inspectInvite(link = false) {
+  if (link !== true) clearDevice();
+  if ($("modes").hidden) deviceSetup(false);
   stopScan();
   $("joinAuto").hidden = true;
   $("dialOwner").checked = false;
@@ -633,15 +699,28 @@ function inspectInvite() {
   $("volunteer").hidden = true;
   inviteTor = null;
   networkStart();
-  if (!value || $("join").hidden) return;
-  if (!call("app_preview_invite",utf8.encode(value),utf8.encode(torNetwork))) {
+  if ((!deviceTicket && !value) || $("join").hidden) return;
+  if (!deviceTicket && /^(?:https?:\/\/[^#]*)?#friend=/i.test(value)) {
+    $("ticket").value = "";
+    return offerFriend(value.slice(value.indexOf("#")));
+  }
+  if (!deviceTicket && value.startsWith(devicePrefix)) {
+    if (value.length > 1000000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value.slice(devicePrefix.length))) {
+      $("ticketStatus").textContent = "Paste the complete encrypted device code.";
+      return;
+    }
+    return scannedDevice(value);
+  }
+  if (deviceTicket ? !call("app_device_preview",deviceTicket,utf8.encode(torNetwork)) :
+      !call("app_preview_invite",utf8.encode(value),utf8.encode(torNetwork))) {
+    if (deviceTicket) { clearDevice(); $("ticketStatus").textContent = "This device link cannot open in this build."; return; }
     if (!stopped) $("ticketStatus").textContent = decoded(31);
     return;
   }
   const {community,name,volunteer:hosting,onion} = JSON.parse(decoded(24));
   $("joinAuto").hidden = !introductionBroker || hosting || onion || !value.startsWith("arterial-rooms-1.");
   $("joinCommunity").textContent = community;
-  $("joinRole").textContent = hosting ? "Volunteer mailbox" : "Joining as ";
+  $("joinRole").textContent = deviceTicket ? "Linking as " : hosting ? "Volunteer mailbox" : "Joining as ";
   $("joinName").textContent = name;
   inviteTor = onion;
   $("joinRoute").hidden = !inviteTor;
@@ -650,10 +729,12 @@ function inspectInvite() {
   $("preview").hidden = false;
   $("accept").hidden = hosting;
   $("volunteer").hidden = !hosting;
-  $("ticketStatus").textContent = hosting
+  if (deviceTicket) deviceSetup(true);
+  $("ticketStatus").textContent = deviceTicket ? "Profile received. Choose how to unlock it on this device." +
+    ($("existingDeviceKey").hidden ? "" : " If your desktop passkey is available here, select it to save and open your profile.") : hosting
     ? "This tab will store the private member list and sealed messages. Keep it open to host."
     : "Check the name and community, then choose your own password.";
-  if (!$("gate").inert) ($("keyInfo").hidden ? $("pass") : hosting ? $("volunteer") : $("accept")).focus();
+  if (!deviceTicket && !$("gate").inert) ($("keyInfo").hidden ? $("pass") : hosting ? $("volunteer") : $("accept")).focus();
 }
 
 async function hasSavedProfile(prefix) {
@@ -689,7 +770,7 @@ function desktop() {
     $("passwordLabel").hidden = key;
     $("intro").textContent = words.intro;
     $("passwordLabel").textContent = words.password;
-    $("switchMethod").textContent = words.other;
+    $("switchMethod").textContent = deviceTicket && !key ? "Create a new passkey" : words.other;
     $("resume").textContent = words.unlock;
     $("keyHint").textContent = words.key;
     if (key) visibility(false);
@@ -723,7 +804,7 @@ function desktop() {
     }
     if (returning) visibility(false);
     networkStart();
-    if (id === "join") inspectInvite();
+    if (id === "join") inspectInvite(); else clearDevice();
   }
   for (const id of ["useStandard","useTor"]) $(id).onchange = () => { $("problem").textContent = ""; networkStart(); };
   $("ticket").oninput = () => { stopTransfer(); inspectInvite(); };
@@ -791,11 +872,12 @@ function desktop() {
 }
 function readGuestLink() {
   const hash = location.hash;
-  if (hash !== "#join" && !hash.startsWith("#join=") && !hash.startsWith("#live=")) return false;
+  if (hash !== "#join" && !hash.startsWith("#join=") && !hash.startsWith("#friend=") && !hash.startsWith("#live=")) return false;
   history.replaceState(null, "", location.href.split("#")[0]);
   if (!$("gate")) return false;
   offerLive(hash);
-  $("ticket").value = inviteFromHash(hash);
+  endFriend();
+  $("ticket").value = hash.startsWith("#friend=") ? hash : inviteFromHash(hash);
   return true;
 }
 async function boot() {

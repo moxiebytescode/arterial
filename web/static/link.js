@@ -8,6 +8,7 @@ const MAX_PACKET = 5*1024*1024;
 //   tor                     Whether the one way is Tor.
 //   send(bulk, packet)      Resolves once nothing more will come for the packet. False: it never left.
 //                           A request may be held first, so the packet is read when it leaves.
+//   onion()                 For Tor: the words for the onion button now, or null.
 //   show(on)                Whether the panel for pairing devices is this community's now.
 //   admit()                 The members changed.
 //   close()
@@ -56,6 +57,7 @@ function communityLink({record,names,at}, receive, changed) {
     }),
     finished: id => told(5,id),
     dial: way.dial,
+    onion: () => way.onion?.() ?? null,
     show: on => way.show?.(on),
     admit: () => way.admit(),
     close() {

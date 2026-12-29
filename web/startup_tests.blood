@@ -1,0 +1,79 @@
+namespace arterial.web
+
+/// The first tab owns one community and is a guest in another. Only a completed
+/// greeting in the guest community releases that queue, once per Tor connection.
+@derive(Copy, Eq, Hash, Show)
+priv struct FirstRequest { online: bool = true, owner: u8 = 1, guest: u8 = 0 }
+
+@derive(Copy, Eq, Show)
+priv enum GuestEvent { Down, Up, OtherRoom, Incomplete, Greet, Tick }
+
+@derive(Copy)
+priv struct FirstRequestModel {}
+
+impl verify.Named<GuestEvent> for FirstRequestModel { fn action_name(_m: Self, a: GuestEvent) -> str { "$a" } }
+impl verify.Model<FirstRequest, GuestEvent> for FirstRequestModel {
+    fn init(_m: Self, mut out: Vec<FirstRequest>) { out.push(FirstRequest {}) }
+    fn actions(_m: Self, s: FirstRequest, mut out: Vec<GuestEvent>) {
+        out.push(.Tick)
+        if !s.online { out.push(.Up); return }
+        out.push(.Down)
+        out.push(.OtherRoom)
+        out.push(.Incomplete)
+        out.push(.Greet)
+    }
+    fn step(_m: Self, s: FirstRequest, a: GuestEvent) -> Option<FirstRequest> {
+        let n = s
+        match a {
+            .Down => n = FirstRequest { online: false, owner: 0 }
+            .Up => n = FirstRequest {}
+            .Greet => n.guest = 1
+            _ => {}
+        }
+        .Some(n)
+    }
+}
+
+priv struct FirstRequestRun { yard: Yard, seen: FirstRequest, early: bool }
+
+fn FirstRequestRun.collect(mut t: FirstRequestRun) {
+    while t.yard.h.take_ready() is .Some(at) {
+        if at == 1 { t.seen.owner += 1 } else { assert at == 2; t.seen.guest += 1 }
+    }
+}
+
+impl verify.Sut<FirstRequest, GuestEvent> for FirstRequestRun {
+    fn reset(mut t: Self) {
+        t.yard = Yard.new([[2], [3]], false, !t.early)
+        t.seen = FirstRequest { owner: 0 }
+        t.collect()
+    }
+    fn apply(mut t: Self, a: GuestEvent) fails { verify.Refused } {
+        match a {
+            .Down => {
+                t.yard.tell(.Tor(false))
+                t.yard.hosted = 0
+                t.seen = FirstRequest { online: false, owner: 0 }
+            }
+            .Up => { t.yard.tell(.Tor(true)); t.seen.online = true }
+            .OtherRoom => { let _ = t.yard.call(0, 2, 0) }
+            .Incomplete => t.yard.tell(.Incoming { address: 2, line: 999, caller: person(3).sign })
+            .Greet => { let _ = t.yard.call(1, 3, 1) }
+            .Tick => t.yard.tell(.Tick)
+        }
+        t.collect()
+    }
+    fn observe(t: Self) -> FirstRequest { t.seen }
+}
+
+test "a guest releases its first requests once, on a verified greeting in its own community" {
+    let spec = verify.spec<FirstRequestModel, FirstRequest, GuestEvent>(FirstRequestModel {})
+    let space = spec.explore(.{ name: "first greeting", deadlock: true })
+    let t = FirstRequestRun { yard: Yard.new([[], []], false), seen: FirstRequest {}, early: false }
+    spec.try_conform(space, mut t, .{ name: "first greeting" }).assert_proved()
+    t.early = true
+    verify.breaks("a guest fires Join at an empty address", spec.try_conform(space, mut t, .{ name: "first greeting" }),
+        .{ kind: .Some(.ConformReset) }).assert_caught()
+    let full = Yard.new([[2], [3]], true)
+    assert full.h.take_ready() == .Some(1) && full.h.take_ready().is_none()
+}

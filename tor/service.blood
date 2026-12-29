@@ -1,7 +1,7 @@
 /// The client as an onion service: its introduction circuits, its descriptors, and the calls it answers.
 /// `Host` decides. This does what its orders say on the client's circuits, and reports what happened.
 /// One client can host several addresses. Each has its own `Service`, with its own points and descriptor.
-/// `s` is always the place of one in the list, which only grows. Outside it is counted from 1.
+/// `s` is always the place of one in the list, counted from 1 outside. Only a final invitation is removable.
 namespace tor
 
 /// An introduction point and the keys that only it has.
@@ -40,6 +40,7 @@ pub const ADDRESSES: u64 = 8
 /// and `Incoming` follows for each. 0 if this client hosts it already or has no room. Works before `Ready` too.
 /// A new client starts without a host, so call it again after every new link.
 pub fn Client.host(mut c: Client, move key: OnionKey, port: u16, move callers: Callers, saved: u64 = 0, community: Option<u64> = .None) -> u64 requires port > 0 {
+    if c.invite_caller.is_some() { return 0 }
     // A community has at most a meeting address and one temporary address.
     let limit = if community.is_some() { saved * 2 } else { saved }
     let onion = key.onion()
@@ -52,6 +53,32 @@ pub fn Client.host(mut c: Client, move key: OnionKey, port: u16, move callers: C
     })
     if c.is_ready() { c.place_host(c.service.len() - 1) }
     c.service.len()
+}
+
+/// One extra, receive-only address on the inviter's existing entry link. Its
+/// seed never enters the community signing table. Only the invited key may call.
+pub fn Client.invite(mut c: Client, move key: OnionKey, port: u16, caller: [u8; 32], now_ms: u64) -> u64 {
+    if port == 0 || !c.is_ready() || c.adrift || c.service.is_empty() || c.invite_caller.is_some() ||
+        (try c.check_time(now_ms)).is_err() { return 0 }
+    let limit = c.service.len() + 1
+    let address = c.host(move key, port, .Listed([caller]), limit)
+    if address != 0 { c.invite_caller = .Some(caller) }
+    address
+}
+
+pub fn Client.end_invite(mut c: Client, address: u64) {
+    if c.invite_caller.is_none() || address == 0 || address != c.service.len() { return }
+    let s = address - 1
+    for i in 0..c.circuits.len() {
+        let mine = match c.circuits[i].goal {
+            .Point(a, _) | .Upload(a, _) => a == s
+            .Answer(id) => c.service[s].calls.any({ x => x.conn == id })
+            _ => false
+        }
+        if mine { c.destroy(i) }
+    }
+    let _ = c.service.try_remove(s)
+    c.invite_caller = .None
 }
 
 /// The roster changed: only these keys, and strangers in their small share, may call `address` from now on.
@@ -87,7 +114,8 @@ fn Client.place_host(mut c: Client, s: u64) {
         for period in periods {
             let .Ok(blinded) = try blind(address, period) else { return }
             let keys: Vec<[u8; 32]> = []
-            for relay in holders(c.relays, blinded, period, d.params) { keys.push(relay.ed) }
+            let i = ring_for(mut c.rings, c.relays, period)
+            for relay in c.rings[i].holders(c.relays, blinded, d.params) { keys.push(relay.ed) }
             subs.push(subcredential(address, blinded))
             spreads.push(Spread { period: period.number, holders: keys })
         }
@@ -185,6 +213,7 @@ fn Client.called(mut c: Client, s: u64, n: u64, message: [u8]) {
     let told = (try read_call(keys, c.service[s].subs, c.service[s].key.onion(), c.relays, message)).ok() ?? return
     // `c.relays` also has our own bridge. A caller who guessed it must not learn that from an answer.
     if !c.is_listed(told.meeting) { return }
+    if s + 1 == c.service.len() && c.invite_caller.is_some() && told.caller != c.invite_caller { return }
     match c.service[s].host.admits(n, told.seal, told.cookie, told.caller, c.now_ms) {
         .No => return
         .Yes => {}

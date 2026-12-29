@@ -1,0 +1,55 @@
+namespace arterial.web
+
+@derive(Copy, Eq, Hash, Show)
+priv enum FriendConsent { Idle, Listening, Challenge, Comparing, Approved, Closed, Sent }
+@derive(Copy, Eq, Hash, Show)
+priv enum FriendLinkEvent { Hide, Resume, Request, Proof, Confirm, Ready, Expired, Replaced }
+@derive(Copy)
+priv struct FriendPermission {}
+impl verify.Named<FriendLinkEvent> for FriendPermission { fn action_name(_m: Self, a: FriendLinkEvent) -> str { "$a" } }
+impl verify.Model<FriendConsent, FriendLinkEvent> for FriendPermission {
+    fn init(_m: Self, mut out: Vec<FriendConsent>) { out.push(.Idle) }
+    fn actions(_m: Self, _s: FriendConsent, mut out: Vec<FriendLinkEvent>) {
+        for event in [FriendLinkEvent.Hide,.Resume,.Request,.Proof,.Confirm,.Ready,.Expired,.Replaced] { out.push(event) }
+    }
+    fn step(_m: Self, s: FriendConsent, event: FriendLinkEvent) -> Option<FriendConsent> {
+        .Some(match event {
+            .Hide => if s is .Idle { .Listening } else { .Closed }
+            .Resume => if s is .Listening { .Idle } else { .Closed }
+            .Request => if s is .Idle || s is .Listening { .Challenge } else { .Closed }
+            .Proof => if s is .Challenge { .Comparing } else { .Closed }
+            .Confirm => if s is .Comparing { .Approved } else { .Closed }
+            .Ready => if s is .Approved { .Sent } else { .Closed }
+            .Expired | .Replaced => .Closed
+        })
+    }
+}
+priv struct FriendLinkCheck { stage: u32, bypass: bool, no_proof: bool, slip: WindowSlip }
+impl verify.Sut<FriendConsent, FriendLinkEvent> for FriendLinkCheck {
+    fn reset(mut p: Self) { p.stage = 0 }
+    fn apply(mut p: Self, e: FriendLinkEvent) fails { verify.Refused } {
+        let event: u32 = match e { .Request => 1, .Proof => 6, .Confirm => 2, .Hide => 4, .Resume => 5, _ => 3 }
+        if p.bypass && p.stage == 1 && event == 3 { p.stage = 2 }
+        if p.no_proof && e is .Request { p.stage = 1; return }
+        p.stage = friend_step(p.stage, event, window_age(e is .Expired, p.slip), !(e is .Replaced))
+    }
+    fn observe(p: Self) -> FriendConsent {
+        match p.stage { 0 => .Idle, 1 => .Comparing, 2 => .Approved, 4 => .Sent, 5 => .Listening, 6 => .Challenge, _ => .Closed }
+    }
+}
+test "a friend needs proof, explicit approval and a live session at release" {
+    let spec = verify.spec<FriendPermission, FriendConsent, FriendLinkEvent>(FriendPermission {})
+    let space = spec.explore(.{ name: "friend approval", deadlock: true })
+    let p = FriendLinkCheck { stage: 0, bypass: false, no_proof: false, slip: .Nothing }
+    spec.try_conform(space, mut p, .{ name: "inviter approval" }).assert_proved()
+    for (slip, why) in [(WindowSlip.Late, "a release after 15 minutes"), (.Early, "an end before 15 minutes")] {
+        p.slip = slip
+        verify.breaks(why, spec.try_conform(space, mut p, .{ name: "invite window" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+    p.slip = .Nothing
+    p.no_proof = true
+    verify.breaks("skip proof", spec.try_conform(space, mut p, .{ name: "early comparison" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    p.no_proof = false
+    p.bypass = true
+    verify.breaks("skip approval", spec.try_conform(space, mut p, .{ name: "silent release" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}

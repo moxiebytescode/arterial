@@ -67,7 +67,7 @@ A member who sends faster than the tab can take, or keeps many connections open,
 - 20 MiB of the tab's own files at once.
 - An answer that comes in pieces keeps its question waiting only while at least 16 KiB arrive in each wait.
 
-Members and admins can [use three devices](decisions.md#several-devices) and catch up for a week. The creator uses one.
+Members, admins and creators can [use three devices](decisions.md#several-devices) and catch up for a week. Keep community management on the original device.
 
 ## Limits for the whole tab
 
@@ -121,3 +121,34 @@ At 1 Mbit/s with one device each, chat during a file took 2.4 s in the middle an
 - Traffic and memory with several Tor communities, and simultaneous delivery in more than two. The limits above are checked in Blood tests.
 - General member removal. Competing guest invites can change who holds a place.
 - Reaching a member who just left can take a while, because their old descriptor remains for up to three hours. Nobody else waits for that.
+
+## Live invites and device linking
+
+The inviter publishes one short-lived address with a fresh key on the open profile’s Tor client. Only the designated caller key is admitted. The address occupies the last slot and has no saved revision stamp. Closing removes its introduction, publication and answer circuits. If another community needs to start hosting, the invitation ends first.
+
+After the recipient agrees, the tab starts Tor while the browser prepares the local key. The recipient calls only when both are ready and never publishes a temporary service. Once the ticket passes preview, the tab queues the receipt and ends the stream in order. Immediately destroying the circuit could discard the last message at a relay, leaving the inviter looking at “Invite interrupted” even though the recipient saw the correct preview. The tab discards its pairing state immediately. It keeps the old circuit number and a deadline so it can send a single cleanup cell after 15 s if the other side has not closed the circuit.
+
+The tab may keep the Tor entry connection and its verified directory for up to two minutes while saving that exact ticket. Profile storage completes before any community address starts. The profile uses fresh community circuits on the same entry connection, so these phases are linkable at the entry. The browser discards the held client on preview change, page exit or link loss. Mismatched tickets, elapsed time, clock rollback before handoff or an expired directory require a new Tor connection. Standard never takes over a Tor transfer.
+
+The creator can answer the first mailbox request locally. A guest waits for an authenticated greeting in that community before releasing the first queued request. Previously, sending Join as soon as the guest had its own address could start a retry delay while the other end was still connecting. A Tor restart resets the wait. Ordinary delivery retries continue after that first greeting.
+
+### Private measurements
+
+In three Chrome runs per version on the same local eight-relay test network with one Snowflake volunteer, median time from starting a live friend invite to first received chat fell from 33.53 s to 13.42 s. Median Save to first delivery fell from 12.41 s to 2.89 s. The guest went from two Tor starts to one. The baseline was `f297401`. The new runs used the same test harness and file-based pages. Automation entered the name, compared the words and approved the request. There was no human think time.
+
+The new runs took 4.40, 13.42 and 14.36 s overall. The latter two needed an extra volunteer offer. These figures describe the local fixture only. A saved code pasted directly into Join already starts Tor just once.
+
+### Startup timing
+
+On 29 December 2026, the `handoff` driver ran five fresh Chrome profile pairs per version on the same eight-relay private network. Each guest saw an explicitly empty pool on the first request and found the volunteer on the second. The comparison used the same driver and alternated the two pages. The clock for the full invite starts with an already connected inviter opening the invite controls. The driver enters the name, compares words, approves, saves and sends a message. The guest's Tor clock starts when they click Request and stops at the verified directory event. The host must receive the first message exactly once.
+
+| Median, milliseconds | `8a000e8` | Startup changes | Including relay index and path changes |
+| --- | ---: | ---: | ---: |
+| Request to Tor ready | 10,616 | 2,167 | 2,248 |
+| Save to online | 2,161 | 560 | 672 |
+| Save to first delivery | 2,367 | 1,200 | 1,418 |
+| Open invite to first delivery | 13,446 | 3,433 | 4,317 |
+
+The last column comes from a separate five-run pass while other tests were running. It includes the same initial empty pool in all five cases. The eight-relay fixture is too small to estimate the effect of indexing a full directory. See [the placement benchmark](tor.md#looking-up-onion-services) for that cost in isolation.
+
+In a separate alternating run with two additional volunteers, median Request to Tor ready fell from 772 to 327 ms and median Open invite to first delivery from 4,479 to 2,432 ms. All five baseline guests and four of the five updated guests matched on their first offer. The other updated guest got a broker error, reached Tor in 10,315 ms and received the first message in 12,193 ms overall. The medians include that run. These samples do not measure starting the inviter, human approval time, a mobile network or public Tor.

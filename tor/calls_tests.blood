@@ -102,6 +102,26 @@ fn CallsTown.list(mut t: CallsTown, e: u64, valid_after: u64, hidden: Vec<[u8; 3
     t.ends[e].c.use_directory(last)?
 }
 
+test "a newer verified directory replaces both rings even within a period" {
+    let t = calls_town(8)
+    let e = t.enter()
+    t.list(e, CALLS_LIST, [])?
+    let .Some(d) = t.ends[e].c.consensus else { assert false; return }
+    let pair = Period.pair(d) ?? { assert false; return }
+    let relays = t.ends[e].c.relays.clone()
+    for p in pair {
+        let i = ring_for(mut t.ends[e].c.rings, relays, p)
+        assert t.ends[e].c.rings[i].slots.len() == 8
+    }
+    assert t.ends[e].c.rings.len() == 2
+    let removed = t.relays[1].relay.ed
+    t.list(e, CALLS_LIST + 30, [removed])?
+    assert t.ends[e].c.rings.is_empty()
+    let updated = t.ends[e].c.relays.clone()
+    let i = ring_for(mut t.ends[e].c.rings, updated, pair[0])
+    assert t.ends[e].c.rings[i].slots.len() == 7
+}
+
 // The relays.
 
 /// The relay's half of ntor (tor-spec, "The ntor handshake"): its layer, and what it answers.
@@ -435,6 +455,32 @@ fn CallsTown.call(mut t: CallsTown, e: u64, member: u64, port: u16, tries: u64) 
     let conn = t.ends[e].c.connect(calls_onion(), port, t.now, tries, calls_pass(member))
     t.settle()?
     conn
+}
+
+test "a queued pairing receipt survives a relay that prioritizes circuit teardown" {
+    for destroy in [false,true] {
+        let t = calls_town(8)
+        let h = t.host([calls_member(1)])?
+        let e = t.enter()
+        t.list(e, CALLS_LIST, [])?
+        let conn = t.ends[e].c.pair(calls_key("member", 1), calls_onion(), CALLS_PORT, t.now)
+        t.settle()?
+        assert t.ends[e].heard.contains(.Connected(conn))
+        let remote = t.incoming(h)[0].0
+        assert t.ends[e].c.send(conn, b"receipt")
+        if destroy { t.ends[e].c.close(conn) }
+        else { assert t.ends[e].c.finish_pair(conn, t.now) }
+        t.collect()?
+        // A DESTROY can discard earlier data that has not left a relay's queue.
+        if t.wire.find_index({ x => x.end == e && x.command == 4 }) is .Some(i) {
+            let circuit = t.wire[i].id
+            t.wire.retain({ x => x.end != e || x.id != circuit || x.command == 4 })
+        }
+        t.settle()?
+        assert t.ends[h].heard.contains(.Closed(remote))
+        if destroy { assert t.got(h, remote).is_empty() }
+        else { assert t.got(h, remote) == b"receipt" }
+    }
 }
 
 test "a member calls, and both sides send more than their windows hold" {

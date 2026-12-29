@@ -40,7 +40,67 @@ blood=.toolchain/blood-0.0.24/blood
 
 ### Exhaustive checks
 
+- **Live links** in `replay/live_link_tests.blood`. A model of who may be handed what, without formats or
+  records, is replayed on real invites: before and after the first admin, made by an admin, for Tor, volunteer
+  tickets, damaged and forged ones, and one above the size limit. The sender’s offer, its answer and the
+  receiver’s preview must name the same invite. It catches a receiver that goes by the old prefix, a rule that
+  ignores the signed transport and one that ignores the size. `web/live_invite_tests.blood` checks the 15-minute
+  window at its last and first moment and catches an end that is too late or too early.
+- **Invite a friend** in `web/friend_tests.blood`. The independent model checks the challenge,
+  comparison, local approval, expiry at 15 minutes, replacement and single release. It catches implementations
+  that skip proof or approval, or that end too late or too early. The `linktest` scenario below uses a fragment with local WebRTC
+  and one scanned QR with simulated Tor. It checks hide and resume, matching words, a declined
+  Standard request, receipt, and saving a guest profile without management rights.
+  These fixtures exercise browser behavior with synthetic data. They do not validate public
+  connectivity, a physical camera, messaging app link handling or cryptographic security.
+
+- **Tor invitation and profile handoff** in `tor/handoff_tests.blood`. The models catch keeping
+  a temporary address after closing and handing an entry connection to the wrong ticket.
+  They check both clocks, a lost volunteer, expiry of the signed directory, repeat attempts
+  and preservation of the other hosted addresses. A separate model checks the old circuit's
+  cleanup deadline and remote close, and catches tearing down alongside the receipt.
+  `tor/calls_tests.blood` lets a simulated relay discard queued data on circuit destruction.
+  Both clients run the real stream code. The host receives exactly the receipt before closure
+  and receives nothing with the old premature teardown.
+  The five-state model in `e2e/receiver.blood` covers the local key, Tor availability and
+  cancellation. Chrome and Firefox replay 32 startup sequences against the page with a
+  controlled client, including a deliberately premature key notification.
+  The browser `linktest` retrieves an existing
+  guest ticket, compares the bytes and checks that changing the preview ends the connection.
+  Run `web/check tor "handoff resend"` with the private Snowflake fixture for two independent
+  browser profiles. Both scenarios require an actual chat delivery, a single Tor start per tab
+  and no extra receiver service. The resend scenario also checks the roster and original ticket.
+  The community driver accepts a loopback page URL in place of the page directory for these two
+  scenarios to exercise the hosted link option. Its test-only timestamps are relative to each
+  page's own clock. Subtract the guest's first `friendAction` from its first `directory` to
+  measure Request to Tor ready. Count offers and distinguish an explicit empty pool from
+  a broker error. The invitation and Save measurements use the driver's clock.
+
+- **Link a device** in `replay/membership_tests.blood`. The phone model checks a valid creator transfer,
+  a wrong network, a volunteer ticket, roster updates, management attempts and reopening. It catches a
+  broken copy that makes the phone a second writer. A separate test follows an admin edit from both
+  a linked creator and a linked admin and compares the exact signed packet.
+  The approval model in `web/device_link_tests.blood` checks expiry, replacement and single release
+  against the Blood transitions and catches both skipped approval and a listener that stops when hidden.
+  The browser scenario feeds QR pixels through a synthetic camera, hides and restores the desktop QR,
+  checks that the approval dialog returns from the background, compares the codes and checks that
+  preview waits for approval and imports the profile. Standard uses local WebRTC with simulated signaling.
+  The Chrome passkey test keeps a virtual authenticator across fresh test storage, checks that a claimed key
+  is refused, then saves and reopens a linked profile with the same credential. The key ownership model
+  in `web/keys_tests.blood` covers the shared availability rule and rejects a key taken from another profile.
+  The simulated Tor case also checks reopening and message delivery. Offline coverage checks that no QR appears, pastes the encrypted code and rejects a wrong key.
+  Run the scenario alone with
+  `build/baseline "$browser" "$PWD/build/arterial.html" "$dir" linktest` after building the browser fixtures.
+
 - **Files** in `web/files_tests.blood`. The one-part model tracks consent, the return address, the hash list, a failed write, retry and reload. A separate check tries all 16 combinations of owner and reader access at publication and at download. It drives the real file request, authorization, sealing, storage and decoding code. Broken copies send without a request, send to a helper as well, keep a damaged part or count a failed write. The three-member browser check observes the third tab’s incoming traffic, profile writes and part store. It also forces a storage failure and retries. The preparation model in `web/web_tests.blood` changes conversations, folders, windows, communities and access before finishing. It catches copies that use the current view, change the selection, lose progress or expose a fingerprint. The browser holds the second part while the sender opens another chat and community, then checks the original offer and the new draft.
+- **A failed attachment** in `web/web_tests.blood`. The model follows two conversations and a second community while a file is saved,
+  fails, returns and is sent again. The draft keeps its For all choice and waits in memory until its own conversation is on
+  screen. It returns once, only to an empty composer, and is dropped if the member lost the room. Another file starts as Download.
+  Broken copies forget the choice, lose the draft, use the conversation on screen, overwrite a newer edit, restore behind
+  another community, keep it without access or restore it twice. `e2e/drafts.blood` (`drafts`, in Chrome and Firefox) forces a full disk, an
+  abort whose `tx.error` is null and a failed erase in the page. It checks Accept and Decline in the second member’s tab after the retry.
+  Seven edited pages must each fail at their own step. The `switching` part fails a write behind another community.
+  Locking or reloading the page forgets a waiting draft.
 - **Files on several devices** in `web/shelves_tests.blood`. The owner and the reader have two devices each, and a helper
   is connected. The owner’s devices come and go while three devices ask for one file. Requests and answers cross the real
   connections in `web/peers.blood` and use the real authorization, sealing and storage code. Broken copies ask only the
@@ -96,6 +156,16 @@ blood=.toolchain/blood-0.0.24/blood
   twice, nobody watches the clock, and every connection counts as a good one. The model covers the
   decisions. That bytes arrive in order rests on the Snowflake and Tor's own checks.
   `web/check tor` kills a volunteer during a transfer.
+- **What the onion says** in `web/onion_tests.blood`. Tor becomes ready, fails and loses its volunteer while two
+  members, another device of the same member and a member of a second community come and go. The real `Dialer` and
+  `Homes` replay every step. Broken cases: a first attempt that fails looks like a lost connection, failed attempts are hidden, a loss
+  counts as a failed attempt, an interruption looks connected, another community’s members or the member’s own device
+  count, and Tor alone counts as a member. Separate examples cover the clock and the words. That Tor and its volunteer
+  report a loss in time is outside the model. Until then the onion can still say connected.
+- **A guest's first request** in `web/startup_tests.blood`. Two communities share one Tor
+  connection. A creator can answer locally. A guest waits for a complete greeting in its own
+  community. The model covers partial greetings, the other community, repeated greetings
+  and reconnects. It catches a guest incorrectly treated as the creator.
 - **Community updates** in `replay/membership_tests.blood`. One member joins at revision 2 and hears every later one, older
   ones, a forgery and another community's update in any order, closes and reopens, and can be cut off before saving. The
   model has 10 states and 80 steps, and says which members and rooms each revision shows. Broken cases: an unsigned update is
@@ -147,6 +217,9 @@ blood=.toolchain/blood-0.0.24/blood
   `web/snow_tests.blood` checks which addresses leave in an offer, deadlines, the pace of tries, what the broker
   is told about the router, and stale volunteer data. Broken cases: no address, home addresses, the address
   behind the router, a volunteer that cannot be reached changes nothing, and the broker is asked too often.
+  A separate model advances only the second offer for an explicit empty pool. It checks
+  both jitter endpoints, duplicate and late answers, malformed replies and the third-offer
+  deadline. A broken copy accidentally advances the third offer too.
   `web/link_tests.blood` catches a switch to a direct route. The startup regression in
   `tor/client.blood` also checks that rolling the clock back after timeout
   cannot revive the link. These checks cover neither anonymity nor public Tor.
@@ -287,7 +360,11 @@ same checks in Firefox, apart from passkeys, because only Chrome can simulate a 
 community in Chrome and Firefox. [Verification](baseline.md#verification) lists what each one covers.
 
 The admins part of both runs checks appointments in Directory, an invite and a private room while the creator
-is away, the creator’s return, competing invites from two admins, an invite lost during a save and a change that missed removal. With
+is away, the creator’s return, competing invites from two admins, an invite lost during a save and a change that missed removal. A second
+profile then makes live links after the first admin, for a saved invite and a new one. The broker is a channel between its tabs.
+Each link works in its last minute, with the clock moved on as sleep does, and sends nothing at 15 minutes.
+When only the receiver sleeps, the test also requires a broken page that counts awake time alone to accept
+the exact expired invite. With
 `EARLIER` set to a bundle from before admins it checks an old invite, a queued message through reload and the earlier
 page refusing the new record and invite. The old live page has no warning for unknown updates.
 
@@ -295,9 +372,9 @@ Firefox takes commands on a WebSocket, and Chrome on a pipe. `e2e/firefox` joins
 code. `FIREFOX` names the program if `firefox` is not on the path. Firefox hides local addresses behind `.local` names, so the
 direct links need multicast DNS (UDP port 5353) on this computer. A firewall that drops it makes that part fail.
 
-`e2e/rules.blood`, part of `web/check peers`, checks three rules that live in the page's JavaScript, where
+`e2e/rules.blood`, part of `web/check peers`, checks four rules that live in the page's JavaScript, where
 no Blood test sees them. Three independent profiles run the original and permissive pages
-(`signatures`), both early-reply copies (`durability`), and both held-file cases (`revision`).
+(`signatures`), both early-reply copies and the publication walks (`durability`), and both held-file cases (`revision`).
 Every copy must be caught. Each held write still gets the full 1.5-second observation window.
 The community checks split the live switching and reload sequence (`switching`) from the
 broken routing and transport separation cases (`isolation`).
@@ -307,6 +384,12 @@ broken routing and transport separation cases (`isolation`).
 | An answer waits until what it reports is saved | One tab's IndexedDB transaction is kept open. No answer may leave until it commits | One answers other tabs early. One answers its own core early |
 | A request needs its post-quantum signature | A real request is sent again with one bit of the ML-DSA signature changed, at the start, middle and end. Only the unchanged one may get an answer | One accepts every signature |
 | A held packet carries the community's revision from when it leaves | The check puts a file entry on the held lane while the creator adds a room. It must leave with the new revision and arrive | One reads the revision when the file is queued |
+| Other tabs learn of a member or room change only once it is saved | `e2e/publication.blood` holds each save of the creator's page, then commits or aborts it. Two changes may wait at once. Requests and old announcements arrive at every point. A guest tab and the reopened creator must agree on the rooms | One answers a request early. One answers an old announcement early. One announces early. One sends the latest list when an earlier one is saved |
+
+The model beside the last rule is exhaustive for two changes with at most three packets waiting for each save. A test
+requires that the five walks on the page take every action at every number of made and saved changes. The walks use a
+Standard community and a synthetic peer on its channel. A request may still carry the number of a change that is
+being saved. That number is only a hint, and the list itself stays back.
 
 `e2e/focus.blood`, also part of `web/check peers`, walks the page by the control that has the focus. After each step the focus
 must be on a named control: the one that replaced it, the one that opened a dialog, or the first field still empty. One copy
@@ -314,6 +397,19 @@ forgets the focus when it paints and one when a dialog closes. Each must fail at
 The same run shortens the conversation, as a phone’s keyboard does. The newest message must stay in view, also in a
 Chat opened again after scrolling up. A third copy never follows, and a fourth forgets it once Chat was closed. Both must
 hide the message.
+
+The window and community access models in `web/web_tests.blood` and the approval model in
+`web/device_link_tests.blood` still govern the mobile views. Chrome’s `switching` scenario in
+`e2e/communities.blood` checks a focused composer at 320, 360 and 393 pixels wide and in 844 × 390
+landscape. It checks the newest message, dock, Send and bottom sheet placement. A simulated keyboard
+changes the visual viewport height and top offset. Forcing the page back to full height must put Send
+outside the visible area. The linking scenario checks full-page profile setup at 375 × 667.
+These checks use browser emulation. Test Safari focus zoom and the keyboard on a physical iPhone separately.
+
+`e2e/onion.blood`, part of both runs, drives the onion in the system bar. Only the Tor client is a stand-in, so two tabs meet through
+the page’s real connections. It checks each state, the elapsed time, the panel’s focus and Escape, and in Chrome the
+layout at 1280 and 360 pixels. One copy never refreshes, one repeats unchanged words to a screen reader, one ignores a lost
+volunteer and one sends Join before a peer has answered. Each must fail at its own step. Headless Firefox never focuses its window, so real key presses are tried only in Chrome.
 
 `web/check peers` also plants an inline script and an `onerror` handler in the finished page. Neither may run, because the
 page's policy names one script by its hash. In a copy without that rule both run, so the rule is what stops them. The edited
@@ -414,7 +510,7 @@ it and runs its scenarios in a separate encrypted mount. Each line of
 loopback server for their scenarios. More jobs can reduce
 elapsed time at the cost of more runner minutes and possible queueing.
 
-`e2e/pipeline_tests.blood` checks all 28 browser and scenario combinations
+`e2e/pipeline_tests.blood` checks all browser and scenario combinations
 against the plan. Every supported pair occurs exactly once. Only Chrome runs
 the passkey check. Copies missing or repeating the direct connection scenario
 must fail. GitHub runs the generated matrix with fail-fast disabled. The

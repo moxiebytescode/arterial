@@ -1,0 +1,165 @@
+/// An attachment that cannot be saved comes back to the composer it left. The real page meets a full disk,
+/// a transaction that ends without a reason and parts that cannot be erased. A second member's tab shows what
+/// the retry offers. Copies of the page with one rule taken out must be caught.
+namespace arterial.e2e.drafts
+
+pub fn run(chrome: str, page: str, dir: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let source = arterial.e2e.rules.any_script(std.text.from_utf8_lossy(std.sys.Fs.read(page)?))?
+    let b = arterial.e2e.Browser.start(chrome, "$dir/profile", "Drafts")?
+    defer b.quit()
+    let wrong = walk(mut b, source, dir, "kept")?
+    if wrong != "" { fail arterial.e2e.Problem { what: "a failed attachment is wrong: $wrong. ${b.text("document.body.innerText")?}" } }
+    let decision = "call(\"app_restore_file\",at,utf8.encode(peer),ask,composerEmpty)"
+    for (name, rule, without, caught) in [
+        ("fresh", "$(\"for-all\").checked = ask;", "$(\"for-all\").checked = false;", "For all is still chosen")
+        ("reason", "tx.error ?? new DOMException(\"Storage stopped\",\"AbortError\")", "tx.error", "a draft after an abort without a reason")
+        ("sticky", "$(\"for-all\").checked = false;", "", "a replacement starts as Download")
+        ("over", decision.clone(), "call(\"app_restore_file\",at,utf8.encode(peer),ask,true)", "a newer edit stays")
+        ("anywhere", decision, "(composerEmpty ? 3 : 0)", "another conversation stays empty")
+        ("forget", "return back === 0;", "return false;", "a draft that failed while away")
+        ("erase", "eraseParts(place).catch(() => {});", "eraseParts(place);", "a draft after returning, though nothing could be erased")
+    ] {
+        let first = walk(mut b, arterial.e2e.rules.swap(source, rule, without)?, dir, name)?
+        if first != caught { fail arterial.e2e.Problem { what: "the broken copy '$name' was to fail at '$caught' and not at '$first'" } }
+    }
+    if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "a page reported an error: ${b.errors[0]}" } }
+    std.sys.Stdio.eprintln("ok   a failed attachment keeps its caption, file and For all, stays with its conversation, returns there later, and seven broken copies are caught")
+}
+
+/// `attach` picks a file with a caption and For all. `fault` makes the next write of a part fail: at once for a
+/// full disk, or when `held` is cleared, by an abort that leaves `tx.error` null.
+const TOOLS: str = r#"(() => {
+    const at = id => document.querySelector(id);
+    window.choose = name => {
+        const files = new DataTransfer();
+        files.items.add(new File(['synthetic sample'],name));
+        at('#file').files = files.files;
+        at('#file').dispatchEvent(new Event('change',{bubbles:true}));
+    };
+    window.attach = name => { at('#text').value = 'caption of ' + name; choose(name); at('#for-all').click(); };
+    window.fault = full => {
+        const parts = IDBObjectStore.prototype, put = parts.put;
+        window.held = false;
+        parts.put = function(...args) {
+            if (this.name !== 'parts') return put.apply(this,args);
+            parts.put = put;
+            if (full) throw new DOMException('Full','QuotaExceededError');
+            const request = put.apply(this,args), tx = this.transaction;
+            window.held = true;
+            const hold = () => { if (window.held) this.get(0).onsuccess = hold; else tx.abort(); };
+            hold();
+            return request;
+        };
+    };
+    window.stuck = () => {
+        const parts = IDBObjectStore.prototype, erase = parts.delete;
+        parts.delete = function(...args) {
+            if (this.name !== 'parts') return erase.apply(this,args);
+            parts.delete = erase;
+            throw new DOMException('Full','QuotaExceededError');
+        };
+    };
+    window.back = name => at('#text')?.value === 'caption of ' + name && at('#file').files[0]?.name === name &&
+        at('#picked').textContent === name && !at('#remove-file').hidden && !at('#ask-all').hidden;
+    // The actions under the message with this file, or nothing while it is not there.
+    window.offer = name => [...document.querySelectorAll('#thread li')].find(x => x.innerText.includes('caption of ' + name) && x.innerText.includes(name))
+        ?.querySelectorAll('button');
+})()"#
+
+fn soon(mut b: arterial.e2e.Browser, js: str) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let until = std.sys.Clock.now() + 6_000_000_000
+    while std.sys.Clock.now() < until {
+        if b.eval("Boolean($js)")?.as_bool() ?? false { return true }
+        b.idle(50)?
+    }
+    false
+}
+
+/// Sends `name` and waits until its first part is on its way to the disk.
+fn hold(mut b: arterial.e2e.Browser, name: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.eval("attach('$name');fault(false);0")?
+    b.click("#send")?
+    b.wait_for("a held write", "window.held && document.querySelector('#text').value===''")?
+}
+
+/// Lets the held write fail. The page is done with it once it has said so and restored what it will.
+fn abort(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.eval("document.querySelector('#notice').textContent='';window.held=false;0")?
+    b.wait_for("word of the failure", "document.querySelector('#preparing').textContent==='' && document.querySelector('#notice').textContent.includes('Could not')")?
+    b.idle(300)?
+}
+
+/// The first thing that is wrong, or nothing.
+fn walk(mut b: arterial.e2e.Browser, source: str, dir: str, name: str) -> str
+    needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let path = "$dir/$name.html"
+    std.sys.Fs.write(path, std.bytes.of_str(source))?
+    let ticket = arterial.e2e.communities.create(mut b, "file://$path", "Lab", "Ada", "Grace", false)?
+    let ada = b.new_tab()?
+    let grace = b.session.clone()
+    arterial.e2e.communities.join(mut b, "file://$path", ticket)?
+    let _ = b.eval(TOOLS)?
+    b.switch_tab(ada)
+    let _ = b.eval(TOOLS)?
+
+    let _ = b.eval("attach('full.txt');fault(true);0")?
+    b.click("#send")?
+    if !soon(mut b, "back('full.txt') && document.querySelector('#notice').textContent.includes('Free some browser storage')")? { return "a draft after a full disk" }
+    if !soon(mut b, "document.querySelector('#for-all').checked")? { return "For all is still chosen" }
+    b.click("#send")?
+    b.switch_tab(grace)
+    if !soon(mut b, "[...offer('full.txt') ?? []].some(x=>x.dataset.act==='files-decline')")? { return "the reader can decline the retry" }
+    b.switch_tab(ada)
+
+    hold(mut b, "abort.txt")?
+    let _ = b.eval("window.held=false;0")?
+    if !soon(mut b, "back('abort.txt') && document.querySelector('#for-all').checked")? { return "a draft after an abort without a reason" }
+    let _ = b.eval("choose('other.txt');document.querySelector('#text').value='caption of other.txt';0")?
+    if !soon(mut b, "back('other.txt') && !document.querySelector('#for-all').checked")? { return "a replacement starts as Download" }
+    b.click("#send")?
+    b.switch_tab(grace)
+    if !soon(mut b, "(x => x.length && !x.some(y=>y.dataset.act==='files-decline'))([...offer('other.txt') ?? []])")? { return "the reader downloads the replacement" }
+    b.switch_tab(ada)
+
+    hold(mut b, "newer.txt")?
+    b.type_into("#text", "a newer edit")?
+    abort(mut b)?
+    if !soon(mut b, "document.querySelector('#text').value==='a newer edit' && !document.querySelector('#file').files.length")? { return "a newer edit stays" }
+    b.type_into("#text", "")?
+
+    // The write fails while another room is open. The draft waits for its own room.
+    hold(mut b, "away.txt")?
+    b.click(".rooms [data-name=development]")?
+    b.wait_for("the other room", "document.querySelector('.room-heading').innerText.includes('development') && document.querySelector('#for-all')")?
+    abort(mut b)?
+    if !soon(mut b, "document.querySelector('#text').value==='' && !document.querySelector('#file').files.length")? { return "another conversation stays empty" }
+    b.click(".rooms [data-name=general]")?
+    if !soon(mut b, "back('away.txt') && document.querySelector('#for-all').checked")? { return "a draft that failed while away" }
+    b.click("#send")?
+    b.switch_tab(grace)
+    if !soon(mut b, "[...offer('away.txt') ?? []].some(x=>x.dataset.act==='files-decline')")? { return "the reader can decline the draft that waited" }
+    b.switch_tab(ada)
+
+    // Text written before leaving is newer than the file, so the file stays away.
+    hold(mut b, "late.txt")?
+    b.type_into("#text", "written later")?
+    b.click("[data-testid=contact][data-name=Grace]")?
+    b.wait_for("the direct message", "document.querySelector('#text') && !document.querySelector('#for-all')")?
+    abort(mut b)?
+    b.click(".rooms [data-name=general]")?
+    b.wait_for("the room again", "document.querySelector('#for-all')")?
+    b.idle(300)?
+    if !soon(mut b, "document.querySelector('#text').value==='written later' && !document.querySelector('#file').files.length")? { return "text written before leaving stays" }
+    b.type_into("#text", "")?
+
+    hold(mut b, "return.txt")?
+    b.click("[data-testid=contact][data-name=Grace]")?
+    b.wait_for("the direct message", "document.querySelector('#text') && !document.querySelector('#for-all')")?
+    b.click(".rooms [data-name=general]")?
+    b.wait_for("the room again", "document.querySelector('#for-all')")?
+    let _ = b.eval("stuck();window.held=false;0")?
+    if !soon(mut b, "back('return.txt') && document.querySelector('#for-all').checked")? { return "a draft after returning, though nothing could be erased" }
+    ""
+}

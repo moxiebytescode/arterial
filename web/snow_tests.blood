@@ -130,7 +130,6 @@ impl verify.Model<Path, SnowNotice> for Volunteers {
     }
 }
 
-@derive(Copy)
 priv struct Trial { snow: Snow, view: Path, fault: u8, now: u64, current: u32, dialed: u64 }
 
 impl verify.Sut<Path, SnowNotice> for Trial {
@@ -239,4 +238,85 @@ test "a partial offer polls once, and retries keep the full gathering window" {
     assert s.hear(8, 1, 10002, public, net).0 == ""
     assert s.hear(8, 2, 10003, public, net).0 == ""
     assert s.hear(1, 2, 10004, public, net).0 == "poll"
+}
+
+/// Four consecutive failed offers, in milliseconds from the first. Only offer two
+/// may move. Even a second empty pool must leave offer three in its original slot.
+@derive(Copy, Eq, Hash, Show)
+priv struct Schedule { offer: u32 = 1, at: u64 = 0, drift: bool = false }
+
+@derive(Copy, Eq, Show)
+priv enum Miss { Empty, Jitter, Invalid, Ambiguous, Timeout, Stale, Done }
+
+@derive(Copy)
+priv struct BrokerBudget {}
+
+impl verify.Named<Miss> for BrokerBudget { fn action_name(_m: Self, a: Miss) -> str { "$a" } }
+impl verify.Model<Schedule, Miss> for BrokerBudget {
+    fn init(_m: Self, mut out: Vec<Schedule>) { out.push(Schedule {}) }
+    fn actions(_m: Self, s: Schedule, mut out: Vec<Miss>) {
+        if s.offer == 4 { out.push(.Done); return }
+        for a in [Miss.Empty, .Jitter, .Invalid, .Ambiguous, .Timeout, .Stale] { out.push(a) }
+    }
+    fn step(_m: Self, s: Schedule, a: Miss) -> Option<Schedule> {
+        if a is .Done { return .Some(s) }
+        // A reply in this model arrives 200 ms after the attempt started.
+        let at = if s.offer == 1 && a is .Empty { 1200u64 }
+            else if s.offer == 1 && a is .Jitter { 2200 }
+            else { 10_000 * s.offer.to_u64() }
+        .Some(Schedule { offer: s.offer + 1, at })
+    }
+}
+
+priv struct BrokerRun { s: Snow, view: Schedule, broken: bool }
+
+impl verify.Sut<Schedule, Miss> for BrokerRun {
+    fn reset(mut t: Self) {
+        t.view = Schedule {}
+        t.s = Snow.open()
+        assert t.s.step(0, 0, 0) == "dial 1"
+    }
+    fn apply(mut t: Self, a: Miss) fails { verify.Refused } {
+        if a is .Done { return }
+        let network = TorNetwork { reach: .Private, broker: "", stun: ["stun:a"], bridge: "pin" }
+        let id = t.view.offer
+        let now = t.view.at + 200
+        let empty = r#"{"error":"no snowflake proxies currently available"}"#
+        // An early public candidate can start the first poll. Gathering still finishes later,
+        // even after an empty pool. The same budget must govern either way of starting.
+        let partial = t.s.hear(8, id, now - 100, Told.Router.line(), network).0
+        assert partial == (if id == 1 { "poll" } else { "" })
+        let full = t.s.hear(1, id, now - 99, "v=0", network).0
+        assert full == (if id == 1 { "" } else { "poll" })
+        if a is .Stale {
+            assert t.s.hear(2, id - 1, now, empty, network).0 == ""
+        }
+        let reply = match a {
+            .Empty | .Jitter => empty
+            .Ambiguous => r#"{"error":"no snowflake proxies currently available","answer":"x"}"#
+            .Timeout => r#"{"error":"timed out waiting for answer!"}"#
+            _ => "not a reply"
+        }
+        if t.broken { t.s.third_ms = 0 }
+        assert t.s.hear(2, id, now, reply, network, if a is .Jitter { 1000 } else { 0 }).0 == "close"
+        // A late duplicate must never advance the deadline.
+        assert t.s.hear(2, id, now + 1, empty, network).0 == ""
+        let due = t.s.deadline
+        let wake = t.s.early_retry_ms(now)
+        if id == 1 && a is .Empty | .Jitter { assert wake.to_u64() == due - now }
+        else { assert wake == 0 }
+        t.view = Schedule { offer: id + 1, at: due }
+        if t.s.step(0, 0, due - 1) != "" || t.s.step(0, 0, due) != "dial ${id + 1}" { t.view.drift = true }
+    }
+    fn observe(t: Self) -> Schedule { t.view }
+}
+
+test "a first empty Snowflake pool can advance just one offer" {
+    let spec = verify.spec<BrokerBudget, Schedule, Miss>(BrokerBudget {})
+    let space = spec.explore(.{ name: "broker pacing", deadlock: true })
+    let t = BrokerRun { s: Snow.open(), view: Schedule {}, broken: false }
+    spec.try_conform(space, mut t, .{ name: "broker pacing" }).assert_proved()
+    t.broken = true
+    verify.breaks("the third offer also arrives early", spec.try_conform(space, mut t, .{ name: "broker pacing" }),
+        .{ kind: .Some(.ConformDrift) }).assert_caught()
 }

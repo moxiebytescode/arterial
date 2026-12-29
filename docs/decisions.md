@@ -30,7 +30,21 @@ Everything the desktop encrypts end to end uses post-quantum keys, with no class
 
 ## Several devices
 
-Members and admins can use the same invite on up to three devices at once. The creator uses one to avoid competing charters.
+A member, admin or creator can use up to three devices at once. The original creator device remains the only charter writer in the app.
+A linked profile carries the selected membership with a distinct local prefix. Reopening and following a revision preserve this flag.
+The app refuses edits, invites, admin appointments, automatic charter consolidation and further linking on that profile.
+Older builds reject its stored ticket. The creator’s authority entry, other communities, saved guest invites, history and unlock credentials stay behind.
+
+Live linking uses one QR containing disposable connection credentials. Standard uses encrypted signaling and direct WebRTC.
+Tor uses a temporary onion service. The phone generates a fresh RSA-OAEP key pair and both devices display
+the first 12 hex digits of the public key’s SHA-256 digest. The user must compare both screens before approving.
+The desktop then encrypts the membership with a new AES-256-GCM key and wraps that key for the phone.
+The five-minute limit applies to the session. Keep the QR private and reject any unexpected request.
+
+The offline code carries an AES-GCM ciphertext with a fresh 128-bit key and 96-bit IV from Web Crypto.
+The sender reveals the key separately after hiding the encrypted code. A captured pair remains reusable.
+The membership includes the same signing and decryption secrets. A modified client with those secrets can act as the original identity,
+including signing changes. The local single-writer rule prevents accidental conflict only. Independent device keys and revocation remain open work.
 Each device keeps a random number for this community and proves it with the invite seed. When devices check
 the same mailbox, it passes those proofs between them. No new member or public key appears. Helpers can
 count devices and link their visits, including which is active. Even with one device each check carries

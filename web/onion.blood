@@ -1,0 +1,105 @@
+/// What the onion in the system bar says. Reaching Tor, reaching other members and losing either are different
+/// things, so each has its own words. It repeats what the tab already knows. Asking for it sends nothing.
+namespace arterial.web
+
+/// What the Tor client has reported so far. It says when it is ready, and when an attempt or a connection ended.
+@derive(Copy, Eq, Show)
+struct TorWatch { up: bool = false, been: bool = false, failed: u64 = 0, since: u64 }
+
+fn TorWatch.hear(mut w: TorWatch, ready: bool, now: u64) {
+    // The end of a connection is no failed attempt.
+    if !ready && !w.up { w.failed += 1; return }
+    w.up = ready
+    if ready { w.been = true }
+    w.failed = 0
+    w.since = now
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum OnionState {
+    /// This tab has not reached Tor yet.
+    Starting
+    /// It had, and has to start again.
+    Lost
+    /// The volunteer is gone. Tor waits for another one to carry the same connection.
+    Interrupted
+    /// Tor works, but this community got no address there.
+    Unreachable
+    /// Tor works, and no other member's tab is connected to this one.
+    Alone
+    Met
+}
+
+/// `members` leaves out this member, and `mine` says whether another device of theirs is connected. `failed` counts the
+/// attempts since Tor was last ready, and `seconds` how long it has been ready or gone.
+@derive(Copy, Eq, Show)
+pub struct Onion { pub state: OnionState, pub members: u64, pub mine: bool, pub failed: u64, pub seconds: u64 }
+
+/// Community `at`, as this tab knows it now. `paused`: Tor waits for another volunteer.
+pub fn Homes.onion(h: Homes, at: u64, paused: bool, now: u64) -> Option<Onion> {
+    let i = h.find(at)?
+    let (members, mine) = h.parts[i].peers.company()
+    let w = h.watch
+    let state: OnionState = if !w.been { .Starting } else if !w.up { .Lost } else if paused { .Interrupted }
+        else if h.parts[i].address == 0 { .Unreachable } else if members == 0 { .Alone } else { .Met }
+    .Some(Onion { state, members, mine, failed: w.failed, seconds: (now - std.num.min(now, w.since)) / 1000 })
+}
+
+/// How many other members have a tab connected to this one, and whether another device of this member does.
+fn Peers.company(p: Peers) -> (u64, bool) {
+    let others: Vec<arterial.Id> = []
+    let mine = false
+    for s in p.seats {
+        if p.way(s.id) is .None { continue }
+        if s.member == p.me.id { mine = true } else if !others.contains(s.member) { others.push(s.member) }
+    }
+    (others.len(), mine)
+}
+
+/// `icon` is connecting, connected or waiting. `count` stands in for `label` in a narrow window.
+@derive(std.Json, Eq, Show)
+pub struct OnionWords { pub icon: str, pub label: str, pub count: str, pub title: str, pub detail: str, pub retry: str, pub time: str }
+
+pub fn Onion.words(o: Onion) -> OnionWords {
+    let icon = match o.state { .Starting => "connecting", .Alone | .Met => "connected", _ => "waiting" }
+    let people = if o.members == 1 { "1 other member" } else { "${o.members} other members" }
+    let label = match o.state {
+        .Starting => "Connecting"
+        .Lost => "Reconnecting"
+        .Interrupted => "Interrupted"
+        .Unreachable => "Not reachable"
+        .Alone => "Nobody else here"
+        .Met => people.clone()
+    }
+    let title = match o.state {
+        .Starting => "Connecting to Tor"
+        .Lost => "Tor connection lost"
+        .Interrupted => "Tor connection interrupted"
+        .Unreachable => "Connected to Tor, but not reachable"
+        .Alone => "Connected to Tor"
+        .Met => "Connected to Tor and $people"
+    }
+    let detail = match o.state {
+        .Starting => "This tab hasn’t reached Tor yet. That can take a minute or more. You can use your apps. New messages wait on this device."
+        .Lost => "This tab was connected and is trying to get back. New messages wait on this device."
+        .Interrupted => "The volunteer who carried this connection is gone. Members can’t reach this tab until another one takes over. New messages wait on this device."
+        .Unreachable => "This community got no address on Tor, so its members can’t reach this tab. New messages wait on this device."
+        .Alone => "No other member’s tab is connected to this one. Messages wait until someone else is here."
+        .Met => "${if o.members == 1 { "Another member’s tab is" } else { "Their tabs are" }} connected to this one. Someone who leaves can still count for a minute."
+    }
+    if o.mine && o.state is .Alone | .Met { detail.push(" Another device of yours is connected too.") }
+    let tries = if o.failed == 0 { "" } else if o.failed == 1 { "1 attempt has failed. " } else { "${o.failed} attempts have failed. " }
+    let retry = match o.state {
+        .Starting | .Lost => "${tries}Arterial keeps trying by itself and rests up to 30 seconds after a failure."
+        .Interrupted => "Arterial is looking for another volunteer. If it finds none in two minutes, it connects again from the start."
+        .Unreachable => "It asks for an address again the next time it connects to Tor."
+        .Alone => "Arterial keeps calling the others. Leave this tab open."
+        .Met => ""
+    }
+    let time = "${o.seconds / 60}:${if o.seconds % 60 < 10 { "0" } else { "" }}${o.seconds % 60}"
+    OnionWords {
+        icon, label, title, detail, retry
+        count: if o.state is .Alone | .Met { "${o.members}" } else { "" }
+        time: match o.state { .Starting => "Trying for $time", .Lost => "Lost for $time", .Interrupted => "", _ => "Tor connected for $time" }
+    }
+}

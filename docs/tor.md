@@ -110,6 +110,34 @@ A relay keeps only the descriptor with the highest revision number. `tor/revisio
 - **It hides the exact clock.** It does not hide the time altogether. A relay that knows how large the steps are on average can estimate the seconds since the period began, to about three minutes after one day. It already knows when the upload arrived, so it learns only whether the clock is wrong by much more than that.
 - **Two devices with one meeting address.** They do not share a saved time. A device whose clock is behind is refused until its clock passes the other's last upload. If the other device is gone by then, nobody finds the address meanwhile. That can last as long as the clocks differ, at most about three hours, because no client works with a clock outside the life of the relay list.
 
+## Looking up onion services
+
+The client builds a sorted index of the relays that hold onion descriptors
+the first time it needs a period. This index belongs to the current verified
+relay list. It contains public relay positions and offsets into that list.
+The client keeps at most two periods in memory and drops both on a directory
+change, even if the period number stays the same. A binary search locates
+the first eligible relay. Each address still has its own lookup, descriptor
+verification and circuit choices. Path selection keeps offsets for the best
+eligible group in directory order, with the same weights and family rules.
+
+Run `CHROME=/path/to/chrome tor/check-rings` with the pinned toolchain and
+commit `8a000e87d6c0` in local history. This builds two test-only Wasm modules
+and compares five runs in a disposable Chrome profile. Each batch creates
+6,000 synthetic directory relays and places distinct descriptor names in
+one period. The first lookup pays for the index. The script checks the
+relay totals. The separate placement model checks exact order and coverage.
+This measures CPU work only. It excludes fetching the directory, finding a
+volunteer, building circuits and exchanging messages.
+
+In a five-run Chrome sample, 1, 4, 32 and 128 lookups took median times of
+5.2, 17.5, 141.9 and 570.0 ms before indexing and 4.5, 4.1, 4.0 and 4.4 ms
+afterwards. The larger batches benefit from reusing the index. A first
+lookup still has to place every eligible relay. The independent tests in
+`tor/places_tests.blood` cover 432 placement cases including a deliberately
+stale index. `tor/calls_tests.blood` replaces a directory within a period
+and checks that neither old index survives.
+
 ## The full relay list
 
 A saved list of the real network shows what the client does with one of full size. By hand, and once:
@@ -152,7 +180,9 @@ The Tor client's memory grows to 19 MB. The tab's process needs up to 60 MB more
 - The client asks for compressed documents. It gives up after a minute in which no document grows, and after ten minutes in any case.
 - An open tab replaces its list once, at a random time as dir-spec says, but in the first half of the time standard Tor allows, because a volunteer can be slow or leave. For a list from 1:00 that is between 2:45 and 3:22. If the bridge has no newer one yet, the client asks again after one to three minutes, then after up to ten. `tor/refresh_tests.blood` checks this.
 - Each visit still fetches and checks the signed consensus, authority certificates and bridge. The browser retains up to 16 MiB of accepted public relay microdescriptors in one encrypted IndexedDB record per profile. It binds the record to the profile and network. No private circuit state, relay choices or member addresses are saved in it. A returning client rehashes the documents and skips the microdescriptor download only if every digest in the new signed list is present. Otherwise the same requests go out as on a cold start. This avoids sending a list of missing relays specific to the previous session. A bridge can still distinguish a full download from a hit.
-- Reading starts alongside volunteer discovery. A late read, damaged record or storage failure leaves the normal network path available. `tor/directory_limit_tests.blood` models complete and partial sets, catches selective downloads and checks that only requested documents are retained. `tor/check-list` now reopens the same profile against the same test directory and checks the returning transfer.
+- Reading starts alongside volunteer discovery. An unlocked profile supplies the record even when the volunteer connects first. Once the client has decided which relay details to request, it ignores late reads. Storage failures and damaged records leave the normal network path available. `tor/directory_limit_tests.blood` models complete and partial sets in both orders. It catches selective downloads and a client that discards the record on connection.
+
+`tor/check-list` reopens the same profile against the same signed directory and holds decryption until the client has started. On 29 December 2026, a local replay of the December 13 archive passed in Chrome and Firefox. Chrome received 2,287,647 bytes on first use and 1,246,670 on return. Firefox received 2,174,585 and 1,251,658 bytes. Both supplied 4,736,094 decrypted bytes from the profile. The test uses a local bridge and volunteer and measures transfer through the client. Public network latency and the chance of a match across directory updates remain unmeasured.
 
 ### Returning profile experiment
 
@@ -246,7 +276,8 @@ web/check tor hidden
 
 The wire references are Snowflake [v2.15.5](https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/snowflake/-/tree/v2.15.5) (`common/messages/client.go`, `common/encapsulation`, `client/lib/snowflake.go`, `server/lib/http.go`, `server/lib/snowflake.go` and `proxy/lib/snowflake.go`), [kcp-go v5.6.72](https://github.com/xtaci/kcp-go/blob/v5.6.72/kcp.go) and [smux v1.5.57](https://github.com/xtaci/smux/tree/v1.5.57) (`frame.go`, `session.go`, `stream.go`).
 
-- `web/snow.blood` makes the version 1.0 poll, checks the nested answer, replaces a failed volunteer and ignores retired callbacks. JavaScript makes the browser's SDP, calls fetch and WebRTC, moves bytes and supplies time.
+- `web/snow.blood` makes the version 1.0 poll, checks the nested answer, replaces a failed volunteer and ignores retired callbacks. JavaScript makes the browser's SDP, calls fetch and WebRTC, moves bytes and supplies time and jitter.
+- If the first poll explicitly reports an empty pool, the client can start its second attempt after a random 1–2 s instead of waiting out the usual 10 s interval. This only applies to an HTTP 200 reply with the reference broker's empty-pool error, no answer and no visible `Retry-After`. Malformed replies, timeouts, failed connections and replacement volunteers keep the normal pace. Only one attempt runs at a time. The third attempt cannot start before 20 s from the first. This moves one request earlier. A volunteer arriving between the early retry and the old 10 s mark can therefore be missed until the third attempt.
 - `tor/snowflake.blood` opens one smux v2 stream for the tab. It starts with 256 KiB of credit, reports consumption every 64 KiB and sends a keepalive every ten seconds. KCP uses a 128-packet window, selective and cumulative acknowledgments, a zero-window probe, and repeats data after a wait that follows the measured round trip as in RFC 6298 and doubles each time. The tab checks deadlines on I/O and on its one-second tick. The first wait of 3 s and the least of 500 ms are its own. It has no congestion control, like both reference peers: the data channel and the volunteer's link to the bridge pace the bytes themselves. Bytes get lost when the volunteer changes, and those are sent again at once. A crowded bridge drops packets, and an answer to a later one shows that. It refuses more than 8 MiB of queued link data.
 - A replacement starts with the same Turbo Tunnel token and client ID. It discards an incomplete outer chunk, keeps the KCP conversation and partial smux frames and repeats outstanding segments. It does not restart TLS or Tor. A prolonged outage can still end the session, for example when the signed relay list expires.
 - `tor/check-snow` tests the server directly over its WebSocket with losses, repeats and reordered outbound datagrams. It also tests a wrong bridge fingerprint and a Chrome fetch. The desktop uses the volunteer. Neither check contacts public infrastructure.
@@ -261,7 +292,7 @@ What a tab behind a home router needs, from the reference client, broker and pro
 | --- | --- | --- |
 | An address the volunteer can send to | On the first attempt sends the offer as soon as STUN finds a public UDP mapping. Retries gather all candidates for up to 5 s. | `web/check-offer` in Chrome and Firefox, `web/snow_tests.blood` |
 | A volunteer that suits the router | Claims an open router first. After a volunteer that could not be reached it says `unknown` and gets one that everybody can reach. If there is none, it takes any again. Only the last step differs from the reference | Both |
-| Time | 15 s for the broker, 10 s to connect, 10 s between the starts of two tries, 90 s for the first volunteer | `web/snow_tests.blood`, `web/reconnect_tests.blood` |
+| Time | 15 s for the broker, 10 s to connect, normally 10 s between tries with one early retry for an empty pool, 90 s for the first volunteer | `web/snow_tests.blood`, `web/reconnect_tests.blood` |
 | Slow lines | Repeats follow the round trip, which is measured afresh for each volunteer. While there is none, no relay is blamed for silence (`tor/refresh_tests.blood`). On a simulated line of 100 kB/s and 300 ms each way, 600 kB took 6.5 s and 615 kB on the wire. With the earlier fixed 500 ms it took 51 s and 9.8 MB, and at 30 kB/s it did not finish in 200 s | `tor/patience_tests.blood` |
 | More than one STUN server | Asks two for each try and others for the next | `web/network_tests.blood` |
 

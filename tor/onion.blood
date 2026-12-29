@@ -27,7 +27,7 @@ fn int8(n: u64) -> [u8; 8] {
 }
 
 /// When a descriptor is valid, and the random value that places it, both from the consensus.
-@derive(Copy)
+@derive(Copy, Eq)
 struct Period { number: u64, minutes: u64, random: [u8; 32] }
 
 /// `shared` is the network's random value, if the consensus has it.
@@ -78,33 +78,48 @@ fn descriptor_place(blinded: [u8; 32], replica: u64, period: Period) -> [u8; 32]
     sha3(["store-at-idx", blinded, int8(replica), int8(period.minutes), int8(period.number)])
 }
 
-/// Every relay that stores descriptors, in the order of its place. Relays of weight 0 belong here too.
-fn ring_of(relays: Vec<Relay>, period: Period) -> Vec<([u8; 32], Relay)> {
-    let ring: Vec<([u8; 32], Relay)> = []
-    for relay in relays { if relay.hsdir { ring.push((relay_place(relay, period), relay)) } }
-    ring.sort_by { a, b => a.0.cmp(b.0) }
-    ring
+/// One index into the accepted relay list per publication period. It contains
+/// no addresses being looked up. Relays of weight zero belong here too.
+struct RelayRing { period: Period, slots: Vec<([u8; 32], u64)> }
+
+fn RelayRing.build(relays: Vec<Relay>, period: Period) -> RelayRing {
+    let slots: Vec<([u8; 32], u64)> = []
+    for i in 0..relays.len() {
+        if relays[i].hsdir { slots.push((relay_place(relays[i], period), i)) }
+    }
+    slots.sort_by { a, b => a.0.cmp(b.0) }
+    RelayRing { period, slots }
+}
+
+fn ring_for(mut rings: Vec<RelayRing>, relays: Vec<Relay>, period: Period) -> u64 {
+    if rings.find_index({ r => r.period == period }) is .Some(i) { return i }
+    if rings.len() == 2 { let _ = rings.try_remove(0) }
+    rings.push(RelayRing.build(relays, period))
+    rings.len() - 1
 }
 
 /// Walks the ring once from `place` and returns the first `spread` relays that are not in `chosen`.
-fn followers(ring: Vec<([u8; 32], Relay)>, place: [u8; 32], spread: u64, chosen: Vec<Relay>) -> Vec<Relay> {
+fn RelayRing.followers(ring: RelayRing, relays: Vec<Relay>, place: [u8; 32], spread: u64, chosen: Vec<Relay>) -> Vec<Relay> {
     let out: Vec<Relay> = []
-    let start = ring.find_index({ r => r.0.cmp(place) is .Greater | .Equal }) ?? 0
-    for step in 0..ring.len() {
+    let (start, end) = (0u64, ring.slots.len())
+    while start < end {
+        let mid = start + (end - start) / 2
+        if ring.slots[mid].0.cmp(place) is .Less { start = mid + 1 } else { end = mid }
+    }
+    for step in 0..ring.slots.len() {
         if out.len() == spread { break }
-        let relay = ring[(start + step) % ring.len()].1
+        let relay = relays[ring.slots[(start + step) % ring.slots.len()].1]
         if !chosen.contains(relay) && !out.contains(relay) { out.push(relay) }
     }
     out
 }
 
 /// The relays for each replica of a descriptor. A relay counts for the first replica that reaches it.
-fn replicas(relays: Vec<Relay>, blinded: [u8; 32], period: Period, params: Map<str, u64>, spread: u64) -> Vec<Vec<Relay>> {
-    let ring = ring_of(relays, period)
+fn RelayRing.replicas(ring: RelayRing, relays: Vec<Relay>, blinded: [u8; 32], params: Map<str, u64>, spread: u64) -> Vec<Vec<Relay>> {
     let chosen: Vec<Relay> = []
     let out: Vec<Vec<Relay>> = []
     for replica in 1..std.num.clamp(params.lookup("hsdir_n_replicas") ?? 2, 1, 16) + 1 {
-        let found = followers(ring, descriptor_place(blinded, replica, period), spread, chosen)
+        let found = ring.followers(relays, descriptor_place(blinded, replica, ring.period), spread, chosen)
         for relay in found { chosen.push(relay) }
         out.push(found)
     }
@@ -112,17 +127,17 @@ fn replicas(relays: Vec<Relay>, blinded: [u8; 32], period: Period, params: Map<s
 }
 
 /// The relays that must be given the descriptor, replica by replica.
-fn holders(relays: Vec<Relay>, blinded: [u8; 32], period: Period, params: Map<str, u64>) -> Vec<Relay> {
+fn RelayRing.holders(ring: RelayRing, relays: Vec<Relay>, blinded: [u8; 32], params: Map<str, u64>) -> Vec<Relay> {
     let spread = std.num.clamp(params.lookup("hsdir_spread_store") ?? 4, 1, 128)
     let out: Vec<Relay> = []
-    for found in replicas(relays, blinded, period, params, spread) { for relay in found { out.push(relay) } }
+    for found in ring.replicas(relays, blinded, params, spread) { for relay in found { out.push(relay) } }
     out
 }
 
 /// The relays to ask for the descriptor, nearest first in each replica, replicas interleaved.
-fn responsible(relays: Vec<Relay>, blinded: [u8; 32], period: Period, params: Map<str, u64>) -> Vec<Relay> {
+fn RelayRing.responsible(ring: RelayRing, relays: Vec<Relay>, blinded: [u8; 32], params: Map<str, u64>) -> Vec<Relay> {
     let spread = std.num.clamp(params.lookup("hsdir_spread_fetch") ?? 3, 1, 128)
-    let found = replicas(relays, blinded, period, params, spread)
+    let found = ring.replicas(relays, blinded, params, spread)
     let out: Vec<Relay> = []
     for step in 0..spread {
         for replica in found { if step < replica.len() { out.push(replica[step]) } }

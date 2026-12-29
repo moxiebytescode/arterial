@@ -9,19 +9,57 @@ Run `./web/bundle` from the project root. Open `build/arterial.html` in recent d
 1. Select **Create**. Enter a community name such as The Lab and your display name, for example Ada. Choose a password of at least 12 characters or select **Generate password**. Save the generated value before continuing. Each click uses 32 fresh random bytes. The clipboard may retain copied text. On a compatible HTTPS hostname or localhost you can also choose **Use a passkey or security key**. See [local storage](#local-storage) for requirements.
 2. Select **Create community**. You can start alone. Every member’s tab keeps a [mailbox](#every-tab-helps) in its encrypted profile. Locking or closing the tab stops it from helping. The question mark in the system bar opens the desktop guide. Each app’s question mark opens its own guide. Close Help with Escape.
 3. Choose **+ Invite** in Chat or Directory, enter a guest display name such as Grace and select **Create private invite**. This adds a member. If another invite takes the same place, the page tells you to invite again. Arterial does no name lookup and sends no notification. Share privately using **Link**, **Code** or **QR Code**. Anyone with it can join as Grace. The inviter makes and keeps that guest’s keys.
-   - **Link** opens Join for confirmation on a secure hosted page for both Standard and Tor. Opening a hosted Tor invite loads the site before Tor starts. The private code follows `#join=` and is removed from the address bar on load. Anyone who sees the full link can use it. Some messaging apps truncate long links.
+   - **Link** opens Join for confirmation on a secure hosted page for both Standard and Tor. Opening a hosted Tor invite loads the site before Tor starts. The private code follows `#join=` and is removed from the address bar on load. Anyone who sees the full link can use it. If Messages splits the link, choose **Code**. Use **Copy Join page** and send that address first. Use **Copy code** and send the code privately in a separate message. The guest opens the page and pastes the code.
    - **Code** works in every build. Paste it into Join. If needed, send the whole code privately as a text file.
    - **QR Code** cycles through the invite in parts. On a nearby device open Join → Scan QR Code and allow camera access. Hold steady until the preview appears. Missed frames repeat. Camera images stay on the device.
    - To try both sides locally, keep the creator tab unlocked and choose **join in a new tab** after copying. Paste the invite, check the community and name, and choose a separate password or key. Select **Join community**. On later visits use **Unlock** at the same address in the same browser profile.
-   - For a different guest use **Invite someone else**. For the same guest use **Invite → View existing invites**. At capacity **Invites** opens the saved invites directly. Each of the seven guests has a separate invite.
+   - For a different guest use **Invite someone else**. For the same guest, open **Saved invites** in Chat or Directory on the profile that made the invite. Choose their name and select **Copy code**. This uses their existing membership. At capacity **Invites** opens the saved invites directly. Each of the seven guests has a separate invite.
 4. From the desktop, open **Chat** and choose **#general**. Send a room message or choose a person under **Direct messages**. Directory listings are optional. Try closing Grace’s tab and sending a small attachment from Ada. Keep Ada open. In a new tab choose **Unlock** and enter Grace’s password. If several profiles match, choose by display name and community. Open the room, choose **Download**, save the encrypted attachment and compare its digest via **Files → Open encrypted → File details**. Tabs in one browser profile at the same origin use BroadcastChannel. Sharing a static HTML address by itself gives another device no connection to the mailbox.
 5. To connect another device in a Standard community, both members open **Pair trusted devices**. Both accept IP exposure. Exchange the offer and answer privately, and repeat after reload. By default WebRTC uses no external discovery service. For separate networks, both members can check **Try across the internet** before creating or applying the offer. This contacts Cloudflare STUN at `stun.cloudflare.com:3478` over UDP and may include a public address in the codes. Share them only through a trusted private channel. Chat and files use the resulting direct channel. There is no relay fallback for restrictive NAT or blocked UDP. Disconnecting clears both permissions. A volunteer from outside the community can also hold mail: give them the roster ticket from **Connections → Add a backup mailbox**. They paste it in **Join** and choose **Host mailbox**.
 6. Open an app from the labeled dock. Hover or use keyboard focus to see its purpose. One window is visible at a time. Drag its title bar on desktop, maximize it, or use the monitor button in the dock to return home. Minimize keeps the current tool ready. Closing it clears the tool selection. Press the heartbeat in the system bar to open **Pulse** and again to put it away. It shows the connection and the sent, received and queued messages for the selected chat or all conversations. The heart responds to mailbox replies. **Pause** stops animation while counts continue. **Settings** controls the same preference. Pulse also respects reduced motion.
 7. Use **Connections → Community directories → Copy listing** to share a public community name and key. **Show listing** reveals the signed text without changing the import field. Anyone can assemble a plain text directory of these signed lines, including on a static site. Paste one line per entry and choose **Add listings**. Verified entries appear by name. Only rejected lines stay in the input. Use **Copy key** or **Show key** to compare a saved workspace key. If copying is blocked, the value opens selected for manual copying. **Forget** removes the listing from this profile. No memberships, private tickets or contact data are in this format. A listing does not grant access. Compare keys independently and request a private ticket. Automatic federation and recovery are open design questions.
 
+### Invite a friend while you’re both online
+
+Use throwaway profiles. The inviter creates and retains the guest’s keys and can read and send messages as the guest. Members cannot be removed. The 15-minute limit applies to the link only. A saved membership survives expiry and disconnects.
+
+1. In Chat or Directory choose **+ Invite → Invite a friend**. Send the short link privately or let your friend scan the single QR code through **Join → Scan QR Code**. A local HTML file offers only the QR. Keep your tab open and unlocked. **Wait in background** hides the code. Reopen it through **+ Invite → Resume friend invite**.
+2. Your friend opens the link, enters their display name and chooses **Request to join**. Both screens show three words. Have your friend read them back on a call or chat you already trust. The display name alone proves nothing.
+3. Approve only if all three words match in order. Otherwise choose **Decline** and start again. Approval creates the membership immediately. If delivery fails after approval, check **Saved invites** before creating another one.
+4. Your friend checks the community and name in Join and saves a separate profile. When the creator invites someone in Standard, choose **Connect to guest** and have the guest check **Join and connect to the creator**. The invitation channel closes after delivery.
+
+Standard requires an online build, uses EMQX for signaling and Cloudflare STUN, and exposes IP addresses. Direct connections can fail on restrictive networks. Tor invitations use a temporary onion service on the configured Tor network. Both sides need compatible builds. Use the saved invite flow above if you cannot be online together.
+
+### Resend a Tor invite to its original recipient
+
+On the hosted site open **Chat → Saved invites**, select the person and choose **Make 15-minute link**. The button is above the format choices, even when Code is selected. A local file offers a 15-minute QR code. Only a profile that holds the saved invite and still manages the community can share it.
+
+Send the link privately. The recipient opens it and chooses **Request invite**. Compare all three words with the original recipient over a separate trusted channel. Approve only if they match. This sends the same membership and keys. It adds no new member and cannot revoke a previous copy. Use **Invite a friend** for someone new.
+
+Keep both tabs open and unlocked. The website loads from its host before Tor connects. The 15-minute transfer uses Tor and never uses the Standard invitation broker. If time runs out, make another link for the same person.
+
 ### Using several devices
 
-A member or admin can join with the same invite on up to three devices at once. The creator uses one.
+Use up to three devices for the same identity, including the creator. A member or admin can still reuse a personal invite.
+
+1. Open the community on the original device and choose **Connections → Link a device → Link with one QR code**.
+2. On the phone open the same site, choose **Join → Scan QR Code**, scan once and tap **Connect to desktop**. You can choose **Wait in background** on the desktop. Leave its tab open and unlocked in this community. **Pairing · Show QR** brings back the same code.
+3. When the desktop approval window appears, compare the codes on the two screens. Only choose **Codes match · Approve** on the original device if they match exactly. Otherwise close the link and start again.
+4. On **Finish linking this device**, check the community and your name. Choose **Use an existing passkey** if the phone can use your Arterial passkey. Otherwise choose a password or create a new passkey and select **Save profile and open**. Use **Unlock** on later visits.
+
+The phone saves its own profile. A passkey must support PRF and cannot already belong to a local profile. Pairing does not transfer a passkey.
+
+Live links expire after five minutes. Tor communities need both devices connected through Tor.
+Standard uses a direct WebRTC connection and shares your IP with the other device, EMQX and Cloudflare STUN.
+If the connection fails, reopen **Link a device → Use offline transfer**. Paste the encrypted code into Join on the phone.
+Choose **Show link key** on the original device and type the key into the phone.
+Never send the key alongside the encrypted code.
+
+This makes a separate profile for this one community. Manage rooms, invitations and admins on the original device.
+Only link a fully trusted device. Anyone who gets the encrypted code and link key can reuse your identity.
+Closing the screen after five minutes does not invalidate a saved copy. There is no remote revocation.
+
+Tor devices look for each other automatically. In Standard, pair the devices through Connections.
 Connect each to the same community and wait for the notice on each. In Standard, pair each with
 the same helper. From then on they show new messages, including your own. Each keeps its earlier
 history, drafts and read marks to itself. Reconnect each within a week to catch up.
@@ -289,7 +327,11 @@ question mark beside each explains its privacy risks. Selecting Tor or previewin
 does not start a connection. **Create** saves the community locally. **Join**
 saves the invite and profile locally. The page then shows **Connecting to Tor**
 with elapsed time. **Continue while connecting** opens the workspace while Tor
-keeps trying. Reopen the saved profile with **Unlock** if you close the tab.
+keeps trying. The onion at the top then says how that goes. Press it for more: whether
+Tor was reached, how many attempts failed, how many other members are connected, or
+that the connection was lost. Reopen the saved profile with **Unlock** if you close the tab.
+Both screens distinguish finding a Snowflake volunteer, starting Tor and waiting between attempts.
+**Retry Tor** ends an in-progress attempt and uses the normal retry delay. It cannot disconnect a working route.
 Reaching other members still requires Tor. There is no Standard fallback.
 
 `web/web_tests.blood` models both actions and catches a preselected network
@@ -538,7 +580,7 @@ The creator chooses **Connect to guest** and keeps the tab open. Within two minu
 
 Each pair derives a separate signaling key from its existing shared key. Each side authenticates encrypted, direction-bound setup messages, requiring its fresh random challenge before accepting SDP. The broker subscription ends on connection, timeout or cancellation. Chat and file packets never use MQTT. If discovery fails, retry or exchange codes manually.
 
-**Make 2-minute link** is available under Link for Standard communities in the hosted online build. Keep the invitation open while the guest opens the short URL and chooses **Retrieve private invite**. Both browsers contact the test broker. The random secret stays in the fragment and the response is encrypted for its holder. Closing the dialog, switching formats or expiry stops new replies. Anyone with the link during that time can take the invite. Expiry cannot revoke a code already received. Use the full link or code for asynchronous delivery.
+**Make 15-minute link** is available under Link for Standard communities in the hosted online build. Keep the invitation open while the guest opens the short URL and chooses **Retrieve private invite**. Both browsers contact the test broker. A community with admins works the same way. An invite above 200,000 characters gets no live link. The random secret stays in the fragment and the response is encrypted for its holder. Closing the dialog, switching formats or expiry stops new replies. The limit also counts time while the computer sleeps. Anyone with the link during that time can take the invite. Expiry cannot revoke a code already received. Use the full link or code for asynchronous delivery.
 
 ### Remember a Standard connection
 

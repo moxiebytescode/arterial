@@ -8,18 +8,52 @@ const PORT = 80;
 // `changed` runs whenever Tor becomes ready or is lost. web/static/peers.js sets `heard(what, line,
 // bytes)`, which gets the events 1 to 5 and 7 of tor/wasm/exports.blood, and 0 once a second.
 let torLine = null;
+function newTorLine(carrier) {
+  const line = {up:false,paused:false,carrier,changed:new Set(),heard() {}};
+  line.client = torClient(torNetwork,carrier,ready => {
+    line.up = ready;
+    line.paused = false;
+    for (const hears of line.changed) hears(ready);
+  },(kind,id,data) => {
+    if (!line.invite?.receive(kind,id,data)) line.heard(kind,id,data);
+  }, paused => {
+    line.paused = paused;
+    line.onPause?.();
+  });
+  return line;
+}
+
+// Only the receiving tab has a caller-only link. While the user saves the
+// verified ticket, retain its entry connection without any pairing callbacks.
+// Replacing the preview, leaving the page or losing the link ends the hold.
+let pendingTor;
+function discardTor() {
+  const pending = pendingTor;
+  if (!pending) return;
+  pendingTor = null;
+  clearTimeout(pending.timer);
+  pending.line.client.end();
+}
+function holdTor(line,ticket) {
+  discardTor();
+  const drop = () => { if (pendingTor?.line === line) discardTor(); };
+  line.changed.add(drop);
+  line.onPause = drop;
+  pendingTor = {line,ticket,start:performance.now(),timer:setTimeout(drop,120000)};
+}
+function takeTor(ticket) {
+  if (!pendingTor) return;
+  const {line,ticket:expected,start,timer} = pendingTor;
+  pendingTor = null;
+  clearTimeout(timer);
+  line.changed.clear();
+  line.onPause = null;
+  const elapsed = BigInt(Math.ceil(performance.now()-start));
+  if (!torLine && !stopped && line.up && !line.paused && line.client.takePair(ticket === expected,elapsed)) torLine = line;
+  else line.client.end();
+}
 function torOpen(changed) {
-  if (!torLine) {
-    const line = torLine = {up:false,paused:false,changed:new Set(),heard() {}};
-    line.client = torClient(torNetwork,snowflake(torNetwork,globalThis.RTCPeerConnection),ready => {
-      line.up = ready;
-      line.paused = false;
-      for (const hears of line.changed) hears(ready);
-    },(...event) => line.heard(...event), paused => {
-      line.paused = paused;
-      line.onPause?.();
-    });
-  }
+  torLine ??= newTorLine(snowflake(torNetwork,globalThis.RTCPeerConnection));
   torLine.changed.add(changed);
   return torLine;
 }
@@ -50,6 +84,7 @@ function torClient(config, carrier, changed, heard, paused) {
   const now = () => BigInt(Date.now());
   const dialer = call("app_dialer_open");
   let current = null, live = null, timer, ended = false;
+  let stage = "";
   function step(what, n = 0) {
     if (stopped) return live?.drop();
     clearTimeout(timer);
@@ -58,6 +93,7 @@ function torClient(config, carrier, changed, heard, paused) {
     if (stopped) return live?.drop();
     if (wait >= 0) timer = setTimeout(step,wait,0);
     const [order,which] = decoded(30).split(" ");
+    if (order) stage = order;
     if (order === "dial") live = attempt(Number(which));
     else if (order === "start") live.start();
     else if (order === "up") {
@@ -71,8 +107,14 @@ function torClient(config, carrier, changed, heard, paused) {
   function attempt(n) {
     let tor, handle, gone = false;
     const profile = vault;
-    let savedRelays = empty;
-    loadRelayRecord(profile).then(data => { if (!gone && !handle && data) savedRelays = data; }).catch(() => {});
+    // Disk and the volunteer race. Deliver the result once both the client and
+    // the read are ready. Blood ignores it once directory requests are decided.
+    let savedRelays;
+    if (profile) loadRelayRecord(profile).catch(() => empty).then(data => {
+      if (gone || stopped || profile !== vault) return;
+      if (handle) invoke("tor_prepare_relays",handle,data ?? empty);
+      else savedRelays = data ?? empty;
+    });
     const lost = () => { if (!gone) step(3,n); };
     const usable = () => !gone && current === self;
     const bytes = (p,size) => new Uint8Array(tor.memory.buffer, p >>> 0, size);
@@ -125,8 +167,8 @@ function torClient(config, carrier, changed, heard, paused) {
       tor.__wasm_call_ctors?.();
       handle = invoke("tor_start",utf8.encode(config),random(32),now());
       if (!handle) return lost();
-      invoke("tor_prepare_relays",handle,savedRelays);
-      savedRelays = empty;
+      if (savedRelays) invoke("tor_prepare_relays",handle,savedRelays);
+      savedRelays = undefined;
     }
     const link = carrier({
       opened: () => step(1,n),
@@ -140,6 +182,7 @@ function torClient(config, carrier, changed, heard, paused) {
       lost
     });
     const self = {
+      lost,
       start: () => { start().catch(lost); },
       tick() { link.tick(); if (handle && !gone && !invoke("tor_receive",handle,empty,now())) lost(); },
       drop() {
@@ -161,11 +204,26 @@ function torClient(config, carrier, changed, heard, paused) {
   });
   const ask = (...args) => current?.ask(...args) || 0;
   return {
+    get stage() {
+      if (ended || current) return "";
+      if (stage === "drop") return "Waiting before the next attempt";
+      return stage === "start" ? "Starting Tor through the volunteer" : "Looking for a Snowflake volunteer";
+    },
+    get canRetry() { return !ended && !current && (stage === "dial" || stage === "start"); },
+    retry() {
+      // Report the active attempt lost. Blood closes it once and schedules the usual backoff.
+      if (this.canRetry) live?.lost();
+    },
     // Returns the number of the hosted address. The other calls take it. 0n: it is not hosted.
     host: (seed, factor, callers, saved, at) => ask("tor_host",seed,factor,PORT,callers,saved,at) || 0n,
     callers: (address, keys) => ask("tor_callers",address,keys),
     // Returns the line, or 0n when nothing can be dialed now.
     dial: (address, key, factor) => ask("tor_dial",address,key,factor,PORT,now()) || 0n,
+    invite: (seed,factor,caller) => ask("tor_invite",seed,factor,caller,PORT,now()) || 0n,
+    endInvite: address => ask("tor_end_invite",address),
+    pair: (seed,key,factor) => ask("tor_pair",seed,key,factor,PORT,now()) || 0n,
+    finishPair: line => !!ask("tor_finish_pair",line,now()),
+    takePair: (same,elapsed) => !!ask("tor_take_pair",Number(same),elapsed,now()),
     send: (line, bytes) => !!ask("tor_send",line,bytes),
     pause: (line, on) => ask("tor_pause",line,on),
     close: line => ask("tor_close",line),

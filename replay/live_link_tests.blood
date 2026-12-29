@@ -1,0 +1,198 @@
+/// Live links for real invites, against a model that knows nothing of formats, prefixes or records. A link may
+/// carry a personal invite to a Standard community, up to a size. Whoever makes a link must be able to serve it, and
+/// the receiver must show exactly the invite that was shared, before and after the community's first admin.
+namespace arterial.replay
+
+const TICKETS: [Shared; 15] = [
+    .New(false), .New(true), .Saved(false), .Saved(true), .OfAdmin, .OnTor(false), .OnTor(true), .Host(false), .Host(true)
+    .Creator(false), .Creator(true), .Cut, .Forged, .Long, .Unknown
+]
+
+@derive(Copy, Eq, Hash, Show)
+enum Shared {
+    /// Made before or after the first admin.
+    New(bool)
+    /// Made before the first admin. Taken from the creator's saved invites then, or once there is one.
+    Saved(bool)
+    /// Made by an admin who is not the creator.
+    OfAdmin
+    OnTor(bool)
+    Host(bool)
+    /// The creator's own record, which is not an invite.
+    Creator(bool)
+    Cut
+    /// It says Standard, and nobody signed that.
+    Forged
+    /// A good invite above the size limit.
+    Long
+    Unknown
+}
+
+fn Shared.is_fit(t: Shared) -> bool { t is .New(_) | .Saved(_) | .OfAdmin }
+
+@derive(Copy, Eq, Hash, Show)
+struct Handover {
+    /// The invite on the sender's screen, and whether it has the button for a link.
+    open: Option<Shared> = .None
+    offered: bool = false
+    /// The invite that the receiver sees.
+    seen: Option<Shared> = .None
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum HandoverAct {
+    Open(Shared)
+    /// The receiver asks, and the sender serves what is open.
+    Ask
+    /// Someone else who has the link answers with this.
+    Answer(Shared)
+}
+
+@derive(Copy) struct Links {}
+impl verify.Named<HandoverAct> for Links { fn action_name(_m: Self, a: HandoverAct) -> str { "$a" } }
+impl verify.Model<Handover, HandoverAct> for Links {
+    fn init(_m: Self, mut out: Vec<Handover>) { out.push(Handover {}) }
+    fn actions(_m: Self, s: Handover, mut out: Vec<HandoverAct>) {
+        if s.open.is_none() { for t in TICKETS { out.push(.Open(t)) } }
+        else if s.seen.is_none() {
+            out.push(.Ask)
+            for t in TICKETS { out.push(.Answer(t)) }
+        }
+    }
+    fn step(_m: Self, s: Handover, a: HandoverAct) -> Option<Handover> {
+        .Some(match a {
+            .Open(t) => Handover { open: .Some(t), offered: t.is_fit() }
+            .Ask => Handover { seen: if s.offered { s.open } else { .None }, ..s }
+            .Answer(t) => Handover { seen: if t.is_fit() { .Some(t) } else { .None }, ..s }
+        })
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum LinkSlip {
+    Nothing
+    /// The receiver goes by the prefix, as it did when no community had an admin.
+    OldPrefix
+    /// Either side forgets one of the rules.
+    AnyTransport
+    AnySize
+}
+
+struct Sharing { tickets: Vec<(Shared, Vec<u8>, str)>, slip: LinkSlip, state: Handover }
+
+fn Sharing.text(d: Sharing, t: Shared) -> Vec<u8> {
+    for (kind, text, _) in d.tickets { if kind == t { return text.clone() } }
+    []
+}
+
+fn Sharing.fits(d: Sharing, text: [u8]) -> bool {
+    provide { Toy(true) } {
+        if arterial.mailbox.fits_live(text, NETWORK) { return true }
+        let .Ok(p) = try arterial.mailbox.preview(text, NETWORK) else { return false }
+        !p.volunteer && ((d.slip is .AnyTransport && p.onion) || (d.slip is .AnySize && text.len > arterial.mailbox.MAX_LIVE))
+    }
+}
+
+/// What the page previews for an answer. `.None` too if it is not the invite of the expected person.
+fn Sharing.take(d: Sharing, t: Shared) -> Option<Shared> {
+    let text = d.text(t)
+    if !arterial.web.live_invite(true, true, 1) || !d.fits(text) { return .None }
+    if d.slip is .OldPrefix && !text.view_of().starts_with("arterial-rooms-1.") { return .None }
+    let .Ok(p) = try { provide { Toy(true) } { arterial.mailbox.preview(text, NETWORK)? } } else { return .None }
+    for (kind, exact, name) in d.tickets { if exact == text && p.name == name && p.community == "Lab" { return .Some(kind) } }
+    .None
+}
+
+impl verify.Sut<Handover, HandoverAct> for Sharing {
+    fn reset(mut d: Self) { d.state = Handover {} }
+    fn apply(mut d: Self, a: HandoverAct) fails { verify.Refused } {
+        match a {
+            // `tor` is false for every invite here: the signed record alone must keep Tor away from the broker.
+            .Open(t) => { d.state = Handover { open: .Some(t), offered: arterial.web.invite_links(true, false, d.fits(d.text(t))) == 2 } }
+            .Ask => if d.state.offered && d.state.open is .Some(t) { d.state.seen = d.take(t) }
+            .Answer(t) => { d.state.seen = d.take(t) }
+        }
+    }
+    fn observe(d: Self) -> Handover { d.state }
+}
+
+/// The invite that `from` holds for `slot`, as Share shows it.
+fn Cast.invite_text(c: Cast, from: str, slot: u64) -> Vec<u8> fails { arterial.mailbox.Unwelcome, arterial.port.Unavailable } {
+    let files = std.hot.box_new<Disk>(c.disks.lookup(from) ?? Disk.empty())
+    let text = provide { Toy(true), DiskStore(files, .Nothing) } { c.tab(from)?.invitation(slot)? }
+    let _ = std.hot.box_into_inner<Disk>(files)
+    text
+}
+
+fn Cast.saved(c: Cast, who: str, entry: str) -> Vec<u8> { (c.disks.lookup(who) ?? Disk.empty()).files.lookup(entry) ?? [] }
+
+fn sharing() -> Sharing needs { std.test.Asserts } fails { arterial.mailbox.Unwelcome, arterial.port.Unavailable, std.Malformed, std.NotFound } {
+    let out: Vec<(Shared, Vec<u8>, str)> = []
+    let c = cast()?
+    out.push((.Saved(false), c.invite_text("Ada", 2)?, "Grace"))
+    out.push((.New(false), c.invite_text("Ada", 4)?, "Max"))
+    out.push((.Host(false), c.saved("Ada", "host"), ""))
+    out.push((.Creator(false), c.saved("Ada", "ticket"), "Ada"))
+    assert c.play("Ada", .Appoint { who: 1, on: true }) == "ok"
+    assert c.hear("Grace", "Ada") == "ok"
+    out.push((.Saved(true), c.invite_text("Ada", 3)?, "Dee"))
+    assert c.play("Ada", .Invite("River")) == "ok"
+    out.push((.New(true), c.invite_text("Ada", 5)?, "River"))
+    out.push((.Host(true), c.saved("Ada", "host"), ""))
+    out.push((.Creator(true), c.saved("Ada", "ticket"), "Ada"))
+    assert c.hear("Grace", "Ada") == "ok"
+    assert c.play("Grace", .Invite("Sky")) == "ok"
+    let good = c.invite_text("Grace", 6)?
+    out.push((.OfAdmin, good.clone(), "Sky"))
+    out.push((.Cut, std.slice.to_vec(good[..good.len() - 40]), "Sky"))
+    out.push((.Unknown, joined("arterial-admins-2.", good[MAGIC.len() + 1..]), "Sky"))
+    // The charter with one bit of its signature turned.
+    let bytes = unbase64(std.text.from_utf8_lossy(good[MAGIC.len() + 1..]))
+    let t = raw(c.tab("Grace")?.packet())?
+    let at: u64 = 0
+    for i in 0..bytes.len() - 32 { if bytes[i..i + 32] == t.charter.signature[..32] { at = i } }
+    assert at > 0
+    bytes[at] = bytes[at] ^ 1
+    out.push((.Forged, std.bytes.of_str("$MAGIC.${std.enc.base64_str(bytes, .Standard)}"), "Sky"))
+
+    // Two admins fill their chains while the creator is away.
+    let long = cast_with_admins()?
+    for name in ["Lee", "Kit", "Bo", "Pat"] { assert long.play("Grace", .Invite(name.clone())) == "ok" }
+    assert long.hear("Dee", "Grace") == "ok"
+    for (who, count) in [("Grace", 12u64), ("Dee", 16)] {
+        assert long.play(who, .Room { room: "", title: "of $who", mask: 15 }) == "ok"
+        let room = long.board(who)?.rooms.find({ r => r.name == "of $who" }) ?? fail std.NotFound {}
+        for i in 1..count {
+            assert long.play(who, .Room { room: room.id.hex(), title: "", mask: if i % 2 == 0 { 15 } else { 7 } }) == "ok"
+        }
+    }
+    long.meet(["Grace", "Dee"])
+    let text = long.invite_text("Grace", 5)?
+    out.push((.Long, text, "Lee"))
+
+    let tor = cast(NETWORK)?
+    out.push((.OnTor(false), tor.invite_text("Ada", 2)?, "Grace"))
+    assert tor.play("Ada", .Appoint { who: 1, on: true }) == "ok"
+    out.push((.OnTor(true), tor.invite_text("Ada", 3)?, "Dee"))
+    Sharing { tickets: out, slip: .Nothing, state: Handover {} }
+}
+
+test "a live link brings the exact invite that was shared, with and without admins" {
+    let spec = verify.spec<Links, Handover, HandoverAct>(Links {})
+    let space = spec.explore(.{ name: "live links", deadlock: false })
+    let d = sharing()?
+    // Every kind is there, and what must be refused for size or transport is otherwise a good invite.
+    for t in TICKETS { assert !d.text(t).is_empty() }
+    for t in TICKETS {
+        let seen = (try { provide { Toy(true) } { arterial.mailbox.preview(d.text(t), NETWORK)? } }).ok()
+        assert seen.is_some() == !(t is .Creator(_) | .Cut | .Forged | .Unknown)
+    }
+    assert d.text(.Long).len() > arterial.mailbox.MAX_LIVE
+    assert d.text(.New(false)).view_of().starts_with("arterial-rooms-1.")
+    for t in [Shared.New(true), .Saved(true), .OfAdmin, .OnTor(true)] { assert d.text(t).view_of().starts_with("$MAGIC.") }
+    spec.try_conform(space, mut d, .{ name: "live links" }).assert_proved()
+    for (slip, why) in [(LinkSlip.OldPrefix, "admin invites are dropped"), (.AnyTransport, "Tor reaches the broker"), (.AnySize, "a link that is too long")] {
+        d.slip = slip
+        verify.breaks(why, spec.try_conform(space, mut d, .{ name: "live links" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

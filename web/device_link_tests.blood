@@ -1,0 +1,49 @@
+namespace arterial.web
+
+@derive(Copy, Eq, Hash, Show)
+priv enum PhoneConsent { Idle, Listening, Comparing, Approved, Closed, Sent }
+@derive(Copy, Eq, Hash, Show)
+priv enum PhoneLinkEvent { Hide, Resume, Request, Confirm, Ready, Expired, Replaced }
+@derive(Copy)
+priv struct PhonePermission {}
+impl verify.Named<PhoneLinkEvent> for PhonePermission { fn action_name(_m: Self, a: PhoneLinkEvent) -> str { "$a" } }
+impl verify.Model<PhoneConsent, PhoneLinkEvent> for PhonePermission {
+    fn init(_m: Self, mut out: Vec<PhoneConsent>) { out.push(.Idle) }
+    fn actions(_m: Self, _s: PhoneConsent, mut out: Vec<PhoneLinkEvent>) {
+        for event in [PhoneLinkEvent.Hide,.Resume,.Request,.Confirm,.Ready,.Expired,.Replaced] { out.push(event) }
+    }
+    fn step(_m: Self, s: PhoneConsent, event: PhoneLinkEvent) -> Option<PhoneConsent> {
+        .Some(match event {
+            .Hide => if s is .Idle { .Listening } else { .Closed }
+            .Resume => if s is .Listening { .Idle } else { .Closed }
+            .Request => if s is .Idle || s is .Listening { .Comparing } else { .Closed }
+            .Confirm => if s is .Comparing { .Approved } else { .Closed }
+            .Ready => if s is .Approved { .Sent } else { .Closed }
+            .Expired | .Replaced => .Closed
+        })
+    }
+}
+priv struct PhoneLinkCheck { stage: u32, bypass: bool, drop_hidden: bool }
+impl verify.Sut<PhoneConsent, PhoneLinkEvent> for PhoneLinkCheck {
+    fn reset(mut p: Self) { p.stage = 0 }
+    fn apply(mut p: Self, e: PhoneLinkEvent) fails { verify.Refused } {
+        let event: u32 = match e { .Request => 1, .Confirm => 2, .Hide => 4, .Resume => 5, _ => 3 }
+        if p.bypass && p.stage == 1 && event == 3 { p.stage = 2 }
+        if p.drop_hidden && e is .Hide { p.stage = 3; return }
+        p.stage = link_step(p.stage, event, if e is .Expired { 300000 } else { 299999 }, !(e is .Replaced))
+    }
+    fn observe(p: Self) -> PhoneConsent {
+        match p.stage { 0 => .Idle, 1 => .Comparing, 2 => .Approved, 4 => .Sent, 5 => .Listening, _ => .Closed }
+    }
+}
+test "one request needs explicit approval and a live session at release" {
+    let spec = verify.spec<PhonePermission, PhoneConsent, PhoneLinkEvent>(PhonePermission {})
+    let space = spec.explore(.{ name: "link approval", deadlock: true })
+    let p = PhoneLinkCheck { stage: 0, bypass: false, drop_hidden: false }
+    spec.try_conform(space, mut p, .{ name: "desktop approval" }).assert_proved()
+    p.drop_hidden = true
+    verify.breaks("hide cancels listener", spec.try_conform(space, mut p, .{ name: "drop on hide" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    p.drop_hidden = false
+    p.bypass = true
+    verify.breaks("skip approval", spec.try_conform(space, mut p, .{ name: "silent release" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
