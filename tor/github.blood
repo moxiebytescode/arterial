@@ -1,0 +1,143 @@
+/// One GET on an exit stream. TLS is independent of the entry relay's link
+/// authentication. No peer-supplied URL, DNS result or root enters the client.
+namespace tor
+
+const GITHUB_API: str = "https://api.github.com/repos/moxiebytescode/arterial/releases/"
+const GITHUB_PAGES: str = "https://moxiebytescode.github.io/arterial/updates/"
+const GITHUB_RAW: str = "https://raw.githubusercontent.com/moxiebytescode/arterial/refs/tags/arterial-assets-"
+
+pub struct Github {
+    priv domain: str
+    priv request: str
+    priv reply: GithubReply
+    priv rx: std.bytes.Bytes
+    priv tx: std.bytes.Bytes
+    priv slot: u64 = 0
+    priv started: bool = false
+}
+
+fn github_id(id: str) -> bool {
+    if id.len() == 0 || id.len() > 16 || id.byte(0) == 48 { return false }
+    let .Some(n) = github_number(id, 10) else { return false }
+    n > 0 && n <= 9007199254740991
+}
+
+fn github_file(name: str, most: u64) -> bool {
+    (name == "desktop.txt" && most <= 2048) || name == "desktop.wasm" || name == "desktop.assets"
+}
+
+pub fn Github.new(url: str, most: u64) -> Option<Github> {
+    if most == 0 || most > 67108864 || url.len() > 256 { return .None }
+    let domain = "api.github.com"
+    let accept = "application/octet-stream"
+    if url.starts_with(GITHUB_API) {
+        let path = url[GITHUB_API.len()..]
+        if path == "latest" {
+            if most > 1048576 { return .None }
+            accept = "application/vnd.github+json"
+        } else if !path.starts_with("assets/") || !github_id(path[7..]) { return .None }
+    } else if url.starts_with(GITHUB_RAW) {
+        domain = "raw.githubusercontent.com"
+        let suffix = url[GITHUB_RAW.len()..].clone()
+        let parts = suffix.split("/")
+        if parts.len() != 2 || !github_id(parts[0]) { return .None }
+        if !github_file(parts[1], most) { return .None }
+    } else if url.starts_with(GITHUB_PAGES) {
+        domain = "moxiebytescode.github.io"
+        if !github_file(url[GITHUB_PAGES.len()..], most) { return .None }
+    } else { return .None }
+    let target = url[8+domain.len()..]
+    let request = "GET $target HTTP/1.1\r\nHost: $domain\r\nUser-Agent: Arterial\r\nAccept: $accept\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+    .Some(Github { domain, request, reply: GithubReply { most }, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() })
+}
+
+pub fn Github.host(g: Github) -> str { g.domain.clone() }
+pub fn Github.output(mut g: Github) -> Vec<u8> { std.mem.replace(mut g.tx, std.bytes.Bytes.new()).into_vec() }
+
+/// Keep the linear handshake/session in a checked slot until the stream ends.
+/// The Wasm owner calls close on cancellation and on every terminal result.
+enum GithubTls { Ended, Connecting(tls.TlsHandshake), Reading(tls.Session) }
+
+fn GithubTls.abort(move state: GithubTls) {
+    match state {
+        .Ended => {}
+        .Connecting(hs) => { let _ = hs.abort() }
+        .Reading(session) => session.abort()
+    }
+}
+
+pub fn Github.close(mut g: Github) {
+    if g.slot != 0 {
+        std.hot.box_into_inner<GithubTls>(g.slot).abort()
+        g.slot = 0
+    }
+}
+
+pub fn Github.start(mut g: Github, seed: [u8; 32], now_ms: u64) -> bool {
+    if g.started || now_ms == 0 || now_ms > 9223372036854 { return false }
+    g.started = true
+    let .Ok(roots) = try tls.TrustStore.from_pem(GITHUB_ROOTS) else { return false }
+    if roots.len() == 0 || roots.skipped() != 0 { return false }
+    let cfg = tls.ClientConfig { server_name: .Dns { name: g.domain.clone() }, roots, alpn: ["http/1.1"] }
+    let now = std.time.Timestamp { ns: (now_ms * 1000000).to_i64() }
+    let hs = tls.TlsHandshake.client(move cfg, seed, now)
+    match std.hot.try_box_new<GithubTls>(GithubTls.Connecting(hs)) {
+        .Err(state) => { state.abort(); return false }
+        .Ok(slot) => g.slot = slot
+    }
+    g.receive([]) is .Waiting
+}
+
+fn Github.read(mut g: Github, mut session: tls.Session) -> GithubResult {
+    let plain = std.bytes.Bytes.new()
+    loop {
+        match try session.open(mut g.rx, mut plain, mut g.tx) {
+            .Err(_) => return .Failed
+            .Ok(.PeerClosed) => return .Failed
+            .Ok(.NeedMore) => return .Waiting
+            .Ok(.Handled) => {}
+            .Ok(.Data) => {
+                match g.reply.feed(plain.view_of()) {
+                    .Waiting => plain.clear()
+                    result => return result
+                }
+            }
+        }
+    }
+}
+
+fn Github.resume(mut g: Github, move session: tls.Session) -> GithubResult {
+    let result = g.read(mut session)
+    std.hot.box_put<GithubTls>(g.slot, GithubTls.Reading(session))
+    result
+}
+
+pub fn Github.receive(mut g: Github, bytes: [u8]) -> GithubResult {
+    if g.slot == 0 || bytes.len > 65536 { return .Failed }
+    g.rx.push_bytes(bytes)
+    match std.hot.box_take<GithubTls>(g.slot) {
+        .Ended => { std.hot.box_put<GithubTls>(g.slot, GithubTls.Ended); .Failed }
+        .Reading(session) => g.resume(move session)
+        .Connecting(hs) => match try hs.step(mut g.rx, mut g.tx) {
+            .Err(_) => {
+                std.hot.box_put<GithubTls>(g.slot, GithubTls.Ended)
+                g.close()
+                .Failed
+            }
+            .Ok(.NeedMore { hs: waiting }) => {
+                std.hot.box_put<GithubTls>(g.slot, GithubTls.Connecting(waiting))
+                .Waiting
+            }
+            .Ok(.Established { session, .. }) => {
+                g.tx.reserve(tls.sealed_len(g.request.len()))
+                if session.seal(g.request, mut g.tx).is_err() {
+                    session.abort()
+                    std.hot.box_put<GithubTls>(g.slot, GithubTls.Ended)
+                    g.close()
+                    return .Failed
+                }
+                g.resume(move session)
+            }
+        }
+    }
+}
