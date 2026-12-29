@@ -1,0 +1,128 @@
+/// Buttons as people meet them: what a press sends, what a screen reader says and what the surface draws.
+namespace arterial.native.look
+
+@derive(Copy, Eq, Show)
+priv enum Note { Sent }
+
+priv struct Bench { label: str, press: Press, sent: u64 = 0, slip: bool = false, lines: str = "" }
+priv fn bench_draw(b: Bench, mut v: ui.View<Note>) {
+    v.col("root", ui.Box { gap: 4.0 }) { mut v =>
+        // The slip is a control that looks disabled and still sends.
+        let p = b.press.clone()
+        if b.slip { p.disabled = false }
+        button(mut v, "b", b.label, p, .Sent)
+        if b.lines != "" { para(mut v, "p", b.lines, .Body, .Ink, 84.0) }
+    }
+}
+priv fn bench_on(mut b: Bench, move _m: Note, move cmds: ui.Cmds<Note>) -> ui.Cmds<Note> { b.sent += 1; cmds }
+
+priv struct Seen { bench: Bench, scene: ui.Scene<Note>, shell: ui.Window }
+priv fn seen(move bench: Bench) -> Seen {
+    let s = Seen { bench: move bench, scene: ui.Scene.open<Note>(64, 400.0, 300.0), shell: ui.Window.headless(.Dark) }
+    s.draw()
+    s
+}
+priv fn Seen.draw(mut s: Seen) { s.scene.invalidate(); let _ = s.scene.step_with(s.bench, mut s.shell, ui.OutlineText {}, bench_draw) }
+priv fn Seen.give(mut s: Seen, i: ui.Input) { s.scene.input_with(mut s.bench, i, bench_draw, bench_on) }
+priv fn control() -> ui.Id { ui.key("root").child("b") }
+priv fn Seen.at(s: Seen, id: ui.Id) -> ui.Rect { s.scene.rect_of(id) ?? ui.Rect.zero() }
+priv fn Seen.click(mut s: Seen) {
+    let r = s.at(control().child("action"))
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    s.give(.Down { x, y })
+    s.give(.Up { x, y })
+}
+
+// A button and the person at it. A press counts unless the button is disabled at that moment.
+@derive(Copy, Eq, Hash, Show)
+priv struct Desk { disabled: bool, chosen: bool, sent: u64 }
+@derive(Copy, Eq, Show)
+priv enum Hand { Click, Activate, Disable, Choose }
+@derive(Copy)
+priv struct Pressing {}
+impl verify.Named<Hand> for Pressing { fn action_name(_m: Self, a: Hand) -> str { "$a" } }
+impl verify.Model<Desk, Hand> for Pressing {
+    fn init(_m: Self, mut out: Vec<Desk>) { out.push(Desk { disabled: false, chosen: false, sent: 0 }) }
+    fn actions(_m: Self, s: Desk, mut out: Vec<Hand>) { if s.sent < 3 { for a in [Hand.Click, .Activate, .Disable, .Choose] { out.push(a) } } }
+    fn step(_m: Self, s: Desk, a: Hand) -> Option<Desk> {
+        .Some(match a {
+            .Click | .Activate => Desk { sent: if s.disabled { s.sent } else { s.sent + 1 }, ..s }
+            .Disable => Desk { disabled: !s.disabled, ..s }
+            .Choose => Desk { chosen: !s.chosen, ..s }
+        })
+    }
+}
+priv struct Real { slip: bool, seen: Seen }
+priv fn real(slip: bool) -> Real { Real { slip, seen: seen(Bench { label: "Run", press: Press {}, slip }) } }
+impl verify.Sut<Desk, Hand> for Real {
+    fn reset(mut r: Self) { r.seen = seen(Bench { label: "Run", press: Press {}, slip: r.slip }) }
+    fn apply(mut r: Self, a: Hand) fails { verify.Refused } {
+        match a {
+            .Click => r.seen.click()
+            .Activate => r.seen.give(.Activate { id: control().child("action") })
+            .Disable => r.seen.bench.press.disabled = !r.seen.bench.press.disabled
+            .Choose => r.seen.bench.press.chosen = !r.seen.bench.press.chosen
+        }
+        r.seen.draw()
+    }
+    fn observe(r: Self) -> Desk {
+        let said = r.seen.scene.a11y.speak(control().child("action"))
+        Desk { disabled: said.contains("dimmed"), chosen: said.contains("selected"), sent: r.seen.bench.sent }
+    }
+}
+
+test "a press counts once, by pointer or by name, and never while the button is disabled" {
+    let spec = verify.spec<Pressing, Desk, Hand>(Pressing {})
+    let space = spec.explore(.{ name: "presses", deadlock: false })
+    let fine = real(false)
+    spec.try_conform(space, mut fine, .{ name: "button" }).assert_proved()
+    let slip = real(true)
+    verify.breaks("a disabled button still sends", spec.try_conform(space, mut slip, .{ name: "eager button" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "a stamp draws capitals and speaks the plain label" {
+    let s = seen(Bench { label: "Create community", press: Press { role: .Stamp } })
+    assert s.scene.a11y.speak(control().child("action")) == "Create community, button"
+    assert s.scene.a11y.node(control().child("face").child("label")) is .None
+    assert s.drawn() == ["CREATE COMMUNITY"]
+}
+
+test "a long name is shortened on the button and spoken whole" {
+    let s = seen(Bench { label: "Message Grace Hopper", press: Press { width: 100.0, spoken: "Message Grace Hopper" } })
+    assert s.drawn() == ["Message…"]
+    assert s.at(control().child("action")).w <= 100.0
+    assert s.scene.a11y.speak(control().child("action")) == "Message Grace Hopper, button"
+}
+
+/// The text the surface draws, in order.
+priv fn Seen.drawn(s: Seen) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = s.scene.slab.v.decl.bytes.view_of()
+    for r in s.shell.core.fb.runs {
+        let (from, to) = (r.byte_off.to_u64(), (r.byte_off + r.byte_len).to_u64())
+        if r.size_milli > 0 { out.push(std.text.from_utf8_lossy(bytes[from..to])) }
+    }
+    out
+}
+
+test "a paragraph is one text for each line, inside its width" {
+    let s = seen(Bench { label: "Run", press: Press {}, lines: "one two three four" })
+    assert s.drawn() == ["Run", "one two", "three four"]
+    let p = ui.key("root").child("p")
+    assert s.at(p).w == 84.0 && s.at(p).h == 2.0 * Type.Body.leading()
+}
+
+test "text is cut only where it does not fit" {
+    assert fitted("abcdef", .Body, 6.0 * 8.4) == "abcdef" && fitted("abcdefg", .Body, 6.0 * 8.4) == "abcde…"
+    assert fitted("漢字漢字", .Body, 6.0 * 8.4) == "漢字…"
+}
+
+test "a wrapping label goes on below and makes the button taller" {
+    let s = seen(Bench { label: "one two three", press: Press { wrap: true, width: 84.0 } })
+    assert s.drawn() == ["one two", "three"]
+    // The longest line has seven characters of 8.4 points, and 12 points on each side.
+    let r = s.at(control().child("action"))
+    assert std.f32.abs(r.w - 82.8) < 0.1 && r.h == 36.0 + Type.Body.leading()
+    let one = seen(Bench { label: "one", press: Press { wrap: true, width: 84.0 } })
+    assert one.at(control().child("action")).h == 36.0
+}

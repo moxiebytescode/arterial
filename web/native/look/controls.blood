@@ -1,0 +1,200 @@
+/// The text and the controls that every pane shares, for `ui.View`. A control named `key` is focused and pressed at
+/// its child `"action"`. That child holds the name for screen readers, and what is drawn over it is decoration.
+namespace arterial.native.look
+
+/// Text on one line.
+pub fn words<Msg>(mut v: ui.View<Msg>, key: str, text: str, type: Type, ink: Paint) {
+    let style = v.style(ui.Style { font: type.font(), color: .Some(ink.color()) })
+    v.text_box(key, text, .Fixed { pt: type.width(text) }, .Hug, style)
+}
+
+/// Text in as many lines as `width` asks for. The web surface does not break lines, so each is a text of its own.
+pub fn para<Msg>(mut v: ui.View<Msg>, key: str, text: str, type: Type, ink: Paint, width: f32) {
+    rows(mut v, key, broken(text, type.fit(width)), type, ink, .Fixed { pt: width })
+}
+priv fn rows<Msg>(mut v: ui.View<Msg>, key: str, lines: Vec<str>, type: Type, ink: Paint, w: ui.Sizing) {
+    let style = v.style(ui.Style { font: type.font(), color: .Some(ink.color()) })
+    v.col(key, ui.Box { w, h: .Hug }) { mut v =>
+        for n in 0..lines.len() {
+            v.row_ix(n, ui.Box { w: .Fill, h: .Fixed { pt: type.leading() }, align: .Center }) { mut v =>
+                v.text_box("line", lines[n], .Fixed { pt: type.width(lines[n]) }, .Hug, style)
+            }
+        }
+    }
+}
+
+/// How many columns `width` holds. The small addition keeps a width that came from `Type.width` from losing one.
+priv fn Type.fit(t: Type, width: f32) -> u64 {
+    let n = std.f32.floor((width + 0.01) / t.width("x"))
+    if n < 1.0 { 1 } else { n.to_u64() }
+}
+
+/// `text`, or its beginning and an ellipsis, in at most `width`.
+pub fn fitted(text: str, type: Type, width: f32) -> str {
+    let fit = type.fit(width)
+    if columns(text) <= fit { return text.clone() }
+    let out = ""
+    let used: u64 = 1
+    for c in std.text.chars(text) {
+        used += breadth(c)
+        if used > fit { break }
+        out.push_char(c)
+    }
+    "${out.trim_end()}…"
+}
+
+/// `Stamp` is the main action, one in a view. `Quiet` has no outline until the pointer is on it.
+@derive(Copy, Eq, Hash, Show)
+pub enum Role { Plain, Stamp, Quiet, Link, Danger, Tab }
+
+pub struct Press {
+    role: Role = .Plain
+    /// The name for screen readers, where the label does not say enough.
+    spoken: str = ""
+    /// The current one of several.
+    chosen: bool = false
+    /// Its menu or panel is open.
+    expanded: bool = false
+    disabled: bool = false
+    small: bool = false
+    /// The label at the start, for lists and menus.
+    start: bool = false
+    /// All the width of the parent.
+    fill: bool = false
+    /// The most it may take. A longer label ends in an ellipsis. 0 is no limit.
+    width: f32 = 0.0
+    /// A label too long for `width` goes on below instead. Labels of capitals have one line.
+    wrap: bool = false
+}
+
+@derive(Copy)
+priv struct Dress { ground: Option<Paint>, over: Paint, edge: Option<Paint>, ink: Paint }
+
+priv fn Press.dress(p: Press) -> Dress {
+    let ground: Option<Paint> = if p.chosen { .Some(.Hover) } else { .None }
+    match p.role {
+        .Stamp => Dress { ground: .Some(.Accent), over: .Bright, edge: .None, ink: .OnAccent }
+        .Plain => Dress { ground: if p.chosen { .Some(.Hover) } else { .Some(.Panel) }, over: .Hover, edge: .Some(.Line), ink: .Ink }
+        .Danger => Dress { ground: .Some(.Panel), over: .Hover, edge: .Some(.Line), ink: .Bad }
+        .Quiet => Dress { ground, over: .Hover, edge: .None, ink: .Ink }
+        .Link => Dress { ground, over: .Hover, edge: .None, ink: .Accent }
+        .Tab => Dress { ground: .None, over: .Panel, edge: .None, ink: if p.chosen { .Ink } else { .Soft } }
+    }
+}
+
+pub const DIMMED: f32 = 0.5
+
+pub fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, p: Press, move msg: Msg) {
+    let type: Type = if p.role is .Stamp { .Strong } else if p.small { .Small } else { .Body }
+    let pad: f32 = if p.small { 10.0 } else { 12.0 }
+    let ink = p.dress().ink
+    let low: f32 = if p.small { 32.0 } else { 36.0 }
+    if p.wrap && p.width > 0.0 && !(p.role is .Stamp | .Tab) {
+        let lines = broken(label, type.fit(p.width - 2.0 * pad))
+        let widest: f32 = 0.0
+        for l in lines { widest = std.num.max<f32>(widest, type.width(l)) }
+        let more = (lines.len() - 1).to_f32() * type.leading()
+        pressable(mut v, key, label, p, if p.fill { .Fill } else { .Fixed { pt: widest + 2.0 * pad } }, low + more, pad, move msg) { mut v => rows(mut v, "label", lines, type, ink, .Fixed { pt: widest }) }
+        return
+    }
+    let drawn = if p.role is .Stamp | .Tab { label.upper() } else { label.clone() }
+    if p.width > 0.0 { drawn = fitted(drawn, type, p.width - 2.0 * pad) }
+    pressable(mut v, key, label, p, if p.fill { .Fill } else { .Fixed { pt: type.width(drawn) + 2.0 * pad } }, low, pad, move msg) { mut v => words(mut v, "label", drawn, type, ink) }
+}
+
+@inline
+priv fn pressable<Msg>(mut v: ui.View<Msg>, key: str, label: str, p: Press, w: ui.Sizing, h: f32, pad: f32, move msg: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let d = p.dress()
+    v.stack(key, ui.Box { w, h: .Fixed { pt: h } }) { mut v =>
+        let name = if p.spoken == "" { label } else { p.spoken }
+        let flags: u8 = (if p.expanded { ui.EXPANDED } else { 0 }) | (if p.chosen { ui.SELECTED } else { 0 }) | (if p.disabled { ui.DISABLED } else { 0 })
+        let style = v.style(ui.Style {
+            // Without a size the name is spoken and not drawn.
+            font: ui.Font.sized(0.0, 0)
+            corners: .Sharp
+            bg: .Some(match d.ground { .Some(g) => g.color(), .None => ui.Color.clear() })
+            hover_bg: if p.disabled { .None } else { .Some(d.over.color()) }
+            border_w: if d.edge is .Some(_) { 1.0 } else { 0.0 }
+            border: match d.edge { .Some(e) => .Some(e.color()), .None => .None }
+            opacity: if p.disabled { DIMMED } else { 1.0 }
+        })
+        if p.disabled { v.text_box("action", name, .Fill, .Fill, style) } else { v.button_box("action", name, .Fill, .Fill, style, move msg) }
+        if flags != 0 { v.describe(flags, "") }
+        let face = v.style(ui.Style { opacity: if p.disabled { DIMMED } else { 1.0 }, pad: ui.Insets.xy(pad, 0.0) })
+        v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: if p.start { .Start } else { .Center }, style: face }) { mut v =>
+            v.decorative()
+            body(mut v)
+        }
+        if p.role is .Tab || p.chosen && p.start { rule(mut v, p) }
+    }
+}
+
+/// A line under a tab, and the red mark at the current one of a list.
+priv fn rule<Msg>(mut v: ui.View<Msg>, p: Press) {
+    let tab = p.role is .Tab
+    v.col("rule", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+        v.decorative()
+        let ink = v.style(ui.Style { bg: .Some((if p.chosen { Paint.Stamp } else { Paint.Line }).color()) })
+        let w: ui.Sizing = if tab { .Fill } else { .Fixed { pt: 3.0 } }
+        let h: ui.Sizing = if !tab { .Fill } else if p.chosen { .Fixed { pt: 3.0 } } else { .Fixed { pt: 1.0 } }
+        v.row("ink", ui.Box { w, h, style: ink }) { mut _v => }
+    }
+}
+
+/// A box to tick, and its label in as many lines as `width` asks for.
+pub fn check<Msg>(mut v: ui.View<Msg>, key: str, label: str, on: bool, width: f32, move msg: Msg) {
+    let fit = width - 26.0
+    let tall = Type.Body.leading() * broken(label, Type.Body.fit(fit)).len().to_f32() + 8.0
+    v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: tall } }) { mut v =>
+        let style = v.style(ui.Style { font: ui.Font.sized(0.0, 0), corners: .Sharp, bg: .Some(ui.Color.clear()), hover_bg: .Some(Paint.Hover.color()) })
+        v.button_box("action", label, .Fill, .Fill, style, move msg)
+        v.describe_switch(on)
+        v.row("face", ui.Box { w: .Fill, h: .Fill, gap: 9.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+            v.decorative()
+            let box = v.style(ui.Style { corners: .Sharp, border_w: 1.0, border: .Some((if on { Paint.Accent } else { Paint.Soft }).color()), bg: .Some((if on { Paint.Accent } else { Paint.Page }).color()) })
+            v.canvas_static_styled("box", ui.Size { w: 17.0, h: 17.0 }, box) { mut c =>
+                if on {
+                    let ink = ui.canvas.StrokeStyle { width: 2.0, ink: Paint.OnAccent.color() }
+                    c.line(ui.canvas.Pt.new(4.0, 9.0), ui.canvas.Pt.new(7.0, 12.0), ink)
+                    c.line(ui.canvas.Pt.new(7.0, 12.0), ui.canvas.Pt.new(13.0, 5.0), ink)
+                }
+            }
+            para(mut v, "label", label, .Body, .Ink, fit)
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Tone { Muted, Ok, Error }
+
+/// What just happened. Screen readers say it when it changes.
+pub fn status<Msg>(mut v: ui.View<Msg>, key: str, text: str, tone: Tone, width: f32) {
+    para(mut v, key, text, .Small, match tone { .Muted => .Soft, .Ok => .Good, .Error => .Bad }, width)
+    v.describe_live_polite()
+}
+
+/// The box around a failure and its way out.
+@inline
+pub fn error_panel<Msg>(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
+    let style = v.style(ui.Style { corners: .Sharp, bg: .Some(Paint.Page.color()), border_w: 1.0, border: .Some(Paint.Bad.color()), pad: ui.Insets.all(TOOLS) })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: RELATED, style }) { mut v => body(mut v) }
+}
+
+/// An unread count.
+pub fn badge<Msg>(mut v: ui.View<Msg>, key: str, text: str) {
+    let style = v.style(ui.Style { corners: .Sharp, bg: .Some(Paint.Accent.color()), pad: ui.Insets.xy(6.0, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, min_w: 20.0, align: .Center, justify: .Center, style }) { mut v => words(mut v, "count", text, .Tiny, .OnAccent) }
+}
+
+/// A box that lies over others: a window, a menu, a dialog. Upstream draws the line inside its bounds.
+pub fn raised() -> ui.Style {
+    ui.Style { corners: .Sharp, bg: .Some(Paint.Panel.color()), border_w: 1.0, border: .Some(Paint.Line.color()), shadow_blur: 60.0, shadow_dy: 20.0, shadow_alpha: 0.8 }
+}
+
+pub fn field_style() -> ui.Style {
+    ui.Style {
+        corners: .Sharp, bg: .Some(Paint.Page.color()), border_w: 1.0, border: .Some(Paint.Line.color()), pressed_border: .Some(Paint.Accent.color())
+        color: .Some(Paint.Ink.color()), font: Type.Body.font(), pad: ui.Insets.xy(TOOLS, 9.0)
+    }
+}
+pub fn code_style() -> ui.Style { ui.Style { font: Type.Code.font(), ..field_style() } }

@@ -1,0 +1,115 @@
+/// The colors people read by, the widths that the web surface must be told, and how text breaks into lines.
+namespace arterial.native.look
+
+/// WCAG 2.2 asks for 4.5 to 1. These are the pairs that `DESIGN.md` puts together.
+priv fn unreadable(pairs: [(Paint, Paint)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for (ink, ground) in pairs {
+        if color.contrast_ratio(solid(ink), solid(ground)) < 4.5 { out.push("$ink on $ground") }
+    }
+    out
+}
+priv fn solid(p: Paint) -> color.Rgb { let c = p.color(); color.Rgb.new(c.r, c.g, c.b) }
+
+test "every pair of text and ground can be read" {
+    assert unreadable([(.Ink, .Page), (.Ink, .Panel), (.Ink, .Side), (.Ink, .Hover), (.Ink, .Mine), (.Ink, .Theirs), (.Soft, .Page), (.Soft, .Panel)
+        (.Soft, .Side), (.Soft, .Hover), (.Accent, .Panel), (.Accent, .Side), (.Bad, .Panel), (.Bad, .Page), (.OnAccent, .Accent), (.OnAccent, .Bad)]).is_empty()
+    // A line is not for text, and the check must say so.
+    assert unreadable([(.Line, .Panel)]) == ["Paint.Line on Paint.Panel"]
+}
+
+test "the palette is the one in DESIGN.md" {
+    let t = theme()
+    assert t.bg == ui.Color.from_rgb(0x0a0a0a, 1.0) && t.surface == ui.Color.from_rgb(0x131211, 1.0) && t.accent == ui.Color.from_rgb(0xf23652, 1.0)
+}
+
+/// Chrome's measureText gives OpenMono Kinky 0.60 and OpenMono Cond 0.53 of the size for each character.
+test "the surface measures our two fonts at their real width" {
+    let ten = std.bytes.of_str("abcdefghij")
+    let cases: [(Type, f32); 4] = [(.Body, 84.0), (.Small, 78.0), (.Number, 168.0), (.Title, 121.9)]
+    for (type, want) in cases {
+        let got = ui.engine.TextSystem.line(ui.OutlineText {}, type.font(), ten, 0, 10).w
+        assert std.f32.abs(got - want) < 0.05
+        assert std.f32.abs(type.width("abcdefghij") - want) < 0.05
+    }
+    // The font as upstream makes it is measured too narrow by more than a character.
+    assert ui.engine.TextSystem.line(ui.OutlineText {}, ui.Font.sized(14.0, 0), ten, 0, 10).w < 76.0
+}
+
+// How text breaks. The promise knows only lengths: a word goes on the line if it and the space before it fit, else on a
+// new one, and a word longer than a line fills lines of its own.
+priv const FIT: u64 = 4
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Set { lines: u64, last: u64 }
+@derive(Copy, Eq, Show)
+priv enum Piece { Word(u64), Return }
+@derive(Copy)
+priv struct Setting {}
+impl verify.Named<Piece> for Setting { fn action_name(_m: Self, a: Piece) -> str { "$a" } }
+impl verify.Model<Set, Piece> for Setting {
+    fn init(_m: Self, mut out: Vec<Set>) { out.push(Set { lines: 1, last: 0 }) }
+    fn actions(_m: Self, s: Set, mut out: Vec<Piece>) {
+        if s.lines > 4 { return }
+        for a in [Piece.Word(1), .Word(2), .Word(4), .Word(6), .Return] { out.push(a) }
+    }
+    fn step(_m: Self, s: Set, a: Piece) -> Option<Set> {
+        .Some(match a {
+            .Return => Set { lines: s.lines + 1, last: 0 }
+            .Word(n) if s.last > 0 && s.last + 1 + n <= FIT => Set { lines: s.lines, last: s.last + 1 + n }
+            .Word(n) => {
+                let first = if s.last == 0 { s.lines } else { s.lines + 1 }
+                Set { lines: first + (n - 1) / FIT, last: (n - 1) % FIT + 1 }
+            }
+        })
+    }
+}
+
+@derive(Copy, Eq)
+priv enum BreakSlip { Nothing, LongWordsRunOver, OneColumnMore }
+priv struct Printer { text: str, slip: BreakSlip }
+impl verify.Sut<Set, Piece> for Printer {
+    fn reset(mut p: Self) { p.text = "" }
+    fn apply(mut p: Self, a: Piece) fails { verify.Refused } {
+        match a {
+            .Return => p.text.push("\n")
+            .Word(n) => {
+                if !p.text.is_empty() && !p.text.ends_with("\n") { p.text.push(" ") }
+                for _ in 0..n { p.text.push("m") }
+            }
+        }
+    }
+    fn observe(p: Self) -> Set {
+        let fit = if p.slip is .OneColumnMore { FIT + 1 } else { FIT }
+        let out = broken(p.text, fit)
+        // Nothing may be lost or added, whatever the line.
+        let letters: u64 = 0
+        for l in out { letters += l.replace(" ", "").len() }
+        if letters != p.text.replace(" ", "").replace("\n", "").len() { return Set { lines: 0, last: 0 } }
+        let long = p.slip is .LongWordsRunOver && out.any({ l => l.len() == FIT })
+        Set { lines: if long { 1 } else { out.len() }, last: out[out.len() - 1].len() }
+    }
+}
+
+test "text breaks between words, and inside a word only if it is longer than a line" {
+    let spec = verify.spec<Setting, Set, Piece>(Setting {})
+    let space = spec.explore(.{ name: "lines", deadlock: false })
+    let p = Printer { text: "", slip: .Nothing }
+    spec.try_conform(space, mut p, .{ name: "lines" }).assert_proved()
+    for (what, slip) in [("a long word runs over the edge", BreakSlip.LongWordsRunOver), ("a line has one column too many", .OneColumnMore)] {
+        p = Printer { text: "", slip }
+        verify.breaks(what, spec.try_conform(space, mut p, .{ name: "lines" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "a drawing or an East Asian letter takes two columns, and an accent none" {
+    assert columns("né") == 2 && columns("ne\u{301}") == 2 && columns("日本") == 4 && columns("👍") == 2
+    assert broken("日本日本", 4) == ["日本", "日本"]
+    assert broken("a", 0) == ["a"]
+}
+
+test "indentation stays, and spaces at the end of a line do not make another" {
+    assert broken("  x\n    y z", 8) == ["  x", "    y z"]
+    assert broken("abcd   ef", 4) == ["abcd", "ef"]
+    assert broken("", 4) == [""] && broken("a\n\nb", 4) == ["a", "", "b"]
+}
