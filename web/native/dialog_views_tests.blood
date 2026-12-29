@@ -2,7 +2,7 @@
 namespace arterial.native
 
 /// A person at the drawn dialogs, and a page that only counts what it was asked.
-priv struct Sitter { d: Dialogs, now: Moment, both: bool = false }
+priv struct Sitter { d: Dialogs, now: Moment, both: bool = false, under: bool = false }
 priv struct DialogRoom { at: Sitter, scene: ui.Scene<Msg>, window: ui.Window }
 
 priv fn sitter_draw(s: Sitter, mut v: ui.View<Msg>) {
@@ -15,6 +15,7 @@ priv fn sitter_draw(s: Sitter, mut v: ui.View<Msg>) {
 }
 priv fn sitter_on(mut s: Sitter, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     let .Act { name, arg } = m else { return cmds }
+    if name == "under" { s.under = true }
     s.d.act(name, arg, s.now)
     cmds
 }
@@ -336,7 +337,7 @@ test "Connections has one Close in the upper right even after scrolling, includi
             let edge = r.scene.rect_of(panel) ?? ui.Rect.zero()
             for down in [false, true] {
                 if down {
-                    r.scene.input_with(mut r.at, .Wheel { x: width / 2.0, y: 150.0, dy: 300.0 }, sitter_draw, sitter_on)
+                    r.scene.input_with(mut r.at, .Wheel { x: edge.x + edge.w / 2.0, y: 150.0, dy: 300.0 }, sitter_draw, sitter_on)
                     r.draw()
                     assert r.scene.scroll_of(panel.child("body")) > 0.0
                 }
@@ -403,4 +404,79 @@ priv fn sheet_proof(footer: bool) -> verify.Proof<SheetEvent> {
 test "only the pending operation can prevent dismissal of a sheet" {
     sheet_proof(false).assert_proved()
     verify.breaks("Close scrolls away", sheet_proof(true), .{ kind: .Some(.Custom("wrong close action")) }).assert_caught()
+}
+
+/// Putting Connections away does not cancel an attempt, discard the pasted code
+/// or activate the control under the pointer. Reopening returns to the same part.
+@derive(Eq, Hash, Show)
+priv struct LinkPanel { shown: bool, intact: bool = true, through: bool = false }
+@derive(Copy)
+priv struct LinkPanelRule {}
+impl verify.Named<str> for LinkPanelRule { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<LinkPanel, str> for LinkPanelRule {
+    fn init(_m: Self, mut out: Vec<LinkPanel>) { out.push(LinkPanel { shown: true }) }
+    fn actions(_m: Self, s: LinkPanel, mut out: Vec<str>) {
+        if s.shown { out.push("outside"); out.push("escape"); out.push("close"); out.push("inside") }
+        else { out.push("reopen") }
+    }
+    fn step(_m: Self, _s: LinkPanel, a: str) -> Option<LinkPanel> {
+        .Some(LinkPanel { shown: a == "reopen" || a == "inside" })
+    }
+}
+priv fn links_draw(s: Sitter, mut v: ui.View<Msg>) {
+    v.stack("all", ui.Box { w: .Fill, h: .Fill }) { mut v => sitter_draw(s, mut v) }
+}
+priv struct LinkPanelCheck { at: Sitter, ui: ui.web.Surface<Msg>, width: f32, lose: bool, now: u64 = 0 }
+priv fn LinkPanelCheck.send(mut t: LinkPanelCheck, kind: u32, a: i32 = 0, b: i32 = 0) {
+    t.now += 100_000_000
+    t.ui.win.invalidate()
+    let _ = t.ui.step_with(mut t.at, t.now, kind, 0, a, b, links_draw, sitter_on)
+}
+impl verify.Sut<LinkPanel, str> for LinkPanelCheck {
+    fn reset(mut t: Self) {
+        let room = dialog_room(false, t.width)
+        room.act("links")
+        room.act("link-part", "pair")
+        room.act("link-consent", "true")
+        room.act("link-internet", "true")
+        room.act("link-find")
+        room.act("link-incoming", "their code")
+        t.at = room.at.clone()
+        t.ui = ui.web.Surface.open<Msg>(t.width, 900.0, true)
+        t.send(0)
+    }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        let panel = t.ui.win.rect_of(ui.Id.root().child("all").child("links").child("place").child("panel")) ?? ui.Rect.zero()
+        match a {
+            "escape" => t.send(ui.engine.EV_KEY, ui.engine.HOST_KEY_ESCAPE)
+            "reopen" => t.at.d.act("links", "", t.at.now)
+            _ => {
+                let (x, y): (f32, f32) = match a {
+                    "inside" => (panel.x + 10.0, panel.y + 12.0)
+                    "close" => (panel.x + panel.w - 16.0, panel.y + 16.0)
+                    _ => (12.0, 12.0)
+                }
+                for kind in [ui.engine.EV_DOWN, ui.engine.EV_UP] {
+                    t.send(kind, (x * 16.0).to_i64().to_i32(), (y * 16.0).to_i64().to_i32())
+                }
+                if t.lose && a == "outside" { t.at.d.links.incoming = "" }
+            }
+        }
+        t.send(0)
+    }
+    fn observe(t: Self) -> LinkPanel {
+        let l = t.at.d.links
+        LinkPanel { shown: t.at.d.page is .Links, through: t.at.under,
+            intact: l.incoming == "their code" && l.part == "pair" && l.trying.len() == 1 && l.trying.contains(2) && l.consent && l.internet }
+    }
+}
+priv fn link_panel_proof(width: f32, lose: bool) -> verify.Proof<str> needs { std.test.Asserts } {
+    let spec = verify.spec<LinkPanelRule, LinkPanel, str>(LinkPanelRule {})
+    let space = spec.explore(.{ name: "Connections", deadlock: true })
+    let t = LinkPanelCheck { at: dialog_room(false, width).at, ui: ui.web.Surface.open<Msg>(width, 900.0, true), width, lose }
+    spec.try_conform(space, mut t, .{ name: "Connections" })
+}
+test "Connections dismisses without a press underneath or losing the pending pair" {
+    for width in [320.0f32, 1200.0] { link_panel_proof(width, false).assert_proved() }
+    verify.breaks("click away loses code", link_panel_proof(320.0, true), .{ kind: .Some(.ConformDrift) }).assert_caught()
 }
