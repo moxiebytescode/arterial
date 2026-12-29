@@ -61,7 +61,9 @@ function sendGuest(guest) {
 async function startGuest(guest) {
   guest.timer = setTimeout(() => guestDone(guest,GUEST_BROKEN),GUEST_START_MS);
   try {
-    const module = await embeddedModule("evaluator");
+    const loading = embeddedModule("evaluator");
+    guest.generation = modules.get("evaluator");
+    const module = await loading;
     if (!guestIsCurrent(guest)) return;
     guestScript ??= URL.createObjectURL(new Blob([GUEST_WORKER],{type:"text/javascript"}));
     const worker = guest.worker = new Worker(guestScript);
@@ -91,7 +93,9 @@ Object.assign(env,{
   host_guest_run(at, id, state, event, source, n) {
     const job = {id,state,event,source:view(source,n).slice()};
     // A run cannot be interrupted, so a newer one needs a new worker. One that still starts takes the newer job.
-    if (guests.get(at)?.busy) endGuest(at);
+    // A committed update retires an old worker only when the next run arrives.
+    const prior = guests.get(at);
+    if (prior && (prior.busy || prior.generation !== modules.get("evaluator"))) endGuest(at);
     let guest = guests.get(at);
     if (guest) {
       const idle = !guest.job;
