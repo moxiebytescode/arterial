@@ -20,9 +20,11 @@ function connect(at) {
   const asked = new Map();
   const revision = () => link.tor ? String(auth.rev) : auth.rev;
   const policy = () => ({id:roomPacket,reply:true,rev:revision(),bytes:auth.packet});
-  function publishPolicy() {
-    if (!auth.rooms || stopped) return;
-    link.send(0,policy());
+  // A change is in force here at once, but other tabs may learn of it only once it is saved. The packet is
+  // taken now, as a later change may be waiting for its own save by then.
+  function publish(send) {
+    const packet = policy();
+    return durable.then(() => { if (!stopped) send(packet); }, () => {});
   }
   // `outcome` is what Blood answered to a change. It has already put a good one into the core, the mailbox
   // and the saved entries together.
@@ -33,32 +35,32 @@ function connect(at) {
     auth = membership(at);
     const applied = auth;
     link.admit();
+    if (auth.rooms) publish(packet => link.send(0,packet));
     await durable;
+    if (stopped) return;
     if (front === home) showRole(home);
-    publishPolicy();
     return applied;
   }
   // Negotiate the signed roster before processing application frames. Revision
   // hints are untrusted. Blood checks what the other tab knows and says which of the two is behind.
+  // Returns nothing for an application frame that may go on, and otherwise true or the work still to be done.
   function sync(data, respond) {
-    if (!auth.rooms) return false;
+    if (!auth.rooms) return;
     if (data.id === roomPacket) {
       if (data.rev === revision()) return true;
       const outcome = call("app_follow",at,tab,delivery,data.bytes,network);
-      if (outcome === 3) respond(policy());
+      if (outcome === 3) return publish(respond);
       // Invalid and unrelated announcements change nothing.
-      else if (outcome) changed(outcome).catch(crash);
+      if (outcome) changed(outcome).catch(crash);
       return true;
     }
-    if (data.rev !== revision()) {
-      respond(policy());
-      return true;
-    }
-    return false;
+    if (data.rev !== revision()) return publish(respond);
   }
   // Another tab asked for something or answered. The link hears when the work on it is done.
   function receive(data, respond) {
-    if (stopped || sync(data,respond)) return;
+    if (stopped) return;
+    const synced = sync(data,respond);
+    if (synced) return synced;
     if (data.reply) {
       const tag = asked.get(data.id);
       if (tag === undefined && tab) return files.answer(data).catch(crash);
@@ -306,7 +308,9 @@ function manageInvites() {
       if (stopped) return;
       $("inviteError").textContent = error.message;
       land("#guest");
-    } finally { $("makeInvite").disabled = $("closeInvite").disabled = $("existingInvite").disabled = false; }
+    } finally {
+      if (!stopped) $("makeInvite").disabled = $("closeInvite").disabled = $("existingInvite").disabled = false;
+    }
   };
   $("copyGuest").onclick = async () => {
     const box = selectedInvite(), selected = box.value;

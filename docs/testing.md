@@ -354,9 +354,9 @@ Firefox takes commands on a WebSocket, and Chrome on a pipe. `e2e/firefox` joins
 code. `FIREFOX` names the program if `firefox` is not on the path. Firefox hides local addresses behind `.local` names, so the
 direct links need multicast DNS (UDP port 5353) on this computer. A firewall that drops it makes that part fail.
 
-`e2e/rules.blood`, part of `web/check peers`, checks three rules that live in the page's JavaScript, where
+`e2e/rules.blood`, part of `web/check peers`, checks four rules that live in the page's JavaScript, where
 no Blood test sees them. Three independent profiles run the original and permissive pages
-(`signatures`), both early-reply copies (`durability`), and both held-file cases (`revision`).
+(`signatures`), both early-reply copies and the publication walks (`durability`), and both held-file cases (`revision`).
 Every copy must be caught. Each held write still gets the full 1.5-second observation window.
 The community checks split the live switching and reload sequence (`switching`) from the
 broken routing and transport separation cases (`isolation`).
@@ -366,6 +366,12 @@ broken routing and transport separation cases (`isolation`).
 | An answer waits until what it reports is saved | One tab's IndexedDB transaction is kept open. No answer may leave until it commits | One answers other tabs early. One answers its own core early |
 | A request needs its post-quantum signature | A real request is sent again with one bit of the ML-DSA signature changed, at the start, middle and end. Only the unchanged one may get an answer | One accepts every signature |
 | A held packet carries the community's revision from when it leaves | The check puts a file entry on the held lane while the creator adds a room. It must leave with the new revision and arrive | One reads the revision when the file is queued |
+| Other tabs learn of a member or room change only once it is saved | `e2e/publication.blood` holds each save of the creator's page, then commits or aborts it. Two changes may wait at once. Requests and old announcements arrive at every point. A guest tab and the reopened creator must agree on the rooms | One answers a request early. One answers an old announcement early. One announces early. One sends the latest list when an earlier one is saved |
+
+The model beside the last rule is exhaustive for two changes with at most three packets waiting for each save. A test
+requires that the five walks on the page take every action at every number of made and saved changes. The walks use a
+Standard community and a synthetic peer on its channel. A request may still carry the number of a change that is
+being saved. That number is only a hint, and the list itself stays back.
 
 `e2e/focus.blood`, also part of `web/check peers`, walks the page by the control that has the focus. After each step the focus
 must be on a named control: the one that replaced it, the one that opened a dialog, or the first field still empty. One copy
