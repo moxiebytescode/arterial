@@ -121,6 +121,17 @@ blood=.toolchain/blood-0.0.24/blood
   and the remembered device. Each is asked once with an answer and once with a refusal, with known answers in place of
   Blood's. Nine copies with one wrong line are caught. Not covered: a script that Firefox ends in a page that stays, for
   which there is no command.
+- **Half-saved calls** in `e2e/half_saved.blood`, part of `windows`. Blood writes into the page's memory, and all that a call
+  wrote is saved together when it returns. The page also saves by itself when a listing or a paired device is forgotten and
+  when keys change. After a call that never came back it now refuses to, and stops with the usual message. The model has calls
+  of two writes that finish, are cut off or fail, and both kinds of save in between. It proves that half a call never reaches the
+  disk, that a finished call does, and that a refusal is reported. Four broken rules are caught.
+
+  In the page a call is ended right after its first write: Chrome cuts it off, and in both browsers one fails there. Forgetting
+  a listing, Disconnect, withdrawing consent and a change of keys that waits for the disk must then leave the disk as it was, and the
+  profile must open again with everything. Whole calls and the same saves in a sound page must reach the disk. Copies without either
+  guard, one that never saves by itself and, in Chrome, a silent one are caught. Not covered: a real security key,
+  and Forget for a paired device, which needs a broker. It shares its code with Disconnect.
 - **Live updates** in `web/updates_tests.blood`, `web/releases_tests.blood`, `web/release_site_tests.blood`
   and `view/migration_tests.blood`. A model that knows only numbers follows checks, late and forged answers,
   damaged files, releases that fail to start, to take the state or to draw, Tor profiles and restarts. It is

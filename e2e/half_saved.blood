@@ -1,0 +1,210 @@
+/// What is on disk after a call into Blood that never came back. Blood writes into the page's memory first, and all of it
+/// is saved together at the end. A call that is cut off leaves only a part there. The page also saves by itself, when a
+/// listing or a device is forgotten and when keys change. None of those may put that part on the disk.
+namespace arterial.e2e.windows
+
+/// Each call writes its number to two places. `mark` is what the page itself forgets. The `disk` ones are what opens again.
+/// `keys`: a change of keys waits for the browser and saves later. `lost`: a sound save was refused. `silent`: nobody is told.
+@derive(Copy, Eq, Hash, Show)
+struct Saving {
+    first: u8, second: u8, mark: bool, disk_first: u8, disk_second: u8, disk_mark: bool
+    core: Core, keys: bool, due: bool, told: bool, lost: bool, silent: bool
+}
+
+@derive(Copy, Eq, Show)
+enum Put { Write, Finish, Cut, Fail, Forget, Change, Changed, Task }
+const PUTS: [Put; 8] = [.Write, .Finish, .Cut, .Fail, .Forget, .Change, .Changed, .Task]
+
+/// `Whole` is the page's rule. The others are mistakes: the page forgets, or changes keys, whatever the call did, it refuses
+/// also what a finished call wrote, and it says nothing when it refuses.
+@derive(Copy, Eq, Show)
+enum Keeping { Whole, Bare, BareKeys, Strict, Quiet }
+
+const FRESH: Saving = Saving {
+    first: 0, second: 0, mark: true, disk_first: 0, disk_second: 0, disk_mark: true
+    core: .Idle, keys: false, due: false, told: false, lost: false, silent: false
+}
+
+fn putting(rule: Keeping, s: Saving, t: Put) -> Option<Saving> {
+    let n = s
+    // What the page began goes on after it stopped, so only a running script holds up the page's own saves.
+    let free = !(s.core is .Busy)
+    match t {
+        .Write => { if !(s.core is .Idle) || s.told || s.first == 2 { return .None }; n.first += 1; n.core = .Busy }
+        .Finish => {
+            if free { return .None }
+            n.second = n.first
+            if rule is .Strict { n.lost = true } else { n.to_disk() }
+            n.core = .Idle
+        }
+        .Cut => { if free { return .None }; n.core = .Cut }
+        .Fail => { if free { return .None }; n.core = .Cut; n.told = true }
+        .Forget => { if !free || !s.mark { return .None }; n.mark = false; n.by_itself(rule, rule is .Bare) }
+        .Change => { if !free || s.keys || s.told { return .None }; n.keys = true }
+        .Changed => { if !free || !s.keys { return .None }; n.keys = false; n.by_itself(rule, rule is .BareKeys) }
+        .Task => { if !free || !s.due { return .None }; n.due = false; n.told = true }
+    }
+    .Some(n)
+}
+
+fn Saving.to_disk(mut s: Saving) { s.disk_first = s.first; s.disk_second = s.second; s.disk_mark = s.mark }
+fn Saving.by_itself(mut s: Saving, rule: Keeping, bare: bool) {
+    if bare || s.core is .Idle { s.to_disk() }
+    else if rule is .Quiet { s.silent = !s.told }
+    else { s.due = !s.told }
+}
+
+@derive(Copy)
+struct HalfSaved { rule: Keeping }
+impl verify.Named<Put> for HalfSaved { fn action_name(_m: Self, t: Put) -> str { "$t" } }
+impl verify.Model<Saving, Put> for HalfSaved {
+    fn init(_m: Self, mut out: Vec<Saving>) { out.push(FRESH) }
+    fn actions(m: Self, s: Saving, mut out: Vec<Put>) { for t in PUTS { if putting(m.rule, s, t).is_some() { out.push(t) } } }
+    fn step(m: Self, s: Saving, t: Put) -> Option<Saving> { putting(m.rule, s, t) }
+    fn check(_m: Self, s: Saving, mut broken: Vec<verify.FailureId>) {
+        if s.disk_first != s.disk_second { broken.push(verify.FailureId.invariant("half a call is on the disk", .Custom("broken"))) }
+        if s.lost { broken.push(verify.FailureId.invariant("a finished call is not saved", .Custom("broken"))) }
+        if s.silent { broken.push(verify.FailureId.invariant("a refused save is not reported", .Custom("broken"))) }
+    }
+}
+
+test "only whole calls reach the disk" {
+    for (rule, why) in [
+        (Keeping.Whole, ""), (.Bare, "half a call is on the disk"), (.BareKeys, "half a call is on the disk")
+        (.Strict, "a finished call is not saved"), (.Quiet, "a refused save is not reported")
+    ] {
+        let spec = verify.spec<HalfSaved, Saving, Put>(HalfSaved { rule })
+        let found = spec.try_explore(.{ name: "half saved", deadlock: false })
+        if why == "" { found.verdict.assert_proved() } else { verify.breaks("$rule", found.verdict, .{ op: .Some(why.clone()) }).assert_caught() }
+    }
+}
+
+/// What the model has after `way`: whether the disk is as it was before the last call, and whether the page says it stopped.
+fn left_by(way: [Put]) -> (bool, bool) fails { arterial.e2e.Problem } {
+    let s = FRESH
+    for t in way { s = putting(.Whole, s, t) ?? fail arterial.e2e.Problem { what: "the model cannot take $t" } }
+    (s.disk_first == 0 && s.disk_second == 0 && s.disk_mark, s.told)
+}
+
+/// Runs `window.after` once in the middle of a call, right after the first write that changes anything.
+const WROTE: str = "    writes.push([key, value]);"
+/// In the page. `still` holds the page's clock back, so that nothing asks Blood before the save does.
+const SAVES: str = r#"
+const every = window.setInterval;
+window.setInterval = (f,ms) => every(() => { if (!window.still) f(); },ms);
+const listed = entries => JSON.stringify([...entries].sort(([a],[b]) => a < b ? -1 : 1));
+window.memory = () => listed([...saved].map(([k,v]) => [k,v.toBase64()]));
+window.onDisk = async (id = vault.id, key = vault.key) => {
+  await durable.catch(() => {});
+  const record = await transaction(id);
+  return record ? listed(await readSnapshot(id,record,key)) : "nothing";
+};
+window.ready = async () => {
+  window.still = true;
+  if (![...saved.keys()].some(k => k.includes("listing/"))) {
+    $("listing-input").value = document.querySelector('#publish-list textarea').value;
+    $("import-list").click();
+  }
+  saved.set("standard-reconnect/v1/" + front.auth.workspace,Uint8Array.of(2,...new Uint8Array(32)));
+  persist();
+  // Calls from the opening may still be on their way.
+  for (let i=0;i<40;i++) {
+    window.before = window.start = await onDisk();
+    if (before === memory()) break;
+    await new Promise(done => setTimeout(done,50));
+  }
+  const used = random(16), id = "half-saved/" + used.toHex();
+  const material = await crypto.subtle.importKey("raw",random(32),"HKDF",false,["deriveKey"]);
+  window.other = {id,record:vault.record,used,material};
+  window.hands = {listing:$("catalog").querySelector(".forget"),disconnect:$("disconnect"),consent:$("consent")};
+  return before === memory();
+};
+// A change of keys that waits for a slow disk.
+window.begin = async () => {
+  durable = durable.then(() => new Promise(done => { window.go = done; }));
+  window.changing = changeKeys(other,[other.used.toBase64()],[{id:other.used,material:other.material}]).then(() => "changed",() => "refused");
+  while (!saved.has(EARLIER)) await new Promise(done => setTimeout(done,20));
+  window.start = memory();
+  return true;
+};
+window.forgets = async what => {
+  if (what === "keys") { go(); return await changing; }
+  if (what === "consent") { hands.consent.checked = false; hands.consent.dispatchEvent(new Event("change")); }
+  else hands[what].click();
+  return "";
+};
+"#
+/// Opens a window. Blood writes two entries for that in one call.
+const OPENS: str = "document.querySelector('#nav-Files').click()"
+
+fn half_saved(browser: str, source: str, dir: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let hooked = arterial.e2e.rules.swap(source, WROTE, "$WROTE\n    if (window.after && memory() !== start) { const once = window.after; window.after = null; once(); }")?
+    hooked = arterial.e2e.rules.swap(hooked, "boot().catch(crash);", "$SAVES\nboot().catch(crash);")?
+    let b = arterial.e2e.Browser.start(browser, "$dir/profile", "Half saved")?
+    defer b.quit()
+    let wrong = half_walk(mut b, hooked, dir, "sound")?
+    if wrong != "" { fail arterial.e2e.Problem { what: "half a call: $wrong" } }
+    let way = if b.firefox { Put.Fail } else { Put.Cut }
+    // After a failure the listing is gone from the page, and forgetting it stops before it would save.
+    let first = if b.firefox { "disconnect" } else { "listing" }
+    // A page that refuses to save what a finished call wrote needs no copy here: it does not even open.
+    for (name, old, new, step) in [
+        ("bare", "if (!cutShort(\"a save\")) save();", "save();", "$way, then $first: the disk")
+        ("bare-keys", "if (cutShort(\"a change of keys\")) throw Error(\"The page stopped.\");", "", "$way, then keys: the disk")
+        ("idle", "if (!cutShort(\"a save\")) save();", "cutShort(\"a save\");", "the page's own change is saved")
+        ("quiet", "if (!cutShort(\"a save\")) save();", "if (!inside) save();", "$way, then listing: the page stops")
+    ] {
+        // Firefox cannot end a script in a page that stays, and a call that fails has already said so.
+        if b.firefox && name == "quiet" { continue }
+        let got = half_walk(mut b, arterial.e2e.rules.swap(hooked, old, new)?, dir, name)?
+        if got != step { fail arterial.e2e.Problem { what: "the copy $name should fail at “$step” and got “$got”" } }
+    }
+    std.sys.Stdio.eprintln("ok   half of what a call wrote never reaches the disk, and whole calls and the page's own changes do")
+}
+
+/// The first thing that is not as the model says, or nothing.
+fn half_walk(mut b: arterial.e2e.Browser, source: str, dir: str, name: str) -> str
+    needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    std.sys.Fs.write("$dir/$name.html", std.bytes.of_str(source))?
+    let url = "file://$dir/$name.html"
+    let stopped = "document.querySelector('#stopped')"
+    enter(mut b, url, name, true)?
+    for cut in [Put.Cut, .Fail] {
+        if cut is .Cut && b.firefox { continue }
+        for what in ["listing", "disconnect", "consent", "keys"] {
+            let step = "$cut, then $what"
+            if !is_true(mut b, "ready()")? { return "the page's own change is saved" }
+            if what == "keys" && !is_true(mut b, "begin()")? { return "$step: a change of keys begins" }
+            if cut is .Cut { b.cut_off("window.after = $LONG; $OPENS", "LONG BEGINS")? }
+            else { let _ = b.eval("window.after = () => { throw Error('made up') }; $OPENS; 0")? }
+            if !holds(mut b, "memory() !== start")? { return "$step: a part is written" }
+            // The save has to come before anything else notices.
+            if what != "keys" && is_true(mut b, "Boolean($stopped)")? != (cut is .Fail) { return "$step: the page stands" }
+            let (kept, told) = if what == "keys" { left_by([.Change, .Write, cut, .Changed])? } else { left_by([.Write, cut, .Forget])? }
+            let said = b.text("forgets('$what')")?
+            if is_true(mut b, "onDisk().then(d => d === before)")? != kept { return "$step: the disk" }
+            if what == "keys" && (said != "refused" || !is_true(mut b, "onDisk(other.id).then(d => d === 'nothing',() => false)")?) { return "$step: the disk" }
+            // `told` is false while the task that tells is still to come.
+            if !holds(mut b, "$stopped")? || told != (cut is .Fail) { return "$step: the page stops" }
+            enter(mut b, url, name, false)?
+            if !is_true(mut b, "[...disk().saved.keys()].some(k => k.includes('listing/')) && [...disk().saved.keys()].some(k => k.startsWith('standard-reconnect/'))")? { return "$step: the profile opens as it was" }
+        }
+    }
+    // Whole calls, and the same three changes without one that was cut off.
+    if !is_true(mut b, "ready()")? { return "the page's own change is saved" }
+    let _ = b.eval("window.after = () => { window.part = memory(); }; $OPENS; 0")?
+    if !holds(mut b, "window.part && part !== memory()")? { return "a call writes more than once" }
+    b.idle(300)?
+    if !is_true(mut b, "onDisk().then(d => d === memory())")? { return "a finished call is saved" }
+    if !is_true(mut b, "begin().then(() => forgets('keys')).then(async w => w === 'changed' && await onDisk(other.id,other.key) === memory())")? { return "a change of keys is saved" }
+    for (what, key) in [("listing", "listing/"), ("disconnect", "standard-reconnect/")] {
+        let _ = b.text("forgets('$what')")?
+        if !is_true(mut b, "onDisk().then(d => !d.includes('$key') && d === memory())")? { return "forgetting is saved: $what" }
+    }
+    if is_true(mut b, "Boolean($stopped)")? { return "a sound page goes on" }
+    ""
+}
+
+fn is_true(mut b: arterial.e2e.Browser, js: str) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } { b.eval(js)?.as_bool() ?? false }

@@ -66,15 +66,18 @@ function lend(exports, name, args) {
 let inside = false;
 let refused = false;
 
+/** Whether a call has not come back. Then `what` is lost, so the page has to stop. One that is going away never gets
+ * to that task. */
+function cutShort(what) {
+  if (!inside) return false;
+  if (!refused) setTimeout(() => crash(Error("In the middle of a call into Blood: " + what)));
+  refused = true;
+  return true;
+}
+
 /** Calls the core, then saves and sends what it asked for. */
 function call(name, ...args) {
-  if (stopped) return false;
-  if (inside) {
-    // Whatever asked for this is lost, so the page has to stop. One that is going away never gets to this task.
-    if (!refused) setTimeout(() => crash(Error("Blood was asked in the middle of a call: " + name)));
-    refused = true;
-    return false;
-  }
+  if (stopped || cutShort(name)) return false;
   inside = true;
   try {
     const result = lend(wasm, name, args);
@@ -184,14 +187,18 @@ async function openStore(id, password, creating) {
   vault = open;
 }
 
+/** Saves what the page changed by itself. `saved` may hold half of what a call wrote if that never came back. */
 function persist() {
+  if (!cutShort("a save")) save();
+}
+
+function save() {
   const plain = entriesNow();
   const open = vault;
   const creating = open.fresh;
   open.fresh = false;
   durable = durable.then(async () => transaction(open.id,{...open.record,...await sealSnapshot(open.id,open.key,plain)},creating));
   durable.catch(() => stop("Could not save profile", "The session stopped. Check available storage before reopening."));
-  return durable;
 }
 
 // "Save encrypted" uses the profile key. Earlier ones stay inside the profile, 32 bytes each, so that
@@ -221,6 +228,7 @@ async function changeKeys(open, ids, held) {
     }));
     const key = await importProfileKey(raw);
     raw.fill(0);
+    if (cutShort("a change of keys")) throw Error("The page stopped.");
     await transaction(open.id,{keys,...await sealSnapshot(open.id,key,entriesNow())});
     open.key = key;
     open.record = {keys};
@@ -238,7 +246,8 @@ async function changeKeys(open, ids, held) {
 function commit() {
   if (writes.length) {
     writes = [];
-    persist();
+    // The call is not over for the page yet, but Blood has written everything.
+    save();
   }
   for (const send of sends) durable.then(send, () => {});
   sends = [];
