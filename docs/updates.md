@@ -138,13 +138,19 @@ web/bundle native updates github scene.pub.pem desktop desktop.pub.pem
 
 A Standard profile checks the latest stable GitHub Release in `moxiebytescode/arterial` four seconds after opening and then every six hours when automatic updates are on. **Settings → Updates → Check for updates** shares one discovery with the scene check. With automatic updates off, choose **Update desktop** to apply the offer. GitHub discovery is limited to once a minute and backs off on rate limits. Tor profiles skip these GitHub and HTTPS update requests. A check can reveal the IP address, time, browser origin and requested public filenames to GitHub. It sends no profile data, cookie, token or referrer. A configured HTTPS folder also works in place of `github`.
 
-### Offline desktop delivery for Tor profiles
+### Desktop delivery for Tor profiles
+
+With an onion mirror configured, **Settings → Updates → Check for updates** checks the mirror through the active community’s Tor client. The mirror serves the three signed desktop release files published through GitHub Releases. The client never contacts GitHub directly. A failed mirror check does not try another route or install a cached release.
+
+Automatic checks run four seconds after opening and every six hours. If Tor is still connecting, the page retries when that connection is usable. Turning off automatic updates cancels the pending check. With automatic updates off, check manually, then choose **Update desktop**. If the signed offer changes, review it and press again. A disconnect invalidates the offer. Conversation updates remain disabled for Tor.
+
+#### Offline import
 
 Use the same offline signing command below. Copy the three files from its output directory together to removable storage or another trusted offline channel. Keep the exact filenames and never transfer the signing key. No mirror or GitHub release is required for this path. Give recipients a page with the matching desktop pin and Tor configuration.
 
 In **Settings → Updates → Import desktop files**, select `desktop.txt`, `desktop.wasm` and `desktop.assets` together. The page verifies the signature, revision and both files before saving the public release in IndexedDB. **Update desktop** installs the offered release. Turn automatic updates off before importing if you want to approve each installation yourself.
 
-A Tor profile with a desktop pin checks only this local cache four seconds after opening and every six hours while automatic updates are enabled. **Check for updates** checks it immediately. Every read verifies the files again. An empty, unreadable or damaged cache never triggers a website request. Import a new set to make another release available. Conversation updates remain disabled for Tor.
+Without a configured mirror, automatic and manual checks use only the local cache. With a mirror configured, the import button still works offline. Choose **Update desktop** immediately after importing to install those files. Subsequent checks use the mirror. Each installation verifies the files again.
 
 The cache is shared by pages with the same browser storage origin and desktop pin. Other profiles there can learn which public release was imported. No profile identifier is stored with the files. Clearing site data removes both the cache and the rollback history.
 
@@ -173,7 +179,7 @@ The host verifies both files before staging either. It commits both changes in o
 
 ### Prepare and publish
 
-To pin an optional onion mirror for Tor profiles, set `MIRROR` to the service’s lowercase v3 hostname including `.onion`. Use the same mirror, network file and signing pins for the distributed page and the page you sign for updates. Changing the mirror changes the script hash and requires distributing a new page.
+To pin an [optional onion mirror](desktop-mirror.md) for Tor profiles, set `MIRROR` to the service’s lowercase v3 hostname including `.onion`. Use the same mirror, network file and signing pins for the distributed page and the page you sign for updates. Changing the mirror changes the script hash and requires distributing a new page.
 
 ```sh
 web/native/preview updates github scene.pub.pem desktop desktop.pub.pem onion "$MIRROR" client.conf desktop.html
