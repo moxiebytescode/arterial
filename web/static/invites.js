@@ -1,9 +1,10 @@
 // The fragment is local to the browser. Never follow a pasted URL.
+const guestCode = /^arterial-(rooms-1|pair-2|tor-1)\./;
 function inviteFromHash(hash) {
   if (!hash.startsWith("#join=") || hash.length > 1000000) return "";
   try {
     const code = decodeURIComponent(hash.slice(6));
-    return /^arterial-(rooms-1|pair-2)\./.test(code) ? code : "";
+    return guestCode.test(code) ? code : "";
   } catch { return ""; }
 }
 
@@ -21,8 +22,9 @@ function inviteField(id) {
 function prepareInvite(code) {
   $("guestKey").value = code;
   const hosted = location.protocol === "https:" || (location.protocol === "http:" && isSecureContext);
-  const link = hosted && !front.tor && /^arterial-(rooms-1|pair-2)\./.test(code);
+  const link = guestCode.test(code) && call("app_invite_links",Number(hosted),Number(front.tor),Number(!!introductionBroker));
   $("guestLink").value = link ? location.origin + location.pathname + "#join=" + encodeURIComponent(code) : "";
+  $("liveShare").dataset.available = String(link === 2);
   $("formats").querySelector('[data-format="link"]').disabled = !link;
   selectFormat(link ? "link" : "code");
 }
@@ -34,15 +36,15 @@ function selectFormat(format) {
   for (const b of $("formats").children) b.setAttribute("aria-pressed", String(b.dataset.format === format));
   $("manual").open = false;
   $("copyState").textContent = "";
-  $("liveShare").hidden = !introductionBroker || format !== "link";
+  $("liveShare").hidden = $("liveShare").dataset.available !== "true" || format !== "link";
   $("guestKey").hidden = format !== "code";
   $("guestLink").hidden = format !== "link";
   $("qrShare").hidden = format !== "qr";
   $("manual").hidden = $("copyGuest").hidden = format === "qr";
   $("copyGuest").textContent = format === "link" ? "Copy link" : "Copy code";
   $("formatHelp").textContent = {
-    link: "Open the link to review the invite. If a chat app cuts it short, send the code as a text file.",
-    code: "Paste the entire code into Join." + ($("guestLink").value ? "" : " Links require a hosted Standard page."),
+    link: front.tor ? "Opening this link loads the website before Tor starts. Send the code instead if you already have the app." : "Open the link to review the invite. If a chat app cuts it short, send the code as a text file.",
+    code: "Paste the entire code into Join." + ($("guestLink").value ? "" : " Links require a secure hosted page."),
     qr: "On the other device, choose Join → Scan QR Code. Keep the camera steady through the sequence. Missed frames repeat."
   }[format];
   if (format === "qr") showFrames($("guestKey").value);
