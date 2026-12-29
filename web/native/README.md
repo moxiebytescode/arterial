@@ -9,20 +9,22 @@ tracks browser coverage. The earlier HTML interface is a compatibility fixture b
 
 ## Changing the running code
 
-The [signed desktop release](../../docs/updates.md) can change function bodies in the main Wasm image.
-This includes the shell, window manager, apps host and network state machines. The page, its sockets and
-the original linear memory stay in place. A later event uses the new code with the existing handles.
-No workspace snapshot, key export or profile write is needed for the handoff.
+The [signed desktop release](../../docs/updates.md) can replace the Wasm core while a profile is open.
+The page keeps its browser objects and assigns stable ids to live Blood roots. For a change confined to
+function bodies, the linker checks and both directions of the `std.hot` layout probe must agree before
+the new code can attach to the running memory. Rename the generation type for a runtime change or a
+change in the meaning of an existing layout.
 
-Keep the same pinned Blood runtime, static data, signatures, table slots, stack layout and handle types.
-Add any new host-held state root to `WorkspaceRoots` or the native generation type. Rename the generation
-type for a runtime change or a change in what existing state means, even if its field types stay the same.
-A different image layout or incompatible state requires opening a new page.
+For a different image the host runs constructors in fresh memory. At activation, Blood encodes each
+live root using the version in [generation.blood](wasm/generation.blood). Add new held types to the
+layout probe and both handoff dispatchers. Register new roots with `Host.root` and retire their page ids
+when the underlying boxes are consumed. The version covers field order, enum tags and meaning. Keep
+the old encoding when adding derived drawing fields, or bump `HANDOFF_VERSION` for incompatible changes.
+The new image must read and reproduce the entire encoding. An active file writer blocks migration.
 
-Before activation the host tries both images on disposable memory. Blood checks the structural ABI in
-both directions through `std.hot`. The candidate also draws a frame and starts a dial with host effects
-discarded. The coordinator can reverse the swap synchronously if another part refuses. Once calls resume,
-external effects cannot be undone. The trial cannot guarantee every path in a trusted release works.
+The host tries the initial frame and a dial, then draws a disposable copy of the migrated desktop.
+A failed trial or a synchronous refusal from another participant leaves the original session running.
+Browser calls resume only after the decision. A trusted release can still fail on a later event.
 
 After `web/native/check-preview build/native-test.html`, run `web/native/check-generation build/native-test.html`
 with `CHROME` set. It compiles a changed desktop and an incompatible one in temporary files.

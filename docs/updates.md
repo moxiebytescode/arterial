@@ -154,10 +154,14 @@ The signed text starts with `arterial desktop release 1`. It binds a monotonical
 
 | Part | What happens during activation |
 | --- | --- |
-| `desktop.wasm` | A compatible native core attaches to the live memory after a trial on disposable state. Changes to layout, static data, imports or the host interface can require a new page. |
+| `desktop.wasm` | Body-only changes can reuse memory after structural checks. A new layout, function table or static data uses a fresh instance and the Blood state handoff. |
 | `desktop.assets` | The stylesheet and provider change together. Fresh evaluator and Tor instances use the new modules. Existing work can finish on the previous generation. |
 | Host script, security policy, network configuration | These stay with the page. Script or network mismatches require a new page. Downloaded JavaScript is never evaluated. |
 | Conversation scene | Its own signer, revision and recovery rules still apply independently. |
+
+**Desktop state handoff.** Version 1 transfers one typed Blood value per live page id. Both images must support the same version. The page waits until the current call finishes, so an edit made while the update compiles goes with the rest of the session. The new instance reads and re-encodes each value. A mismatch, an unknown root or an unavailable browser import stops the swap. A file being written cannot move between instances. The running desktop keeps the write and can accept the update after the write finishes or is cancelled.
+
+The handoff includes unlocked keys, open communities, connections, windows, drafts and outstanding browser replies. The page lends the bytes directly between Wasm instances in memory and clears the transfer buffers. They never enter the update cache, profile storage or network. A disposable instance draws the migrated workspace with browser effects blocked. The selected instance rebuilds the drawing surface. Keyboard focus, scroll offsets and transient gestures can reset. On rollback the original memory and drawing buffers stay active. After commit the page clears the retired memory.
 
 The native build embeds [integration.json](../web/native/integration.json) as inert data. The desktop publisher includes it in version 2 of `desktop.assets`, so the desktop signature covers the adapter along with the providers. Adapter version 1 accepts `{"version":1,"features":[]}` or `{"version":1,"features":["circuits"]}`. The latter lets Blood request current hops while the active community’s Tor panel is open and its line is usable. A release can enable this feature on an already open page that has the matching host and a compatible Tor provider.
 
