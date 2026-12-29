@@ -17,16 +17,14 @@ The second line speaks for that fault only, and for no other part of the page. N
 
 ## Seen by the harness
 
-29 December 2026, Chrome 159, `974d28f` (SHA-256 `5bea1c82…`). On that page itself `page` fails and no other part gets past the gate, for the first two faults:
+The first pages failed: `974d28f` hid every button label, showed the old wallpaper, kept the size of the bar and cut text, and `a1cc979` opened no dialog after the gate. The platform fixed these faults, and the parts that found them stay.
 
-| Fault | Part |
+29 December 2026, pages as built, Chrome 159 and Firefox 162:
+
+| Page | Passed |
 | --- | --- |
-| The mirror’s buttons have the ground and border of the old page’s buttons and hide every label under them | all |
-| The old `#wallpaper` is still displayed behind the canvas | `page` |
-| The bar and the dock keep their old size when the window changes. Firefox does the same | `page-size`, `page-text` |
-| Text is cut at the right by 1 to 11 pixels, such as the community in the bar and the tip of Settings. Firefox cuts none in `page-side` | `page`, `page-side` |
-
-On a copy with one style rule against the first two, `page-chat`, `page-menu` and `page-desk` pass in Chrome and Firefox, and `page-side` and `page-text` in Firefox. `page` has not run in Firefox. The copy only shows what comes after those faults. It is no substitute for the page.
+| `fc09884` (SHA-256 `aa9526a6…`) | `canvas`, `canvasdesk`, `canvasframe` and `canvaspeople` of [`e2e/native/parts`](../e2e/native/parts), and `canvaskeys` in Chrome |
+| `dbe57c4`, built to take updates | `page-updates` in Chrome and Firefox. `page-updates-away` and both broken copies in Chrome only |
 
 ## Rules for every surface
 
@@ -154,7 +152,7 @@ A chooser, key, clipboard or camera may answer late, or twice. The rule is that 
 
 Releases for the canvas answer with a *scene*, which Blood draws ([updates.md](updates.md)). They have a signed list of their own, `scenes.txt`, with its own revision and floor. HTML pages keep `releases.txt` and their releases as they are.
 
-The native check is **not written yet**. It needs Chat and Settings on the native page. `e2e/updates-fixture` makes the site and the releases, among them a real release 11. The steps, all read from the picture:
+`e2e/native_updates.blood` checks them on the native page. `e2e/updates-fixture` makes the site and the releases, among them a real release 11. Two people are in the community, and a model says after every step which release must draw. The walk `page-updates` and the walk `page-updates-away` together reach all seven states of the model: the message that 11 cannot draw comes before the update, after it, and in a room that is not open. What must hold is read from the picture:
 
 | Step | What must hold |
 | --- | --- |
@@ -166,9 +164,9 @@ The native check is **not written yet**. It needs Chat and Settings on the nativ
 | Requests to the site | The native page never asks for `releases.txt`, and an HTML page never for `scenes.txt` |
 | Forged, older or damaged list or release | Nothing changes |
 
-Each group of steps has a new profile, because a page refuses a list older than one it has seen. The page is built with the address of the site and `build/updates/public.pem`.
+The list for HTML is on the site as `releases.txt` all the time. Damaged means one byte short, and forged means one changed text under the old signature.
 
-Broken copies must fail it: one that loads the page again, one that draws a bad scene, one that loses the choice on the way back, and one that takes the HTML list. `updates` keeps checking the HTML page, also with one of an earlier version.
+Two broken copies must fail it: one that loads the page again after an update, and one that asks for the list of the other kind. **Not covered by a broken copy:** a page that draws a bad scene, and one that loses the filter or the draft on the way back. The check looks for both, but nothing has proven here that it would notice. `web/scene_updates_tests.blood` has the broken cases for those decisions. `updates` keeps checking the HTML page, also with one of an earlier version. That an HTML page never asks for `scenes.txt` is not looked at in a browser.
 
 ## The harness
 
@@ -192,6 +190,8 @@ Broken copies must fail it: one that loads the page again, one that draws a bad 
 | `paste`, `keeps_source` | A real Control+V. Pasted tabs stay tabs through typing, arrows and Backspace |
 | `hold`, `asked_directly`, `answer_file`, `answer_text`, `answer_camera`, `refuse`, `cameras_on` | What the page asks of the browser, answers that come late or twice, and whether a camera is still on |
 
+[`e2e/native_people.blood`](../e2e/native_people.blood) has what one person does on the canvas in a tab of their own: `create`, `invite`, `join`, `leave`, `back`, and `reach` for a button further down.
+
 `e2e/native-check [PART...]` proves the harness in Chrome and Firefox at the same time. Each part has a browser of its own, and each fault below is a copy that must be caught:
 
 | Part | Shows |
@@ -214,9 +214,16 @@ These parts open the page that `web/native/bundle` made, as in `PAGE=build/nativ
 | `page-size` | The bar and the dock follow the window without another touch |
 | `page-side` | The member’s menu, Notifications, Help, Pulse and Settings open, are laid out and go away |
 
-They run only when they are named, and fail without `PAGE`. They never fall back to the small page. `page-text` still makes its invite through the old dialog behind the canvas. The editor of an app’s source needs `keeps_source` as soon as its pane is on the page.
+| `page-directory` | Two people in two tabs list themselves and take themselves off, the creator makes an admin and undoes it, thinks again at the question, and both come back after a reload. The walk takes every step of a model from every state. Faults: a canvas that does not hear of the other tab, and names that say the opposite |
+| `page-updates`, `page-updates-away` | Signed releases, see [above](#signed-live-updates) |
+| `page-enter`, `page-follow` | Enter sends once and Shift+Enter makes a line, and a full conversation follows new messages. Faults in `page-enter-spoilt`: keys that send nothing, twice, on Shift or while a word is composed. Only in Chrome |
+| `page-evaluator` | [blood-apps.md](blood-apps.md) |
 
-**In `web/check` and CI:** not yet. That needs the bundle on this branch, and the changes for Tor introductions in `web/check` and `.github/browser-plan` committed. Then the five parts and the seven for the page become parts of `web/check` like the others, in Chrome and Firefox. The page is built there from the same commit. A missing page or browser fails the check. No present part is replaced.
+They run only when they are named, and never fall back to the small page. `page-text` still makes its invite through the old dialog behind the canvas. The editor of an app’s source needs `keeps_source` as soon as its pane is on the page.
+
+[`e2e/native/parts`](../e2e/native/parts) puts every part in one group, and `e2e/native_parts_tests.blood` fails if one is missing, twice or unknown. `e2e/native-run` runs a part or a group in one browser.
+
+**In `web/check` and CI:** not yet. The groups become words of `.github/browser-plan` once the changes for Tor introductions in it and in `web/check` are committed. The page is built there from the same commit. A missing page or browser fails the check. No present part is replaced.
 
 **Before the old markup goes:** `web/native/look/icons_tests.blood` compares every icon with `web/host/index.html`. First keep the 44 drawings of that page as data for tests only, and let the test read that. Otherwise it has nothing to compare with.
 

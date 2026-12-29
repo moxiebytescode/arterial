@@ -1,0 +1,242 @@
+/// Signed releases on the canvas. An open page takes release 11 of the conversation view, which says "Everything" where
+/// release 10 says "All" and cannot draw one certain message. `e2e/updates-fixture` makes the site, the keys and the
+/// lists. web/scene_updates_tests.blood proves the decisions. Here a person reads the outcome from the picture.
+namespace arterial.e2e.native_updates
+
+const SITE: str = "http://127.0.0.1:17913/updates/"
+const BAD: str = "draw it badly"
+
+/// Which release draws, which room is open, and whether #general has the message that release 11 cannot draw.
+@derive(Copy, Eq, Hash, Show)
+struct Drawn { eleven: bool, away: bool, bad: bool }
+@derive(Copy, Eq, Hash, Show)
+enum Move { Update, Bad, Walk }
+
+/// The promise: 11 draws after the press, unless the message is on screen. Then 10 draws, whichever came first.
+fn Drawn.after(s: Drawn, m: Move) -> Option<Drawn> {
+    let next = match m {
+        .Update => { if s.eleven { return .None }; Drawn { eleven: true, ..s } }
+        .Bad => { if s.bad { return .None }; Drawn { bad: true, ..s } }
+        .Walk => Drawn { away: !s.away, ..s }
+    }
+    .Some(Drawn { eleven: next.eleven && !(next.bad && !next.away), ..next })
+}
+const FIRST: Drawn = Drawn { eleven: false, away: false, bad: false }
+
+@derive(Copy)
+struct Promise {}
+impl verify.Named<Move> for Promise { fn action_name(_m: Self, a: Move) -> str { "$a" } }
+impl verify.Model<Drawn, Move> for Promise {
+    fn init(_m: Self, mut out: Vec<Drawn>) { out.push(FIRST) }
+    fn actions(_m: Self, s: Drawn, mut out: Vec<Move>) { for a in [Move.Update, .Bad, .Walk] { if s.after(a).is_some() { out.push(a) } } }
+    fn step(_m: Self, s: Drawn, a: Move) -> Option<Drawn> { s.after(a) }
+}
+
+/// The message never goes away, so one community cannot take every way.
+const HERE: [Move; 6] = [.Update, .Bad, .Update, .Walk, .Update, .Walk]
+const AWAY: [Move; 4] = [.Walk, .Update, .Bad, .Walk]
+
+test "the two walks reach every state, and 11 never draws the message" {
+    let space = verify.spec<Promise, Drawn, Move>(Promise {}).explore(.{ name: "releases on the canvas", deadlock: false })
+    assert space.states_len() == 7
+    let seen: Vec<Drawn> = [FIRST]
+    for walk in [HERE[..].to_vec(), AWAY[..].to_vec()] {
+        let s = FIRST
+        for m in walk {
+            let .Some(next) = s.after(m) else { assert false; return }
+            s = next
+            assert !(s.eleven && s.bad && !s.away)
+            if !seen.contains(s) { seen.push(s) }
+        }
+    }
+    assert seen.len() == 7
+}
+
+priv fn fails_with(b: arterial.e2e.Browser, what: str) -> arterial.e2e.Problem { arterial.e2e.Problem { what: "${b.name}: $what" } }
+
+priv fn wait_reads(mut b: arterial.e2e.Browser, words: str, when: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let until = std.sys.Clock.now() + 12_000_000_000
+    while !arterial.e2e.native.reads(mut b, words)? {
+        if std.sys.Clock.now() >= until {
+            let seen = std.text.join(arterial.e2e.native.read(mut b)?.map({ w => w.text.clone() }), " | ")
+            fail fails_with(b, "$when: nobody can read “$words”. The canvas shows: $seen")
+        }
+        b.idle(100)?
+    }
+}
+
+/// Settings in front, with the end of it on screen, where Updates is.
+priv fn settings(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    front(mut b, "Settings")?
+    arterial.e2e.native_people.reach(mut b, "Check for updates", "Check for updates")?
+    // The switch comes last, so everything about updates is there with it.
+    for n in ["Update automatically: on", "Update automatically: off"] {
+        if arterial.e2e.native.control(mut b, "button", n)?.is_some() { arterial.e2e.native_people.reach(mut b, n, n)? }
+    }
+}
+/// Brings a window to the front with its launcher. Only the buttons of the window in front have no name of an app.
+priv fn front(mut b: arterial.e2e.Browser, app: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let is = "nativeProbe.controls().some(c=>c.name==='$app window') && !nativeProbe.controls().some(c=>c.name==='Minimize $app')"
+    if b.eval(is)?.as_bool() ?? false { return }
+    let named = "nativeProbe.controls().filter(c=>c.kind==='button' && (c.name==='$app' || c.name.startsWith('$app,')))"
+    b.wait_for("one launcher of $app", "$named.length===1")?
+    arterial.e2e.native.click(mut b, b.text("$named[0].name")?, app)?
+    b.wait_for("$app in front", is)?
+}
+
+priv fn offer(dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write("$dir/scenes.txt", std.sys.Fs.read("$dir/$name.txt")?)? }
+
+/// Asks the site again, in Settings, and waits for these words.
+priv fn asks(mut b: arterial.e2e.Browser, words: str, when: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    settings(mut b)?
+    arterial.e2e.native.click(mut b, "Check for updates", "Check for updates")?
+    wait_reads(mut b, words, when)?
+}
+priv fn takes(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    arterial.e2e.native_people.reach(mut b, "Update to release 11", "UPDATE TO RELEASE 11")?
+    arterial.e2e.native.click(mut b, "Update to release 11", "UPDATE TO RELEASE 11")?
+}
+
+priv fn sends(mut b: arterial.e2e.Browser, words: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let to = arterial.e2e.native.controls(mut b)?.filter({ c => c.kind == "field" && c.name.starts_with("Message to") })
+    if to.len() != 1 { fail fails_with(b, "${to.len()} composers") }
+    arterial.e2e.native.fill(mut b, to[0].name, words)?
+    arterial.e2e.native.press(mut b, "Enter")?
+    wait_reads(mut b, words, "after sending")?
+}
+
+const DRAFT: str = "half a thought"
+priv fn room(s: Drawn) -> str { if s.away { "development" } else { "general" } }
+
+/// What a person sees must be what the promise says: which release draws, and the filter and the draft of the open room.
+priv fn agrees(mut b: arterial.e2e.Browser, s: Drawn, when: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    front(mut b, "Chat")?
+    let (now, other) = if s.eleven { ("Everything", "All") } else { ("All", "Everything") }
+    let until = std.sys.Clock.now() + 12_000_000_000
+    loop {
+        let names = arterial.e2e.native.controls(mut b)?.map({ c => c.name.clone() })
+        if names.contains(now) && !names.contains(other) { break }
+        if std.sys.Clock.now() >= until { fail fails_with(b, "after $when the first filter should be called $now") }
+        b.idle(100)?
+    }
+    if !(arterial.e2e.native.check(mut b, "button", now, now)? is .Usable) { fail fails_with(b, "after $when nobody can press $now") }
+    arterial.e2e.native.chosen(mut b, "Links", true)?
+    arterial.e2e.native.chosen(mut b, "Room ${room(s)}", true)?
+    let field = arterial.e2e.native.controls(mut b)?.filter({ c => c.kind == "field" && c.name.starts_with("Message to") })
+    if field.len() != 1 || !field[0].name.contains(room(s)) || field[0].value != "$DRAFT ${room(s)}" { fail fails_with(b, "after $when the draft of ${room(s)} is not there") }
+    settings(mut b)?
+    wait_reads(mut b, "Conversations use release ${if s.eleven { "11" } else { "10" }}.", "after $when")?
+    if !(b.eval("globalThis.opened === true")?.as_bool() ?? false) { fail fails_with(b, "after $when the page was loaded again") }
+    if b.requested.any({ u => u.ends_with("/releases.txt") }) { fail fails_with(b, "a page with a canvas asked for the list of the other kind") }
+}
+
+/// Lists and releases that are not what the publisher signed. None may change anything.
+priv fn refuses(mut b: arterial.e2e.Browser, dir: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    offer(dir, "scenes-ten")?
+    asks(mut b, "You have the newest release.", "with the list of release 10")?
+    let good = std.text.from_utf8_lossy(std.sys.Fs.read("$dir/scenes-eleven.txt")?)
+    std.sys.Fs.write("$dir/scenes.txt", std.bytes.of_str(arterial.e2e.rules.swap(good, "It says Everything.", "It says Anything...")?))?
+    asks(mut b, "wasn’t signed by the publisher", "with a changed list")?
+    offer(dir, "html-high")?
+    asks(mut b, "can’t read the answer", "with the list for HTML")?
+
+    offer(dir, "scenes-eleven")?
+    asks(mut b, "An update is available.", "with release 11")?
+    let sum = good.split("sha256 ")[1][..64].clone()
+    let whole = std.sys.Fs.read("$dir/view-$sum.wasm")?
+    std.sys.Fs.write("$dir/view-$sum.wasm", whole[..whole.len() - 1].to_vec())?
+    takes(mut b)?
+    wait_reads(mut b, "didn’t match its signature", "with a release cut short")?
+    std.sys.Fs.write("$dir/view-$sum.wasm", whole)?
+    offer(dir, "scenes-ten")?
+    asks(mut b, "older list than before", "with the list from before")?
+    offer(dir, "scenes-eleven")?
+}
+
+/// Ada and Grace talk, and Ada takes the walk. `refusals` adds the lists that a page must not believe.
+priv fn run(mut b: arterial.e2e.Browser, url: str, dir: str, walk: Vec<Move>, refusals: bool) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let _ = try std.sys.Fs.remove("$dir/scenes.txt")
+    // It is there all the time, with a revision and a floor above all others. A page with a canvas may never ask for it.
+    std.sys.Fs.write("$dir/releases.txt", std.sys.Fs.read("$dir/html-high.txt")?)?
+    let ada = arterial.e2e.native_people.create(mut b, url, "Arterial lab", "Ada")?
+    let _ = b.eval("globalThis.opened = true; 0")?
+    settings(mut b)?
+    arterial.e2e.native.click(mut b, "Update automatically: on", "Update automatically: on")?
+    wait_reads(mut b, "Update automatically: off", "after the switch")?
+    // An empty room has a second button for this in Chat.
+    front(mut b, "Directory")?
+    let grace = arterial.e2e.native_people.join(mut b, url, arterial.e2e.native_people.invite(mut b, "Grace")?, "Grace")?
+    front(mut b, "Chat")?
+    arterial.e2e.native.click(mut b, "Room general", "general")?
+    arterial.e2e.native_people.turn(mut b, ada)?
+    front(mut b, "Chat")?
+    for name in ["development", "general"] {
+        arterial.e2e.native.click(mut b, "Room $name", name)?
+        sends(mut b, "Hello $name")?
+        arterial.e2e.native.click(mut b, "Links", "Links")?
+        let field = arterial.e2e.native.controls(mut b)?.filter({ c => c.kind == "field" && c.name.starts_with("Message to") })
+        arterial.e2e.native.fill(mut b, field[0].name, "$DRAFT $name")?
+    }
+    agrees(mut b, FIRST, "nothing")?
+    if refusals { refuses(mut b, dir)?; agrees(mut b, FIRST, "what was refused")? } else { offer(dir, "scenes-eleven")? }
+
+    let s = FIRST
+    for m in walk {
+        match m {
+            .Update => { asks(mut b, "An update is available.", "before $m")?; takes(mut b)? }
+            .Walk => {
+                front(mut b, "Chat")?
+                let to = room(Drawn { away: !s.away, ..s })
+                // Its name also counts what came meanwhile.
+                let doors = arterial.e2e.native.controls(mut b)?.filter({ c => c.kind == "button" && (c.name == "Room $to" || c.name.starts_with("Room $to,")) })
+                if doors.len() != 1 { fail fails_with(b, "${doors.len()} buttons open $to") }
+                arterial.e2e.native.click(mut b, doors[0].name, to)?
+            }
+            .Bad => {
+                front(mut b, "Chat")?
+                arterial.e2e.native_people.turn(mut b, grace)?
+                sends(mut b, BAD)?
+                arterial.e2e.native_people.turn(mut b, ada)?
+                b.idle(1500)?
+            }
+        }
+        let next = s.after(m) ?? fail fails_with(b, "the walk leaves the promise at $m")
+        if m is .Update && !next.eleven { wait_reads(mut b, "Release 11 didn’t work in this page", "after $m")? }
+        if s.eleven && !next.eleven { wait_reads(mut b, "Release 11 of conversations stopped, so release 10", "after $m")? }
+        s = next
+        agrees(mut b, s, "$m")?
+    }
+    if !b.errors.is_empty() { fail fails_with(b, "the page reported an error: ${b.errors[0]}") }
+}
+
+pub const PART: str = "page-updates"
+
+/// `dir` has the built page and the folder of the site, which this changes. Broken copies: one that loads the page
+/// again after an update, and one that asks for the list of the other kind.
+pub fn judge(mut b: arterial.e2e.Browser, dir: str, part: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let (url, site) = ("${SITE}native.html", "$dir/site")
+    match part {
+        "page-updates" => { run(mut b, url, site, HERE[..].to_vec(), true)?; return "release 11 draws in the open page, a message it cannot draw brings release 10 back, and nothing unsigned is taken" }
+        "page-updates-away" => { run(mut b, url, site, AWAY[..].to_vec(), false)?; return "release 11 goes on in another room until the message comes on screen" }
+        _ => {}
+    }
+    let started = "call(\"app_update_started\",tab,attempt,slot);"
+    for (fault, rule, without, caught) in [
+        ("reload", started.clone(), "${started}if (slot) location.reload();", "the page was loaded again")
+        ("astray", "await websiteFile(name,", "await websiteFile(\"releases.txt\",", "with the list of release 10")
+    ] {
+        if part != "$PART-$fault" { continue }
+        let source = std.text.from_utf8_lossy(std.sys.Fs.read("$site/native.html")?)
+        std.sys.Fs.write("$site/$fault.html", std.bytes.of_str(arterial.e2e.guest.named(arterial.e2e.rules.swap(source, rule, without)?)?))?
+        let what = try { run(mut b, "$SITE$fault.html", site, [Move.Update], fault == "astray")?; "" } catch { arterial.e2e.Problem { what } => what, _ => ? }
+        // The page may go in the middle of any step, and only the lost mark tells why that step failed.
+        if fault == "reload" && !what.is_empty() {
+            b.wait_for("a page", "document.body")?
+            if !(b.eval("globalThis.opened === true")?.as_bool() ?? false) { what = "the page was loaded again" }
+        }
+        if what.is_empty() { fail arterial.e2e.Problem { what: "the $fault copy got through" } }
+        if !what.contains(caught) { fail arterial.e2e.Problem { what: "the $fault copy failed elsewhere: $what" } }
+        return "the $fault copy is caught"
+    }
+    fail arterial.e2e.Problem { what: "no part $part" }
+}
