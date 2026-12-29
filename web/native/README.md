@@ -149,7 +149,12 @@ In a Standard community an address leaves only after both people approved what b
 side. Its broken copies agree alone, agree before the words are on screen, never say that they are, or say it too soon,
 leave a cancelled talk running and lose the reason. For the browser part run
 `QR=qrcode.js:jsQR.js node --test web/native/js/dialogs_test.js`, with the two unpacked QR libraries, and then
-`web/native/js/dialogs_broken.sh`, whose faulty copies the tests must all catch. `web/check` runs neither yet.
+`web/native/js/dialogs_broken.sh`, whose faulty copies the tests must all catch.
+
+`js/dialog_page.js` gives `dialogOrders` the rest of the page. `nativeDialogPage(home)` is its `page`, and
+`nativeDialogPlace(home)` reads the facts for `Dialogs.show`. It comes after `portal.js` and `dialogs.js`, before any
+profile opens, because it replaces the panel's `devices`. `dialog_page_test.js` and `dialog_page_broken.sh` check it.
+`web/check` runs none of these yet.
 
 ## What screen readers hear
 
