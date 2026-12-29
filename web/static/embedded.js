@@ -3,7 +3,8 @@ const modules = new Map();
 async function embeddedModule(id) {
   if (!modules.has(id)) {
     const bytes = Uint8Array.fromBase64($(id).textContent);
-    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+    // WebKit can cancel a Blob read when navigating away during startup. The bytes are already in memory.
+    const stream = new Response(bytes).body.pipeThrough(new DecompressionStream("gzip"));
     modules.set(id, WebAssembly.compileStreaming(new Response(stream, {
       headers: {"Content-Type": "application/wasm"}
     })));

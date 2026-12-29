@@ -269,3 +269,46 @@ test("a new link that ends the one before is still owed", () => {
     assert.match(g.ends[0],REOPEN);
   });
 });
+
+test("pagehide stops a scan before timers resume and rejects a late camera grant", async () => {
+  for (const late of [false,true]) {
+    let allow, off = 0;
+    const g = page(), a = errand();
+    g.navigator.mediaDevices.getUserMedia = () => new Promise(done => { allow = () => done({getTracks:() => [{stop:() => off++}]}); });
+    const scan = g.nativeOrders.gate("Scan",a);
+    if (!late) {
+      allow();
+      await rest();
+      assert.ok(g.log.includes("place true"));
+    }
+    g.on.pagehide();
+    const stoppedAtHide = off;
+    if (late) allow();
+    await rest();
+    a.left = true;
+    await scan;
+    assert.equal(stoppedAtHide,late ? 0 : 1);
+    assert.equal(off,1);
+    assert.equal(g.log.includes("place true"),!late);
+    assert.equal(a.said.at(-1).Scanning.on,false);
+  }
+});
+
+test("embedded startup can read its bytes without blob I/O and still rejects damaged modules", async () => {
+  const gzip = require("node:zlib").gzipSync;
+  const module = gzip(Buffer.from("0061736d01000000","hex"));
+  const payloads = {valid:module, gzip:module.subarray(0,8), wasm:gzip(Buffer.from("invalid"))};
+  const reads = [];
+  const g = vm.createContext({
+    Uint8Array, WebAssembly, Response, DecompressionStream,
+    Blob:class { stream() { throw new Error("NotReadableError"); } },
+    $(id) { reads.push(id); return {textContent:payloads[id].toString("base64")}; }
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname,"../../static/embedded.js"),"utf8"),g);
+  const first = await g.embeddedModule("valid");
+  assert.ok(first instanceof WebAssembly.Module);
+  assert.equal(await g.embeddedModule("valid"),first);
+  await assert.rejects(g.embeddedModule("gzip"));
+  await assert.rejects(g.embeddedModule("wasm"),WebAssembly.CompileError);
+  assert.deepEqual(reads,["valid","gzip","wasm"]);
+});

@@ -11,7 +11,8 @@
     discardTor();
     linked = null;
   }
-  addEventListener("pagehide",forget);
+  let stopScanOnHide;
+  addEventListener("pagehide",() => { stopScanOnHide?.(); forget(); });
 
   // An invite in the address lets people in, so it leaves the address and the history before anything else can fail. It is
   // nowhere but in memory then, and a page that stops has to say that a reload does not bring it back.
@@ -272,6 +273,21 @@
     const end = words => answer({Scanning:{on:false,words}});
     const video = Object.assign(document.createElement("video"),{muted:true,playsInline:true});
     let stream;
+    // A page in the back-forward cache may not run the next timer or finish video.play().
+    const release = () => {
+      stream?.getTracks().forEach(track => track.stop());
+      stream = null;
+      if (video.srcObject) {
+        video.srcObject = null;
+        nativePlace(4,null);
+      }
+    };
+    const hide = () => {
+      release();
+      if (!answer.over()) end("");
+    };
+    stopScanOnHide?.();
+    stopScanOnHide = hide;
     say("Allow camera access to scan the invitation.");
     try {
       stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:"environment"},width:{ideal:1920},height:{ideal:1080}},audio:false});
@@ -279,6 +295,7 @@
       video.srcObject = stream;
       nativePlace(4,video);
       await video.play();
+      if (answer.over()) return;
       say("Center the whole QR code in the camera.");
       const canvas = document.createElement("canvas"), ctx = canvas.getContext("2d",{willReadFrequently:true});
       const parts = new Map();
@@ -307,6 +324,7 @@
             if (action === 2) {
               const code = Array.from({length:+total},(_,i) => parts.get(i)).join("");
               const actual = new Uint8Array(await crypto.subtle.digest("SHA-256",utf8.encode(code))).toHex();
+              if (answer.over()) return;
               return actual === digest ? answer({Pasted:{0:code}}) : end("Frames did not match. Scan again.");
             }
           }
@@ -317,11 +335,10 @@
           last = performance.now();
         }
       }
-    } catch { end(stream ? "Could not read the camera. Try again or paste the code." : "Camera unavailable. Allow camera access or paste the code."); }
+    } catch { if (!answer.over()) end(stream ? "Could not read the camera. Try again or paste the code." : "Camera unavailable. Allow camera access or paste the code."); }
     finally {
-      stream?.getTracks().forEach(track => track.stop());
-      video.srcObject = null;
-      if (stream) nativePlace(4,null);
+      release();
+      if (stopScanOnHide === hide) stopScanOnHide = null;
     }
   }
 

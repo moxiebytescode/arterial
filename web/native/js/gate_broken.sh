@@ -44,5 +44,6 @@ fault "a new link that counts as dropped with the old" "      nativePasted(found
       nativePasted(found);"
 fault "a link that comes before the gate and is lost" "    if (!started) invite = found;
     else if" "    if"
+fault "the native camera stays on when the page hides" "stopScanOnHide?.(); forget();" "forget();"
 wait
 [ "$(ls "$all"/*/caught | wc -l)" = "$n" ]
