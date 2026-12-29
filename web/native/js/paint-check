@@ -1,0 +1,126 @@
+#!/usr/bin/env node
+// Whether words are really painted, from a picture of the page and not from its controls. It makes a community, opens
+// Chat and counts the light pixels where words belong. It does so in Chrome as it is, and in one with a working WebGPU
+// that gives the first copy of a canvas again for the rest of the picture. A third is as large and dense as a 6K screen. In Safari, a page that drew with WebGPU lost
+// its words like that. A copy of the page that draws with WebGPU has to fail.
+//   CHROME=... web/native/js/paint-check [PAGE [FOLDER for the pictures]]
+const {spawn} = require("node:child_process"), fs = require("node:fs"), {tmpdir} = require("node:os"), {join,dirname,resolve} = require("node:path"), {pathToFileURL} = require("node:url");
+const page = resolve(process.argv[2] ?? join(__dirname,"../../../build/native.html")), keep = process.argv[3];
+const chrome = process.env.CHROME ? fs.realpathSync(process.env.CHROME) : ["/opt/google/chrome/chrome","/usr/bin/chromium"].find(fs.existsSync);
+if (!chrome) { console.error("paint-check: set CHROME to a Chrome binary"); process.exit(1); }
+const pause = ms => new Promise(done => setTimeout(done,ms));
+// Does not keep the check alive once it is done.
+const limit = ms => new Promise((_done,fail) => setTimeout(() => fail(Error("took too long")),ms).unref());
+
+// Runs in the page before anything else.
+const FIRST_COPY = `(() => {
+  const {prototype:ink} = CanvasRenderingContext2D, {prototype:canvas} = HTMLCanvasElement, draw = ink.drawImage, get = canvas.getContext, gpu = new WeakSet(), kept = new Map();
+  window.gpuCopies = 0;
+  canvas.getContext = function (kind,...more) { const c = get.call(this,kind,...more); if (kind === "webgpu" && c) gpu.add(this); return c; };
+  ink.drawImage = function (from,...at) {
+    if (!gpu.has(from)) return draw.call(this,from,...at);
+    gpuCopies++;
+    let first = kept.get(from);
+    if (!first) {
+      first = Object.assign(document.createElement("canvas"),{width:from.width,height:from.height});
+      draw.call(get.call(first,"2d"),from,0,0);
+      kept.set(from,first);
+      queueMicrotask(() => kept.clear());
+    }
+    return draw.call(this,first,...at);
+  };
+})()`;
+const GPU = ["--enable-unsafe-webgpu","--ignore-gpu-blocklist","--enable-features=Vulkan","--use-vulkan=swiftshader","--use-angle=swiftshader","--use-webgpu-adapter=swiftshader"];
+
+async function look(name, file, gpu, size = "1200,800", dense = 2) {
+  const dir = fs.mkdtempSync(join(tmpdir(),"paint-"));
+  const env = {...process.env,VK_ICD_FILENAMES:join(dirname(chrome),"vk_swiftshader_icd.json")};
+  const child = spawn(chrome,["--headless=new","--no-sandbox","--no-first-run","--remote-debugging-pipe","--window-size=" + size,"--force-device-scale-factor=" + dense,"--user-data-dir=" + dir,...gpu ? GPU : ["--disable-gpu"],"about:blank"],
+    {stdio:["ignore","ignore","ignore","pipe","pipe"],env,detached:true});
+  const gone = new Promise(done => child.on("exit",done));
+  let id = 0, rest = "", session;
+  const asked = new Map();
+  child.stdio[4].on("data",data => {
+    const all = (rest + data).split("\0");
+    rest = all.pop();
+    for (const m of all.map(text => JSON.parse(text))) asked.get(m.id)?.(m);
+  });
+  const call = (method, params = {}) => new Promise((done,fail) => {
+    const n = ++id;
+    asked.set(n,m => m.error ? fail(Error(method + ": " + m.error.message)) : done(m.result));
+    child.stdio[3].write(JSON.stringify({id:n,method,params,...session && {sessionId:session}}) + "\0");
+  });
+  const ask = async expression => {
+    const r = await call("Runtime.evaluate",{expression,awaitPromise:true,returnByValue:true});
+    if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text);
+    return r.result.value;
+  };
+  // Waits for the control, since a page is ready a little before its controls are.
+  async function place(label, tags = "button") {
+    const find = `(() => { const e = [...document.querySelectorAll(${JSON.stringify(tags.split(",").map(tag => "#surface " + tag).join())})].find(e => e.ariaLabel === ${JSON.stringify(label)}); if (!e) return null; const {x,y,width,height} = e.getBoundingClientRect(); return {x,y,width,height}; })()`;
+    for (let i = 0; i < 300; i++) { const at = await ask(find); if (at) return at; await pause(100); }
+    throw Error("never saw " + label);
+  }
+  async function press(label, tags) {
+    const {x,y,width,height} = await place(label,tags);
+    for (const type of ["mousePressed","mouseReleased"]) await call("Input.dispatchMouseEvent",{type,x:x + width / 2,y:y + height / 2,button:"left",clickCount:1});
+    await pause(200);
+  }
+  const work = async () => {
+    const {targetId} = await call("Target.createTarget",{url:"about:blank"});
+    session = (await call("Target.attachToTarget",{targetId,flatten:true})).sessionId;
+    await call("Page.enable");
+    // A broken copy has another script than its policy names.
+    await call("Page.setBypassCSP",{enabled:true});
+    if (gpu) await call("Page.addScriptToEvaluateOnNewDocument",{source:FIRST_COPY});
+    await call("Page.navigate",{url:pathToFileURL(file).href});
+    for (const [label,words] of [["Community name","Lab"],["Your display name","Ada"],["Choose a password","synthetic look pass"]]) {
+      await press(label,"input");
+      await call("Input.insertText",{text:words});
+    }
+    await press("Create community");
+    await press("Chat");
+    const title = await place("Chat window"), row = await place("Room development"), dock = await place("Settings");
+    // The mouse is over none of them, and everything has come to rest.
+    await call("Input.dispatchMouseEvent",{type:"mouseMoved",x:3,y:400});
+    await pause(800);
+    const spots = {title:{...title,x:title.x + 44,width:52},row,dock:{...dock,y:dock.y + dock.height * .75,height:dock.height * .25}};
+    const {data} = await call("Page.captureScreenshot",{format:"png"});
+    if (keep) { fs.mkdirSync(keep,{recursive:true}); fs.writeFileSync(join(keep,name + ".png"),Buffer.from(data,"base64")); }
+    const light = await ask(`(async () => {
+      const image = new Image(); image.src = "data:image/png;base64,${data}"; await image.decode();
+      const c = Object.assign(document.createElement("canvas"),{width:image.width,height:image.height}), ink = c.getContext("2d"), by = image.width / innerWidth;
+      ink.drawImage(image,0,0);
+      return Object.fromEntries(Object.entries(${JSON.stringify(spots)}).map(([name,r]) => {
+        const {data} = ink.getImageData(r.x * by,r.y * by,r.width * by,r.height * by);
+        let n = 0;
+        for (let i = 0; i < data.length; i += 4) if (Math.min(data[i],data[i + 1],data[i + 2]) > 110) n++;
+        return [name,n];
+      }));
+    })()`);
+    // The page counts for itself whether it copied out of WebGPU, and whether this browser has one that works.
+    const works = gpu && await ask(`(async () => { const a = await navigator.gpu?.requestAdapter(); if (!a) return false; const d = await a.requestDevice(); const lost = await Promise.race([d.lost.then(() => true),new Promise(done => setTimeout(() => done(false),300))]); d.destroy(); return !lost; })()`);
+    return {light,works,copies:gpu ? await ask("gpuCopies") : 0};
+  };
+  try { return await Promise.race([work(),limit(80000),gone.then(() => { throw Error("Chrome ended"); })]); }
+  catch (error) { throw Error(name + ": " + error.message); }
+  finally { try { process.kill(-child.pid,"SIGKILL"); } catch {} await gone; fs.rmSync(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100}); }
+}
+
+(async () => {
+  const dir = fs.mkdtempSync(join(tmpdir(),"paint-copy-")), copy = join(dir,"gpu.html");
+  try {
+    const text = fs.readFileSync(page,"utf8"), off = "  if (false) {\n    let device = null";
+    if (text.split(off).length !== 2) throw Error("the page may draw with WebGPU");
+    fs.writeFileSync(copy,text.replace(off,"  if (navigator.gpu) {\n    let device = null"));
+    const [plain,large,first,broken] = await Promise.all([look("plain",page,false),look("large",page,false,"3008,1692",2),look("first-copy",page,true),look("broken",copy,true)]);
+    console.log(JSON.stringify({plain,large,first,broken}));
+    const words = seen => Object.values(seen.light).every(n => n > 60);
+    if (!words(plain)) throw Error("words are missing");
+    if (!words(large)) throw Error("words are missing on a large and dense screen");
+    if (!first.works || !broken.works) throw Error("this Chrome has no WebGPU that works, so nothing is shown about it");
+    if (!words(first) || first.copies) throw Error("words are missing where the first copy stays, or the page copied from WebGPU");
+    if (!broken.copies || Object.values(broken.light).some(n => n > 10)) throw Error("the copy that draws with WebGPU was not caught");
+    console.log("ok: words are painted, also in a browser that keeps the first copy of a WebGPU canvas. The copy that draws with WebGPU loses them");
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+})().catch(error => { console.error("paint-check: " + error.message); process.exitCode = 1; });

@@ -12,7 +12,7 @@ test("an attempt is told while there is one, and a retry only while it can start
 for (const [what,old,now] of [["a line that is up",'!!line && !line.up','!!line'],["a retry that cannot start",'!!line.client?.canRetry','true'],["no stage",'line.client?.stage || ""','""']])
   test("caught: " + what,() => { assert.equal(source.split(old).length,2); assert.throws(() => holds(source.replace(old,now)),assert.AssertionError); });
 
-// A canvas whose graphics device goes away. `story` says what happens to each start: "early" is a loss before the first
+// A canvas that fails. `story` says what happens to each start: "early" is a loss before the first
 // picture, "late" one after it, "both" one that the start and its page hear of, "trap" an error of Blood.
 const text = readFileSync(join(__dirname,"bridge.js"),"utf8");
 const canvas = /function nativeMayRetry[^]*?(?=\n\/\/ Elements of the page)/.exec(text)[0] + "\n" + /async function startNative[^]*?\n}/.exec(text)[0];
@@ -21,7 +21,7 @@ async function look(source, story, load = async () => {}) {
   const trap = new WebAssembly.RuntimeError("trap");
   const native_host = {async start({fail}) {
     const what = story[used.length] ?? "fine";
-    used.push(gpu() ? "gpu" : "2d");
+    used.push("draw");
     if (used.length > 9) throw trap;
     await null;
     if (what === "early") throw Error("lost");
@@ -32,21 +32,21 @@ async function look(source, story, load = async () => {}) {
     return frames;
   }};
   const later = [], ui = {lost:0,shown:null,get frames() { return this.shown; },set frames(it) { if (it?.dead) ends.push("dead"); this.shown = it; }}, crash = error => ends.push(error.message);
-  const {start,gpu} = Function("nativeUi","native_host","crash","document","console","NATIVE_FONTS","nativeExports","nativePainted","nativeAnnounce","nativeSaid","let stopped = false;\n" + source + "\nreturn {start:startNative,gpu:nativeGpu};")
+  const start = Function("nativeUi","native_host","crash","document","console","NATIVE_FONTS","nativeExports","nativePainted","nativeAnnounce","nativeSaid","let stopped = false;\n" + source + "\nreturn startNative;")
     (ui,native_host,crash,{fonts:{load}},{warn() {}},["f"],() => ({}),() => {},() => {},[]);
   start().catch(crash);
   await settle();
   while (later.length) { later.shift()(); await settle(); }
   return used.join(" ") + (ui.frames ? " shows" : "") + (ends.length ? " ends" : "");
 }
-// Two losses cost WebGPU, and only what still fails then ends the page.
-const STORIES = [[[],"gpu shows"],[["late"],"gpu gpu shows"],[["early"],"gpu gpu shows"],[["both"],"gpu gpu shows"],
-  [["late","late"],"gpu gpu 2d shows"],[["early","early"],"gpu gpu 2d shows"],[["both","both"],"gpu gpu 2d shows"],[["early","late"],"gpu gpu 2d shows"],
-  [["late","late","late"],"gpu gpu 2d 2d shows"],[["early","early","early","early"],"gpu gpu 2d 2d ends"],[["late","late","late","late"],"gpu gpu 2d 2d ends"],[["trap"],"gpu ends"]];
+// Three faults only cost the picture. The fourth ends the page, and so does any trap.
+const STORIES = [[[],"draw shows"],[["late"],"draw draw shows"],[["early"],"draw draw shows"],[["both"],"draw draw shows"],
+  [["late","late"],"draw draw draw shows"],[["early","early"],"draw draw draw shows"],[["both","both"],"draw draw draw shows"],[["early","late"],"draw draw draw shows"],
+  [["late","late","late"],"draw draw draw draw shows"],[["early","early","early","early"],"draw draw draw draw ends"],[["late","late","late","late"],"draw draw draw draw ends"],[["trap"],"draw ends"]];
 const told = async source => { for (const [story,end] of STORIES) assert.strictEqual(await look(source,story),end,story.join()); };
 
-test("a graphics device that does not last costs WebGPU and not the page",() => told(canvas));
-for (const [what,old,now] of [["WebGPU for ever","nativeUi.lost < 2","true"],["no second try","nativeUi.lost < 2","nativeUi.lost < 1"],
+test("a fault of the canvas costs the picture and not the page",() => told(canvas));
+for (const [what,old,now] of [["no second try","++nativeUi.lost > 3","++nativeUi.lost > 0"],
   ["a loss at the start ends it","if (stopped || !nativeMayRetry(error)) throw error;","throw error;"],["no end","++nativeUi.lost > 3","++nativeUi.lost > 99"],
   ["a trap that starts again","error instanceof WebAssembly.RuntimeError || ",""],["two canvases after one loss","    if (nativeUi.lost !== lost) return;\n    nativeUi.frames","    nativeUi.frames"]])
   test("caught: " + what,async () => { assert.equal(canvas.split(old).length,2); await assert.rejects(told(canvas.replace(old,now)),assert.AssertionError); });
@@ -78,8 +78,8 @@ for (const [what,old,now] of [["an errand that never ends","if (!answer.over()) 
   test("caught: " + what,async () => { assert.equal(orders.split(old).length,2); await assert.rejects(previews(orders.replace(old,now)),assert.AssertionError); });
 
 const refused = async () => { throw Error("no fonts here"); };
-test("a browser that refuses the fonts still draws",async () => assert.strictEqual(await look(canvas,[],refused),"gpu shows"));
+test("a browser that refuses the fonts still draws",async () => assert.strictEqual(await look(canvas,[],refused),"draw shows"));
 test("caught: a refused font that ends the page",async () => {
   assert.equal(canvas.split(".catch(console.warn)").length,2);
-  assert.notStrictEqual(await look(canvas.replace(".catch(console.warn)",""),[],refused),"gpu shows");
+  assert.notStrictEqual(await look(canvas.replace(".catch(console.warn)",""),[],refused),"draw shows");
 });

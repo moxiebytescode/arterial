@@ -11,7 +11,7 @@ const nativeExports = () => {
     blood_alloc: wasm.blood_alloc,
     blood_free: wasm.blood_free,
     open_surface(...size) {
-      // After lost graphics, what was on the canvas goes on.
+      // After a fault, what was on the canvas goes on.
       if (nativeUi.canvas) call("app_native_again",nativeUi.canvas,...size);
       else nativeUi.canvas = call("app_native_open",...size);
       nativeUi.facts = "";
@@ -163,16 +163,13 @@ function nativeSecond() {
   nativeFacts();
 }
 
-// A trap in Blood ends the session like everywhere else. A lost graphics device only takes the picture, so the canvas
-// starts again with what Blood holds. After a second loss it does without WebGPU: some browsers offer one that never
-// lasts. What still fails then would do so forever.
+// A trap in Blood ends the session like everywhere else. Any other fault only takes the picture, so the canvas starts
+// again with what Blood holds. What fails four times would do so forever.
 function nativeMayRetry(error) {
   if (error instanceof WebAssembly.RuntimeError || ++nativeUi.lost > 3) return false;
   console.warn(error);
   return true;
 }
-// render.js asks this before it takes WebGPU.
-const nativeGpu = () => nativeUi.lost < 2;
 function nativeFailed(error) {
   if (stopped) return;
   nativeUi.frames = null;
@@ -254,7 +251,7 @@ const NATIVE_FONTS = ['400 14px "OpenMono Kinky"','700 14px "OpenMono Kinky"','5
 async function startNative() {
   // Text is painted once, not again when its font arrives. A browser may refuse a font. Then it uses one of its own.
   await Promise.all(NATIVE_FONTS.map(font => document.fonts.load(font).catch(console.warn)));
-  // The device can also be lost before the first picture. If nativeFailed hears of it, another start is under way.
+  // It can also fail before the first picture. If nativeFailed hears of it, another start is under way.
   for (let frames; !frames;) {
     const lost = nativeUi.lost;
     try { frames = await native_host.start({exports:nativeExports(),fail:nativeFailed,painted:nativePainted,captureScroll:true}); }

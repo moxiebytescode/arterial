@@ -97,7 +97,7 @@ and order from the controls that the browser gets. `desktop_rooms_tests.blood` d
 while the community or the size of the screen changes, the keyboard on a wide screen and on a phone, a phone's list of
 six communities, and what is said before joining. Each model has at least one broken copy that it catches. Other tests
 cover the layout, names and reach at six sizes, keys, edges, notices, which window is painted on top, and the outline of the
-wallpaper and its colors, which are opaque so that Canvas 2D and WebGPU show the same. `web/window_places_tests.blood` holds the places to the models of `web/windows_tests.blood`.
+wallpaper and its colors, which are opaque so that every browser shows the same. `web/window_places_tests.blood` holds the places to the models of `web/windows_tests.blood`.
 
 ## Chat
 
@@ -249,7 +249,7 @@ The numbers are in `message.blood`: composer 1, source editor 2, picture 3, came
   change to the pinned adapter, in `web/native/adapter` and `web/native/input/js/adapter.json`, is a replacement that has
   to match exactly once. Those of the input come first.
 - `web/native/js/bridge.js` runs the page: it starts Blood and the canvas, carries orders out, and tells Blood what only the
-  page knows. Lost graphics start again without losing what is on the canvas.
+  page knows. After a fault the canvas starts again without losing what is on it.
 - Browser parts of a pane are `web/native/js/<area>.js`.
 - `web/native/bundle [OUT.html]` writes `build/native.html`, and never `build/arterial.html`. `web/native/check-build
   [PAGE [CONNECT]]` checks it. For a page with a network, `CONNECT` is what `build/embed network CONF [public]` prints.
@@ -262,3 +262,7 @@ The numbers are in `message.blood`: composer 1, source editor 2, picture 3, came
   `preview` replaces no file. `web/native/check-handoff PAGE CONF public` checks a page that is already there.
   `web/native/check-preview OUT.html` does all this with a made-up network on this computer, also in CI, which can never build
   for the public one.
+- The page always draws with Canvas 2D. For WebGPU, `ui.web` copies its canvas into that of the words several times in one
+  picture. Safari then shows the first copy each time, and it covers all words. `CHROME=... web/native/js/paint-check [PAGE]`
+  counts the pixels of words in a picture of the page, also in a Chrome that is made to do the same, and catches a copy of
+  the page that draws with WebGPU.
