@@ -73,7 +73,7 @@ function pairSession(desktop) {
 // carries the device request and the sealed membership.
 async function directPair(session,secret,desktop,open,receive) {
   const {control,fail,active} = session;
-  const label = "arterial-link";
+  const label = session.friend ? "arterial-friend" : "arterial-link";
   let channel;
   await introduce(secret,label,desktop ? 1 : 2,control,gathered => {
     const pc = new RTCPeerConnection({iceServers:[{urls:"stun:stun.cloudflare.com:3478"}]});
@@ -91,16 +91,17 @@ async function directPair(session,secret,desktop,open,receive) {
   },fail);
 }
 
-// One disposable Tor client per side. Ending it also removes the temporary
-// service without disturbing any of the profile's community connections.
+// The inviter hosts a disposable onion. The receiver signs an outgoing
+// call without publishing an address or allocating any introduction points.
 function onionPair(session,seed,remote,factor,desktop,open,receive) {
   const {control,active,note,fail} = session;
-  const carrier = desktop ? torLine?.carrier : snowflake(torNetwork,globalThis.RTCPeerConnection);
-  if (!carrier || !torKind()) return fail();
-  let line = 0n, address = 0n, retry, connected = false;
+  if (!torKind() || (desktop && (!torLine || torLine.invite))) return fail();
+  const route = desktop ? torLine : newTorLine(snowflake(torNetwork,globalThis.RTCPeerConnection));
+  const {client} = route;
+  let line = 0n, retry, connected = false;
   const dial = () => {
-    if (!active() || !address || line) return;
-    line = client.dial(address,remote,factor);
+    if (!active() || !route.up || line) return;
+    line = client.pair(seed,remote,factor);
     if (!line) retry = setTimeout(dial,3000);
   };
   function ready(up) {
@@ -108,12 +109,18 @@ function onionPair(session,seed,remote,factor,desktop,open,receive) {
     if (!up) {
       if (connected) return fail();
       note("Tor disconnected. Keep both screens open while we retry.", "Reconnecting to Tor", true);
-      address = line = 0n;
+      clearTimeout(retry);
+      if (desktop) route.invite.address = 0n;
+      line = 0n;
       return;
     }
-    address = client.host(seed.slice(),factor,remote,1n,1n);
-    if (!address) return fail();
-    if (desktop) note("Tor connected. Waiting for your phone…","Scan with your phone");
+    if (desktop) {
+      if (route.invite.address) return;
+      route.invite.address = client.invite(seed,factor,remote);
+      if (!route.invite.address) return fail();
+    }
+    if (session.friend) note(desktop ? "Tor connected. Waiting for your friend…" : "Tor connected. Looking for your friend…");
+    else if (desktop) note("Tor connected. Waiting for your phone…","Scan with your phone");
     else note("Tor is ready. Keep Arterial open and unlocked on your desktop. An approval request will appear there.","Reaching your desktop",true);
     if (!desktop) dial();
   }
@@ -132,13 +139,46 @@ function onionPair(session,seed,remote,factor,desktop,open,receive) {
     if (kind === 1 && !connected) opened();
     if (kind === 2) receive(text.decode(data));
     if (kind === 3 || kind === 4) {
+      if (session.readingReceipt) return;
       if (connected) return fail();
       line = 0n;
       retry = setTimeout(dial,3000);
     }
   }
-  const client = torClient(torNetwork,carrier,ready,heard,()=>{});
-  control.signal.addEventListener("abort",()=>{ clearTimeout(retry); client.end(); });
+  route.changed.add(ready);
+  if (desktop) {
+    const invite = route.invite = {
+      address:0n, fail,
+      receive(kind,id,data) {
+        if (!kind || !this.address) return false;
+        if (kind === 5) {
+          if (data.length !== 40 || new DataView(data.buffer,data.byteOffset).getBigUint64(0) !== this.address) return false;
+        } else if (!line || line !== id) return false;
+        heard(kind,id,data);
+        return true;
+      }
+    };
+    control.signal.addEventListener("abort",() => {
+      route.changed.delete(ready);
+      if (route.invite !== invite) return;
+      route.invite = null;
+      if (invite.address) client.endInvite(invite.address);
+    },{once:true});
+    if (route.up) ready(true);
+    return;
+  }
+  route.heard = heard;
+  const stop = () => { clearTimeout(retry); client.end(); };
+  control.signal.addEventListener("abort",stop,{once:true});
+  session.keepTor = ticket => {
+    if (stopped || control.signal.aborted || !connected || !route.up || route.paused ||
+        !client.finishPair(line)) return;
+    clearTimeout(retry);
+    control.signal.removeEventListener("abort",stop);
+    route.changed.delete(ready);
+    route.heard = () => {};
+    holdTor(route,ticket);
+  };
 }
 
 const rsaLink = {name:"RSA-OAEP",hash:"SHA-256"};
@@ -225,6 +265,7 @@ async function pairChannel(session,desktop,tor,seed,remote,factor) {
     clearDevice();
     deviceTicket = ticket;
     inspectInvite(true);
+    if (deviceTicket === ticket && !$("preview").hidden) session.keepTor?.(ticket);
   }
   function receive(chunk) {
     if (!active()) return;
@@ -263,6 +304,19 @@ async function pairChannel(session,desktop,tor,seed,remote,factor) {
   else await directPair(session,factor,desktop,open,receive);
 }
 
+function drawPairQR(canvas,value) {
+  const qr = qrcode(0,"M");
+  qr.addData(value,"Byte");
+  qr.make();
+  const n = qr.getModuleCount();
+  canvas.width = canvas.height = (n+8)*6;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "white";
+  ctx.fillRect(0,0,canvas.width,canvas.height);
+  ctx.fillStyle = "black";
+  for (let y=0;y<n;y++) for (let x=0;x<n;x++) if (qr.isDark(y,x)) ctx.fillRect(24+x*6,24+y*6,6,6);
+}
+
 $("liveDevice").onclick = () => {
   const desktop = sendingDevice;
   if (!desktop || desktop.pair || front.auth.at !== desktop.at) return;
@@ -273,16 +327,7 @@ $("liveDevice").onclick = () => {
   try {
     const tor = front.tor, seed = random(32), caller = random(32), factor = random(32);
     const payload = tor ? [pairingKey(seed),caller,factor] : [factor];
-    const qr = qrcode(0,"M");
-    qr.addData("art-pair-1."+(tor?"t":"s")+"."+payload.map(x=>x.toBase64()).join("."),"Byte");
-    qr.make();
-    const canvas = $("deviceQR"), n = qr.getModuleCount();
-    canvas.width = canvas.height = (n+8)*6;
-    const ctx = canvas.getContext("2d");
-    ctx.fillStyle = "white";
-    ctx.fillRect(0,0,canvas.width,canvas.height);
-    ctx.fillStyle = "black";
-    for (let y=0;y<n;y++) for (let x=0;x<n;x++) if (qr.isDark(y,x)) ctx.fillRect(24+x*6,24+y*6,6,6);
+    drawPairQR($("deviceQR"),"art-pair-1."+(tor?"t":"s")+"."+payload.map(x=>x.toBase64()).join("."));
     $("deviceFrames").hidden = false;
     session.note(tor ? "Connecting this desktop to Tor…" : "Waiting for your phone…","Scan with your phone");
     $("devicesDialog").scrollTop = 0;

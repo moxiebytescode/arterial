@@ -40,6 +40,25 @@ blood=.toolchain/blood-0.0.24/blood
 
 ### Exhaustive checks
 
+- **Invite a friend** in `web/friend_tests.blood`. The independent model checks the challenge,
+  comparison, local approval, expiry, replacement and single release. It catches implementations
+  that skip proof or approval. The `linktest` scenario below uses a fragment with local WebRTC
+  and one scanned QR with simulated Tor. It checks hide and resume, matching words, a declined
+  Standard request, receipt, and saving a guest profile without management rights.
+  These fixtures exercise browser behavior with synthetic data. They do not validate public
+  connectivity, a physical camera, messaging app link handling or cryptographic security.
+
+- **Tor invitation and profile handoff** in `tor/handoff_tests.blood`. The models catch keeping
+  a temporary address after closing and handing an entry connection to the wrong ticket.
+  They check both clocks, a lost volunteer, expiry of the signed directory, repeat attempts
+  and preservation of the other hosted addresses. The browser `linktest` retrieves an existing
+  guest ticket, compares the bytes and checks that changing the preview ends the connection.
+  Run `web/check tor "handoff resend"` with the private Snowflake fixture for two independent
+  browser profiles. Both scenarios require an actual chat delivery, a single Tor start per tab
+  and no extra receiver service. The resend scenario also checks the roster and original ticket.
+  The community driver accepts a loopback page URL in place of the page directory for these two
+  scenarios to exercise the hosted link option.
+
 - **Link a device** in `replay/membership_tests.blood`. The phone model checks a valid creator transfer,
   a wrong network, a volunteer ticket, roster updates, management attempts and reopening. It catches a
   broken copy that makes the phone a second writer. A separate test follows an admin edit from both

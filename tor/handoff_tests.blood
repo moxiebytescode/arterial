@@ -1,0 +1,119 @@
+namespace tor
+
+/// A completed call grants one opportunity to use the link. Every attempt
+/// consumes it, including a refusal. The other user's copy is never eligible.
+@derive(Copy, Eq, Show)
+priv enum SaveCase { SameTicket, Different, Suspended, WallTimeout, Rollback, Lost, Expired }
+@derive(Copy, Eq, Hash, Show)
+priv enum Opportunity { Available, Accepted, Refused }
+@derive(Copy)
+priv struct HandoffModel {}
+
+impl verify.Named<SaveCase> for HandoffModel {
+    fn action_name(_m: Self, a: SaveCase) -> str { "$a" }
+}
+impl verify.Model<Opportunity, SaveCase> for HandoffModel {
+    fn init(_m: Self, mut out: Vec<Opportunity>) { out.push(.Available) }
+    fn actions(_m: Self, _s: Opportunity, mut out: Vec<SaveCase>) {
+        for a in [SaveCase.SameTicket, .Different, .Suspended, .WallTimeout, .Rollback, .Lost, .Expired] { out.push(a) }
+    }
+    fn step(_m: Self, s: Opportunity, a: SaveCase) -> Option<Opportunity> {
+        .Some(if s is .Available && a is .SameTicket { .Accepted } else { .Refused })
+    }
+}
+
+priv fn pairing_fixture() -> Client {
+    let c = ready_fixture()
+    let id = c.pair([3; 32], Onion { key: [2; 32] }, 80, 2000)
+    assert id > 0 && c.service.is_empty()
+    assert !c.finish_pair(id, 2000)
+    c.conns[0].is_open = true
+    assert !c.finish_pair(id + 1, 2000)
+    assert c.finish_pair(id, 2000)
+    assert c.conns.is_empty() && c.service.is_empty()
+    c
+}
+
+priv struct JoinCheck { c: Client, outcome: Opportunity, bypass: bool }
+
+impl verify.Sut<Opportunity, SaveCase> for JoinCheck {
+    fn reset(mut s: Self) { s.c = pairing_fixture(); s.outcome = .Available }
+    fn apply(mut s: Self, a: SaveCase) fails { verify.Refused } {
+        if a is .Lost { s.c.lose_volunteer() }
+        // Simulate a new, longer-lived directory to isolate the wall-clock limit.
+        if a is .WallTimeout && s.c.consensus is .Some(d) {
+            s.c.consensus = .Some(Consensus { valid_until: 400, ..d.clone() })
+        }
+        let wall: u64 = match a { .Rollback => 1999, .WallTimeout => 122000, .Expired => 61000, _ => 60999 }
+        let elapsed: u64 = if a is .Suspended { 120000 } else { 119999 }
+        let taken = s.c.take_pair(s.bypass || !(a is .Different), elapsed, wall)
+        s.outcome = if taken { .Accepted } else { .Refused }
+    }
+    fn observe(s: Self) -> Opportunity { s.outcome }
+}
+
+test "a completed pairing link belongs to one ticket during its short lifetime" {
+    let spec = verify.spec<HandoffModel, Opportunity, SaveCase>(HandoffModel {})
+    let space = spec.explore(.{ name: "one handoff", deadlock: true })
+    let t = JoinCheck { c: ready_fixture(), outcome: .Available, bypass: false }
+    spec.try_conform(space, mut t, .{ name: "take once" }).assert_proved()
+    t.bypass = true
+    verify.breaks("ignore ticket replacement", spec.try_conform(space, mut t, .{ name: "any ticket" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+/// A single, removable invitation follows all the normal services. Closing
+/// twice or passing a community address cannot take another service down.
+@derive(Copy, Eq, Show)
+priv enum InviteAction { Offer, Close, WrongAddress }
+@derive(Copy)
+priv struct TemporaryModel {}
+impl verify.Named<InviteAction> for TemporaryModel {
+    fn action_name(_m: Self, a: InviteAction) -> str { "$a" }
+}
+impl verify.Model<bool, InviteAction> for TemporaryModel {
+    fn init(_m: Self, mut out: Vec<bool>) { out.push(false) }
+    fn actions(_m: Self, _s: bool, mut out: Vec<InviteAction>) {
+        for a in [InviteAction.Offer, .Close, .WrongAddress] { out.push(a) }
+    }
+    fn step(_m: Self, open: bool, a: InviteAction) -> Option<bool> {
+        .Some(match a { .Offer => true, .Close => false, .WrongAddress => open })
+    }
+}
+priv struct InviteHost { c: Client, broken: bool }
+impl verify.Sut<bool, InviteAction> for InviteHost {
+    fn reset(mut s: Self) {
+        let network = calls_town(8)
+        let host = network.enter()
+        assert (try network.list(host, CALLS_LIST, [])).is_ok()
+        s.c = network.ends[host].c.clone()
+        assert s.c.host(hall_key(0), 80, .Listed([calls_member(1)])) == 1
+    }
+    fn apply(mut s: Self, a: InviteAction) fails { verify.Refused } {
+        match a {
+            .Offer => {
+                let busy = s.c.service.len() == 2
+                let now = s.c.now_ms
+                let address = s.c.invite(hall_key(1), 80, calls_member(2), now)
+                assert address == if busy { 0 } else { 2 }
+            }
+            .Close => if !s.broken { s.c.end_invite(2) }
+            .WrongAddress => s.c.end_invite(1)
+        }
+        assert s.c.service[0].key.onion().key == hall_key(0).onion().key
+        assert s.c.service.len() <= 2
+        if s.c.service.len() == 1 {
+            for circuit in s.c.circuits {
+                if circuit.goal is .Point(1, _) | .Upload(1, _) { assert circuit.dead }
+            }
+        }
+    }
+    fn observe(s: Self) -> bool { s.c.service.len() == 2 && s.c.invite_caller == .Some(calls_member(2)) }
+}
+test "a temporary invitation leaves the original host alone" {
+    let spec = verify.spec<TemporaryModel, bool, InviteAction>(TemporaryModel {})
+    let space = spec.explore(.{ name: "invite host", deadlock: true })
+    let t = InviteHost { c: ready_fixture(), broken: false }
+    spec.try_conform(space, mut t, .{ name: "invitation lifetime" }).assert_proved()
+    t.broken = true
+    verify.breaks("keep publishing a closed invite", spec.try_conform(space, mut t, .{ name: "orphan address" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}

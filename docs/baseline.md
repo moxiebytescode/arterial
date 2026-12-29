@@ -19,6 +19,25 @@ Run `./web/bundle` from the project root. Open `build/arterial.html` in recent d
 6. Open an app from the labeled dock. Hover or use keyboard focus to see its purpose. One window is visible at a time. Drag its title bar on desktop, maximize it, or use the monitor button in the dock to return home. Minimize keeps the current tool ready. Closing it clears the tool selection. Press the heartbeat in the system bar to open **Pulse** and again to put it away. It shows the connection and the sent, received and queued messages for the selected chat or all conversations. The heart responds to mailbox replies. **Pause** stops animation while counts continue. **Settings** controls the same preference. Pulse also respects reduced motion.
 7. Use **Connections → Community directories → Copy listing** to share a public community name and key. **Show listing** reveals the signed text without changing the import field. Anyone can assemble a plain text directory of these signed lines, including on a static site. Paste one line per entry and choose **Add listings**. Verified entries appear by name. Only rejected lines stay in the input. Use **Copy key** or **Show key** to compare a saved workspace key. If copying is blocked, the value opens selected for manual copying. **Forget** removes the listing from this profile. No memberships, private tickets or contact data are in this format. A listing does not grant access. Compare keys independently and request a private ticket. Automatic federation and recovery are open design questions.
 
+### Invite a friend while you’re both online
+
+Use throwaway profiles. The inviter creates and retains the guest’s keys and can read and send messages as the guest. Members cannot be removed. The five-minute limit applies to the link only. A saved membership survives expiry and disconnects.
+
+1. In Chat or Directory choose **+ Invite → Invite a friend**. Send the short link privately or let your friend scan the single QR code through **Join → Scan QR Code**. A local HTML file offers only the QR. Keep your tab open and unlocked. **Wait in background** hides the code. Reopen it through **+ Invite → Resume friend invite**.
+2. Your friend opens the link, enters their display name and chooses **Request to join**. Both screens show three words. Have your friend read them back on a call or chat you already trust. The display name alone proves nothing.
+3. Approve only if all three words match in order. Otherwise choose **Decline** and start again. Approval creates the membership immediately. If delivery fails after approval, check **Saved invites** before creating another one.
+4. Your friend checks the community and name in Join and saves a separate profile. When the creator invites someone in Standard, choose **Connect to guest** and have the guest check **Join and connect to the creator**. The invitation channel closes after delivery.
+
+Standard requires an online build, uses EMQX for signaling and Cloudflare STUN, and exposes IP addresses. Direct connections can fail on restrictive networks. Tor invitations use a temporary onion service on the configured Tor network. Both sides need compatible builds. Use the saved invite flow above if you cannot be online together.
+
+### Resend a Tor invite to its original recipient
+
+On the hosted site open **Chat → Saved invites**, select the person and choose **Make 2-minute link**. The button is above the format choices, even when Code is selected. A local file offers a two-minute QR code. Only a profile that holds the saved invite and still manages the community can share it.
+
+Send the link privately. The recipient opens it and chooses **Request invite**. Compare all three words with the original recipient over a separate trusted channel. Approve only if they match. This sends the same membership and keys. It adds no new member and cannot revoke a previous copy. Use **Invite a friend** for someone new.
+
+Keep both tabs open and unlocked. The website loads from its host before Tor connects. The two-minute transfer uses Tor and never uses the Standard invitation broker. If time runs out, make another link for the same person.
+
 ### Using several devices
 
 Use up to three devices for the same identity, including the creator. A member or admin can still reuse a personal invite.

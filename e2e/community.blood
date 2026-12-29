@@ -24,7 +24,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         try {
             let a = std.os.args()
-            if a.len() != 6 { fail arterial.e2e.Problem { what: "usage: arterial.e2e.community rooms | mesh | tabs | two | admins | hidden | change CHROME PAGES STUN_PORT BROKER_PORT WORK_DIR" } }
+            if a.len() != 6 { fail arterial.e2e.Problem { what: "usage: arterial.e2e.community rooms | mesh | tabs | two | admins | hidden | change | handoff | resend CHROME PAGES STUN_PORT BROKER_PORT WORK_DIR" } }
             std.sys.Fs.make_dir_all(a[5])?
             let s = Setup { chrome: a[1].clone(), pages: a[2].clone(), stun: a[3].clone(), port: a[4].clone(), dir: a[5].clone() }
             match a[0] {
@@ -35,6 +35,8 @@ pub fn main() -> u8 {
                 "admins" => admins(s)?
                 "hidden" => hidden(s)?
                 "change" => change(s)?
+                "handoff" => handoff(s)?
+                "resend" => handoff(s, true)?
                 part => fail arterial.e2e.Problem { what: "no part $part" }
             }
             std.sys.Stdio.eprintln("PASS ${a[0]}")
@@ -698,6 +700,79 @@ fn admins(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.s
     hears(mut sam, "Welcome Sam")?
     check("with the creator away an admin invited a member, and the two members talked without either inviter", only_tor(mut sam, s)? && only_tor(mut dee, s)?)?
     check("no page errors", ada.errors.is_empty() && grace.errors.is_empty() && dee.errors.is_empty() && sam.errors.is_empty())?
+}
+
+/// Measure the complete live invitation and the second wait after saving separately.
+/// A real message must cross the new community connection after the invite is closed.
+fn handoff(s: Setup, resend: bool = false) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let ada = arterial.e2e.Browser.start(s.chrome, "${s.dir}/ada", "Ada")?
+    defer ada.quit()
+    let grace = arterial.e2e.Browser.start(s.chrome, "${s.dir}/grace", "Grace")?
+    defer grace.quit()
+    let proxy = s.volunteer()?
+    defer proxy.stop()
+    let hosted = s.pages.starts_with("http://127.0.0.1:")
+    let url = if hosted { s.pages.clone() } else { s.page() }
+    create(mut ada, url)?
+    connected(mut ada)?
+    let original = ""
+    if resend {
+        original = invite(mut ada, "Grace")?
+        ada.click("#closeInvite")?
+    }
+    load(mut grace, url)?
+    grace.click("[data-mode=join]")?
+    let start = std.sys.Clock.now()
+    if resend {
+        ada.click("#savedInvites")?
+        ada.wait_for("Tor sharing without a broker", "document.querySelector('#shareSavedTor').checkVisibility() && document.querySelector('#liveShare').hidden")?
+        if hosted { ada.wait_for("two minute link", "document.querySelector('#shareSavedTor').textContent==='Make 2-minute link'")? }
+        ada.click("#shareSavedTor")?
+    } else {
+        ada.click("#inviteSomeone")?
+        ada.click("#friendInvite")?
+    }
+    let hash = ada.text("document.querySelector('#friendURL').value")?
+    grace.type_into("#ticket",hash)?
+    if resend {
+        grace.wait_for("reuse the existing membership", "document.querySelector('#friendLabel').hidden && document.querySelector('#friendAction').checkVisibility()")?
+    } else { grace.type_into("#friendName","Grace")? }
+    check("no guest connection before consent", grace.count("peers.length")? == 0)?
+    grace.click("#friendAction")?
+    grace.wait_for("comparison on guest", "document.querySelector('#friendWords').textContent.length>0", 90_000)?
+    let words = grace.text("document.querySelector('#friendWords').textContent")?
+    ada.wait_for("matching comparison on inviter", "document.querySelector('#friendWords').textContent==='$words'", 20_000)?
+    ada.click("#friendAction")?
+    grace.wait_for("Tor guest preview", "document.querySelector('#joinRoute').checkVisibility() && !document.querySelector('#friendDialog').open")?
+    ada.wait_for("guest receipt", "document.querySelector('#friendTitle').textContent==='Invite delivered'")?
+    if resend {
+        check("identical guest ticket", grace.text("document.querySelector('#ticket').value")? == original)?
+    }
+    ada.click("#friendCancel")?
+    if resend {
+        ada.click("#savedInvites")?
+        check("exactly one saved member", ada.count("document.querySelector('#inviteSelect').options.length")? == 1)?
+        ada.click("#closeInvite")?
+    }
+    general(mut ada)?
+    grace.type_into("#pass","synthetic guest pass")?
+    let offers = grace.count("dialed.length")?
+    let before = grace.count("moved")?
+    let save = std.sys.Clock.now()
+    grace.click("#accept")?
+    connected(mut grace)?
+    let ready = std.sys.Clock.now()
+    let bytes = grace.count("moved")? - before
+    general(mut grace)?
+    say(mut grace, HELLO)?
+    hears(mut ada, HELLO)?
+    let end = std.sys.Clock.now()
+    std.sys.Stdio.eprintln("     invite to first delivery ${(end-start)/1_000_000} ms, save to ready ${(ready-save)/1_000_000} ms, save to delivery ${(end-save)/1_000_000} ms")
+    std.sys.Stdio.eprintln("     guest ${grace.text("JSON.stringify({starts,hosted,offers:dialed.length,failures})")?}, $bytes bytes from save to ready")
+    check("only Snowflake", only_tor(mut ada, s)? && only_tor(mut grace, s)?)?
+    check("no page errors", ada.errors.is_empty() && grace.errors.is_empty())?
+    check("the inviter keeps the original connection", ada.count("starts")? == 1)?
+    check("a single guest bootstrap and no temporary guest service", grace.eval("starts===1 && hosted===1 && dialed.length===$offers")?.as_bool() ?? false)?
 }
 
 fn change(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
