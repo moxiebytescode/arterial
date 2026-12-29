@@ -1,0 +1,195 @@
+/// The promise: the onion never takes one thing for another. Tor that was never reached is not a lost one, Tor
+/// alone is no member, and nobody counts as connected while the connection is interrupted.
+namespace arterial.web
+
+/// What the onion of the first community must say. The words here are the model's own.
+@derive(Copy, Eq, Hash, Show)
+enum Says { Searching, Broken, Stalled, Alone, Together }
+
+/// `friends` and `mine` are who has a line into the first community, and `elsewhere` one into the second.
+/// `failed` stops counting at 3.
+@derive(Copy, Eq, Hash, Show)
+struct Sky { says: Says, friends: [bool; 2], mine: bool, elsewhere: bool, failed: u8 }
+
+@derive(Copy, Eq, Show)
+enum Weather { TorReady, TorFails, VolunteerGoes, VolunteerComes, Calls(u64), Goes(u64), Minute }
+
+/// `hopeful` is a promise that must not hold: that reaching Tor is reaching somebody.
+@derive(Copy)
+struct Forecast { hopeful: bool }
+
+fn Sky.up(s: Sky) -> bool { !(s.says is .Searching | .Broken) }
+fn Sky.has(s: Sky, who: u64) -> bool { match who { 0 | 1 => s.friends[who], 2 => s.mine, _ => s.elsewhere } }
+fn Sky.put(mut s: Sky, who: u64, here: bool) {
+    match who { 0 | 1 => s.friends[who] = here, 2 => s.mine = here, _ => s.elsewhere = here }
+    if s.says is .Alone | .Together { s.says = s.company() }
+}
+fn Sky.company(s: Sky) -> Says { if s.friends[0] || s.friends[1] { .Together } else { .Alone } }
+
+impl verify.Named<Weather> for Forecast { fn action_name(_m: Self, a: Weather) -> str { "$a" } }
+impl verify.Model<Sky, Weather> for Forecast {
+    fn init(_m: Self, mut out: Vec<Sky>) { out.push(Sky { says: .Searching, friends: [false, false], mine: false, elsewhere: false, failed: 0 }) }
+    fn actions(m: Self, s: Sky, mut out: Vec<Weather>) {
+        let all: Vec<Weather> = [.TorReady, .TorFails, .VolunteerGoes, .VolunteerComes, .Minute]
+        for who in 0..4u64 { all.push(.Calls(who)); all.push(.Goes(who)) }
+        for a in all { if m.step(s, a).is_some() { out.push(a) } }
+    }
+    fn step(m: Self, s: Sky, a: Weather) -> Option<Sky> {
+        let n = s
+        let nobody = Sky { says: s.says, friends: [false, false], mine: false, elsewhere: false, failed: 0 }
+        match a {
+            .TorReady => { if s.up() { return .None }; n = nobody; n.says = if m.hopeful { .Together } else { .Alone } }
+            .TorFails => if s.up() { n = nobody; n.says = .Broken } else { n.failed = std.num.min(s.failed + 1, 3) }
+            .VolunteerGoes => { if !s.up() || s.says is .Stalled { return .None }; n.says = .Stalled }
+            .VolunteerComes => { if !(s.says is .Stalled) { return .None }; n.says = s.company() }
+            // Nobody can greet while the connection is interrupted.
+            .Calls(who) => { if !(s.says is .Alone | .Together) || s.has(who) { return .None }; n.put(who, true) }
+            .Goes(who) => { if !s.has(who) { return .None }; n.put(who, false) }
+            // Time alone changes none of this while Tor is away.
+            .Minute => if s.up() { return .None }
+        }
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum Glass { Clear, AlwaysBeen, NoFailures, LossIsFailure, IgnoresPause, WholeTab, CountsMe, TorIsCompany }
+
+/// The real `Dialer` tells the real `Homes`, as web/static/tor.js does, and real members call.
+struct Lookout { w: Yard, d: Dialer, attempt: u64, paused: bool, lines: [u64; 4], glass: Glass }
+
+fn Lookout.start(glass: Glass) -> Lookout {
+    let w = Yard { h: Homes.new(1_000_000), now: 1_000_000, last: 0, visitors: [], sent: [], hosted: 0, flight: [], full: false }
+    for c in 0..2u64 { let dice = w.dice(); w.carry(w.h.join(c + 1, yard_peers(c, 1, [1, 2, 3]), w.now, dice)) }
+    let t = Lookout { w, d: Dialer.open(), attempt: 0, paused: false, lines: [0; 4], glass }
+    t.dial()
+    t
+}
+fn Lookout.dial(mut t: Lookout) {
+    if t.d.next() is .Some(at) { t.w.now = std.num.max(t.w.now, at) }
+    if t.d.step(.Tick, t.w.now, 0) is .Some(.Dial(n)) { t.attempt = n }
+}
+fn Lookout.hear(mut t: Lookout, ready: bool) {
+    t.paused = false
+    t.lines = [0; 4]
+    t.w.visitors = []
+    t.w.hosted = 0
+    let was = t.w.h.watch
+    t.w.tell(.Tor(ready))
+    if t.glass is .AlwaysBeen { t.w.h.watch.been = true }
+    if t.glass is .NoFailures { t.w.h.watch.failed = 0 }
+    if t.glass is .LossIsFailure && was.up && !ready { t.w.h.watch.failed = 1 }
+}
+
+impl verify.Sut<Sky, Weather> for Lookout {
+    fn reset(mut t: Self) { t = Lookout.start(t.glass) }
+    fn apply(mut t: Self, a: Weather) fails { verify.Refused } {
+        match a {
+            .TorReady => {
+                let _ = t.d.step(.Opened(t.attempt), t.w.now, 0)
+                let order = t.d.step(.Ready(t.attempt), t.w.now, 0)
+                if order is .Some(.Up(_)) { t.hear(true) }
+            }
+            .TorFails => if t.d.step(.Lost(t.attempt), t.w.now, 0) is .Some(.Drop(_)) { t.hear(false); t.dial() }
+            .VolunteerGoes => t.paused = true
+            .VolunteerComes => t.paused = false
+            .Calls(who) => {
+                // The third is another device of this member, and the fourth a member of the second community.
+                let i = match who { 0 => t.w.call(0, 2, 0), 1 => t.w.call(0, 3, 0), 2 => t.w.call(0, 1, 0), _ => t.w.call(1, 2, 1) }
+                t.lines[who] = t.w.visitors[i].line
+            }
+            .Goes(who) => { t.w.tell(.Line { line: t.lines[who], input: .Closed(t.lines[who]) }); t.lines[who] = 0 }
+            .Minute => t.w.now += 60_000
+        }
+    }
+    /// Who has a line comes from the test's own list, except that the onion must agree with it.
+    fn observe(t: Self) -> Sky {
+        let paused = t.paused && !(t.glass is .IgnoresPause)
+        let .Some(o) = t.w.h.onion(1, paused, t.w.now) else { assert false; return Sky { says: .Searching, friends: [true, true], mine: true, elsewhere: true, failed: 9 } }
+        if t.glass is .WholeTab && t.w.h.onion(2, paused, t.w.now) is .Some(other) { o.members += other.members }
+        if t.glass is .CountsMe && o.mine { o.members += 1 }
+        if t.glass is .TorIsCompany && o.state is .Alone { o.members = 1 }
+        if o.state is .Alone | .Met { o.state = if o.members > 0 { .Met } else { .Alone } }
+        let friends = [t.lines[0] > 0, t.lines[1] > 0]
+        let there: u64 = 0
+        for f in friends { if f { there += 1 } }
+        // A wrong number shows up as two people who are not there.
+        if o.members != there { friends = [!friends[0], !friends[1]] }
+        Sky {
+            says: match o.state { .Starting => .Searching, .Lost => .Broken, .Interrupted => .Stalled, .Alone => .Alone, .Met | .Unreachable => .Together }
+            friends, mine: o.mine, elsewhere: t.lines[3] > 0, failed: std.num.min(o.failed, 3).to_u8()
+        }
+    }
+}
+
+test "the onion tells Tor, the members and a lost connection apart" {
+    let spec = verify.spec<Forecast, Sky, Weather>(Forecast { hopeful: false })
+    let space = spec.explore(.{ name: "onion", deadlock: true })
+    let t = Lookout.start(.Clear)
+    spec.try_conform(space, mut t, .{ name: "onion" }).assert_proved()
+    for (what, glass) in [
+        ("a first attempt that fails looks like a lost connection", Glass.AlwaysBeen), ("failed attempts are hidden", .NoFailures)
+        ("a lost connection counts as a failed attempt", .LossIsFailure), ("an interruption looks connected", .IgnoresPause)
+        ("another community's members count here", .WholeTab), ("this member's own device counts as a member", .CountsMe)
+        ("Tor alone counts as a member", .TorIsCompany)
+    ] {
+        t = Lookout.start(glass)
+        verify.breaks(what, spec.try_conform(space, mut t, .{ name: "onion" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+    let hopeful = verify.spec<Forecast, Sky, Weather>(Forecast { hopeful: true })
+    t = Lookout.start(.Clear)
+    verify.breaks("a model that takes Tor for a member", hopeful.try_conform(hopeful.explore(.{ name: "onion", deadlock: true }), mut t, .{ name: "onion" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "a community without an address says so, and one that is not open says nothing" {
+    let w = Yard.new([[2], [3]], true)
+    let (.Some(first), .Some(second)) = (w.h.onion(1, false, w.now), w.h.onion(2, false, w.now)) else { assert false; return }
+    assert first.state is .Alone && second.state is .Unreachable && second.words().icon == "waiting"
+    assert w.h.onion(3, false, w.now) is .None
+}
+
+fn time_at(h: Homes, now: u64) -> str { if h.onion(1, false, now) is .Some(o) { o.words().time } else { "" } }
+
+test "the onion's clock starts when Tor is lost or ready, and not at each failed attempt" {
+    let h = Homes.new(5_000)
+    let _ = h.join(1, yard_peers(0, 1, [1]), 5_000, [1; 32])
+    assert time_at(h, 5_000) == "Trying for 0:00"
+    let _ = h.step(.Tor(false), 40_000, [2; 32])
+    assert time_at(h, 70_999) == "Trying for 1:05"
+    let _ = h.step(.Tor(true), 80_000, [3; 32])
+    let _ = h.step(.Hosted { at: 1, address: 1 }, 80_000, [4; 32])
+    assert time_at(h, 4_000) == "Tor connected for 0:00" && time_at(h, 140_000) == "Tor connected for 1:00"
+    let _ = h.step(.Tor(false), 150_000, [5; 32])
+    let _ = h.step(.Tor(false), 170_000, [6; 32])
+    assert time_at(h, 750_000) == "Lost for 10:00"
+}
+
+test "the onion's words claim no more than the tab knows" {
+    for state in [OnionState.Starting, .Lost, .Interrupted, .Unreachable, .Alone, .Met] {
+        for members in 0..4u64 { for failed in 0..3u64 { for mine in [false, true] {
+            if (state is .Met) != (members > 0) { continue }
+            let w = Onion { state, members, mine, failed, seconds: 61 }.words()
+            let all = "${w.label} ${w.title} ${w.detail} ${w.retry} ${w.time}"
+            // No progress in percent, because nothing measures it.
+            assert !all.contains("%") && !all.contains("<") && !w.label.is_empty()
+            assert (w.icon == "connected") == (state is .Alone | .Met) && (w.icon == "connecting") == (state is .Starting)
+            assert w.title.contains("member") == (state is .Met) && w.count == (if state is .Alone | .Met { "$members" } else { "" })
+            assert all.contains("was connected") == (state is .Lost) && all.contains("hasn’t reached Tor yet") == (state is .Starting)
+            assert w.detail.contains("wait") == !(state is .Met)
+            assert w.retry.contains("failed") == (failed > 0 && state is .Starting | .Lost)
+            assert w.detail.contains("Another device of yours") == (mine && state is .Alone | .Met)
+        } } }
+    }
+    let one = Onion { state: .Met, members: 1, mine: false, failed: 1, seconds: 0 }.words()
+    assert one.label == "1 other member" && one.title == "Connected to Tor and 1 other member" && one.detail.starts_with("Another member’s tab is")
+    // The rest that the words promise is the longest one there is.
+    let d = Dialer.open()
+    let now = 0u64
+    for _ in 0..12u64 {
+        let .Some(.Dial(n)) = d.step(.Tick, now, 0) else { assert false; return }
+        let _ = d.step(.Lost(n), now, 14_999)
+        let next = d.next() ?? 0
+        assert next - now <= 30_000
+        now = next
+    }
+}

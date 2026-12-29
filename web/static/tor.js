@@ -35,6 +35,7 @@ function torClient(config, carrier, changed, heard, paused) {
   const now = () => BigInt(Date.now());
   const dialer = call("app_dialer_open");
   let current = null, live = null, timer, ended = false;
+  let stage = "";
   function step(what, n = 0) {
     if (stopped) return live?.drop();
     clearTimeout(timer);
@@ -43,6 +44,7 @@ function torClient(config, carrier, changed, heard, paused) {
     if (stopped) return live?.drop();
     if (wait >= 0) timer = setTimeout(step,wait,0);
     const [order,which] = decoded(30).split(" ");
+    if (order) stage = order;
     if (order === "dial") live = attempt(Number(which));
     else if (order === "start") live.start();
     else if (order === "up") {
@@ -119,6 +121,7 @@ function torClient(config, carrier, changed, heard, paused) {
       lost
     });
     const self = {
+      lost,
       start: () => { start().catch(lost); },
       tick() { link.tick(); if (handle && !gone && !invoke("tor_receive",handle,empty,now())) lost(); },
       drop() {
@@ -140,6 +143,16 @@ function torClient(config, carrier, changed, heard, paused) {
   });
   const ask = (...args) => current?.ask(...args) || 0;
   return {
+    get stage() {
+      if (ended || current) return "";
+      if (stage === "drop") return "Waiting before the next attempt";
+      return stage === "start" ? "Starting Tor through the volunteer" : "Looking for a Snowflake volunteer";
+    },
+    get canRetry() { return !ended && !current && (stage === "dial" || stage === "start"); },
+    retry() {
+      // Report the active attempt lost. Blood closes it once and schedules the usual backoff.
+      if (this.canRetry) live?.lost();
+    },
     // Returns the number of the hosted address. The other calls take it. 0n: it is not hosted.
     host: (seed, factor, callers, saved, at) => ask("tor_host",seed,factor,PORT,callers,saved,at) || 0n,
     callers: (address, keys) => ask("tor_callers",address,keys),

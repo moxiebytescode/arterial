@@ -289,7 +289,11 @@ question mark beside each explains its privacy risks. Selecting Tor or previewin
 does not start a connection. **Create** saves the community locally. **Join**
 saves the invite and profile locally. The page then shows **Connecting to Tor**
 with elapsed time. **Continue while connecting** opens the workspace while Tor
-keeps trying. Reopen the saved profile with **Unlock** if you close the tab.
+keeps trying. The onion at the top then says how that goes. Press it for more: whether
+Tor was reached, how many attempts failed, how many other members are connected, or
+that the connection was lost. Reopen the saved profile with **Unlock** if you close the tab.
+Both screens distinguish finding a Snowflake volunteer, starting Tor and waiting between attempts.
+**Retry Tor** ends an in-progress attempt and uses the normal retry delay. It cannot disconnect a working route.
 Reaching other members still requires Tor. There is no Standard fallback.
 
 `web/web_tests.blood` models both actions and catches a preselected network
