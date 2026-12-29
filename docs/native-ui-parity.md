@@ -28,6 +28,7 @@ The first pages failed: `974d28f` hid every button label, showed the old wallpap
 | `1369476`, in Chrome only, run by the platform | `page-desk` |
 | `c008a3b` (SHA-256 `67342cf6…`), run by the platform | `page-enter` and `page-directory` in Chrome, and `page-desk` in Firefox. One pass says little about the dead Invite. `web/native/js/entrance-check` shows that fault every time on an older page |
 | `dbe57c4`, built to take updates | `page-updates` in Chrome and Firefox. `page-updates-away` and both broken copies in Chrome only |
+| `a6c25cd` (SHA-256 `66f6fd1b…`) | All five `canvasdialogs` parts in Chrome and Firefox, including touch at 390 × 844 in both desktop browsers |
 
 ## Rules for every surface
 
@@ -130,15 +131,15 @@ Each row is one part of `web/check` on the HTML page. The Blood models and the c
 | `admins` | `page-directory`: listing, making and undoing an admin, thinking again | An admin who invites, removal and what the removed person sees, an admin in three tabs |
 | `drafts` | `page-updates` keeps a draft in each of two rooms over an update | Drafts over a reload, and across communities |
 | `alerts` | `page-side` opens Notifications | Unread counts, a browser notification and what it opens, the drawer with two communities |
-| `switching`, `isolation` | `entrance-check` opens **Add a community** | A second community, and that drafts, windows, files and late answers stay in theirs. `native-files-check` has this for the script of Files only |
+| `switching`, `isolation` | `page-add` creates a second community and checks its name in **Connections** | Switching back and keeping drafts, windows, files and late answers in their own community. `native-files-check` has this for the script of Files only |
 | `windows` | `page-desk` (open, move, minimize, bring back, close), `page-size` | Sizing at the eight edges, by keys, saved places, half-saved and cut-off calls on this page, low and narrow windows |
 | `focus` | `input`: Tab, Shift+Tab, arrows, dialogs. `input_gate` at the real gate. `sound` after every Tab | The way of the focus through each window and back out of each dialog. Low windows and text direction in Apps are being written |
 | `updates` | `page-updates`, `page-updates-away` | A Tor profile that must not ask, a list for another page, the end of support |
 | `apps`, `programs` | `page-evaluator` with five broken copies | The other examples, and a program sent to somebody else |
 | `faults`, `guest` | None. The worker is the same file as in the HTML page | A program that loops or fails, seen on the canvas |
-| `devices` | `gate_links` `friend`, `phone`, `live`: the new person’s and the phone’s side, at the native gate | The other side. The inviter and the desktop use the HTML dialogs there, so no native dialog has taken part in a friend invite or a pairing. Three devices |
-| `direct` | None. `entrance-check` only opens **Connections** | Codes exchanged by hand, a direct connection, a file over it |
-| `relay` | None | Backup mailbox and helper |
+| `devices` | `gate_links` `friend`, `phone`, `live`: the new person’s and the phone’s side, at the native gate. `page-device` shows the offline code and key on the desktop. `page-phone` checks touch controls | Pairing two native devices end to end, friend approval and three devices |
+| `direct` | `page-links` checks address consent, creates an offer and disconnects | Codes exchanged by hand, a direct connection, a file over it |
+| `relay` | `page-invite` finds a volunteer ticket immediately after an invite | Connecting a backup mailbox and helper |
 | `onion` | `gate_canvas` `tor` and `gate_links` `tor`, with a stand-in for the Tor client | Everything after the gate: the Tor chip’s panel is only opened |
 | `introduction`, `web/check tor` | **None**, see [Tor](#tor-on-the-native-page) | A Standard introduction and a full Tor community, with the stand-in and over the private Tor network |
 | `files` | `page-files` with four broken copies: a small text and a picture taken in, shown, saved both ways and deleted | 256 MB, one byte more, and a file that crosses to somebody else |
@@ -273,9 +274,14 @@ These parts open the page that `web/native/bundle` made, as in `PAGE=build/nativ
 | `page-files` | Files with a text and a picture: an empty folder in the middle in a wide window and a narrow one, a chooser with and without a choice, both previews in the picture, a readable copy only after a yes, and an encrypted copy that comes back. The walk takes every step of a model from every state. Faults: a title beside the middle, an import that is lost, a preview without its bytes, and a picture that is not drawn. Not looked at: an import that fails in another community |
 | `page-updates`, `page-updates-away` | Signed releases, see [above](#signed-live-updates) |
 | `page-enter`, `page-follow` | Enter sends once and Shift+Enter makes a line, and a full conversation follows new messages. Faults in `page-enter-spoilt`: keys that send nothing, twice, on Shift or while a word is composed. Only in Chrome |
+| `page-links` | Reject a bad listing and an offer without consent, then allow direct connections, read the offer and check that Disconnect clears it |
+| `page-device` | Read an encrypted offline device code, show the key and check that focus moves to Close |
+| `page-invite` | Reject a blank name, invite by Enter, read the private code, pause the QR display, press Next and find a volunteer ticket |
+| `page-add` | Open Add a community, type an invalid invite, create a second community and check its name |
+| `page-phone` | At 390 × 844, check six button heights of at least 44 points and tap to open and close device linking. This uses a desktop browser |
 | `page-evaluator` | [blood-apps.md](blood-apps.md) |
 
-They run only when they are named, and never fall back to the small page. `page-text` still makes its invite through the old dialog behind the canvas. The editor of an app’s source needs `keeps_source` as soon as its pane is on the page.
+The five dialog checks run together as `canvasdialogs` in Chrome and Firefox. The page checks never fall back to the small page. `page-text` still makes its invite through the old dialog behind the canvas. The editor of an app’s source needs `keeps_source` as soon as its pane is on the page.
 
 [`e2e/native/parts`](../e2e/native/parts) puts every part in one group, and `e2e/native_parts_tests.blood` fails if one is missing, twice or unknown. `e2e/native-run` runs a part or a group in one browser.
 
@@ -294,6 +300,6 @@ They run only when they are named, and never fall back to the small page. `page-
 
 ## What comes next
 
-1. The open entries of [the table](#from-the-older-checks-to-native-ones). First what nobody has seen work on a native page: the dialogs of the inviting side, **Connections**, a second community, and Tor.
+1. The open entries of [the table](#from-the-older-checks-to-native-ones). These include exchanging codes between two native devices and switching back after creating a second community.
 2. A person’s look in Safari and on a phone.
 3. The whole gate of [desktop-parity.md](desktop-parity.md#the-gate) on the native page. Only then the HTML goes.
