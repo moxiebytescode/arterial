@@ -1,0 +1,167 @@
+/// A page for the panes that only tell. It draws one of them in the pinned `ui.web`, and presses, reads and looks as the
+/// browser does. What a pane says is read from the frame.
+namespace arterial.native
+
+layer arterial.port.Store.SideBox(handle: u64): arterial.port.Store {
+    fn get(key: str) -> Option<Vec<u8>> { std.hot.with_box<Map<str, Vec<u8>>, Option<Vec<u8>>>(handle, { m => m.lookup(key) }) }
+    fn put(key: str, value: [u8]) { std.hot.with_box_mut<Map<str, Vec<u8>>, ()>(handle, { mut m => m.insert(key.clone(), std.slice.to_vec(value)) }) }
+    fn remove(key: str) { std.hot.with_box_mut<Map<str, Vec<u8>>, ()>(handle, { mut m => { let _ = m.shift_remove(key) } }) }
+    fn keys(prefix: str) -> Vec<str> { std.hot.with_box<Map<str, Vec<u8>>, Vec<str>>(handle, { m => m.keys().filter({ k => k.starts_with(prefix) }) }) }
+}
+layer arterial.port.Clock.SideNoon: arterial.port.Clock { fn now_ms() -> u64 { 1_800_000_000_000 } }
+layer arterial.port.Entropy.SideKeys: arterial.port.Entropy { fn key() -> arterial.Key { arterial.Key { raw: [7; 32] } } }
+layer arterial.port.Transport.SideVoid: arterial.port.Transport { fn send(_tag: u64, _lane: arterial.port.Lane, _route: arterial.Route, move _frame: Vec<u8>) {} }
+
+fn side_key(n: str) -> arterial.Key { arterial.Key { raw: std.crypto.sha256(n) } }
+
+/// Which of the panes, and what it draws.
+struct SideDrawn { s: arterial.web.Shell, p: Side = Side { now_ms: 1_800_000_000_000 }, n: Notices = Notices {}, topic: str = "Desktop", tor: Option<arterial.web.Reach> = .None, by: Option<arterial.web.Introducer> = .None, pane: str, size: ui.Size, heard: Vec<(str, str)> = [] }
+fn side_draw(a: SideDrawn, mut v: ui.View<Msg>) {
+    match a.pane {
+        "pulse" => pulse(a.s, a.p, mut v, a.size)
+        "settings" => settings(a.s, a.p, mut v, a.size)
+        "alerts" => alerts(a.s, a.p, mut v, a.size)
+        "profile" => profile_menu(a.s, a.p, mut v, a.size)
+        "notices" => notices(a.n, a.s, mut v, a.size)
+        // The drawer, and a button of a window that it covers.
+        "behind" => v.stack("room", ui.Box { w: .Fixed { pt: a.size.w }, h: .Fixed { pt: a.size.h } }) { mut v =>
+            v.button_box("behind", "Behind", .Fill, .Fill, ui.StyleId.none(), side_act("behind"))
+            alerts(a.s, a.p, mut v, a.size)
+        }
+        _ => help(a.topic, a.tor, a.by, mut v, a.size)
+    }
+}
+fn side_hear(mut a: SideDrawn, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if m is .Act { name, arg } { a.heard.push((name, arg)) }
+    c
+}
+
+struct SidePage { ui: ui.web.Surface<Msg>, on: SideDrawn, store: u64, now: u64 = 0, last: ui.web.FrameHeader }
+
+/// A member who is alone in a community, or who has not been let in yet.
+fn side_shell(store: u64, name: str, joined: bool = true) -> arterial.web.Shell fails { arterial.port.Unavailable, std.Malformed } {
+    let invite = arterial.Invite { workspace: arterial.Key { raw: std.crypto.ed25519_public(side_key(name).raw) }, workspace_name: name.clone(), policy: .Standard, name: "Ada", seed: side_key("Ada") }
+    let s = provide { arterial.port.Store.SideBox(store) } { arterial.web.Shell.start(invite.to_text())? }
+    side_send(store, mut s, .Tick)
+    if joined { side_send(store, mut s, .Reply { tag: 1, bytes: arterial.pack(arterial.Answer.Joined { listed: false }) }) }
+    s
+}
+fn side_send(store: u64, mut s: arterial.web.Shell, event: arterial.web.Event) {
+    provide {
+        arterial.port.Store.SideBox(store), arterial.port.Clock.SideNoon, arterial.port.Entropy.SideKeys, arterial.port.Transport.SideVoid
+        arterial.port.Sealer.Experimental(arterial.Key { raw: [42; 32] })
+    } { assert (try s.handle(event)).is_ok() }
+}
+
+fn side_store() -> u64 { std.hot.box_new<Map<str, Vec<u8>>>(Map.new()) }
+
+fn SidePage.open(pane: str, w: f32, h: f32, reduced: bool = true) -> SidePage fails { arterial.port.Unavailable, std.Malformed } {
+    let store = side_store()
+    let on = SideDrawn { s: side_shell(store, "Rowing club")?, pane: pane.clone(), size: ui.Size { w, h } }
+    let ui = ui.web.Surface.open<Msg>(w, h, reduced)
+    let last = ui.step_with(mut on, 0, 0, 0, 0, 0, side_draw, side_hear)
+    SidePage { ui, on, store, last }
+}
+fn SidePage.step(mut p: SidePage, ms: u64 = 100, kind: u32 = 0, mods: u32 = 0, a: i32 = 0, b: i32 = 0) {
+    p.now += ms * 1_000_000
+    p.last = p.ui.step_with(mut p.on, p.now, kind, mods, a, b, side_draw, side_hear)
+}
+/// The shell or a state changed, so the loop draws again.
+fn SidePage.look(mut p: SidePage) { p.ui.win.invalidate(); p.step(); p.step() }
+/// The shell acts, as after a press that it understands.
+fn SidePage.act(mut p: SidePage, name: str, arg: str = "") { side_send(p.store, mut p.on.s, .Act { name: name.clone(), arg: arg.clone() }) }
+
+/// `value` is what a field holds, which the browser draws itself.
+struct SideSeen { name: str, value: str, id: u64, at: ui.Rect, flags: u8 }
+fn SidePage.controls(p: SidePage) -> Vec<SideSeen> {
+    let none: [u8; 0] = []
+    let names = Vec.filled<u8>(p.last.name_bytes.to_u64(), 0)
+    let _ = p.ui.copy_names(mut names)
+    let _ = none
+    let out: Vec<SideSeen> = []
+    for n in p.ui.controls {
+        let from = n.label_at.to_u64()
+        out.push(SideSeen { name: std.text.from_utf8_lossy(names[from..from + n.label_len.to_u64()]), value: std.text.from_utf8_lossy(names[n.value_at.to_u64()..n.value_at.to_u64() + n.value_len.to_u64()]), id: n.id, at: ui.Rect.new(n.x, n.y, n.w, n.h), flags: n.flags })
+    }
+    out
+}
+/// Everything that is drawn as text and in view, without the spaces and line breaks. What is only spoken is not in it.
+fn SidePage.reads(p: SidePage) -> str {
+    let all = Vec.filled<u8>(p.last.text_bytes.to_u64(), 0)
+    let _ = p.ui.copy_text(mut all)
+    let out = ""
+    for r in p.ui.runs {
+        let from = r.byte_off.to_u64()
+        out.push(std.text.from_utf8_lossy(all[from..from + r.byte_len.to_u64()]))
+    }
+    side_packed(out)
+}
+fn side_packed(text: str) -> str { text.replace(" ", "").replace("\n", "").replace("\0", "") }
+fn SidePage.shows(p: SidePage, text: str) -> bool { p.reads().contains(side_packed(text)) }
+
+/// Presses the control of that name as a screen reader does, and says what it asked for.
+fn SidePage.press(mut p: SidePage, name: str) -> Option<(str, str)> {
+    let found = p.controls().find({ c => c.name == name })?
+    p.on.heard = []
+    p.step(100, ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_PRESS, found.id.to_u32().to_i32(), (found.id >> 32).to_u32().to_i32())
+    p.look()
+    if p.on.heard.len() == 1 { .Some(p.on.heard[0].clone()) } else { .None }
+}
+
+/// What a page's HTML says, tag by tag, as a member reads it.
+fn side_said(html: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for piece in html.split("<") {
+        let words = if piece.contains(">") { piece.split(">")[1].clone() } else { piece.clone() }
+        let plain = words.replace("&lt;", "<").replace("&gt;", ">").replace("&#39;", "'").replace("&quot;", "\"").replace("&amp;", "&").trim().clone()
+        if !plain.is_empty() { out.push(plain) }
+    }
+    out
+}
+/// The messages of a page's HTML, by the names that its buttons carry.
+fn side_acts(html: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for piece in html.split("data-act='")[1..] {
+        let tag = piece.split(">")[0]
+        out.push((tag.split("'")[0].clone(), if tag.contains("data-arg='") { tag.split("data-arg='")[1].split("'")[0].clone() } else { "" }))
+    }
+    out
+}
+/// Whatever of `html` the pane does not show, in any case of letters.
+fn SidePage.misses(p: SidePage, html: str) -> Vec<str> {
+    let reads = p.reads().lower()
+    side_said(html).filter({ x => !reads.contains(side_packed(x).lower()) })
+}
+/// Presses everything in view once, and says what each asked for. A surface has only the controls in view, so a test
+/// that means all of them takes a page of SIDE_TALL.
+fn SidePage.asks(mut p: SidePage) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    for c in p.controls() {
+        let (name, arg) = p.press(c.name) ?? ("", "")
+        out.push((c.name.clone(), name, arg))
+    }
+    out
+}
+
+/// What `ui` finds wrong with the frame. Strokes past the end of a canvas are lost without a word, and only this tells.
+fn SidePage.faults(p: SidePage, least: f32 = 24.0) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in ui.lint_layout(p.ui.win, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, p.on.size.w, p.on.size.h), theme: .Light, min_hit_pt: least }) {
+        match f.rule { .CanvasOverflow | .ContentOverflow | .ZeroSizeInteractive | .TinyHitTarget | .SiblingOverlap | .DuplicateSiblingKey => out.push("${f.rule.slug()} ${f.detail} ${f.measured}"), _ => {} }
+    }
+    let names: Vec<str> = []
+    for c in p.controls() {
+        if names.contains(c.name) { out.push("two controls are called ${c.name}") }
+        names.push(c.name.clone())
+        if c.at.x < -0.5 || c.at.x + c.at.w > p.on.size.w + 0.5 { out.push("${c.name} is outside") }
+    }
+    out
+}
+/// High enough for everything to be in view at once.
+const SIDE_TALL: f32 = 9000.0
+const SIDE_SIZES: [(f32, f32); 5] = [(320.0, 480.0), (390.0, 760.0), (700.0, 460.0), (940.0, 700.0), (1600.0, 1000.0)]
+
+/// Says what differs.
+fn side_same(found: Vec<str>, want: Vec<str>, place: str) needs { std.test.Asserts } {
+    if found == want { assert true } else { std.test.fail_msg("$place: found $found instead of $want") }
+}

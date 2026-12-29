@@ -26,6 +26,8 @@ being built, and no page uses them yet.
 | `appoint` | the chat state, as `chat-appoint` |
 | `invite`, `saved-invites` | the dialogs, as `dialog-invite`, `dialog-saved` |
 | `pick-import`, `pick-encrypted` | the browser part of Files |
+| starts with `side-` | the `Side` of the community |
+| starts with `notice-` | the page’s `Notices` |
 | anything else | `Shell.handle`, as today |
 
 Apps, the desktop's frames and the gate have messages of their own.
@@ -96,6 +98,26 @@ one, let a late answer close the next editor, ask a hidden answer and leave a fo
 
 Times are in the zone that the page has now, also for a message from the other half of the year. The whole conversation is
 laid out in every drawing.
+
+## Panes that only tell
+
+`pulse`, `settings`, `alerts` and `profile_menu` draw from a `Side`, one per open community. `notices` draws from the
+page’s `Notices`. `help` needs neither, so the gate shows it too. Its text is in `web/guide.blood`, for the page as well.
+
+- Before a drawing, the loop fills in `now_ms`, `ahead` (local time ahead of UTC in minutes, with each date it changes),
+  `keys` and `updates` (`Views.standing()`), and once `heart` (`Artwork.drawn()`).
+- `take_order` returns a `SideOrder`. `copy` puts `text` on the clipboard and answers `SideNews { ok }`. `allow` asks for
+  browser notifications during the press, then calls `Shell.presence` and `outside-on`. `read-lost` clears what
+  `Shell.lost` says. Only `copy` has an answer.
+- `Notices.show(session)` goes before the first drawing of a community, `end(session)` when it closes, and
+  `file(session, shell, before)` after files are done or failed.
+- `side-key-text` is an `Edit` of a field that can’t change. Drop it.
+
+Their tests compare the text with the HTML of the page at every size, press every button, and run `ui.lint_layout`.
+Models of two communities’ notices, the key and the heartbeat are replayed through the pinned `ui.web`. Broken copies say a
+notice again at each redraw, show it twice after a switch, clear two with one press, take a refused copy for a good one,
+hear a late answer and beat while paused. Controls that are scrolled out of view are pressed in a tall frame only. Tab in a
+pane that scrolls belongs to `web/native/input`.
 
 ## What screen readers hear
 

@@ -1,0 +1,155 @@
+/// Pulse: the numbers of the page, a drawing that loses no strokes, and a heart that beats once for a reply.
+namespace arterial.native
+
+priv fn pulse_page(w: f32, h: f32, reduced: bool = true) -> SidePage fails { arterial.port.Unavailable, std.Malformed } {
+    let p = SidePage.open("pulse", w, h, reduced)?
+    p.on.p.heart = Artwork.drawn()
+    p.act("dock", "Pulse")
+    p.look()
+    p
+}
+priv fn SidePage.strokes(p: SidePage) -> Vec<(f32, f32, f32, f32)> {
+    let out: Vec<(f32, f32, f32, f32)> = []
+    for s in p.ui.shell.core.fb.strokes.view_of() {
+        let (from, to) = (std.simd.f32x4.to_array(s.ctrl), std.simd.f32x4.to_array(s.end_w))
+        out.push((from[0u64], from[1u64], to[0u64], to[1u64]))
+    }
+    out
+}
+
+test "Pulse says and asks for what the page does, and draws every stroke of its heart at every size" {
+    for (w, h) in SIDE_SIZES {
+        let whole = pulse_page(w, SIDE_TALL)?
+        let p = pulse_page(w, h)?
+        for i in 0..9u64 { p.on.s.replies.advance(ALERTS_START + i * 1000, i % 3 != 0) }
+        whole.on.s = p.on.s.clone()
+        for motion in [true, false] {
+            p.on.s.desk.motion = motion
+            whole.on.s.desk.motion = motion
+            p.look()
+            whole.look()
+            let html = p.on.s.render(.Inside(.Pulse))
+            // The page splits this line into parts and draws dots between them.
+            side_same(whole.misses(html.split("<section")[0]), [], "missing")
+            // Joining was a reply too.
+            for x in ["MAILBOX REPLIES", "7 in 60s", "7 this session"] { if !whole.shows(x) { std.test.fail_msg("$x at $w in ${whole.reads()}") } }
+            assert p.asks() == [(if motion { "Pause animation" } else { "Resume animation" }, "dock", "motion")]
+            side_same(p.faults(), [], "faults")
+        }
+        let a = whole.on.p.heart
+        let once = a.inflow.len() + a.outflow.len() + a.fills.len() + a.outlines.len() + a.threads.len()
+        let all = 2 + once + 2 * (a.twigs.len() + a.branches.len() + a.vessels.len())
+        // On a phone the ends of the vessels run out of the picture, and nobody draws those.
+        let least = if w < 620.0 { once } else { all }
+        if whole.last.strokes.to_u64() < least { std.test.fail_msg("$w: ${whole.last.strokes} of $all strokes") }
+    }
+    // A canvas that is too full is something that `faults` tells.
+    let p = pulse_page(700.0, 600.0)?
+    for i in 0..300u64 { p.on.p.heart.twigs.push(p.on.p.heart.twigs[i % 20].clone()) }
+    p.look()
+    assert p.faults().any({ f => f.starts_with("canvas_overflow") })
+}
+priv const ALERTS_START: u64 = 1_800_000_000_000
+
+/// How much is going on: a reply comes, time passes, the member pauses it, or closes the window.
+@derive(Copy, Eq, Hash, Show)
+priv struct Beats { motion: bool = true, open: bool = true, calm: bool, left: u64 = 0 }
+@derive(Copy, Eq, Hash, Show)
+priv enum BeatAct { Reply, Wait, Motion, Window }
+@derive(Copy)
+priv struct BeatRule { calm: bool }
+impl verify.Named<BeatAct> for BeatRule { fn action_name(_m: Self, a: BeatAct) -> str { "$a" } }
+impl verify.Model<Beats, BeatAct> for BeatRule {
+    fn init(m: Self, mut out: Vec<Beats>) { out.push(Beats { calm: m.calm }) }
+    fn actions(_m: Self, _s: Beats, mut out: Vec<BeatAct>) { for a in [BeatAct.Reply, .Wait, .Motion, .Window] { out.push(a) } }
+    fn step(_m: Self, before: Beats, a: BeatAct) -> Option<Beats> {
+        let s = before
+        match a {
+            // `left` is how many waits the beat still takes: it is over well within two.
+            .Reply => if s.motion && s.open && !s.calm { s.left = 1 }
+            .Wait => s.left = 0
+            .Motion => { s.motion = !s.motion; s.left = 0 }
+            .Window => { s.open = !s.open; s.left = 0 }
+        }
+        .Some(s)
+    }
+}
+priv struct BeatCheck { p: SidePage, calm: bool, rest: Vec<(f32, f32, f32, f32)>, slip: str }
+priv fn BeatCheck.new(calm: bool, slip: str) -> BeatCheck fails { arterial.port.Unavailable, std.Malformed } {
+    let p = pulse_page(700.0, 600.0, calm)?
+    p.step(3000)
+    p.look()
+    BeatCheck { rest: p.strokes(), p, calm, slip: slip.clone() }
+}
+/// The heart is where it is at rest. Its strokes come after the ring, the vessels and the flow. The icon of the button
+/// above has more strokes when it says Resume, so this looks for the strokes and not at their places in the list.
+priv fn BeatCheck.still(t: BeatCheck) -> bool {
+    let now = t.p.strokes()
+    let n = t.p.on.p.heart.fills.len()
+    let from = t.p.on.p.heart.twigs.len() * 2
+    now.contains(t.rest[from + n / 2]) && now.contains(t.rest[from + n])
+}
+impl verify.Sut<Beats, BeatAct> for BeatCheck {
+    fn reset(mut t: Self) { if (try BeatCheck.new(t.calm, t.slip)).ok() is .Some(new) { t = new } else { assert false } }
+    fn apply(mut t: Self, a: BeatAct) fails { verify.Refused } {
+        match a {
+            // The loop draws once for the reply. After that the beat itself asks for each frame.
+            .Reply => { t.p.on.s.replies.advance(ALERTS_START, true); t.p.ui.win.invalidate(); t.p.step(16); t.p.step(300) }
+            .Wait => { t.p.step(3000); t.p.look() }
+            .Motion => { if t.slip != "it cannot be paused" { t.p.act("dock", "motion") }; t.p.look() }
+            .Window => { if t.p.on.s.screen.showing(.Pulse) is .Open { t.p.act("window", "close Pulse") } else { t.p.act("dock", "Pulse") }; t.p.look() }
+        }
+    }
+    fn observe(t: Self) -> Beats {
+        let open = t.p.last.strokes > 0
+        let beats = open && !t.still()
+        // Nothing keeps the page awake at rest.
+        assert beats || t.slip != "" || t.p.last.wakeup == .Idle
+        Beats { motion: t.p.on.s.desk.motion, open, calm: t.calm, left: if beats { 1 } else { 0 } }
+    }
+}
+
+test "the heart beats for a reply while the member lets it, and then leaves the page alone" {
+    for calm in [false, true] {
+        let spec = verify.spec<BeatRule, Beats, BeatAct>(BeatRule { calm })
+        let space = spec.explore(.{ name: "heartbeat", deadlock: true })
+        let t = BeatCheck.new(calm, "")?
+        spec.try_conform(space, mut t, .{ name: "heartbeat" }).assert_proved()
+    }
+    let spec = verify.spec<BeatRule, Beats, BeatAct>(BeatRule { calm: false })
+    let space = spec.explore(.{ name: "heartbeat", deadlock: true })
+    let broken = BeatCheck.new(false, "it cannot be paused")?
+    verify.breaks(broken.slip, spec.try_conform(space, mut broken, .{ name: "heartbeat" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "a beat starts and ends at the size of the heart, and grows and shrinks between" {
+    assert systole(0.0) == 1.0 && systole(1.0) == 1.0 && systole(0.42) > 1.05 && systole(0.58) < 0.99
+    let before = systole(0.0)
+    for i in 1..=1000u64 {
+        let now = systole(i.to_f32() / 1000.0)
+        assert now >= 0.98 && now <= 1.053 && now - before < 0.002 && before - now < 0.002
+        before = now
+    }
+}
+
+test "outlines follow the commands of a path, and hatching stays inside and fills it" {
+    let b = bends("M10 20L30 20C30 30 40 30 40 40S50 60 60 60Q70 60 70 70T90 80Z")
+    assert b.len() == 6 && b[0].straight && b[5].straight && b[5].d == ui.canvas.Pt.new(10.0, 20.0)
+    // S goes on from the mirrored control point of the C before it, and T from that of the Q.
+    assert b[2].b == ui.canvas.Pt.new(40.0, 50.0) && b[4].a == ui.canvas.Pt.new(70.0, 70.0)
+    for i in 1..6u64 { assert b[i].a == b[i - 1].d }
+    assert b[2].at(0.0) == b[2].a && b[2].at(1.0) == b[2].d
+    // A square of 60 with a notch. The model is the area: lines `gap` apart cover it as `gap` times their length.
+    let shape = bends("M0 0L60 0L60 60L40 60L40 20L20 20L20 60L0 60Z")
+    let ways: [(f32, f32); 3] = [(1.0, 0.0), (1.0, 45.0), (0.5, 30.0)]
+    for (gap, degrees) in ways {
+        let long: f32 = 0.0
+        for (p, q) in hatch(shape, gap, degrees) {
+            long += std.f32.sqrt((p.x - q.x) * (p.x - q.x) + (p.y - q.y) * (p.y - q.y))
+            let (x, y) = ((p.x + q.x) / 2.0, (p.y + q.y) / 2.0)
+            assert x > -0.1 && x < 60.1 && y > -0.1 && y < 60.1 && !(x > 20.1 && x < 39.9 && y > 20.1)
+        }
+        assert long * gap > 2800.0 * 0.97 && long * gap < 2800.0 * 1.03
+        // Without the notch it would be 3600.
+    }
+}

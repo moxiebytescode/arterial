@@ -1,0 +1,161 @@
+/// Notices of two communities, while one of them is on screen and files are kept for the other. The model knows what a
+/// member should read and hear, and nothing about how it is remembered.
+namespace arterial.native
+
+@derive(Copy, Eq, Hash, Show)
+priv enum BarReads { Nothing, Lost, Said }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Bar {
+    /// Only the first community loses a change here. That is enough for one notice to wait behind another.
+    lost: bool = false, said: [bool; 2] = [false, false], front: u64 = 0
+    /// The other community, if a file of it needs a notice.
+    away: bool = false
+    heard: [BarReads; 2] = [.Nothing, .Nothing]
+    /// What the last step said aloud, of the community in front and of the other one.
+    aloud: BarReads = .Nothing, aloud_away: bool = false
+}
+priv fn Bar.own(b: Bar, home: u64) -> BarReads { if home == 0 && b.lost { .Lost } else if b.said[home] { .Said } else { .Nothing } }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum BarAct { Lose, Say(u64), File(u64), Dismiss, DismissAway, Switch, Redraw }
+
+@derive(Copy)
+priv struct BarRule {}
+impl verify.Named<BarAct> for BarRule { fn action_name(_m: Self, a: BarAct) -> str { "$a" } }
+impl verify.Model<Bar, BarAct> for BarRule {
+    fn init(_m: Self, mut out: Vec<Bar>) { out.push(Bar {}) }
+    fn actions(_m: Self, _b: Bar, mut out: Vec<BarAct>) {
+        for a in [BarAct.Lose, .Say(0), .Say(1), .File(0), .File(1), .Dismiss, .DismissAway, .Switch, .Redraw] { out.push(a) }
+    }
+    fn step(_m: Self, before: Bar, a: BarAct) -> Option<Bar> {
+        let b = before
+        let told = false
+        match a {
+            .Lose => b.lost = true
+            .Say(home) => b.said[home] = true
+            // In front the community says it itself.
+            .File(home) => { b.said[home] = true; if home != b.front { told = !b.away; b.away = true } }
+            .Dismiss => match b.own(b.front) { .Lost => b.lost = false, .Said => b.said[b.front] = false, .Nothing => return .None }
+            .DismissAway => { if !b.away { return .None }; b.away = false }
+            // The community that comes on screen shows its own notice instead.
+            .Switch => { b.front = 1 - b.front; b.away = false }
+            .Redraw => {}
+        }
+        let now = b.own(b.front)
+        b.aloud = if now == b.heard[b.front] { .Nothing } else { now }
+        b.aloud_away = told
+        b.heard[b.front] = now
+        .Some(b)
+    }
+}
+
+const BAR_LOST: str = "An invite did not count."
+fn bar_said(home: u64) -> str { "Community $home could not keep a file." }
+
+struct BarCheck { p: SidePage, herald: Herald, homes: Vec<arterial.web.Shell>, front: u64 = 0, aloud: BarReads = .Nothing, aloud_away: bool = false, heard: [BarReads; 2] = [.Nothing, .Nothing], slip: str = "" }
+
+fn BarCheck.new(slip: str) -> BarCheck fails { arterial.port.Unavailable, std.Malformed } {
+    let p = SidePage.open("notices", 700.0, 500.0)?
+    let homes: Vec<arterial.web.Shell> = [side_shell(p.store, "Rowing club")?, side_shell(p.store, "Allotments")?]
+    for i in 0..2u64 { homes[i].notice = "" }
+    p.on.s = homes[0].clone()
+    p.on.n.show(1)
+    let t = BarCheck { p, herald: Herald.new(), homes, slip: slip.clone() }
+    // Both have been on screen.
+    for session in [2u64, 1] { t.p.look(); let _ = t.herald.hear(session, side_news(t.p), []) }
+    t
+}
+fn side_news(p: SidePage) -> Vec<arterial.native.look.News> { arterial.native.look.news(p.ui.win.slab.v.decl) }
+/// What a screen reader hears now.
+fn BarCheck.listen(mut t: BarCheck) -> str {
+    let session = t.front + 1
+    if t.slip == "says it on every redraw" { let _ = t.herald.hear(session, [], []) }
+    std.text.join(t.herald.hear(session, side_news(t.p), []), " ")
+}
+
+impl verify.Sut<Bar, BarAct> for BarCheck {
+    fn reset(mut t: Self) { if (try BarCheck.new(t.slip)).ok() is .Some(new) { t = new } else { assert false } }
+    fn apply(mut t: Self, a: BarAct) fails { verify.Refused } {
+        match a {
+            .Lose => t.homes[0].lost = [BAR_LOST.clone()]
+            .Say(home) => t.homes[home].notice = bar_said(home)
+            .File(home) => {
+                t.homes[home].notice = bar_said(home)
+                t.p.on.n.file(home + 1, t.homes[home])
+            }
+            .Dismiss | .DismissAway => {
+                let name = if a is .Dismiss { "Dismiss" } else { "Dismiss the notice about a file" }
+                let .Some((act, _)) = t.p.press(name) else { fail verify.Refused {} }
+                match act {
+                    "side-read-lost" => t.homes[t.front].lost = []
+                    "dismiss" => side_send(t.p.store, mut t.homes[t.front], .Act { name: "dismiss", arg: "" })
+                    "notice-away-close" => { if t.slip == "one press clears both" { t.homes[t.front].notice = "" }; t.p.on.n.act(act) }
+                    _ => assert false
+                }
+            }
+            .Switch => { t.front = 1 - t.front; if t.slip != "shows it twice after a switch" { t.p.on.n.show(t.front + 1) } }
+            .Redraw => {}
+        }
+        t.p.on.s = t.homes[t.front].clone()
+        t.p.look()
+        let words = t.listen()
+        let own: BarReads = if words.contains(BAR_LOST) { .Lost } else if words.contains(bar_said(t.front)) { .Said } else { .Nothing }
+        t.aloud = own
+        t.aloud_away = words.contains(bar_said(1 - t.front))
+        // Each at most once in one breath.
+        assert words.split("Community").len() <= 3
+        t.heard[t.front] = if t.p.shows(BAR_LOST) { .Lost } else if t.p.shows(bar_said(t.front)) { .Said } else { .Nothing }
+    }
+    fn observe(t: Self) -> Bar {
+        let text = t.p.reads()
+        // One notice of each kind at most, and a community behind says nothing but that a file failed.
+        for home in 0..2u64 { assert t.slip != "" || text.split(side_packed(bar_said(home))).len() <= 2 }
+        Bar {
+            lost: !t.homes[0].lost.is_empty(), said: [!t.homes[0].notice.is_empty(), !t.homes[1].notice.is_empty()], front: t.front
+            away: t.p.controls().any({ c => c.name == "Dismiss the notice about a file" }), heard: t.heard, aloud: t.aloud, aloud_away: t.aloud_away
+        }
+    }
+}
+
+test "a notice is read in its own community, a file elsewhere has its own, and each is said aloud once" {
+    let spec = verify.spec<BarRule, Bar, BarAct>(BarRule {})
+    let space = spec.explore(.{ name: "notices of two communities", deadlock: true })
+    let t = BarCheck.new("")?
+    spec.try_conform(space, mut t, .{ name: "notices" }).assert_proved()
+    for slip in ["says it on every redraw", "one press clears both", "shows it twice after a switch"] {
+        let broken = BarCheck.new(slip)?
+        verify.breaks(slip, spec.try_conform(space, mut broken, .{ name: "notices" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "a file notice waits for nobody twice, and ends with its community" {
+    let p = SidePage.open("notices", 700.0, 500.0)?
+    let other = p.on.s.clone()
+    other.notice = "Saved in My Files."
+    p.on.s.notice = ""
+    p.on.n.show(1)
+    p.on.n.file(2, other, "Saved in My Files.")
+    p.look()
+    assert p.controls().is_empty() && side_news(p).is_empty()
+    p.on.n.file(2, other)
+    p.look()
+    assert p.shows("Saved in My Files.") && [n.text.clone() for n in side_news(p)] == ["Saved in My Files."]
+    p.on.n.end(2)
+    p.look()
+    assert !p.shows("Saved in My Files.") && side_news(p).is_empty()
+}
+
+test "the end of a membership stays on screen, and a long list keeps its button in reach" {
+    let p = SidePage.open("notices", 360.0, 600.0)?
+    p.on.s.notice = "Saved."
+    p.on.s.gone = "An admin removed this device from the community."
+    p.look()
+    assert p.shows("An admin removed this device") && !p.shows("Saved.") && p.controls().is_empty()
+    p.on.s.gone = ""
+    p.on.s.lost = ["Change $i did not count, because somebody else was faster." for i in 0..40u64]
+    p.look()
+    let seen = p.controls().find({ c => c.name == "Dismiss" })
+    let .Some(c) = seen else { assert false; return }
+    assert c.at.x >= 0.0 && c.at.x + c.at.w <= 360.0 && c.at.y + c.at.h <= 600.0
+}
