@@ -28,6 +28,7 @@ being built, and no page uses them yet.
 | `pick-import`, `pick-encrypted` | the browser part of Files |
 | starts with `side-` | the `Side` of the community |
 | starts with `notice-` | the page’s `Notices` |
+| `copy` | the clipboard, with the argument as the text |
 | anything else | `Shell.handle`, as today |
 
 Apps, the desktop's frames and the gate have messages of their own.
@@ -168,6 +169,28 @@ leave a cancelled talk running and lose the reason. For the browser part run
 `nativeDialogPlace(home)` reads the facts for `Dialogs.show`. It comes after `portal.js` and `dialogs.js`, before any
 profile opens, because it replaces the panel's `devices`. `dialog_page_test.js` and `dialog_page_broken.sh` check it.
 `web/check` runs none of these yet.
+
+## Files and Directory
+
+`arterial.web.FilesView` and `DirectoryView` in `web/files_view.blood` say what there is and what can be done.
+`files.blood`, `files_inspector.blood` and `directory.blood` only draw it. Both read the `Shell` and hold nothing. The loop:
+
+1. gives `files` the time of `files_view().detail.at` as the member reads it, the offset `scene.scroll_of(files_scroll(s,
+   under))` from before each drawing, and `look.is_phone` of the page. Only the entries near that offset are drawn, so it
+   draws again after a scroll. `under` is the `v.scope_id()` that the pane is drawn under;
+2. puts the text of the act `copy` on the clipboard, for the fingerprint and digest of a file;
+3. calls `s.preview_due()` before each drawing. For a key it sends the order `{name:"preview",key}` to `js/files.js`, which
+   calls `answer.preview(bytes)`, and `answer.preview(null)` if reading failed or, as a second answer, if the bytes are no
+   picture. Both go to `s.show_preview`. `nativePicture.draw` fills `PICTURE_SLOT` with the picture of the community on
+   screen, and `nativePicture.clear(at)` drops that of a community that closes;
+4. takes `files_before(s)` before a message, and afterwards focuses the first of `files_focus` that the scene has;
+5. sends `pick-import` and `pick-encrypted` as `{name,dir,limit}`, the limit in bytes. `js/files.js` saves the file for the
+   community that asked, reports what went wrong, and answers without a value.
+
+`files_tests.blood` replays a model of a folder and a file in a wide and a narrow window, and one of a long folder that must
+scroll as if all of it were drawn. `directory_tests.blood` has one of the listing and an admin, and measures both panes at
+eight widths. `centre_tests.blood` has one of an empty folder in windows of six sizes. `web/files_view_tests.blood` has models of late previews and of a file that waits for a yes.
+`e2e/native-files-check` takes `js/files.js` through every way of three steps in Chrome and Firefox. All have broken copies.
 
 ## What screen readers hear
 
