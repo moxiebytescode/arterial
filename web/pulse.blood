@@ -21,18 +21,66 @@ pub fn ReplyHistory.advance(mut h: ReplyHistory, ms: u64, reply: bool) {
 /// Left to right, oldest to newest.
 pub fn ReplyHistory.sample(h: ReplyHistory, i: u64) -> u64 { h.bins[(h.second + i + 1) % 60] }
 
-priv fn trace(h: ReplyHistory, mut m: arterial.view.Markup) {
-    let peak: u64 = 1
-    let recent: u64 = 0
-    for i in 0..60 {
-        let n = h.sample(i)
-        recent += n
-        peak = std.num.max(peak, n)
+/// How the messages of one conversation, or of all of them, are doing. Votes are not messages.
+@derive(Copy, Eq, Show)
+pub struct Tally { pub received: u64 = 0, pub sent: u64 = 0, pub queued: u64 = 0, pub failed: u64 = 0 }
+
+pub fn Tally.count(t: Tally) -> u64 { t.received + t.sent + t.queued + t.failed }
+
+/// Everything that Pulse shows. The page and the native desktop both draw this.
+pub struct PulseFacts {
+    /// The conversation it follows, or nothing for all of them.
+    pub title: Option<str>
+    pub link: str
+    pub tally: Tally
+    pub motion: bool
+    /// Replies in each of the last 60 seconds, oldest first, and since the profile opened.
+    pub trace: Vec<u64>
+    pub total: u64
+}
+
+pub fn Shell.pulse_facts(s: Shell, c: arterial.Client) -> PulseFacts {
+    let selected = if s.app is .Chat { s.peer } else { Option<arterial.Id>.None }
+    let tally = Tally {}
+    for item in c.items {
+        if c.is_vote(item) { continue }
+        if selected.is_some() && selected != .Some(item.peer) { continue }
+        match item.state {
+            .Queued => tally.queued += 1
+            .Sent => tally.sent += 1
+            .Received => tally.received += 1
+            .Refused(_) | .Broken => tally.failed += 1
+        }
     }
-    m.raw("<section class='history'><div><h3>Mailbox replies</h3><span><b>$recent</b> in 60s <span>·</span> <b>${h.total}</b> this session</span></div>")
+    let title: Option<str> = if selected is .Some(id) { c.destination(id) } else { .None }
+    let (_, link) = link_text(c.link)
+    PulseFacts { title, link, tally, motion: s.desk.motion, trace: [s.replies.sample(i) for i in 0..60u64], total: s.replies.total }
+}
+
+pub fn PulseFacts.recent(f: PulseFacts) -> u64 {
+    let n: u64 = 0
+    for x in f.trace { n += x }
+    n
+}
+pub fn PulseFacts.peak(f: PulseFacts) -> u64 {
+    let n: u64 = 1
+    for x in f.trace { n = std.num.max(n, x) }
+    n
+}
+/// The line under the title.
+pub fn PulseFacts.summary(f: PulseFacts) -> str {
+    let count = f.tally.count()
+    let noun = if count == 1 { "message" } else { "messages" }
+    let failed = if f.tally.failed > 0 { " · ${f.tally.failed} failed" } else { "" }
+    "${f.link} · $count $noun · ${f.tally.queued} queued$failed"
+}
+
+priv fn trace(f: PulseFacts, mut m: arterial.view.Markup) {
+    let peak = f.peak()
+    m.raw("<section class='history'><div><h3>Mailbox replies</h3><span><b>${f.recent()}</b> in 60s <span>·</span> <b>${f.total}</b> this session</span></div>")
     m.raw("<svg aria-hidden='true' viewBox='0 0 720 56' preserveAspectRatio='none'><path class='wave' d='M0 50")
     for i in 0..60 {
-        let n = h.sample(i)
+        let n = f.trace[i]
         if n == 0 { m.raw("h12") }
         else {
             let y = 50 - 44 * n / peak
@@ -43,37 +91,18 @@ priv fn trace(h: ReplyHistory, mut m: arterial.view.Markup) {
 }
 
 pub fn pulse(s: Shell, c: arterial.Client, mut m: arterial.view.Markup) {
-    let selected = if s.app is .Chat { s.peer } else { Option<arterial.Id>.None }
-    let received: u64 = 0
-    let sent: u64 = 0
-    let queued: u64 = 0
-    let failed: u64 = 0
-    for item in c.items {
-        if c.is_vote(item) { continue }
-        if selected.is_some() && selected != .Some(item.peer) { continue }
-        match item.state {
-            .Queued => queued += 1
-            .Sent => sent += 1
-            .Received => received += 1
-            .Refused(_) | .Broken => failed += 1
-        }
-    }
-    let count = received + sent + queued + failed
-    let noun = if count == 1 { "message" } else { "messages" }
-    m.raw("<div class='pulse' data-motion='${s.desk.motion}' data-replies='${s.replies.total}'><header><div><h2>")
-    if selected is .Some(id) && c.destination(id) is .Some(title) { m.name(title) }
-    else { m.raw("All conversations") }
-    let (_, link) = link_text(c.link)
-    m.raw("</h2><span>$link · $count $noun · $queued queued")
-    if failed > 0 { m.raw(" · $failed failed") }
-    let label = if s.desk.motion { "Pause animation" } else { "Resume animation" }
+    let f = s.pulse_facts(c)
+    m.raw("<div class='pulse' data-motion='${f.motion}' data-replies='${f.total}'><header><div><h2>")
+    if f.title is .Some(title) { m.name(title) } else { m.raw("All conversations") }
+    m.raw("</h2><span>${f.summary()}")
+    let label = if f.motion { "Pause animation" } else { "Resume animation" }
     m.raw("</span></div><button id='pulse-motion' aria-label='$label' title='$label' data-act='dock' data-arg='motion'><svg width='16' height='16' viewBox='0 0 16 16' aria-hidden='true' fill='currentColor'>")
-    if s.desk.motion { m.raw("<path d='M3 2h3.5v12H3zm6.5 0H13v12H9.5z'/></svg>Pause") }
+    if f.motion { m.raw("<path d='M3 2h3.5v12H3zm6.5 0H13v12H9.5z'/></svg>Pause") }
     else { m.raw("<path d='M3 1l11 7-11 7z'/></svg>Resume") }
     m.raw("</button></header><div class='circulation'><svg class='anatomy' aria-hidden='true' viewBox='0 0 860 330' fill='none'>")
     m.raw("<use href='#pulse-field'/><use class='flow in' href='#pulse-in'/><use class='flow out' href='#pulse-out'/><use class='organ' href='#pulse-heart'/></svg>")
-    m.raw("<div class='volume incoming'><span><svg viewBox='0 0 16 16' aria-hidden='true'><path d='M3 3l10 10m-9 0h9V4'/></svg>Received</span><b>$received</b></div>")
-    m.raw("<div class='volume outgoing'><span><svg viewBox='0 0 16 16' aria-hidden='true'><path d='M3 13L13 3H4m9 0v9'/></svg>Sent</span><b>$sent</b></div></div>")
-    trace(s.replies, mut m)
+    m.raw("<div class='volume incoming'><span><svg viewBox='0 0 16 16' aria-hidden='true'><path d='M3 3l10 10m-9 0h9V4'/></svg>Received</span><b>${f.tally.received}</b></div>")
+    m.raw("<div class='volume outgoing'><span><svg viewBox='0 0 16 16' aria-hidden='true'><path d='M3 13L13 3H4m9 0v9'/></svg>Sent</span><b>${f.tally.sent}</b></div></div>")
+    trace(f, mut m)
     m.raw("</div>")
 }
