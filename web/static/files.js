@@ -9,6 +9,8 @@ function partStore() {
     open.onerror = () => reject(open.error);
   });
 }
+// A browser may end a transaction without giving a reason.
+const aborted = tx => tx.error ?? new DOMException("Storage stopped","AbortError");
 async function recordPart(place, index, bytes) {
   const db = await partStore();
   if (stopped) return;
@@ -17,7 +19,7 @@ async function recordPart(place, index, bytes) {
     const store = tx.objectStore("parts"), key = [vault.id,place,index];
     const r = bytes ? store.put(bytes,key) : store.get(key);
     tx.oncomplete = () => resolve(r.result);
-    tx.onabort = () => reject(tx.error);
+    tx.onabort = () => reject(aborted(tx));
   });
 }
 
@@ -27,7 +29,7 @@ async function eraseParts(place) {
     const tx = db.transaction("parts","readwrite");
     tx.objectStore("parts").delete(IDBKeyRange.bound([vault.id,place],[vault.id,place,[]]));
     tx.oncomplete = resolve;
-    tx.onabort = () => reject(tx.error);
+    tx.onabort = () => reject(aborted(tx));
   });
 }
 
@@ -56,8 +58,11 @@ function fileProblem(at,why) {
   fileNotice(at);
 }
 
-async function writeFile(at,file,element,kind,value) {
-  const handle = call("app_begin_file",at,utf8.encode(file.name),BigInt(file.size),kind==="chat" && !!$("for-all")?.checked,utf8.encode(kind),utf8.encode(value));
+// Nothing refers to these parts any more. If they cannot be erased either, the draft must still come back.
+const discard = place => eraseParts(place).catch(() => {});
+
+async function writeFile(at,file,element,kind,value,ask=false) {
+  const handle = call("app_begin_file",at,utf8.encode(file.name),BigInt(file.size),ask,utf8.encode(kind),utf8.encode(value));
   if (!handle) return fileProblem(at,"unreadable-file");
   const place = decoded(32), step = Number(decoded(33));
   progress(place,decoded(35));
@@ -72,7 +77,7 @@ async function writeFile(at,file,element,kind,value) {
   } catch (error) {
     call("app_drop_file",handle);
     fileProblem(at,error.name==="QuotaExceededError" ? "file-space" : "unreadable-file");
-    if (!stopped) await eraseParts(place);
+    if (!stopped) await discard(place);
     return false;
   } finally {
     progress(place);
@@ -82,7 +87,7 @@ async function writeFile(at,file,element,kind,value) {
   const previous = at!==tab && decoded(36);
   const kept = call("app_finish_file",handle,element.isConnected && at===tab);
   fileNotice(at,kept && previous);
-  if (!kept) await eraseParts(place);
+  if (!kept) await discard(place);
   return kept;
 }
 
@@ -101,7 +106,7 @@ async function readFile(at,kind,name,place,count,peer) {
   if (kind==="publish") return writeFile(at,file,explorer,"publish","");
   if (kind==="copy") return writeFile(at,file,explorer,"import","my");
   if (at!==tab) return;
-  if (kind==="stage") return stageFile(peer,name,file);
+  if (kind==="stage") { if (stageFile(peer,name,file)) $("text").focus(); return; }
   if (kind==="plain") return saveBlob(file,name);
   const bytes = new Uint8Array(await file.arrayBuffer());
   if (stopped || tab!==at) return;

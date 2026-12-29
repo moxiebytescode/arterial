@@ -51,18 +51,16 @@ function offerFriend(hash) {
 
 function startFriend(home,hash,seed,remote,factor,existing = null) {
   const resend = hash.startsWith("#friend=r");
-  const limit = resend ? 120000 : 300000;
   const dialog = $("friendDialog"), action = $("friendAction"), cancel = $("friendCancel");
   action.hidden = true;
   action.onclick = null;
   const tor = /^#friend=[tr]/.test(hash), control = new AbortController();
-  const start = performance.now(), wall = Date.now();
-  const age = () => Math.floor(Math.max(performance.now()-start,Date.now()-wall));
-  const active = () => friend === session && !control.signal.aborted && !stopped && age()<limit &&
+  const clock = inviteClock();
+  const active = () => friend === session && !control.signal.aborted && !stopped && clock.left()>0 &&
     (home ? home === front && home.auth.manages : $("join") && !$("join").hidden);
   let stage = 0, saving = false, slot;
   function step(event,expected) {
-    stage = call("app_friend_step",stage,event,Math.min(300000,age()),Number(active()),Number(resend));
+    stage = call("app_friend_step",stage,event,clock.age(),Number(active()));
     if (stage !== expected) throw Error();
   }
   function note(message) { if (active()) $("friendNote").textContent = message; }
@@ -81,7 +79,6 @@ function startFriend(home,hash,seed,remote,factor,existing = null) {
   function close(delayed = false) {
     if (friend !== session) return;
     friend = null;
-    clearInterval(timer);
     if (delayed) setTimeout(()=>control.abort(),1500);
     else control.abort();
     if (stopped) return;
@@ -100,7 +97,7 @@ function startFriend(home,hash,seed,remote,factor,existing = null) {
     show(title,message);
   }
   function fail() {
-    finish(age()>=limit ? "Link expired" : "Invite interrupted",saving
+    finish(!clock.left() ? "Link expired" : "Invite interrupted",saving
       ? "Check saved invites before trying again. The member may already have been added."
       : "Ask for a new link or use a saved invite. Both tabs need to stay open.");
   }
@@ -110,13 +107,10 @@ function startFriend(home,hash,seed,remote,factor,existing = null) {
     if (!dialog.open) dialog.showModal();
   }
   const session = friend = {home,control,active,note,fail,close,resume,existing,friend:true};
-  const tick = () => {
+  watchInvite(control.signal,() => {
     if (!active()) return fail();
-    const left = Math.ceil((limit-age())/1000);
-    $("friendTime").textContent = Math.floor(left/60)+":"+String(left%60).padStart(2,"0")+" left on this link";
-  };
-  const timer = setInterval(tick,1000);
-  tick();
+    $("friendTime").textContent = clock.words();
+  });
   cancel.textContent = "Cancel";
   $("friendTrust").textContent = home
     ? "Approval adds a permanent member. You keep a copy of their keys and can read and send messages as them."

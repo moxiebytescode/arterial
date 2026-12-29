@@ -286,6 +286,28 @@ titlebar.addEventListener("dblclick", event => {
 
 const drafts = new Map();
 
+// Attachments that could not be saved, with their captions, until their conversation is on screen again. Nothing here
+// outlives the unlocked page. Blood says when one returns and when it is dropped.
+let failed = [];
+let settling = false;
+function restoreFailed(focus = false) {
+  failed = failed.filter(({at,peer,file,words,ask}) => {
+    const composerEmpty = !!$("text") && !$("text").value && !$("file").files.length;
+    const back = call("app_restore_file",at,utf8.encode(peer),ask,composerEmpty);
+    if (back < 2) return back === 0;
+    $("text").value = words;
+    stageFile(peer,file.name,file,back === 3);
+    if (focus) $("text").focus();
+    return false;
+  });
+}
+// Blood paints while it runs, and cannot be called again before it is done.
+function settleFailed() {
+  if (!failed.length || settling) return;
+  settling = true;
+  queueMicrotask(() => { settling = false; restoreFailed(); });
+}
+
 // Focuses the first of `places` that can take it. Each is an element or a selector.
 function land(...places) {
   for (const place of places) {
@@ -322,6 +344,7 @@ document.addEventListener("close", () => {
 }, true);
 
 function paint(pane, html) {
+  settleFailed();
   const el = $(PANES[pane]);
   const active = el.contains(document.activeElement) ? document.activeElement : null;
   const focused = active && spotOf(active);
@@ -506,14 +529,16 @@ function previewFile(bytes) {
   }
 }
 
-function stageFile(peer, name, bytes) {
+function stageFile(peer, name, bytes, ask = false) {
   const input = $("file");
-  if (input?.form?.dataset.peer !== peer) return;
+  if (input?.form?.dataset.peer !== peer) return false;
   const transfer = new DataTransfer();
   transfer.items.add(new File([bytes], name));
   input.files = transfer.files;
   input.dispatchEvent(new Event("change", {bubbles:true}));
-  $("text").focus();
+  // A file that is new here starts as Download. Only a restored draft keeps its choice.
+  if ($("for-all")) $("for-all").checked = ask;
+  return true;
 }
 
 function wireExplorer() {
@@ -730,20 +755,20 @@ document.addEventListener("submit", async (event) => {
   const form = event.target;
   const file = $("file").files[0];
   const words = $("text").value;
+  const at = tab, peer = form.dataset.peer, ask = !!$("for-all")?.checked;
   try {
     // Detach this draft while the browser reads the file. Typing and
     // sending another message must not overwrite either draft.
-    const sending = file ? writeFile(tab,file,form,"chat",words) : call("app_compose",tab,utf8.encode(words));
+    const sending = file ? writeFile(at,file,form,"chat",words,ask) : call("app_compose",tab,utf8.encode(words));
     if (!sending || !form.isConnected) return;
     form.reset();
     if ($("ask-all")) $("ask-all").hidden = true;
     $("picked").textContent = "";
     $("remove-file").hidden = true;
     toNewest();
-    if (file && !await sending && form.isConnected && !$("text").value && !$("file").files.length) {
-      $("text").value = words;
-      stageFile(form.dataset.peer,file.name,file);
-    }
+    if (!file || await sending) return;
+    failed.push({at,peer,file,words,ask});
+    restoreFailed(true);
   } catch {
     if (form.isConnected) act("unreadable-file", "");
   }
