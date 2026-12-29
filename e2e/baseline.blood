@@ -114,8 +114,24 @@ fn exchange(mut src: arterial.e2e.Browser, mut dst: arterial.e2e.Browser)
     needs { std.sys.Clock } fails { arterial.e2e.Problem } {
     src.wait_for("pairing code", "document.querySelector('#outgoing').value.length>0")?
     let code = src.text("document.querySelector('#outgoing').value")?
-    dst.type_into("#incoming", code)?
-    dst.click("#apply")?
+    apply_code(mut dst, code)?
+}
+
+/// Keep the paste and Apply in one browser task. A later focus change must not send the code to Chat.
+/// Check the actual input before pressing the button, and never retry an offer that may already have been used.
+fn apply_code(mut dst: arterial.e2e.Browser, code: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let paste = r#"((code) => {
+        const field = document.querySelector('#incoming'), apply = document.querySelector('#apply');
+        if (!field || !apply || apply.disabled || !code || field.value) return 'not ready';
+        field.focus();
+        if (document.activeElement !== field) return 'focus lost';
+        if (!document.execCommand('insertText',false,code) || field.value !== code) return 'incomplete paste';
+        apply.click();
+        return 'applied';
+    })"#
+    let result = dst.text("$paste(${arterial.e2e.quote(code)})")?
+    if result != "applied" { fail arterial.e2e.Problem { what: "${dst.name}: pairing code $result" } }
+    dst.wait_for("pairing code accepted", "!document.querySelector('#incoming').value")?
 }
 
 fn pair(mut a: arterial.e2e.Browser, mut b: arterial.e2e.Browser)
@@ -888,6 +904,29 @@ fn device_files(s: Lab, mut laptop: arterial.e2e.Browser, mut phone: arterial.e2
     std.sys.Stdio.eprintln("ok   each device fetched files for itself, also from the owner's second device with the first closed")
 }
 
+/// A shortened paste must never reach Apply. A queued focus change must not interrupt the next real paste.
+fn check_paste(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.eval(PREPARE)?
+    let _ = b.eval(r#"(() => {
+        const field = document.querySelector('#incoming');
+        field.addEventListener('input', () => { field.value = field.value.slice(0,-1); }, {once:true});
+    })()"#)?
+    let cut = try apply_code(mut b, "sample")
+    if !(cut.err() is .Some(arterial.e2e.Problem { what }) && what == "${b.name}: pairing code incomplete paste") {
+        fail arterial.e2e.Problem { what: "a truncated pairing code was not caught" }
+    }
+    // The driver stopped before Apply. Now deliberately press it and require the page itself to refuse.
+    arterial.e2e.communities.truth(mut b, "shortened code was left unsubmitted", "document.querySelector('#incoming').value==='sampl' && !document.querySelector('#paired').value.includes('Cannot pair')")?
+    b.click("#apply")?
+    b.wait_for("refusal of a truncated code", "document.querySelector('#paired').value.includes('Cannot pair') && !document.querySelector('#outgoing').value")?
+    let _ = b.eval(r#"(() => {
+        const field = document.querySelector('#incoming');
+        field.value = '';
+        field.blur();
+        field.addEventListener('focus', () => queueMicrotask(() => document.querySelector('#text').focus()), {once:true});
+    })()"#)?
+}
+
 fn devices(s: Lab) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
     fails { arterial.e2e.Problem, std.sys.IoError } {
     let ada = arterial.e2e.Browser.start(s.chrome, "${s.dir}/ada", "Ada")?
@@ -945,7 +984,9 @@ fn devices(s: Lab) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sy
     let returning_phone = offer(mut phone)?
     finish_open(mut tablet, "resume")?
     let returning_tablet = offer(mut tablet)?
+    check_paste(mut ada)?
     accept_offer(mut phone, mut ada, returning_phone)?
+    arterial.e2e.communities.truth(mut ada, "no pairing code in Chat", "!document.querySelector('#text').value")?
     phone.click("#nav-chat")?
     phone.click("[data-testid=contact]")?
     arterial.e2e.once(mut phone, "While away", false)?
