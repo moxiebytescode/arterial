@@ -9,13 +9,28 @@ const {pathToFileURL} = require("node:url");
 const {gzipSync} = require("node:zlib");
 const {drive,pause} = require("./chrome.js");
 const file = name => join(process.argv[2],name);
+const port = Number(process.argv[3]);
 const html = readFileSync(file("after.html"),"utf8");
 const original = html.split('<script type="module">')[1].split("</script>")[0];
 const script = original + `
 window.routeReady = () => !!front?.tor && !!torLine?.up;
+window.results = [];
+window.reads = [];
+const check = checkDesktopUpdate;
+checkDesktopUpdate = async (...args) => {
+  const result = await check(...args);
+  results.push([args[1],result.status]);
+  return result;
+};
+window.update = what => act("update-"+what,"");
+window.profileReady = () => !!front?.tor;
 window.applyLocal = async files => {
   const data = Object.fromEntries(Object.entries(files).map(([k,v]) => [k,Uint8Array.fromBase64(v)]));
   await desktopCache("arterial.desktop.1."+releaseSite.desktopKey,data);
+  watchRoute();
+  return checkDesktopUpdate(null,"automatic");
+};
+window.watchRoute = () => {
   const line = torLine, prior = modules.get("tor"), profile = front;
   const desk = nativeUi.canvas, memory = wasm.memory, events = [];
   const handles = Array.from(nativeRoots.entries,([id,{kind}]) => [id,kind]);
@@ -27,7 +42,11 @@ window.applyLocal = async files => {
     retained:handles.every(([id,kind]) => nativeRoots.entries.get(id)?.kind === kind),
     up:line.up, events, circuits:line.client.circuits().length
   });
-  return checkDesktopUpdate(null,"automatic");
+  const read = line.client.readRelease;
+  line.client.readRelease = async (...args) => {
+    reads.push(args[1]);
+    return read(...args);
+  };
 };`;
 const hash = createHash("sha256").update(script).digest("base64");
 const page = html.replace(original,() => script).replace(/'sha256-[^']+'/, "'sha256-"+hash+"'");
@@ -38,14 +57,14 @@ function withModule(id,name) {
 writeFileSync(file("before.html"),withModule("tor","old").replace(/(id="desktopAdapter">)[^<]+/,'$1{"version":1,"features":[]}'));
 writeFileSync(file("signed.html"),withModule("binary","summary"));
 execFileSync("web/release-desktop",[file("signed.html"),file("signing.pem"),"2",file("release")]);
-const files = Object.fromEntries(["desktop.txt","desktop.wasm","desktop.assets"].map(name =>
+const files = port ? null : Object.fromEntries(["desktop.txt","desktop.wasm","desktop.assets"].map(name =>
   [name,readFileSync(file("release/"+name)).toString("base64")]));
 
 const options = {size:"1440,1300",dense:1,ms:480000,
   flags:["--disable-gpu","--disable-background-networking","--disable-component-update"]};
 async function open(b) {
   await b.call("Network.enable");
-  await b.call("Network.setBlockedURLs",{urls:["https://*","wss://*"]});
+  await b.call("Network.setBlockedURLs",{urls:["https://*","wss://*","http://*.onion/*","http://127.0.0.1:"+port+"/*"]});
   await b.call("Page.navigate",{url:pathToFileURL(file("before.html")).href});
 }
 async function wait(b,expr,what) {
@@ -70,6 +89,14 @@ async function exchange(sender,receiver,msg) {
   await received(receiver,msg);
 }
 
+async function disableAuto(b) {
+  await wait(b,"profileReady()","Tor profile");
+  await b.ask('update("auto");0');
+}
+async function outcome(b,intent,status) {
+  await wait(b,'results.length > 0',intent);
+  assert.deepEqual(await b.ask('results.shift()'),[intent,status]);
+}
 async function test(ada,bo) {
   await open(ada);
   await ada.fill("Community name","Local");
@@ -77,6 +104,7 @@ async function test(ada,bo) {
   await ada.press(/^Tor/,"button,input");
   await ada.fill("Choose a password","synthetic local pass");
   await ada.press("Create community");
+  if (port) await disableAuto(ada);
   await ada.press("Continue while connecting");
   await ada.place("Your profile");
   await ada.press("Chat");
@@ -91,14 +119,25 @@ async function test(ada,bo) {
   await bo.call("Input.insertText",{text:invite});
   await bo.fill("Choose a password","synthetic second pass");
   await bo.press("Join community");
+  if (port) await disableAuto(bo);
   await wait(bo,"routeReady()","Bo on Tor");
   await bo.place("Your profile");
   await bo.press("Chat");
   await exchange(ada,bo,"before rotation");
 
   await compose(ada,"send while reconnecting");
-  const result = await ada.ask("applyLocal("+JSON.stringify(files)+")");
-  assert.equal(result.status,"updated");
+  const parts = ["desktop.txt","desktop.wasm","desktop.assets"];
+  if (port) {
+    await ada.ask('watchRoute();update("check");0');
+    await outcome(ada,"discover","available");
+    assert.deepEqual(await ada.ask("reads"),["desktop.txt"]);
+    await ada.ask('update("desktop");0');
+    await outcome(ada,"manual","updated");
+    assert.deepEqual(await ada.ask("reads"),["desktop.txt",...parts]);
+  } else {
+    const result = await ada.ask("applyLocal("+JSON.stringify(files)+")");
+    assert.equal(result.status,"updated");
+  }
   assert(await ada.ask(`[...document.querySelectorAll("#surface textarea,#surface input")].some(e => e.value === "send while reconnecting")`));
   assert.deepEqual(await ada.ask("inspectRoute().events"),[false]);
   await ada.press("Send");
@@ -110,10 +149,33 @@ async function test(ada,bo) {
   for (const kind of [3,5,7,10,11]) assert(route.kinds.includes(kind),"missing root "+kind);
   await exchange(ada,bo,"after rotation Ada");
   await exchange(bo,ada,"after rotation Bo");
+  if (port) {
+    // The initial automatic deadline has elapsed while Bo was opted out.
+    await bo.ask('watchRoute();update("auto");0');
+    await outcome(bo,"automatic","updated");
+    assert.deepEqual(await bo.ask("reads"),parts);
+    await wait(bo,"routeReady()","automatic reconnect");
+    const automatic = await bo.ask("inspectRoute()");
+    assert(automatic.changed && automatic.fresh && automatic.retained && automatic.same);
+    await exchange(bo,ada,"automatic Bo");
+    await exchange(ada,bo,"automatic Ada");
+  }
   assert.deepEqual(ada.errors,[]);
   assert.deepEqual(bo.errors,[]);
   console.log("Signed private Tor rotation passed",route);
 }
 
-drive("Ada",ada => drive("Bo",bo => test(ada,bo),options),options)
-  .catch(error => { console.error(error); process.exitCode = 1; });
+async function run() {
+  let server;
+  if (port) {
+    const {mirror,fixture,serve} = require("../../desktop-mirror");
+    const key = require("node:crypto").createPublicKey(readFileSync(file("desktop.pub")));
+    const source = await mirror(key);
+    await source.refresh(fixture(file("release")));
+    server = serve(source,port);
+    await require("node:events").once(server,"listening");
+  }
+  try { await drive("Ada",ada => drive("Bo",bo => test(ada,bo),options),options); }
+  finally { server?.close(); }
+}
+run().catch(error => { console.error(error); process.exitCode = 1; });

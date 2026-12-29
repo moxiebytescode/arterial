@@ -79,6 +79,79 @@ async function saveRelayRecord(profile,bytes) {
   if (profile === vault && !stopped) await recordPart(relayRecord,0,record);
 }
 
+// One stream per part. Only the pinned onion sees the fixed request. Blood
+// validates the v3 address in tor_connect and the mirror's canonical framing.
+function torReleaseReader(ask) {
+  let active;
+  // tor_close removes the connection synchronously. Its already queued
+  // events may still run this turn, including Pending after the last Data.
+  const closing = new Set();
+  function read(address,name,most,signal) {
+    return new Promise((resolve,reject) => {
+      const limit = name === "desktop.txt" ? 2048 : 64 << 20;
+      if (active || signal?.aborted || stopped || !releaseSite?.onion || address !== releaseSite.onion ||
+          !/^[a-z2-7]{56}\.onion$/.test(address) || !["desktop.txt","desktop.wasm","desktop.assets"].includes(name) ||
+          !Number.isSafeInteger(most) || most <= 0 || most > limit) throw Error("Invalid Tor release request");
+      const id = ask("tor_connect",utf8.encode(address),PORT,BigInt(Date.now()));
+      if (!id) throw Error("Tor unavailable");
+      const header = new Uint8Array(128);
+      let used = 0, body, offset = 0, sent = false;
+      const timeout = setTimeout(cancel,180000);
+      active = {id,receive,cancel};
+      signal?.addEventListener("abort",cancel,{once:true});
+      function cancel() { finish(false); }
+      function finish(ok) {
+        if (active?.id !== id) return;
+        active = null;
+        clearTimeout(timeout);
+        signal?.removeEventListener("abort",cancel);
+        closing.add(id);
+        ask("tor_close",id);
+        queueMicrotask(() => closing.delete(id));
+        if (ok) resolve(body);
+        else reject(Error("Tor release interrupted"));
+      }
+      function receive(kind,data) {
+        if (stopped || signal?.aborted) return cancel();
+        if (kind === 7) return;
+        if (kind === 1 && !sent) {
+          sent = true;
+          const request = "GET /"+name+" HTTP/1.0\r\nHost: "+address+"\r\nConnection: close\r\n\r\n";
+          if (!ask("tor_send",id,utf8.encode(request))) cancel();
+          return;
+        }
+        if (kind === 3) return finish(body && offset === body.length);
+        if (kind !== 2 || !sent) return cancel();
+        let i = 0;
+        while (!body && i < data.length) {
+          header[used++] = data[i++];
+          if (used >= 4 && header[used-4] === 13 && header[used-3] === 10 &&
+              header[used-2] === 13 && header[used-1] === 10) {
+            const size = call("app_native_onion_size",header.subarray(0,used),most);
+            if (!size || size > most) return cancel();
+            body = new Uint8Array(size);
+          } else if (used === header.length) return cancel();
+        }
+        if (!body) return;
+        if (data.length - i > body.length - offset) return cancel();
+        body.set(data.subarray(i),offset);
+        offset += data.length - i;
+      }
+    });
+  }
+  return {
+    read,
+    cancel() { active?.cancel(); },
+    receive(kind,id,data) {
+      // Found is indexed by hosted address, not connection.
+      if (kind === 6) return false;
+      if (active?.id !== id) return closing.has(id);
+      try { active.receive(kind,data); } catch { active?.cancel(); }
+      return true;
+    }
+  };
+}
+
 // Runs the Blood Tor client in this tab over a carrier, and knows no other way out. web/reconnect.blood
 // decides when to try again. A lost carrier ends every connection. The caller decides what to send again.
 function torClient(config, carrier, changed, heard, paused) {
@@ -140,12 +213,13 @@ function torClient(config, carrier, changed, heard, paused) {
         return result;
       } catch { lost(); }
     }
+    const releases = torReleaseReader((...args) => self.ask(...args));
     function event(kind,id,data) {
       if (gone) return;
       if (kind === 8) return saveRelayRecord(profile,data).catch(() => {});
       if (kind === 0) return step(2,n);
       if (kind === 4 && !id) return lost();
-      heard(kind,id,data);
+      if (!releases.receive(kind,id,data)) heard(kind,id,data);
     }
     async function start() {
       // Blood saves the stamp of a descriptor while it runs, so this needs a store that answers at once.
@@ -180,7 +254,7 @@ function torClient(config, carrier, changed, heard, paused) {
       opened: () => { if (!gone) step(1,n); },
       // The relay speaks only after the client does.
       bytes: data => { if (gone) return; if (!handle || !invoke("tor_receive",handle,data,now())) lost(); },
-      pause: () => { if (handle && !gone) invoke("tor_adrift",handle); if (usable()) paused(true); },
+      pause: () => { releases.cancel(); if (handle && !gone) invoke("tor_adrift",handle); if (usable()) paused(true); },
       resume: () => {
         if (gone) return;
         if (!handle || !invoke("tor_replace",handle)) return lost();
@@ -190,6 +264,7 @@ function torClient(config, carrier, changed, heard, paused) {
     });
     const self = {
       lost,
+      readRelease:releases.read,
       refresh() {
         if (generation && generation !== modules.get("tor")) lost();
       },
@@ -198,6 +273,7 @@ function torClient(config, carrier, changed, heard, paused) {
       drop() {
         if (gone) return;
         gone = true;
+        releases.cancel();
         if (current === self) current = null;
         link.close();
       },
@@ -224,6 +300,10 @@ function torClient(config, carrier, changed, heard, paused) {
   });
   const ask = (...args) => current?.ask(...args) || 0;
   const client = {
+    async readRelease(...args) {
+      if (!current || torLine?.client !== client || torLine.paused || torLine.invite) throw Error("Tor unavailable");
+      return current.readRelease(...args);
+    },
     refresh: () => live?.refresh(),
     circuits: () => current?.circuits() ?? [],
     get stage() {

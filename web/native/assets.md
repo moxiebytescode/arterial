@@ -64,3 +64,15 @@ handle IDs and kinds, circuit replies, a draft sent during reconnect and chat
 in both directions afterwards. It exercises neither the file picker nor a
 public release service. The test needs a working local network and makes no
 claim about reconnect time outside the fixture.
+
+With `web/native/check-tor-generation --onion`, the disposable mirror serves
+the same signed files through the private service on onion port 80. HTTPS and
+secure WebSockets are blocked in the two browsers. One profile discovers the
+release and accepts it manually. The other opts back into automatic checks.
+The test checks the exact reads for each intent, the reconnect, the retained
+draft and chat in both directions. Run `node web/native/check-onion-reader.cjs`
+for isolated event, timeout and cancellation cases, and
+`.toolchain/blood-0.0.24/blood test arterial.web -k 'onion release' --engine vm`
+for the canonical header and finite two-byte stream model. Broken variants
+deliver an incomplete body or expose release data to a peer. The model checks
+safety and assumes no network progress.
