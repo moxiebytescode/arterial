@@ -1,0 +1,101 @@
+/// Describes the open conversation for whichever release of `arterial.view` draws it.
+namespace arterial.web
+
+/// `at` is the page's number for the community.
+pub fn Shell.conversation(s: Shell, at: u64) -> arterial.view.Conversation {
+    let out = arterial.view.Conversation { at }
+    let .Some(c) = s.client else { return out }
+    out.newest = newest(c)
+    if !c.joined || s.app != .Chat { return out }
+    let .Some(peer) = s.peer else { out.chat = true; return out }
+    let .Some(title) = c.destination(peer) else { return out }
+    out.chat = true
+    out.peer = peer.hex()
+    out.title = title.clone()
+    if c.board is .Some(b) && c.room(peer) is .Some(r) {
+        let n = r.epochs.len()
+        out.room = .Some(arterial.view.Room {
+            hidden: r.private_room, members: [p.name.clone() for p in b.members if b.includes(r, p.id, n)]
+            access: if r.private_room && s.manages(c) { .Some(r.epochs[n - 1].to_u64()) } else { .None }
+        })
+    } else { out.mark = twin(c, peer, title) }
+    for item in c.items {
+        if item.peer == peer && !c.is_vote(item) && !(item.file is .Some(f) && f.shared) { out.messages.push(message(s.explorer, c, item)) }
+    }
+    out
+}
+
+priv fn newest(c: arterial.Client) -> Option<arterial.view.Newest> {
+    let heard = c.items.filter({ i => !c.is_vote(i) })
+    if heard.is_empty() { return .None }
+    let last = heard[heard.len() - 1]
+    .Some(arterial.view.Newest { order: last.order, mine: last.key.from_id == c.me.id, poll: c.poll(last).is_some(), from: name_of(c, last.key.from_id) })
+}
+
+priv fn name_of(c: arterial.Client, id: arterial.Id) -> str { if c.person(id) is .Some(p) { p.name.clone() } else { "" } }
+
+priv fn message(x: Explorer, c: arterial.Client, item: arterial.Item) -> arterial.view.Message {
+    let mine = item.key.from_id == c.me.id
+    let (state, why) = match item.state {
+        .Queued => ("queued", "")
+        .Sent => ("sent", "")
+        .Refused(why) => ("refused", refusal(why))
+        .Received => ("received", "")
+        .Broken => ("broken", "")
+    }
+    arterial.view.Message {
+        id: item.key.id.hex(), path: item.key.path(), mine, at_ms: item.at_ms, state, why, text: item.text.clone()
+        author: if c.room(item.peer).is_some() && !mine { name_of(c, item.key.from_id) } else { "" }
+        poll: if c.poll(item) is .Some(p) { .Some(ballot(c, item, p)) } else { .None }
+        file: if item.file is .Some(f) { .Some(attachment(x, item, f, mine)) } else { .None }
+    }
+}
+
+priv fn ballot(c: arterial.Client, item: arterial.Item, poll: arterial.Poll) -> arterial.view.Poll {
+    let votes = c.ballots(item)
+    let mine = votes.find({ v => v.voter == c.me.id })
+    let answers: Vec<arterial.view.Answer> = []
+    for i in 0..poll.answers.len() {
+        answers.push(arterial.view.Answer {
+            text: poll.answers[i].clone(), chosen: if mine is .Some(v) { v.choice == i } else { false }
+            voters: [arterial.view.Voter { you: v.voter == c.me.id, name: name_of(c, v.voter) } for v in votes if v.choice == i]
+        })
+    }
+    arterial.view.Poll {
+        question: poll.question.clone(), answers
+        closed: !can_send(c, item.peer) || c.link is .Removed || item.state is .Refused(_)
+        vote: if mine is .Some(v) { match v.state { .Queued => "queued", .Refused(_) => "refused", _ => "sent" } } else { "" }
+    }
+}
+
+priv fn refusal(why: arterial.Refusal) -> str {
+    match why {
+        .NoRecipient => "no-recipient"
+        .TooLarge => "too-large"
+        .Conflict => "conflict"
+        .Denied => "denied"
+        .Missing | .Malformed | .Stale | .Full | .Unavailable => "nobody"
+    }
+}
+
+fn attachment(x: Explorer, item: arterial.Item, file: arterial.File, mine: bool) -> arterial.view.Attachment {
+    let copy = x.copy_for(item)
+    let (stage, done, count) = if copy is .Some(f) {
+        if f.whole() { ("ready", 0u64, 0u64) } else if f.paused { ("paused", 0u64, 0u64) } else if f.declined { ("declined", 0u64, 0u64) }
+        else { (if f.done == 0 { "waiting" } else { "downloading" }, f.done, f.count()) }
+    } else { ("offered", 0u64, 0u64) }
+    arterial.view.Attachment {
+        id: file.id.hex(), key: file_key(item), name: file.name.clone(), size: file.size, stage, done, count
+        ask: !mine && asks_first(item)
+    }
+}
+
+/// The start of an id, only where another person has the same name.
+fn twin(c: arterial.Client, id: arterial.Id, name: str) -> str {
+    let same = fold_name(name.trim())
+    let known = c.people.clone()
+    if c.board is .Some(b) { for p in b.members { known.push(p.clone()) } }
+    if !known.any({ p => p.id != id && fold_name(p.name.trim()) == same }) { return "" }
+    let hex = id.hex()
+    "${hex[..4]} ${hex[4..8]} ${hex[8..12]}"
+}

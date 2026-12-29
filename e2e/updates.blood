@@ -1,0 +1,305 @@
+/// An open page takes later releases of the conversation view from a website while two people talk, and nothing is
+/// loaded again. The website is real and on this computer, the releases are real Wasm modules, and every list is
+/// signed by keys that e2e/updates-fixture made and threw away. Copies of the page with one rule changed must be
+/// caught. web/updates_tests.blood proves the decisions. This shows that the page's script carries them out.
+namespace arterial.e2e.updates
+
+const SITE: str = "http://127.0.0.1:17913/updates/"
+const NOW: str = "Number(document.querySelector('#view-release')?.dataset.release)"
+
+/// `dir` is the folder that the website serves. It holds page.html, the lists and the releases. A page of an
+/// earlier version may be there as earlier.html, and then the other person uses it.
+pub fn run(chrome: str, page: str, dir: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    let source = std.text.from_utf8_lossy(std.sys.Fs.read("$dir/page.html")?)
+    std.sys.Fs.write("$dir/ordinary.html", std.sys.Fs.read(page)?)?
+    let earlier = (try std.sys.Fs.read("$dir/earlier.html")).is_ok()
+    let b = arterial.e2e.Browser.start(chrome, "$dir/profile", "Updates")?
+    defer b.quit()
+    let wrong = walk(mut b, source, dir, "kept", if earlier { "earlier" } else { "ordinary" })?
+    if wrong != "" { fail arterial.e2e.Problem { what: "live updates are wrong: $wrong. ${b.text("document.body.innerText")?}" } }
+    std.sys.Stdio.eprintln("ok   releases 2, 3 and 4 replaced the running one in an open page, beside ${if earlier { "a page of an earlier version" } else { "an ordinary page" }}. Chat, drafts, choices and connection stayed, every bad list and release was refused, and one that stopped was rolled back")
+    if earlier { back_and_forth(mut b, dir)?; std.sys.Stdio.eprintln("ok   a profile from the earlier page opens in this one, updates there, and opens in the earlier page again") }
+    over_tor(mut b, source, dir)?
+    std.sys.Stdio.eprintln("ok   a Tor profile never asks the website, and a Standard one in the same page does")
+    alone(mut b, dir)?
+    std.sys.Stdio.eprintln("ok   an ordinary page asks nobody and may not")
+    if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "a page reported an error: ${b.errors[0]}" } }
+    let started = "call(\"app_update_started\",tab,attempt,slot);"
+    for (name, rule, without, caught) in [
+        ("reload", started.clone(), "${started}if (slot) location.reload();", "release 2 without loading the page again")
+        ("unsigned", "? body : null;", "? body : body;", "a list from someone else")
+        ("trap", "catch (error) { console.warn(error); return null; }", "catch (error) { throw error; }", "a release that stops while it takes the state")
+    ] {
+        let first = walk(mut b, arterial.e2e.rules.swap(source, rule, without)?, dir, name, "ordinary")?
+        if first != caught { fail arterial.e2e.Problem { what: "the broken copy '$name' was to fail at '$caught' and not at '$first'" } }
+    }
+    std.sys.Stdio.eprintln("ok   copies that reload, take any list or die with a release are caught")
+}
+
+/// Edited copies cannot keep the rule that only the original script runs.
+priv fn edited(source: str) -> str fails { arterial.e2e.Problem } {
+    let parts = source.split("script-src 'sha256-")
+    if parts.len() != 2 { fail arterial.e2e.Problem { what: "the page does not say which script may run" } }
+    let at = parts[1].find("' ") ?? fail arterial.e2e.Problem { what: "the page's script rule has an unknown shape" }
+    "${parts[0]}script-src 'unsafe-inline' ${parts[1][at + 2..]}"
+}
+
+fn soon(mut b: arterial.e2e.Browser, js: str, ms: u64 = 8000) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    while true {
+        if b.eval("Boolean($js)")?.as_bool() ?? false { return true }
+        if std.sys.Clock.now() >= until { return false }
+        b.idle(50)?
+    }
+    false
+}
+
+/// What the website offers from now on.
+priv fn offer(dir: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("$dir/releases.txt", std.sys.Fs.read("$dir/$name.txt")?)?
+}
+
+priv fn chat(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.click("#nav-chat")?
+    b.wait_for("the conversation", "document.querySelector('#text')?.checkVisibility()")?
+}
+
+priv fn settings(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.click("#me > summary")?
+    b.click("#me-settings")?
+    b.wait_for("Settings", "document.querySelector('#view-release')?.checkVisibility()")?
+}
+
+priv fn picture(mut b: arterial.e2e.Browser, path: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let _ = b.eval("document.querySelector('#update-auto').scrollIntoView({block:'end'}); 0")?
+    b.screenshot(path)?
+}
+
+/// Presses Check and waits until the page says `words`.
+priv fn check(mut b: arterial.e2e.Browser, words: str) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.wait_for("time to ask", "document.querySelector('#update-check:enabled')")?
+    b.click("#update-check")?
+    soon(mut b, "document.querySelector('#update-check:enabled') && document.querySelector('#view-status').textContent.includes(${arterial.e2e.quote(words)})")?
+}
+
+/// The page is still the one that was opened, the draft was never touched, and the other person is still there.
+const SAME: str = "window.opened===true && document.querySelector('#text').value==='half a thought' && document.querySelector('#text').kept===true && document.querySelector('.room-heading').innerText.includes('general') && document.querySelector('[data-link=online]')"
+const HERE: str = "window.opened===true && document.querySelector('[data-link=online]')"
+priv const NEW_PICK: str = "document.querySelector(\".view-choice [data-arg$='/files']\")"
+
+/// The newest message has left, so it is saved.
+priv const SENT: str = "[...document.querySelectorAll('#thread .mine')].at(-1)?.dataset.state==='sent'"
+
+/// The first thing that is wrong, or nothing.
+fn walk(mut b: arterial.e2e.Browser, source: str, dir: str, name: str, other: str) -> str
+    needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    std.sys.Fs.write("$dir/$name.html", std.bytes.of_str(if name == "kept" { source.clone() } else { edited(source)? }))?
+    let url = "$SITE$name.html"
+    let _ = try std.sys.Fs.remove("$dir/releases.txt")
+    let ticket = arterial.e2e.communities.create(mut b, url, "Lab", "Ada", "Grace", false)?
+    let ada = b.new_tab()?
+    let grace = b.session.clone()
+    arterial.e2e.communities.join(mut b, "$SITE$other.html", ticket)?
+    arterial.e2e.communities.sends(mut b, grace, "a file from Grace", "$dir/files", "synthetic notes")?
+    arterial.e2e.communities.sends(mut b, grace, "see https://example.org/", "", "")?
+    b.switch_tab(ada)
+    if !soon(mut b, "document.querySelector('#thread').innerText.includes('see https://example.org/')")? { return "a message between the two pages" }
+    b.type_into("#text", "half a thought")?
+    let _ = b.eval("window.opened=true; document.querySelector('#text').kept=true; 0")?
+
+    // The website has nothing yet.
+    settings(mut b)?
+    if !soon(mut b, "document.querySelector('#view-status').textContent.includes('didn’t answer')", 12_000)? || !soon(mut b, "$NOW===1")? { return "a website without a list changes nothing" }
+
+    // By hand.
+    b.click("#update-auto")?
+    if !soon(mut b, "document.querySelector('#update-auto').getAttribute('aria-pressed')==='false'")? { return "automatic updates can be switched off" }
+    offer(dir, "two")?
+    if !check(mut b, "An update is available")? || !soon(mut b, "$NOW===1 && document.querySelector('#update-now')")? { return "an update waits for the person" }
+    if name == "kept" { picture(mut b, "$dir/offered.png")? }
+    b.click("#update-now")?
+    // A page that loads itself again is still there for a moment.
+    let there = soon(mut b, "$NOW===2 && $HERE")?
+    b.idle(1000)?
+    if !there || !soon(mut b, "$NOW===2 && $HERE", 1)? { return "release 2 without loading the page again" }
+    if name == "kept" { picture(mut b, "$dir/updated.png")? }
+    chat(mut b)?
+    if !soon(mut b, SAME)? { return "the conversation and the draft after release 2" }
+    if !soon(mut b, "$NEW_PICK && document.querySelectorAll('#thread li').length===2")? { return "what release 2 adds" }
+    b.click(".view-choice [data-arg$='/files']")?
+    if !soon(mut b, "document.querySelectorAll('#thread li').length===1 && document.querySelector('#thread li').innerText.includes('a file from Grace') && $NEW_PICK.getAttribute('aria-pressed')==='true'")? { return "only the file is shown" }
+
+    // By itself, once that is on. The choice made in release 2 goes through the migration.
+    settings(mut b)?
+    b.click("#update-auto")?
+    if !check(mut b, "newest release")? { return "the same list again" }
+    offer(dir, "three")?
+    if !check(mut b, "Updated to release 3")? || !soon(mut b, "$NOW===3 && $HERE")? { return "release 3 by itself" }
+    chat(mut b)?
+    if !soon(mut b, "$SAME && $NEW_PICK.getAttribute('aria-pressed')==='true' && document.querySelectorAll('#thread li').length===1 && document.querySelector(\".view-choice [data-arg$='/links']\")")? { return "the choice from release 2 in release 3" }
+    if name == "kept" {
+        check_filter_sizes(mut b)?
+        b.screenshot("$dir/chosen.png")?
+        if !(b.eval("(box => box.top>=document.querySelector('#thread').getBoundingClientRect().top)(document.querySelector('.view-choice').getBoundingClientRect())")?.as_bool() ?? false) { return "the choices stay above the messages" }
+    }
+    arterial.e2e.communities.sends(mut b, grace, "Grace writes on", "", "")?
+    b.switch_tab(ada)
+    b.click(".view-choice [data-arg$='/all']")?
+    if !soon(mut b, "$SAME && document.querySelector('#thread').innerText.includes('Grace writes on')")? { return "the connection after two updates" }
+
+    // A notification leads to a message that a choice made before would hide.
+    b.click(".view-choice [data-arg$='/links']")?
+    b.click(".rooms [data-name=development]")?
+    b.wait_for("the other room", "document.querySelector('.room-heading').innerText.includes('development')")?
+    arterial.e2e.communities.sends(mut b, grace, "Grace tells Ada", "", "")?
+    b.switch_tab(ada)
+    b.wait_for("the notification", "document.querySelector(\"[data-alert^=talk-][data-new=true]\")")?
+    b.click("#openAlerts")?
+    b.click("[data-alert^=talk-] .open")?
+    if !soon(mut b, "document.querySelector('.room-heading').innerText.includes('general') && document.querySelector('#thread').innerText.includes('Grace tells Ada') && document.querySelector('#text').value==='half a thought'")? { return "a notification about a message that was hidden" }
+    // Another room was on screen, so this is another box with the same draft.
+    let _ = b.eval("document.querySelector('#text').kept=true; 0")?
+
+    settings(mut b)?
+    offer(dir, "forged")?
+    if !check(mut b, "wasn’t signed by the publisher")? { return "a list from someone else" }
+    offer(dir, "format")?
+    if !check(mut b, "can’t read the answer")? { return "a list in another format" }
+    offer(dir, "two")?
+    if !check(mut b, "older list than before")? { return "an older list" }
+    offer(dir, "damaged")?
+    if !check(mut b, "didn’t match its signature")? { return "bytes that were not signed" }
+    offer(dir, "wrong")?
+    if !check(mut b, "Release 5 didn’t work in this page")? { return "a release that is not what the list says" }
+    for list in ["interface", "steps"] {
+        offer(dir, list)?
+        if !check(mut b, "this page can’t load it")? ||
+            !soon(mut b, "document.querySelector('#view-ended').textContent.includes('needs a newer copy of this page') && document.querySelector('#view-release').dataset.ended==='true'")? { return "end of support without a way on: $list" }
+    }
+    if name == "kept" { picture(mut b, "$dir/ended.png")? }
+    if !soon(mut b, "$NOW===3 && $HERE")? { return "release 3 goes on after all of these" }
+    chat(mut b)?
+    if !soon(mut b, SAME)? { return "the conversation after all of these" }
+
+    // Release 3 has ended now, and there is a way on. It first fails with the choice of polls.
+    b.click(".view-choice [data-arg$='/polls']")?
+    settings(mut b)?
+    offer(dir, "four")?
+    if !check(mut b, "Release 4 didn’t work in this page")? || !soon(mut b, "$NOW===3 && $HERE")? { return "a release that stops while it takes the state" }
+    chat(mut b)?
+    if !soon(mut b, "$SAME && document.querySelector(\".view-choice [data-arg$='/polls']\").getAttribute('aria-pressed')==='true'")? { return "the choice after a failed migration" }
+    b.click(".view-choice [data-arg$='/files']")?
+    settings(mut b)?
+    if !check(mut b, "Updated to release 4")? || !soon(mut b, "$NOW===4 && document.querySelector('#view-release').dataset.ended==='false' && $HERE")? { return "release 4 after another try" }
+    chat(mut b)?
+    if !soon(mut b, "$SAME && $NEW_PICK.getAttribute('aria-pressed')==='true' && document.querySelector('.view-choice').ariaLabel==='Show only'")? { return "the choice in release 4" }
+    b.click(".view-choice [data-arg$='/links']")?
+    b.wait_for("the links", "document.querySelectorAll('#thread li').length===1")?
+
+    // It stops while it draws this message, so release 3 comes back with what it knew.
+    arterial.e2e.communities.sends(mut b, grace, "trip it", "", "")?
+    b.switch_tab(ada)
+    if !soon(mut b, "$SAME && document.querySelector('.view-choice').ariaLabel==='Show' && document.querySelector('#notice').textContent.includes('Release 4 of conversations stopped, so release 3 is back')")? { return "back to release 3" }
+    b.click(".view-choice [data-arg$='/all']")?
+    if !soon(mut b, "$SAME && document.querySelector('#thread').innerText.includes('trip it')")? { return "the message that stopped release 4" }
+    if name == "kept" { b.screenshot("$dir/returned.png")? }
+
+    // The draft can still be sent.
+    b.click("#send")?
+    b.switch_tab(grace)
+    if !soon(mut b, "document.querySelector('#thread').innerText.includes('half a thought')")? { return "the draft arrives" }
+    b.switch_tab(ada)
+
+    // Opened again, the page starts with the release it came with and gets the others by itself. The note in the
+    // profile still refuses the older list.
+    offer(dir, "two")?
+    unlock(mut b, url)?
+    settings(mut b)?
+    if !soon(mut b, "$NOW===1 && document.querySelector('#view-status').textContent.includes('older list than before')", 12_000)? { return "an older list after opening again" }
+    // Release 1 has ended, and release 4 cannot read its state. Release 3 is the bridge between them.
+    offer(dir, "bridge")?
+    if !check(mut b, "Updated to release 4")? || !soon(mut b, "$NOW===4 && document.querySelector('#view-release').dataset.ended==='false' && document.querySelector('#notice').textContent.includes('use release 4')")? { return "over the bridge after opening again" }
+    b.click("#nav-chat")?
+    b.click(".rooms [data-name=general]")?
+    if !soon(mut b, "document.querySelector('#thread').innerText.includes('half a thought') && document.querySelector('.view-choice').ariaLabel==='Show'")? { return "the messages after opening again" }
+    ""
+}
+
+priv fn unlock(mut b: arterial.e2e.Browser, url: str, password: str = arterial.e2e.communities.PASS) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.visit("about:blank")?
+    arterial.e2e.communities.gate(mut b, url)?
+    b.click("[data-mode=resume]")?
+    b.type_into("#pass", password)?
+    b.click("#resume")?
+    b.wait_for("the open profile", "document.querySelector('[data-link=online]')")?
+}
+
+/// A profile and its unsent work go from a page of the earlier version to this one and back.
+priv fn back_and_forth(mut b: arterial.e2e.Browser, dir: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    offer(dir, "three")?
+    let _ = arterial.e2e.communities.create(mut b, "${SITE}earlier.html", "Club", "Ada", "Grace", false)?
+    let here = b.session.clone()
+    arterial.e2e.communities.sends(mut b, here, "from the earlier page", "", "")?
+    b.wait_for("the saved message", SENT)?
+    unlock(mut b, "${SITE}kept.html", "synthetic club pass")?
+    settings(mut b)?
+    b.wait_for("the update in an older profile", "$NOW===3", 12_000)?
+    b.click("#nav-chat")?
+    b.click(".rooms [data-name=general]")?
+    b.wait_for("the older message", "document.querySelector('#thread').innerText.includes('from the earlier page')")?
+    arterial.e2e.communities.sends(mut b, here, "from the updated page", "", "")?
+    b.wait_for("the saved message", SENT)?
+    unlock(mut b, "${SITE}earlier.html", "synthetic club pass")?
+    b.click("#nav-chat")?
+    b.click(".rooms [data-name=general]")?
+    b.wait_for("both messages", "(x => x.includes('from the earlier page') && x.includes('from the updated page'))(document.querySelector('#thread').innerText)")?
+}
+
+/// One page with a Tor network and a website. Only its Tor client is a stand-in, as in onion.blood.
+priv fn over_tor(mut b: arterial.e2e.Browser, source: str, dir: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    offer(dir, "three")?
+    let network = std.enc.base64_str(b"entry 127.0.0.1:1\nonion synthetic\n", .Standard)
+    let module = "<script type=\"application/octet-stream\" id=\"binary\">"
+    let page = arterial.e2e.rules.swap(edited(source)?, module, "<script type=\"application/octet-stream\" id=\"network\">$network</script>\n$module")?
+    page = arterial.e2e.rules.swap(page, "boot().catch(crash);", "${arterial.e2e.onion.FAKE_CLIENT}boot().catch(crash);")?
+    std.sys.Fs.write("$dir/both.html", std.bytes.of_str(page))?
+    for tor in [true, false] {
+        let before = b.requested.count({ u => u.starts_with(SITE) })
+        arterial.e2e.communities.gate(mut b, "${SITE}both.html")?
+        b.click("[data-mode=new]")?
+        b.type_into("#community", "Club")?
+        b.type_into("#myname", "Ada")?
+        b.click(if tor { "#useTor" } else { "#useStandard" })?
+        b.type_into("#pass", if tor { "synthetic Tor pass" } else { "synthetic other pass" })?
+        b.click("#create")?
+        if tor {
+            b.wait_for("the way past the wait", "document.querySelector('#backgroundTor').checkVisibility()")?
+            b.click("#backgroundTor")?
+            let _ = b.eval("sky.ready(true); 0")?
+        }
+        b.wait_for("the open profile", "document.querySelector('#me-settings')")?
+        settings(mut b)?
+        if tor {
+            // The first check would come after four seconds.
+            b.idle(9000)?
+            arterial.e2e.communities.truth(mut b, "a Tor profile says why it does not ask", "$NOW===1 && !document.querySelector('#update-check') && document.querySelector('#dock').innerText.includes('would see your network address')")?
+        } else { b.wait_for("an update in the Standard profile", "$NOW===3", 12_000)? }
+        // The page itself comes from there too.
+        let asked = b.requested.count({ u => u.starts_with(SITE) }) - before - 1
+        if tor && asked != 0 || !tor && asked == 0 { fail arterial.e2e.Problem { what: "a page with ${if tor { "a Tor" } else { "a Standard" }} profile asked the website $asked times" } }
+    }
+}
+
+/// The page that everyone else has.
+priv fn alone(mut b: arterial.e2e.Browser, dir: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    offer(dir, "three")?
+    let list = "${SITE}releases.txt"
+    let _ = arterial.e2e.communities.create(mut b, "${SITE}ordinary.html", "Lab", "Ada", "Grace", false)?
+    let before = b.requested.count({ u => u == list })
+    settings(mut b)?
+    b.idle(6000)?
+    arterial.e2e.communities.truth(mut b, "an ordinary page has no updates", "$NOW===1 && !document.querySelector('#update-check') && document.querySelector('#dock').innerText.includes('doesn’t check for updates')")?
+    if b.requested.count({ u => u == list }) != before { fail arterial.e2e.Problem { what: "an ordinary page asked the website" } }
+    if !(b.eval("fetch('$list').then(() => false, () => true)")?.as_bool() ?? false) { fail arterial.e2e.Problem { what: "an ordinary page may ask the website" } }
+}

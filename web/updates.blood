@@ -1,0 +1,315 @@
+/// Which release of the conversation view draws the page, and how the next one takes its place while everything
+/// else goes on. The page's script only carries: it fetches, checks the signature, and starts a module in a slot of
+/// its own. Everything it brings is judged here.
+///
+/// A change of release happens inside one call. The next release starts beside the running one, takes a copy of its
+/// state, and has to draw what is on screen. Only then do new calls go to it. Until then, and if it fails later,
+/// the release before it is still there with its own state.
+namespace arterial.web
+
+/// The releases that the page has started, by slot. A release that trapped answers nothing.
+pub service Modules {
+    fn about(slot: u32) -> Option<str>
+    fn opened(slot: u32, at: u64, order: u64) -> bool
+    fn act(slot: u32, at: u64, arg: str) -> bool
+    fn draw(slot: u32, pane: u32, model: str) -> Option<str>
+    fn save(slot: u32) -> Option<str>
+    fn take(slot: u32, form: u64, state: str) -> bool
+    fn stop(slot: u32)
+}
+
+/// Six hours. The first check comes soon after the profile opens, and not while it does.
+pub const CHECK_MS: u64 = 21600000
+pub const FIRST_CHECK_MS: u64 = 4000
+
+/// What the script has to fetch. It answers with the same `attempt`, and Blood hears no other.
+@derive(Eq, Show)
+pub enum UpdateFetch { List(u64), Module { attempt: u64, name: str, size: u64 } }
+
+@derive(Copy, Eq, Show)
+pub enum Reached { Nothing, Unsigned, Signed }
+
+@derive(Eq, Show)
+priv enum Doing { Idle, Asking, Loading(Offer) }
+
+@derive(Copy, Eq, Show)
+priv enum Said { Nothing, Unreachable, Unsigned, Unreadable, Older, Checked, Damaged, Failed(u64), Updated(u64), Returned(u64) }
+
+/// Tor profiles never ask, because the website would see the person's address. Before a profile is open its kind is
+/// unknown, so nothing asks either.
+@derive(Copy, Eq, Show)
+priv enum Kind { Unknown, Standard, Tor }
+
+@derive(Copy, Eq, Show)
+priv struct Loaded { slot: u32, about: arterial.view.About }
+
+/// Saved in the profile as `updates`, so that an older list or a lower floor cannot come back after a restart.
+@derive(Copy, Eq, std.Json)
+priv struct Kept { by_itself: bool, revision: u64, floor: u64 }
+
+priv struct Drawn { model: str, html: str }
+
+pub struct Views {
+    /// Whether this copy of the page names a website and a key.
+    on: bool
+    kind: Kind = .Unknown
+    running: Loaded
+    built_in: u64
+    older: Option<Loaded> = .None
+    list: Option<ReleaseList> = .None
+    kept: Kept = Kept { by_itself: true, revision: 0, floor: 1 }
+    /// Releases that failed in this page.
+    failed: Vec<u64> = []
+    attempt: u64 = 0
+    doing: Doing = .Idle
+    /// Someone pressed Update. It holds until the newest release that fits is running, or one fails.
+    wanted: bool = false
+    due_ms: u64 = 0
+    said: Said = .Nothing
+    news: str = ""
+    warned: u64 = 0
+    drawn: [Option<Drawn>; 2] = [.None, .None]
+}
+
+priv fn about(slot: u32) -> Option<arterial.view.About> needs { Modules } {
+    (try std.json.decode<arterial.view.About>(Modules.about(slot)?)).ok()
+}
+
+/// `slot` has the release that is built into the page.
+pub fn Views.start(slot: u32, on: bool) -> Option<Views> needs { Modules } {
+    let known = about(slot)?
+    if known.interface != arterial.view.INTERFACE { return .None }
+    .Some(Views { on, running: Loaded { slot, about: known }, built_in: known.release })
+}
+
+/// A community of the profile opened. `order` is its first position that this person has not seen.
+pub fn Views.opened(mut v: Views, at: u64, order: u64, onion: bool) needs { Modules } {
+    if onion { v.kind = .Tor } else if v.kind is .Unknown { v.kind = .Standard }
+    if !Modules.opened(v.running.slot, at, order) { v.go_back() }
+    if v.older is .Some(o) { let _ = Modules.opened(o.slot, at, order) }
+}
+
+pub fn Views.asks(v: Views) -> bool { v.on && v.kind is .Standard }
+
+/// The profile's own note, or nothing if there is none yet. A note that cannot be read is like none.
+pub fn Views.remember(mut v: Views, note: [u8]) {
+    if (try std.json.decode<Kept>(std.text.from_utf8_lossy(note))).ok() is .Some(k) { if k.floor > 0 { v.kept = k } }
+}
+pub fn Views.note(v: Views) -> str { std.json.encode(v.kept) }
+
+pub fn Views.release(v: Views) -> u64 { v.running.about.release }
+pub fn Views.ended(v: Views) -> bool { v.release() < v.kept.floor }
+
+priv fn Views.next(v: Views) -> Option<Offer> { v.list?.next(v.running.about, v.failed) }
+
+/// Time passed.
+pub fn Views.tick(mut v: Views, now: u64) -> Option<UpdateFetch> {
+    if !v.asks() { return .None }
+    if v.due_ms == 0 { v.due_ms = now + FIRST_CHECK_MS }
+    if !v.kept.by_itself || now < v.due_ms { return .None }
+    v.ask(now)
+}
+
+/// Someone pressed a button in Settings. `name` is what follows `update-`.
+pub fn Views.press(mut v: Views, name: str, now: u64) -> Option<UpdateFetch> {
+    if !v.asks() { return .None }
+    match name {
+        // A release that failed gets another chance when someone asks for it.
+        "check" => { if v.doing is .Idle { v.failed = [] }; v.ask(now) }
+        "now" => { v.wanted = true; v.go() }
+        "auto" => {
+            v.kept.by_itself = !v.kept.by_itself
+            if v.kept.by_itself { v.go() } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn Views.ask(mut v: Views, now: u64) -> Option<UpdateFetch> {
+    if !(v.doing is .Idle) { return .None }
+    v.due_ms = now + CHECK_MS
+    v.attempt += 1
+    v.doing = .Asking
+    .Some(.List(v.attempt))
+}
+
+/// The website's answer. Only a signed list from the pinned key says anything, and never an older one again.
+pub fn Views.heard(mut v: Views, attempt: u64, reached: Reached, text: str) -> Option<UpdateFetch> {
+    if attempt != v.attempt || !(v.doing is .Asking) { return .None }
+    v.doing = .Idle
+    v.said = match reached { .Nothing => .Unreachable, .Unsigned => .Unsigned, .Signed => .Unreadable }
+    let wanted = std.mem.replace(mut v.wanted, false)
+    if !(reached is .Signed) { return .None }
+    let .Some(l) = ReleaseList.parse(text) else { return .None }
+    if l.revision < v.kept.revision { v.said = .Older; return .None }
+    v.said = .Checked
+    v.wanted = wanted
+    v.kept.revision = l.revision
+    v.kept.floor = l.floor
+    v.list = .Some(l.clone())
+    let fetch = if v.wanted || v.kept.by_itself { v.go() } else { .None }
+    if v.ended() && fetch.is_none() && v.warned != l.floor {
+        v.warned = l.floor
+        v.news = "This version of conversations has reached its end of support. It still works, and nothing is deleted. Settings says what to do."
+    }
+    fetch
+}
+
+/// Fetches the next release, if there is one.
+priv fn Views.go(mut v: Views) -> Option<UpdateFetch> {
+    if !(v.doing is .Idle) { return .None }
+    let .Some(o) = v.next() else { v.wanted = false; return .None }
+    v.attempt += 1
+    v.doing = .Loading(o.clone())
+    .Some(.Module { attempt: v.attempt, name: o.file(), size: o.size })
+}
+
+/// Whether these are the signed bytes. Nothing else may start.
+pub fn Views.fits(mut v: Views, attempt: u64, bytes: [u8]) -> bool {
+    if attempt != v.attempt { return false }
+    let doing = v.doing.clone()
+    let .Loading(o) = doing else { return false }
+    if bytes.len == o.size && std.enc.hex_str(std.crypto.sha256(bytes)) == o.sum { return true }
+    // It may only be cut short, so the next check tries again.
+    v.doing = .Idle
+    v.wanted = false
+    v.said = .Damaged
+    false
+}
+
+/// The release runs in `slot`, or did not start if that is 0. `model` is what is on screen now. The state is read
+/// here and not earlier, because the running release went on working in the meantime.
+pub fn Views.started(mut v: Views, attempt: u64, slot: u32, model: str) -> Option<UpdateFetch> needs { Modules } {
+    let doing = v.doing.clone()
+    let .Loading(o) = doing else { if slot != 0 { Modules.stop(slot) }; return .None }
+    if attempt != v.attempt { if slot != 0 { Modules.stop(slot) }; return .None }
+    v.doing = .Idle
+    let .Some(next) = v.prepared(o, slot, model) else {
+        if slot != 0 { Modules.stop(slot) }
+        v.failed.push(o.release)
+        v.said = .Failed(o.release)
+        // Another one may still fit.
+        return if v.wanted || v.kept.by_itself { v.go() } else { .None }
+    }
+    if v.older is .Some(gone) { Modules.stop(gone.slot) }
+    v.older = .Some(v.running)
+    v.running = next
+    v.drawn = [.None, .None]
+    v.said = .Updated(o.release)
+    v.news = "Conversations now use release ${o.release}: ${o.news}"
+    if v.wanted || v.kept.by_itself { v.go() } else { .None }
+}
+
+/// The new release beside the running one, once it has shown that it can take over.
+priv fn Views.prepared(v: Views, o: Offer, slot: u32, model: str) -> Option<Loaded> needs { Modules } {
+    if slot == 0 { return .None }
+    let known = about(slot)?
+    if known != (arterial.view.About { release: o.release, interface: o.interface, reads: o.reads, writes: o.writes }) { return .None }
+    let state = Modules.save(v.running.slot)?
+    if !Modules.take(slot, v.running.about.writes, state) { return .None }
+    // What it would hand on must be readable too.
+    if !Modules.take(slot, known.writes, Modules.save(slot)?) { return .None }
+    for pane in [arterial.view.THREAD, arterial.view.ANNOUNCE] { let _ = Modules.draw(slot, pane, model)? }
+    .Some(Loaded { slot, about: known })
+}
+
+/// The running release stopped. The one before it goes on with the state it had. What was chosen since is lost.
+priv fn Views.go_back(mut v: Views) -> bool needs { Modules } {
+    let .Some(o) = v.older else { return false }
+    let bad = v.running
+    Modules.stop(bad.slot)
+    v.failed.push(bad.about.release)
+    v.running = o
+    v.older = .None
+    v.wanted = false
+    v.drawn = [.None, .None]
+    v.said = .Returned(bad.about.release)
+    v.news = "Release ${bad.about.release} of conversations stopped, so release ${o.about.release} is back. Your messages are safe."
+    true
+}
+
+/// Something led the person to this conversation, so nothing in it may stay hidden behind an earlier choice.
+/// Every release takes `all` here. Release 2 has one choice for a community, so there it changes the others too.
+pub fn Views.reveal(mut v: Views, at: u64, peer: arterial.Id) needs { Modules } { v.act(at, "${peer.hex()}/all") }
+
+/// Someone pressed a control that the running release drew.
+pub fn Views.act(mut v: Views, at: u64, arg: str) needs { Modules } {
+    v.drawn = [.None, .None]
+    if !Modules.act(v.running.slot, at, arg) { let _ = v.go_back() }
+}
+
+pub fn Views.draw(mut v: Views, pane: u32, model: str) -> str needs { Modules } {
+    let i = pane.to_u64()
+    if v.drawn[i] is .Some(d) { if d.model == model { return d.html.clone() } }
+    for _ in 0..2 {
+        if Modules.draw(v.running.slot, pane, model) is .Some(html) {
+            v.drawn[i] = .Some(Drawn { model: model.clone(), html: html.clone() })
+            return html
+        }
+        if !v.go_back() { break }
+    }
+    if pane == arterial.view.ANNOUNCE { "" } else { "<p class='empty'>Conversations can’t be shown. Your messages are safe. When you are ready, open Arterial again.</p>" }
+}
+
+/// Something a person should know now, once.
+pub fn Views.tell(mut v: Views) -> str { std.mem.replace(mut v.news, "") }
+
+/// The part of Settings about it.
+pub fn Views.settings(v: Views) -> str {
+    let m = arterial.view.Markup.new()
+    let now = v.release()
+    let from = if now == v.built_in { "It came with this page." } else { "It was loaded while this page was open." }
+    m.raw("<h3>Updates</h3><p id='view-release' data-release='$now' data-ended='${v.ended()}'>Conversations use release $now. $from</p>")
+    if !v.asks() {
+        let why = if v.on && v.kind is .Tor { "A Tor profile doesn’t check for updates, because the website would see your network address." }
+            else { "This copy of Arterial doesn’t check for updates." }
+        m.raw("<p>$why</p>")
+        return m.finish()
+    }
+    let next = v.next()
+    if v.ended() {
+        m.raw("<p id='view-ended'><strong>Release $now has reached its end of support.</strong> It still works, and nothing is deleted. ")
+        m.raw(if next.is_some() { "You can update here. Your messages, drafts and connections stay as they are." }
+            else if v.list.is_none() { "Check for updates to see what to do." }
+            else if v.stuck() { "The update didn’t work in this page. Check again later, or open Arterial again when you are ready." }
+            else { "The next release needs a newer copy of this page. Finish what you are writing, then open Arterial again and unlock it. Your messages stay on this device." })
+        m.raw("</p>")
+    }
+    m.raw("<p id='view-status' role='status'>${v.status()}</p>")
+    if next is .Some(o) {
+        m.raw("<p>Release ${o.release}: ")
+        m.text(o.news)
+        m.raw("</p>")
+    }
+    m.raw("<div class='tools'>")
+    if next is .Some(o) && v.doing is .Idle { m.raw("<button id='update-now' class='primary' data-act='update-now'>Update to release ${o.release}</button>") }
+    let off = if v.doing is .Idle { "" } else { " disabled" }
+    m.raw("<button id='update-check' data-act='update-check'$off>Check for updates</button>")
+    m.raw("<button id='update-auto' data-act='update-auto' aria-pressed='${v.kept.by_itself}'>Update automatically: ${if v.kept.by_itself { "on" } else { "off" }}</button></div>")
+    m.finish()
+}
+
+/// A release that would fit has already failed here.
+priv fn Views.stuck(v: Views) -> bool { v.list is .Some(l) && l.next(v.running.about, []).is_some() }
+
+priv fn Views.status(v: Views) -> str {
+    match v.doing {
+        .Asking => return "Checking…"
+        .Loading(o) => return "Loading release ${o.release}…"
+        .Idle => {}
+    }
+    match v.said {
+        .Nothing => ""
+        .Unreachable => "The website didn’t answer. Nothing changed."
+        .Unsigned => "The answer wasn’t signed by the publisher of this copy, so it was ignored."
+        .Unreadable => "This copy can’t read the answer, so it was ignored."
+        .Older => "The website sent an older list than before, so it was ignored."
+        .Damaged => "The download was cut short or didn’t match its signature, so it was thrown away."
+        .Failed(n) => "Release $n didn’t work in this page, so release ${v.release()} goes on. Nothing was lost."
+        .Returned(n) => "Release $n stopped, so release ${v.release()} is back. Your messages are safe."
+        .Updated(n) => "Updated to release $n without reloading."
+        .Checked => if v.next().is_some() { "An update is available." }
+            else if v.list is .Some(l) && l.offers[0].release > v.release() { if v.stuck() { "The update didn’t work in this page." } else { "A newer release exists, but this page can’t load it." } }
+            else { "You have the newest release." }
+    }
+}

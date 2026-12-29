@@ -1,0 +1,82 @@
+namespace arterial.web
+
+priv const SUM: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+fn offer(release: u64, reads: u64, writes: u64, interface: u64 = 1) -> Offer {
+    Offer { release, interface, reads, writes, size: 9, sum: SUM, news: "Something new" }
+}
+fn listed(revision: u64, floor: u64, offers: Vec<Offer>) -> ReleaseList { ReleaseList { revision, floor, offers: offers.clone() } }
+
+test "only the exact text of a sound list is read" {
+    let l = listed(7, 2, [offer(3, 1, 3), offer(2, 1, 2)])
+    let text = "arterial view releases 1\nrevision 7\nfloor 2\nrelease 3 interface 1 reads 1 writes 3 size 9 sha256 $SUM Something new\nrelease 2 interface 1 reads 1 writes 2 size 9 sha256 $SUM Something new\n"
+    assert l.text() == text && ReleaseList.parse(text) == .Some(l)
+    for (from, to) in [
+        ("releases 1", "releases 2"), ("revision 7", "revision 07"), ("revision 7", "revision 0"), ("revision 7", "revision 7 "), ("floor 2", "floor 0")
+        ("floor 2", "floor 4"), ("release 3", "release 2"), ("release 3", "release 1"), ("release 3", "release 3000000000"), ("reads 1 writes 3", "reads 4 writes 3")
+        ("reads 1 writes 2", "reads 1 writes 4"), ("size 9", "size 0"), ("size 9", "size 2097153"), ("size 9", "size -9"), ("0123", "012G"), ("0123", "012")
+        ("Something new", ""), ("Something new", "Some\u{7}"), ("\nrelease 2", "\r\nrelease 2"), ("\nrelease 2", "\n\nrelease 2"), ("floor 2\n", "")
+        ("interface 1 reads 1 writes 2", "interface 2 reads 1 writes 2"), ("sha256", "sha1")
+    ] {
+        assert text.contains(from)
+        assert ReleaseList.parse(text.replace(from, to)).is_none()
+    }
+    for broken in ["", "$text\n", "<!doctype html><title>404</title>", text[..text.len() - 1].clone(), text.replace("\n", " ")] { assert ReleaseList.parse(broken).is_none() }
+    let many: Vec<Offer> = []
+    for i in 0..9u64 { many.push(offer(9 - i, 1, 1)) }
+    assert ReleaseList.parse(listed(1, 1, many).text()).is_none()
+}
+
+/// The newest release that any order of loading reaches, found by trying all of them.
+priv fn farthest(l: ReleaseList, from: u64, form: u64, failed: Vec<u64>) -> u64 {
+    let best = from
+    for o in l.offers {
+        let fits = o.interface == 1 && form >= o.reads && form <= o.writes
+        if o.release <= from || !fits || o.release < l.floor || failed.contains(o.release) { continue }
+        best = std.num.max(best, farthest(l, o.release, o.writes, failed))
+    }
+    best
+}
+
+test "one release after the other gets as far as any way can, for every list of three" {
+    let lists: u64 = 0
+    let hops: u64 = 0
+    for shape in 0..46656u64 {
+        let digits: Vec<u64> = []
+        let rest = shape
+        for _ in 0..6 { digits.push(rest % 6 + 1); rest = rest / 6 }
+        for floor in 1..5u64 {
+            // Each release has a window of forms. Windows that go back make the list unsound.
+            let l = listed(1, floor, [offer(4, digits[0], digits[1]), offer(3, digits[2], digits[3]), offer(2, digits[4], digits[5])])
+            if !l.sound() { continue }
+            lists += 1
+            let none: Vec<u64> = []
+            for failed in [none, [4u64], [3u64], [2u64, 3u64]] {
+                for form in 1..4u64 {
+                    let now = arterial.view.About { release: 1, interface: 1, reads: 1, writes: form }
+                    for _ in 0..4 {
+                        let .Some(o) = l.next(now, failed) else { break }
+                        // Never back, never below the floor, never into a form it cannot read.
+                        assert o.release > now.release && o.release >= floor && o.reads <= now.writes && !failed.contains(o.release)
+                        now = arterial.view.About { release: o.release, interface: 1, reads: o.reads, writes: o.writes }
+                        hops += 1
+                    }
+                    assert now.release == farthest(l, 1, form, failed)
+                }
+            }
+        }
+    }
+    assert lists > 1000 && hops > 10000
+}
+
+test "a page keeps to its own interface, and an unsound list would mislead it" {
+    let now = arterial.view.About { release: 1, interface: 1, reads: 1, writes: 1 }
+    assert listed(1, 1, [offer(5, 1, 3, 2), offer(3, 1, 3), offer(2, 1, 2)]).next(now, []) == .Some(offer(3, 1, 3))
+    assert listed(1, 5, [offer(5, 1, 3, 2), offer(3, 1, 3)]).next(now, []).is_none()
+    // Release 3 leads nowhere here, and release 2 does. That is why such a list is refused.
+    let trap = listed(1, 1, [offer(4, 2, 2), offer(3, 1, 3), offer(2, 1, 2)])
+    assert !trap.sound()
+    let .Some(first) = trap.next(now, []) else { assert false; return }
+    let after = arterial.view.About { release: first.release, interface: 1, reads: first.reads, writes: first.writes }
+    assert trap.next(after, []).is_none() && farthest(trap, 1, 1, []) == 4
+}

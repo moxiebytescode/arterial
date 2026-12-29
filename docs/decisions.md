@@ -18,6 +18,14 @@ Milestone 1 does not settle these. Each one needs an explicit design decision.
 
 An invite fixes the policy to `Standard` or `TorOnly`. `Policy.route` gates mailbox calls in `Client.send`. The signed transport record fixes the community link when it opens. Both mailbox calls and direct file requests use that link. A page advertises the Tor route only for a community whose signed record names the network the page was built with. A build without a network has no Tor route and cannot send a TorOnly frame directly.
 
+## Live updates
+
+- **Only the conversation view is replaced in an open page.** It is a separate Wasm module without imports. The core keeps live connections, keys and unsaved work in its own memory, and nothing can move those safely between two builds yet.
+- **Updates are a choice of the build.** An ordinary page has no website and its policy allows none. The key in the page decides, not the website.
+- **Tor profiles do not ask**, because the request would show their address. Fetching over Tor is not built.
+- **End of support is signed by a person.** It informs and never locks a page. [updates.md](updates.md) has the rules.
+- **Not decided:** a second signer, a way to notice a website that holds back lists, and replacing the core.
+
 ## Several communities in one profile
 
 - **Tor and Standard never share a profile.** All communities of a profile are connected at once in one window. An open direct connection would show the network address of someone who uses Tor beside it. So a profile takes only communities of the kind it started with. [`profile.blood`](../mailbox/profile.blood) refuses the other kind and says to make a separate profile in a new tab.

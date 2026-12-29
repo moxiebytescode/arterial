@@ -44,6 +44,7 @@ Run `./web/check tor` for a Tor community on a private test network. [Tor commun
 | `core/` | Identity, wire format, transport policy, sealing, and the client. It reaches its host only through the services in `core/port.blood`. |
 | `mailbox/` | What a mailbox decides: membership, directory, and mailboxes |
 | `web/` | The interface in Blood, the Wasm exports, and one small JavaScript host |
+| `view/` | How a conversation looks, as releases that an open page can [replace](docs/updates.md) |
 | `replay/` | An independent model of delivery, replayed against the real core and mailbox |
 | `tor/` | An experimental Tor client that runs in the tab, and its private test network. |
 | `e2e/` | The Chrome tests |
@@ -59,7 +60,7 @@ Four Blood modules decide how messages travel between tabs. Each has its own mod
 
 The core in `core/client.blood` keeps each message until it is delivered and asks again after a failure. The link itself never resends.
 
-[docs/protocol.md](docs/protocol.md) explains how an invite binds to membership, how a sender gets the recipient's key, and what the node can see. [docs/decisions.md](docs/decisions.md) lists the open decisions. [docs/tor.md](docs/tor.md) covers the Tor client and its limits.
+[docs/protocol.md](docs/protocol.md) explains how an invite binds to membership, how a sender gets the recipient's key, and what the node can see. [docs/decisions.md](docs/decisions.md) lists the open decisions. [docs/tor.md](docs/tor.md) covers the Tor client and its limits. [docs/updates.md](docs/updates.md) covers updates without a reload.
 
 The desktop embeds subsets of [OpenMono](web/fonts/OpenMono-OFL.txt), the Blood project's typeface, under the SIL Open Font License 1.1.
 

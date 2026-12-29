@@ -40,6 +40,22 @@ blood=.toolchain/blood-0.0.24/blood
 
 ### Exhaustive checks
 
+- **Live updates** in `web/updates_tests.blood`, `web/releases_tests.blood`, `web/release_site_tests.blood`
+  and `view/migration_tests.blood`. A model that knows only numbers follows checks, late and forged answers,
+  damaged files, releases that fail to start, to take the state or to draw, Tor profiles and restarts. It is
+  replayed on the real policy. Eight broken copies trust an unsigned or older list, hear a late answer, skip
+  the hash or the trial, take old state, drop the release to return to, or ask over Tor. The way chosen
+  through three releases is compared with every possible one. The migration model runs the real steps, and
+  five broken ones are caught. `e2e/updates.blood` (`updates`, in Chrome and Firefox) replaces releases 1 to 4
+  in an open page on a local website while another member writes. The page, draft, filter and connection must
+  stay. With Files selected, both browsers follow all six transitions between desktop, portrait and landscape
+  in `e2e/filter_sizes.blood`. Files and All must stay within reach. Hiding the row must fail because All is
+  unreachable. Seven of its lists are forged, old, damaged, wrong or without a way on. It lets a release fail in its
+  migration and while drawing, and opens the profile again. A Tor profile and an ordinary page must not ask.
+  Copies of the page that reload, take any list or die with a release are caught. The keys are made for each
+  run. `web/reveal_tests.blood` opens notifications about a message and a poll that an earlier filter hides,
+  with the real release 3 and state from release 2. Not covered: a release that loops forever, and a real
+  website. See [updates.md](updates.md).
 - **Live links** in `replay/live_link_tests.blood`. A model of who may be handed what, without formats or
   records, is replayed on real invites: before and after the first admin, made by an admin, for Tor, volunteer
   tickets, damaged and forged ones, and one above the size limit. The sender’s offer, its answer and the

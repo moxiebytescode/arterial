@@ -1,0 +1,202 @@
+/// The HTML that releases share.
+namespace arterial.view
+
+/// The open conversation. `tools` is HTML below its name, which stays while the messages scroll, and `empty` what to say when `shown` has no message.
+pub fn thread(c: Conversation, tools: str, shown: Vec<Message>, empty: str) -> str {
+    if !c.chat { return "" }
+    if c.peer.is_empty() { return "<p class='empty'>Choose a room or a person to send messages and files.</p>" }
+    let m = Markup.new()
+    m.raw("<header><button id='back' class='back' data-act='show' data-arg='contacts' aria-label='All conversations'><svg class='icon' aria-hidden='true'><use href='#icon-back'/></svg></button>")
+    if c.room is .Some(r) {
+        m.raw("<div class='room-heading'><h2>")
+        m.name(c.title)
+        m.raw("</h2><p>")
+        if r.hidden { m.raw("Private · ") }
+        m.raw(if r.members.len() == 1 { "1 member · " } else { "${r.members.len()} members · " })
+        m.text(std.text.join(r.members, ", "))
+        m.raw("</p></div>")
+        if r.access is .Some(mask) { m.raw("<button id='roomAccess' data-room='${c.peer}' data-mask='$mask'>Members</button>") }
+    } else {
+        m.raw("<h2>")
+        m.name(c.title)
+        m.raw("</h2>")
+        if !c.mark.is_empty() {
+            m.raw("<code>")
+            m.text(c.mark)
+            m.raw("</code>")
+        }
+    }
+    m.raw("$tools</header><ol data-peer='${c.peer}'>")
+    for item in shown { message(c, item, mut m) }
+    m.raw("</ol>")
+    if shown.is_empty() { m.raw("<p class='empty'>$empty</p>") }
+    m.finish()
+}
+
+pub fn first_words(c: Conversation) -> str {
+    if c.room.is_some() { "Start the conversation. Only current room members receive new messages and files." }
+    else { "No messages yet. If they’re away, yours will wait for them." }
+}
+
+/// The conversation with buttons that leave out everything but one kind. The page that loads this may be older than
+/// the buttons, so their style comes with them.
+fn filtered(c: Conversation, only: str, choices: [(str, str)]) -> str {
+    if c.messages.is_empty() { return thread(c, "", [], first_words(c)) }
+    let shown = c.messages.filter({ item => shows(item, only) })
+    let m = Markup.new()
+    m.raw("<style>#thread header{flex-wrap:wrap}.view-choice{display:flex;flex:1 0 100%;flex-wrap:wrap;gap:6px;align-items:center}")
+    m.raw(".view-choice button[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}.view-choice span{color:var(--soft)}")
+    // Keep All within reach when a filter hides every message. On a short screen share the row with the title.
+    m.raw("html[data-short] .room-heading{flex-basis:7em}html[data-short] .view-choice{flex:1 1 240px;flex-wrap:nowrap;overflow-x:auto}")
+    m.raw("@media(max-width:720px),(pointer:coarse){.view-choice button{padding-inline:8px;min-height:44px;flex:none}}</style>")
+    m.raw("<div class='view-choice' role='group' aria-label='Show'>")
+    for (id, words) in choices {
+        m.raw("<button data-act='view' data-arg='${c.peer}/$id' aria-pressed='${id == only}'>$words</button>")
+    }
+    if only != "all" { m.raw("<span>${shown.len()} of ${c.messages.len()}</span>") }
+    m.raw("</div>")
+    thread(c, m.finish(), shown, "No $only in this conversation.")
+}
+
+priv fn shows(item: Message, only: str) -> bool {
+    match only {
+        "files" => item.file.is_some()
+        "polls" => item.poll.is_some()
+        "links" => item.text.contains("https://") || item.text.contains("http://")
+        _ => true
+    }
+}
+
+/// The newest incoming message for screen readers, unless it was there before `opened`.
+pub fn announcement(c: Conversation, opened: u64) -> str {
+    let .Some(last) = c.newest else { return "" }
+    if last.mine || last.order < opened { return "" }
+    let m = Markup.new()
+    m.raw("<span data-order='${last.order}'>")
+    m.raw(if last.poll { "New poll from " } else { "New message from " })
+    m.name(if last.from.is_empty() { "someone" } else { last.from.clone() })
+    m.raw("</span>")
+    m.finish()
+}
+
+priv fn message(c: Conversation, item: Message, mut m: Markup) {
+    let side = if item.mine { "mine" } else { "theirs" }
+    let look = if item.poll.is_some() { " poll" } else { "" }
+    m.raw("<li id='item-${item.path}' tabindex='-1' class='$side$look' data-testid='message-item' data-id='${item.id}' data-state='${item.state}'>")
+    if item.mine { m.raw("<span class='sr'>You: </span>") }
+    if !item.author.is_empty() {
+        m.raw("<strong class='author'>")
+        m.name(item.author)
+        m.raw("</strong>")
+    }
+    if item.poll is .Some(p) { ballot(item, p, mut m) }
+    else if !item.text.is_empty() {
+        m.raw("<p class='text' dir='auto'>")
+        m.text(item.text)
+        m.raw("</p>")
+    }
+    if item.file is .Some(f) { attachment(item, f, mut m) }
+    m.raw("<p class='meta'><time data-ms='${item.at_ms}'></time>")
+    let words = state_words(c, item)
+    if words.len() > 0 { m.raw("<span class='state'>$words</span>") }
+    m.raw("</p></li>")
+}
+
+priv fn attachment(item: Message, f: Attachment, mut m: Markup) {
+    m.raw("<div class='file'><span class='name'>")
+    m.name(f.name)
+    m.raw("</span><span class='size'>${size_text(f.size)}</span>")
+    if item.state != "broken" {
+        if f.stage == "ready" {
+            m.raw("<button id='open-${f.id}' data-act='files-open' data-arg='${f.key}'>Open<span class='sr'> ")
+            m.name(f.name)
+            m.raw("</span></button><button id='save-${f.id}' data-act='save' data-arg='${item.path}' data-testid='save' data-name='")
+            m.text(f.name)
+            m.raw("'>Save encrypted<span class='sr'> ")
+            m.name(f.name)
+            m.raw("</span></button>")
+        } else { transfer(item.mine, f, mut m) }
+    }
+    m.raw("</div>")
+}
+
+/// What someone can do about a file that is not on this device yet. Files shows the same.
+pub fn transfer(mine: bool, f: Attachment, mut m: Markup) {
+    if f.stage == "paused" {
+        m.raw("<span>Free some browser storage.</span><button data-act='files-take' data-arg='${f.key}'>Try again</button>")
+        return
+    }
+    if f.stage == "waiting" || f.stage == "downloading" {
+        let words = if f.stage == "downloading" { "Downloading" } else if mine { "Waiting for your other device" } else { "Waiting for the owner’s device" }
+        m.raw("<span class='progress'>$words · ${f.done}/${f.count} parts</span>")
+        return
+    }
+    if f.stage == "declined" { m.raw("<span>Declined</span>") }
+    m.raw("<button data-act='files-take' data-arg='${f.key}'>${if f.ask { "Accept" } else { "Download" }}</button>")
+    if f.ask && f.stage != "declined" { m.raw("<button data-act='files-decline' data-arg='${f.key}'>Decline</button>") }
+}
+
+/// A poll as a card: one button per answer, with its count and who chose it.
+priv fn ballot(item: Message, poll: Poll, mut m: Markup) {
+    let closed = if poll.closed { " disabled" } else { "" }
+    let votes: u64 = 0
+    for a in poll.answers { votes += a.voters.len() }
+    m.raw("<div class='ballot'><h3 dir='auto'>")
+    m.text(poll.question)
+    m.raw("</h3>")
+    for i in 0..poll.answers.len() {
+        let voters = poll.answers[i].voters.clone()
+        let share = if votes == 0 { 0u64 } else { voters.len() * 100 / votes }
+        m.raw("<button id='vote-${item.id}-$i' class='choice' style='--share:$share%' data-act='vote' data-arg='${item.path}/$i' aria-pressed='${poll.answers[i].chosen}'$closed><span class='answer' dir='auto'>")
+        m.text(poll.answers[i].text)
+        m.raw("</span><span class='count'>${voters.len()}<span class='sr'> ")
+        m.raw(if voters.len() == 1 { "vote" } else { "votes" })
+        m.raw("</span></span>")
+        if voters.len() > 0 {
+            m.raw("<span class='voters'>")
+            for n in 0..voters.len() {
+                if n > 0 { m.raw(", ") }
+                if voters[n].you { m.raw("You") }
+                else { m.name(if voters[n].name.is_empty() { "Someone" } else { voters[n].name.clone() }) }
+            }
+            m.raw("</span>")
+        }
+        m.raw("</button>")
+    }
+    let total = if votes == 1 { "1 vote" } else { "$votes votes" }
+    let words = match poll.vote {
+        "" => if poll.closed { "Voting isn’t available" } else { "Choose one" }
+        "queued" => "Sending your vote"
+        "refused" => "Your vote didn’t reach everyone. Choose it again to resend."
+        _ => "You can change your vote"
+    }
+    m.raw("<p class='votes'>$total · $words</p></div>")
+}
+
+priv fn state_words(c: Conversation, item: Message) -> str {
+    match item.state {
+        "queued" => "Queued"
+        "sent" => "Sent"
+        "refused" => if c.room.is_some() { "Delivery incomplete. Check room membership before resending." }
+            else { "Not delivered. ${refusal_words(item.why)}" }
+        "broken" => "This could not be opened."
+        _ => ""
+    }
+}
+
+priv fn refusal_words(why: str) -> str {
+    match why {
+        "no-recipient" => "They are no longer in this community."
+        "too-large" => "It is too large."
+        "conflict" => "It may not have reached everyone. Check before you send it again."
+        "denied" => "This community no longer accepts your profile."
+        _ => "Nobody could take it. Write it again."
+    }
+}
+
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    if bytes < 1024 * 1024 { return "${(bytes + 512) / 1024} KB" }
+    let tenths = (bytes * 10 + 512 * 1024) / (1024 * 1024)
+    if tenths % 10 == 0 { "${tenths / 10} MB" } else { "${tenths / 10}.${tenths % 10} MB" }
+}

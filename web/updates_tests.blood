@@ -1,0 +1,488 @@
+/// One page, its website and the releases it loads. The model says which release draws the page, what the person
+/// chose in it, and what the page fetches. It has its own table of which release can follow which.
+/// The implementation side runs the real rules on the real releases, where only starting a module is a stand-in.
+namespace arterial.web
+
+@derive(Copy, Eq, Hash, Show)
+priv enum ModuleTrouble {
+    Nothing, Damaged
+    /// It does not start, says it is another release, cannot read the state, or cannot draw what is on screen.
+    Dead, Lies, Refuses, CannotDraw
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum UpdateAct {
+    Check, Update, Automatic
+    /// A signed list, by its number below.
+    Hears(u64)
+    Forged(u64), Garbage, Silence
+    /// An answer to an earlier question.
+    Late(u64)
+    Loads(ModuleTrouble)
+    /// The person shows only files, or everything again.
+    Chooses(bool)
+    /// The running release stops while it draws.
+    Stops
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum UpdateWait { Idle, ForList, ForRelease(u64) }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Upgraded {
+    running: u64, older: u64 = 0
+    files: bool = false, older_files: bool = false
+    list: Option<u64> = .None, failed: u32 = 0
+    waits: UpdateWait = .Idle, wanted: bool = false, automatic: bool
+}
+
+/// Revision, floor, and the releases on it. Release 4 reads only form 3, and release 5 needs a newer page.
+priv const FLOORS: [u64; 5] = [1, 1, 3, 4, 5]
+/// What follows release 1, 2, 3 and 4 with each list. 0 is nothing.
+priv const FOLLOWS: [[u64; 5]; 5] = [
+    [0, 2, 0, 0, 0]    // 2
+    [0, 3, 3, 4, 0]    // 4 and 3
+    [0, 3, 3, 4, 0]    // 4 and 3, and earlier ones have ended
+    [0, 0, 0, 4, 0]    // 4 alone: no step from form 1 or 2
+    [0, 0, 0, 0, 0]    // 5 for a newer page
+]
+
+priv fn shelf(i: u64) -> ReleaseList {
+    let four = made(4, 3, 3)
+    let three = made(3, 1, 3)
+    let offers: Vec<Offer> = match i {
+        0 => [made(2, 1, 2)]
+        1 | 2 => [four, three]
+        3 => [four]
+        _ => [Offer { interface: 2, ..made(5, 3, 3) }]
+    }
+    ReleaseList { revision: i + 1, floor: FLOORS[i], offers }
+}
+priv fn bytes_of(release: u64) -> Vec<u8> { std.bytes.of_str("release $release") }
+priv fn made(release: u64, reads: u64, writes: u64) -> Offer {
+    let bytes = bytes_of(release)
+    Offer { release, interface: 1, reads, writes, size: bytes.len(), sum: std.enc.hex_str(std.crypto.sha256(bytes)), news: "Something new" }
+}
+
+@derive(Copy)
+priv struct Upgrading { tor: bool = false }
+impl verify.Named<UpdateAct> for Upgrading { fn action_name(_m: Self, a: UpdateAct) -> str { "$a" } }
+
+priv fn Upgraded.next(s: Upgraded) -> u64 {
+    let .Some(l) = s.list else { return 0 }
+    let to = FOLLOWS[l][s.running]
+    if to > 0 && s.failed & (1u32 << to.to_u32()) != 0 { 0 } else { to }
+}
+priv fn Upgraded.go(mut s: Upgraded, press: bool = false) {
+    if press { s.wanted = true }
+    if !(s.waits is .Idle) || !(s.wanted || s.automatic) { return }
+    let to = s.next()
+    if to == 0 { s.wanted = false } else { s.waits = .ForRelease(to) }
+}
+
+impl verify.Model<Upgraded, UpdateAct> for Upgrading {
+    fn init(_m: Self, mut out: Vec<Upgraded>) { out.push(Upgraded { running: 1, automatic: true }) }
+    fn actions(_m: Self, s: Upgraded, mut out: Vec<UpdateAct>) {
+        for a in [UpdateAct.Check, .Update, .Automatic] { out.push(a) }
+        if s.running > 1 { out.push(.Chooses(!s.files)) }
+        if s.older > 0 { out.push(.Stops) }
+        if s.waits is .ForList {
+            for i in 0..FLOORS.len() { out.push(.Hears(i)); out.push(.Forged(i)) }
+            out.push(.Garbage)
+            out.push(.Silence)
+        }
+        out.push(.Late(1))
+        if s.waits is .ForRelease(_) { for t in [ModuleTrouble.Nothing, .Damaged, .Dead, .Lies, .Refuses, .CannotDraw] { out.push(.Loads(t)) } }
+    }
+    fn check(_m: Self, s: Upgraded, mut broken: Vec<verify.FailureId>) {
+        if s.older >= s.running { broken.push(verify.FailureId.invariant("a page went back in releases by loading one", .Custom("broken"))) }
+    }
+    fn step(m: Self, s: Upgraded, a: UpdateAct) -> Option<Upgraded> {
+        let n = s
+        match a {
+            .Check => if !m.tor && s.waits is .Idle { n.waits = .ForList; n.failed = 0 }
+            .Update => if !m.tor { n.go(true) }
+            .Automatic => if !m.tor { n.automatic = !s.automatic; if n.automatic { n.go() } }
+            .Hears(i) => {
+                n.waits = .Idle
+                let newest = if s.list is .Some(l) { l } else { 0 }
+                if i < newest { n.wanted = false } else { n.list = .Some(i); n.go() }
+            }
+            .Forged(_) | .Garbage | .Silence => { n.waits = .Idle; n.wanted = false }
+            .Late(_) => {}
+            .Loads(t) => {
+                let .ForRelease(to) = s.waits else { return .None }
+                n.waits = .Idle
+                // The one before may have come back meanwhile, and release 4 cannot read its state.
+                let fits = to != 4 || s.running == 3
+                match t {
+                    .Damaged => n.wanted = false
+                    .Nothing if fits => { n.older = s.running; n.older_files = s.files; n.running = to; n.go() }
+                    _ => { n.failed = s.failed | (1u32 << to.to_u32()); n.go() }
+                }
+            }
+            .Chooses(files) => n.files = files
+            .Stops => {
+                n.failed = s.failed | (1u32 << s.running.to_u32())
+                n.running = s.older
+                n.files = s.older_files
+                n.older = 0
+                n.older_files = false
+                n.wanted = false
+            }
+        }
+        .Some(n)
+    }
+}
+
+priv enum RunningView { First(arterial.view.One), Second(arterial.view.Two), Third(arterial.view.Three) }
+
+/// The slots of a page. A slot that stopped or trapped answers nothing any more.
+priv struct ViewSlots { about: Vec<arterial.view.About>, live: Vec<Option<RunningView>>, trouble: ModuleTrouble = .Nothing, slip: UpdateSlip, early: str = "" }
+
+@derive(Copy, Eq)
+priv enum UpdateSlip { Nothing, TrustsAnyone, TakesOlderLists, HearsLate, SkipsTheHash, StaleState, SkipsTheTrial, DropsTheOlder, ForgetsTor }
+
+layer Modules.InSlots(at: u64): Modules {
+    fn about(slot: u32) -> Option<str> {
+        std.hot.with_box<ViewSlots, Option<str>>(at, { w =>
+            let a = w.about[slot.to_u64() - 1]
+            if w.live[slot.to_u64() - 1].is_none() { return .None }
+            .Some(std.json.encode(if w.trouble is .Lies && slot.to_u64() == w.about.len() { arterial.view.About { writes: a.writes + 1, ..a } } else { a }))
+        })
+    }
+    fn opened(slot: u32, community: u64, order: u64) -> bool {
+        std.hot.with_box_mut<ViewSlots, bool>(at, { mut w =>
+            let i = slot.to_u64() - 1
+            let changed: Option<RunningView> = match w.live[i] {
+                .Some(.First(r)) => { let n = r.clone(); n.opened(community, order); .Some(.First(n)) }
+                .Some(.Second(r)) => { let n = r.clone(); n.opened(community, order); .Some(.Second(n)) }
+                .Some(.Third(r)) => { let n = r.clone(); n.opened(community, order); .Some(.Third(n)) }
+                .None => .None
+            }
+            w.live[i] = changed
+            w.live[i].is_some()
+        })
+    }
+    fn act(slot: u32, community: u64, arg: str) -> bool {
+        std.hot.with_box_mut<ViewSlots, bool>(at, { mut w =>
+            let i = slot.to_u64() - 1
+            let changed: Option<RunningView> = match w.live[i] {
+                .Some(.First(r)) => { let n = r.clone(); n.act(community, arg); .Some(.First(n)) }
+                .Some(.Second(r)) => { let n = r.clone(); n.act(community, arg); .Some(.Second(n)) }
+                .Some(.Third(r)) => { let n = r.clone(); n.act(community, arg); .Some(.Third(n)) }
+                .None => .None
+            }
+            w.live[i] = changed
+            w.live[i].is_some()
+        })
+    }
+    fn draw(slot: u32, pane: u32, model: str) -> Option<str> {
+        std.hot.with_box<ViewSlots, Option<str>>(at, { w =>
+            if w.trouble is .CannotDraw && slot.to_u64() == w.about.len() { return if w.slip is .SkipsTheTrial { .Some("") } else { .None } }
+            let .Ok(c) = try std.json.decode<arterial.view.Conversation>(model) else { return .None }
+            match w.live[slot.to_u64() - 1] {
+                .Some(.First(r)) => .Some(r.draw(pane, c))
+                .Some(.Second(r)) => .Some(r.draw(pane, c))
+                .Some(.Third(r)) => .Some(r.draw(pane, c))
+                .None => .None
+            }
+        })
+    }
+    fn save(slot: u32) -> Option<str> {
+        std.hot.with_box<ViewSlots, Option<str>>(at, { w =>
+            if w.slip is .StaleState && slot.to_u64() < w.about.len() { return .Some(w.early.clone()) }
+            kept_by(w, slot)
+        })
+    }
+    fn take(slot: u32, form: u64, state: str) -> bool {
+        std.hot.with_box_mut<ViewSlots, bool>(at, { mut w =>
+            let i = slot.to_u64() - 1
+            if w.trouble is .Refuses { return false }
+            let release = w.about[i].release
+            if form < w.about[i].reads { return false }
+            let next: Option<RunningView> = if release == 1 {
+                let r: Option<arterial.view.One> = arterial.view.Release.take(form, state)
+                if r is .Some(one) { .Some(.First(one)) } else { .None }
+            } else if release == 2 {
+                let r: Option<arterial.view.Two> = arterial.view.Release.take(form, state)
+                if r is .Some(two) { .Some(.Second(two)) } else { .None }
+            } else {
+                let r: Option<arterial.view.Three> = arterial.view.Release.take(form, state)
+                if r is .Some(three) { .Some(.Third(three)) } else { .None }
+            }
+            if next.is_none() { return false }
+            w.live[i] = next
+            true
+        })
+    }
+    fn stop(slot: u32) { std.hot.with_box_mut<ViewSlots, ()>(at, { mut w => w.live[slot.to_u64() - 1] = .None }) }
+}
+
+priv fn kept_by(w: ViewSlots, slot: u32) -> Option<str> {
+    match w.live[slot.to_u64() - 1] {
+        .Some(.First(r)) => .Some(r.save())
+        .Some(.Second(r)) => .Some(r.save())
+        .Some(.Third(r)) => .Some(r.save())
+        .None => .None
+    }
+}
+
+/// Starts a release in a new slot, as the script does.
+priv fn begin(at: u64, release: u64) -> u32 {
+    std.hot.with_box_mut<ViewSlots, u32>(at, { mut w =>
+        let real: RunningView = match release { 1 => .First(arterial.view.Release.fresh()), 2 => .Second(arterial.view.Release.fresh()), _ => .Third(arterial.view.Release.fresh()) }
+        let o = match release { 1 => made(1, 1, 1), 2 => made(2, 1, 2), 3 => made(3, 1, 3), _ => made(4, 3, 3) }
+        w.about.push(arterial.view.About { release, interface: 1, reads: o.reads, writes: o.writes })
+        w.live.push(.Some(real))
+        w.about.len().to_u32()
+    })
+}
+
+priv struct UpdatePage { at: u64, views: Views, slip: UpdateSlip, tor: bool, automatic: bool, asked: UpdateWait, now: u64, wrong: str }
+
+priv const OPENED: u64 = 5
+/// The community was open before the newest message here. One message has a file.
+priv fn screen() -> str {
+    let plain = arterial.view.Message { id: "words", path: "words", mine: false, at_ms: 1, state: "received", text: "hello" }
+    let file = arterial.view.Message { id: "file", path: "file", ..plain.clone() }
+    file.file = .Some(arterial.view.Attachment { id: "f", key: "cf", name: "a.txt", size: 5, stage: "ready" })
+    std.json.encode(arterial.view.Conversation {
+        at: 7, chat: true, peer: "aa", title: "Grace", messages: [plain, file]
+        newest: .Some(arterial.view.Newest { order: OPENED, mine: false, poll: false, from: "Grace" })
+    })
+}
+
+priv fn UpdatePage.new(slip: UpdateSlip, tor: bool = false) -> UpdatePage {
+    let at = std.hot.box_new<ViewSlots>(ViewSlots { about: [], live: [], slip })
+    UpdatePage { at, views: fresh_views(at, tor && !(slip is .ForgetsTor)), slip, tor, automatic: true, asked: .Idle, now: 1_000_000, wrong: "" }
+}
+priv fn fresh_views(at: u64, tor: bool) -> Views {
+    let slot = begin(at, 1)
+    provide { Modules.InSlots(at) } {
+        let known = arterial.view.About { release: 1, interface: 1, reads: 1, writes: 1 }
+        let v = Views.start(slot, true) ?? Views { on: true, running: Loaded { slot, about: known }, built_in: 0 }
+        v.opened(7, OPENED, tor)
+        v
+    }
+}
+
+/// What the page went to fetch. Only the model knows whether it should have.
+priv fn UpdatePage.went(mut t: UpdatePage, f: Option<UpdateFetch>) {
+    match f {
+        .Some(.List(_)) => t.asked = .ForList
+        .Some(.Module { attempt: _, name, size: _ }) => {
+            for release in 1..6u64 { if name == made(release, 1, 1).file() { t.asked = .ForRelease(release) } }
+            let early = std.hot.with_box<ViewSlots, str>(t.at, { w =>
+                kept_by(w, t.views.running.slot) ?? ""
+            })
+            std.hot.with_box_mut<ViewSlots, ()>(t.at, { mut w => w.early = early.clone() })
+        }
+        .None => {}
+    }
+}
+
+priv fn UpdatePage.drawn(t: UpdatePage, slot: u32, pane: u32) -> str {
+    provide { Modules.InSlots(t.at) } { Modules.draw(slot, pane, screen()) ?? "" }
+}
+
+impl verify.Sut<Upgraded, UpdateAct> for UpdatePage {
+    fn reset(mut t: Self) {
+        std.hot.with_box_mut<ViewSlots, ()>(t.at, { mut w => w.about = []; w.live = []; w.trouble = .Nothing })
+        t.views = fresh_views(t.at, t.tor && !(t.slip is .ForgetsTor))
+        t.views.kept.by_itself = t.automatic
+        t.asked = .Idle
+        t.wrong = ""
+    }
+    fn apply(mut t: Self, a: UpdateAct) fails { verify.Refused } {
+        t.now += 1000
+        let attempt = t.views.attempt
+        let was = t.asked
+        provide { Modules.InSlots(t.at) } {
+            match a {
+                .Check => t.went(t.views.press("check", t.now))
+                .Update => t.went(t.views.press("now", t.now))
+                .Automatic => t.went(t.views.press("auto", t.now))
+                .Hears(i) => {
+                    if t.slip is .TakesOlderLists { t.views.kept.revision = 0 }
+                    t.asked = .Idle
+                    t.went(t.views.heard(attempt, .Signed, shelf(i).text()))
+                }
+                .Forged(i) => { t.asked = .Idle; t.went(t.views.heard(attempt, if t.slip is .TrustsAnyone { .Signed } else { .Unsigned }, shelf(i).text())) }
+                .Garbage => { t.asked = .Idle; t.went(t.views.heard(attempt, .Signed, "<!doctype html>")) }
+                .Silence => { t.asked = .Idle; t.went(t.views.heard(attempt, .Nothing, "")) }
+                .Late(i) => {
+                    let late = if t.slip is .HearsLate { attempt } else { attempt - std.num.min(attempt, 1) }
+                    if attempt == 0 { return }
+                    t.went(t.views.heard(late, .Signed, shelf(i).text()))
+                    // A module that was asked for earlier comes too late, starts, and has to be stopped again.
+                    if !(t.slip is .HearsLate) {
+                        let slot = begin(t.at, 3)
+                        t.went(t.views.started(late, slot, screen()))
+                        if std.hot.with_box<ViewSlots, bool>(t.at, { w => w.live[slot.to_u64() - 1].is_some() }) { t.wrong = "a late release was left running" }
+                    }
+                }
+                .Loads(trouble) => {
+                    let .ForRelease(release) = was else { fail verify.Refused {} }
+                    t.asked = .Idle
+                    let bytes = if trouble is .Damaged { bytes_of(9) } else { bytes_of(release) }
+                    if !(trouble is .Damaged && t.slip is .SkipsTheHash) && !t.views.fits(attempt, bytes) { return }
+                    let slot = if trouble is .Dead { 0u32 } else { begin(t.at, release) }
+                    std.hot.with_box_mut<ViewSlots, ()>(t.at, { mut w => w.trouble = trouble })
+                    let more = t.views.started(attempt, slot, screen())
+                    if !(t.slip is .SkipsTheTrial) { std.hot.with_box_mut<ViewSlots, ()>(t.at, { mut w => w.trouble = .Nothing }) }
+                    t.went(more)
+                }
+                .Chooses(files) => t.views.act(7, if files { "aa/files" } else { "aa/all" })
+                .Stops => {
+                    if t.slip is .DropsTheOlder { t.views.older = .None }
+                    let slot = t.views.running.slot
+                    Modules.stop(slot)
+                    t.views.drawn = [.None, .None]
+                }
+            }
+            let _ = t.views.draw(arterial.view.THREAD, screen())
+        }
+    }
+    /// The choice is read from what the page shows, and so is whether the community still counts as open before.
+    fn observe(t: Self) -> Upgraded {
+        let v = t.views
+        let html = t.drawn(v.running.slot, arterial.view.THREAD)
+        let known = t.drawn(v.running.slot, arterial.view.ANNOUNCE).contains("Grace") && html.contains("data-id='file'")
+        let failed: u32 = 0
+        for n in v.failed { failed = failed | (1u32 << n.to_u32()) }
+        let older: u64 = 0
+        let older_files = false
+        if v.older is .Some(o) {
+            older = o.about.release
+            older_files = !t.drawn(o.slot, arterial.view.THREAD).contains("data-id='words'")
+        }
+        Upgraded {
+            running: if t.wrong.is_empty() && known { v.release() } else { 99 }, older, older_files, files: !html.contains("data-id='words'")
+            list: if v.list is .Some(l) { .Some(l.revision - 1) } else { .None }, failed, waits: t.asked, wanted: v.wanted, automatic: v.kept.by_itself
+        }
+    }
+}
+
+test "the page moves only to signed releases that fit, keeps its state, and returns when one fails" {
+    let spec = verify.spec<Upgrading, Upgraded, UpdateAct>(Upgrading {})
+    let space = spec.explore(.{ name: "releases", deadlock: false })
+    assert space.generated_edges() > 10000
+    let t = UpdatePage.new(.Nothing)
+    spec.try_conform(space, mut t, .{ name: "real rules" }).assert_proved()
+    for (what, slip) in [
+        ("an unsigned list counts", UpdateSlip.TrustsAnyone), ("an older list comes back", .TakesOlderLists), ("an earlier answer counts", .HearsLate)
+        ("other bytes than the signed ones run", .SkipsTheHash), ("the state from before the download is used", .StaleState)
+        ("a release takes over without drawing first", .SkipsTheTrial), ("nothing is left to go back to", .DropsTheOlder)
+    ] {
+        let broken = UpdatePage.new(slip)
+        verify.breaks(what, spec.try_conform(space, mut broken, .{ name: "broken rules" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "a Tor profile never asks the website, whatever someone presses" {
+    let spec = verify.spec<Upgrading, Upgraded, UpdateAct>(Upgrading { tor: true })
+    let space = spec.explore(.{ name: "releases in Tor", deadlock: false })
+    let t = UpdatePage.new(.Nothing, true)
+    spec.try_conform(space, mut t, .{ name: "Tor" }).assert_proved()
+    let broken = UpdatePage.new(.ForgetsTor, true)
+    verify.breaks("a page forgets about Tor", spec.try_conform(space, mut broken, .{ name: "asks in Tor" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+/// The page hears list `l` and loads what it asks for until it asks for nothing more. Returns how many it loaded.
+priv fn UpdatePage.settle(mut t: UpdatePage, l: ReleaseList, by_hand: bool = true) -> u64 {
+    let loads: u64 = 0
+    provide { Modules.InSlots(t.at) } {
+        t.now += CHECK_MS
+        let _ = if by_hand { t.views.press("check", t.now) } else { t.views.tick(t.now) }
+        let fetch = t.views.heard(t.views.attempt, .Signed, l.text())
+        for _ in 0..9 {
+            let .Some(.Module { attempt, name, size: _ }) = fetch else { break }
+            let release: u64 = 1
+            for o in l.offers { if o.file() == name { release = o.release } }
+            assert t.views.fits(attempt, bytes_of(release))
+            fetch = t.views.started(attempt, begin(t.at, release), screen())
+            loads += 1
+        }
+    }
+    loads
+}
+
+test "the publisher's floor ends support, and a page below it goes on working" {
+    let t = UpdatePage.new(.Nothing)
+    // At the floor, and with a list that has nothing newer.
+    assert t.settle(ReleaseList { revision: 1, floor: 1, offers: [made(1, 1, 1)] }) == 0
+    assert !t.views.ended() && t.views.settings().contains("You have the newest release.") && t.views.tell().is_empty()
+    // Below the floor without a way: release 4 has no step from form 1. Nothing is locked, and the words say what helps.
+    assert t.settle(shelf(3)) == 0
+    assert t.views.ended() && t.views.release() == 1 && t.drawn(t.views.running.slot, arterial.view.THREAD).contains("hello")
+    let words = t.views.settings()
+    assert words.contains("has reached its end of support") && words.contains("nothing is deleted") && words.contains("open Arterial again") && !words.contains("update-now")
+    assert t.views.tell().contains("end of support") && t.views.tell().is_empty()
+    // The same list again says it no second time.
+    assert t.settle(shelf(3)) == 0 && t.views.tell().is_empty()
+    // The publisher adds a way through release 3. Both steps run, and release 1 is behind.
+    assert t.settle(ReleaseList { revision: 9, floor: 3, offers: [made(4, 3, 3), made(3, 1, 3)] }) == 2
+    assert !t.views.ended() && t.views.release() == 4 && t.views.tell().contains("release 4")
+    // Asking once more changes nothing.
+    assert t.settle(ReleaseList { revision: 9, floor: 3, offers: [made(4, 3, 3), made(3, 1, 3)] }) == 0 && t.views.release() == 4
+    // A release that this list does not name yet is not an old one.
+    assert t.settle(ReleaseList { revision: 10, floor: 3, offers: [made(3, 1, 3)] }) == 0 && !t.views.ended() && t.views.release() == 4
+}
+
+test "with automatic updates off, a page only says what it found" {
+    let t = UpdatePage.new(.Nothing)
+    let _ = t.views.press("auto", 1)
+    assert t.settle(shelf(2)) == 0 && t.views.release() == 1 && t.views.ended()
+    assert t.views.settings().contains("Update to release 4") == false && t.views.settings().contains("id='update-now' class='primary' data-act='update-now'>Update to release 3<")
+    assert t.views.tick(1_000_000_000_000).is_none()
+    assert t.views.press("now", 1) is .Some(.Module { .. })
+}
+
+test "a page checks by itself soon after opening and then every six hours, whatever the answer" {
+    let t = UpdatePage.new(.Nothing)
+    assert t.views.tick(1000).is_none() && t.views.tick(1000 + FIRST_CHECK_MS - 1).is_none()
+    let now = 1000 + FIRST_CHECK_MS
+    assert t.views.tick(now) == .Some(.List(1)) && t.views.tick(now + CHECK_MS).is_none()
+    assert t.views.heard(1, .Nothing, "").is_none()
+    assert t.views.tick(now + CHECK_MS - 1).is_none() && t.views.tick(now + CHECK_MS) == .Some(.List(2))
+    // Neither a copy without a website nor a page whose profile is still closed has anyone to ask.
+    let unknown = UpdatePage.new(.Nothing)
+    unknown.views.kind = .Unknown
+    let plain = UpdatePage.new(.Nothing)
+    plain.views.on = false
+    let silent = [unknown, plain]
+    for quiet in mut silent {
+        assert quiet.views.tick(1).is_none() && quiet.views.tick(CHECK_MS).is_none()
+        for name in ["check", "now", "auto"] { assert quiet.views.press(name, CHECK_MS).is_none() }
+        assert !quiet.views.settings().contains("<button")
+    }
+}
+
+test "after a restart the end of support is still known, and an older list stays out" {
+    let t = UpdatePage.new(.Nothing)
+    let _ = t.views.press("auto", 1)
+    assert t.settle(shelf(3)) == 0
+    let note = t.views.note()
+    let next = UpdatePage.new(.Nothing)
+    next.views.remember(note)
+    assert next.views.ended() && next.views.settings().contains("Check for updates to see what to do")
+    assert next.settle(shelf(0)) == 0 && next.views.settings().contains("older list than before")
+    assert next.settle(shelf(3)) == 0 && next.views.note() == note
+    for damaged in ["", "{}", "{\"by_itself\":true,\"revision\":1,\"floor\":0}"] {
+        let v = UpdatePage.new(.Nothing)
+        v.views.remember(damaged)
+        assert !v.views.ended() && v.views.kept.by_itself
+    }
+}
+
+test "a page without a release to return to says so instead of stopping" {
+    let t = UpdatePage.new(.Nothing)
+    provide { Modules.InSlots(t.at) } {
+        Modules.stop(t.views.running.slot)
+        assert t.views.draw(arterial.view.THREAD, screen()).contains("Your messages are safe") && t.views.draw(arterial.view.ANNOUNCE, screen()).is_empty()
+    }
+    // Its state is gone, so no other release may pretend to have it.
+    let _ = t.settle(shelf(1))
+    assert t.views.release() == 1
+}
