@@ -29,3 +29,5 @@ SOFTWARE.
 ## QR codecs
 
 The desktop embeds [qrcode-generator 1.4.4](https://github.com/kazuhikoarase/qrcode-generator) (MIT, Kazuhiko Arase) and [jsQR 1.4.0](https://github.com/cozmo/jsQR) (Apache-2.0). The build verifies both archives and includes the licenses in the page.
+
+The optional online build embeds Eclipse Paho MQTT JavaScript 1.1.0 under the Eclipse Distribution License 1.0. The page includes the license and copyright notice.

@@ -55,6 +55,7 @@ function communityLink({record,names,at}, receive, changed) {
       step(1,last,bulk,!packet.reply);
     }),
     finished: id => told(5,id),
+    dial: way.dial,
     show: on => way.show?.(on),
     admit: () => way.admit(),
     close() {
@@ -66,7 +67,7 @@ function communityLink({record,names,at}, receive, changed) {
 }
 
 // Tabs of this browser, and devices the person paired by hand.
-function localBus({room,workspace}, receive, standard) {
+function localBus({room,workspace,at}, receive, standard) {
   const channel = new BroadcastChannel(room);
   const waiting = new Map();
   const inbox = id => new BroadcastChannel(room + "/reply/" + id);
@@ -76,7 +77,7 @@ function localBus({room,workspace}, receive, standard) {
     to.postMessage(reply);
     to.close();
   });
-  const direct = devices(workspace,receive,standard);
+  const direct = devices(workspace,receive,standard,at);
   return {
     send(bulk, packet) {
       if (packet.file) {
@@ -89,9 +90,10 @@ function localBus({room,workspace}, receive, standard) {
       direct.send(packet);
       return true;
     },
+    dial: direct.dial,
     show: direct.show,
     forget(id) { waiting.get(id)?.close(); waiting.delete(id); },
-    admit() {},
+    admit: direct.refresh,
     close() {
       for (const replies of waiting.values()) replies.close();
       channel.close();
@@ -102,12 +104,13 @@ function localBus({room,workspace}, receive, standard) {
 
 // Chrome supplies ordered data channels. No broker or automatic dialing. STUN is opt-in. The panel shows one
 // community at a time. What it says about this one waits here while another is on screen.
-function devices(workspace,receive,standard) {
+function devices(workspace,receive,standard,at) {
   const panel = {incoming:"",outgoing:"",paired:""};
   let consent = false, internet = false, shown = false;
   const allowed = () => shown ? $("consent").checked : consent;
   function say(id, words) {
     panel[id] = words;
+    if (shown && id === "paired") $("dialStatus").textContent = words;
     if (shown) $(id).value = words;
     if (shown && id === "outgoing") $("copyPair").disabled = !words;
   }
@@ -115,7 +118,7 @@ function devices(workspace,receive,standard) {
   const links = new Set();
   let pendingOffer;
   const report = () => say("paired",links.size + " direct connections");
-  function attach(dc) {
+  function attach(dc, connected) {
     dc.binaryType = "arraybuffer";
     let frame, offset;
     function send({id,reply,bytes,rev}) {
@@ -125,7 +128,7 @@ function devices(workspace,receive,standard) {
         for (let i=0;i<bytes.length;i+=16384) dc.send(bytes.subarray(i,i+16384));
       } catch { dc.close(); }
     }
-    dc.onopen = () => { links.add(send); report(); };
+    dc.onopen = () => { if (!allowed() || stopped) return dc.close(); connected?.(); links.add(send); report(); };
     dc.onclose = () => { links.delete(send); report(); };
     dc.onmessage = ({data}) => {
       if (!allowed() || stopped) return dc.close();
@@ -149,14 +152,14 @@ function devices(workspace,receive,standard) {
       } catch { dc.close(); }
     };
   }
-  function connection(route) {
+  function connection(route, gathered, connected) {
     if (peers.size >= 7) throw Error();
     const iceServers = route === 2 ? [{urls:"stun:stun.cloudflare.com:3478"}] : [];
     const pc = new RTCPeerConnection({iceServers});
     peers.add(pc);
     pc.ondatachannel = e => {
       if (e.channel.label !== workspace || e.channel.id > 1) return e.channel.close();
-      attach(e.channel);
+      attach(e.channel,connected);
     };
     pc.oniceconnectionstatechange = () => {
       if (peers.has(pc) && pc.iceConnectionState === "failed" && !links.size)
@@ -165,6 +168,7 @@ function devices(workspace,receive,standard) {
     pc.onicecandidate = event => {
       if (event.candidate || !peers.has(pc)) return;
       const description = pc.localDescription;
+      if (gathered) return gathered(description);
       say("outgoing",JSON.stringify({workspace,description}));
       if (route === 2 && !description.sdp.includes(" typ srflx ")) {
         say("paired","No public address found. Try another network or pair on the same Wi-Fi.");
@@ -197,7 +201,44 @@ function devices(workspace,receive,standard) {
       }
     } catch { say("paired","Cannot pair. Check that both sides opened the same community and pasted the whole code."); }
   }
+  const attempts = new Map();
+  function refresh() {
+    if (!shown) return;
+    const {names,slot,rooms} = front.auth;
+    $("automatic").hidden = !introductionBroker || !slot || !rooms || names.length < 2;
+    $("partner").replaceChildren(...names.flatMap((name,i) => i+1 === slot ? [] : [new Option(name,String(i+1))]));
+  }
+  function dial(other, shortcut = false) {
+    if (!shown || !introductionBroker || !standard || stopped) return;
+    if (shortcut) $("internetPair").checked = $("consent").checked = true;
+    const role = call("app_introduction",at,other,Number(allowed() && $("internetPair").checked),Number(shown));
+    if (!role) return say("paired","Choose a member and allow both direct and internet connections.");
+    if (attempts.has(other)) return say("paired","Already waiting for this member.");
+    const key = outputs[30].slice();
+    const control = new AbortController();
+    let pc;
+    function finish(success = false) {
+      if (control.signal.aborted) return;
+      clearTimeout(timer);
+      attempts.delete(other);
+      control.abort();
+      if (!success) {
+        pc?.close();
+        peers.delete(pc);
+        say("paired","Could not connect. Retry or exchange codes manually.");
+      }
+    }
+    const fail = () => finish(false);
+    const timer = setTimeout(fail,120000);
+    attempts.set(other,fail);
+    say("paired","Waiting for the other member to connect…");
+    introduce(key,workspace,role,control,ready => {
+      pc = connection(2,ready,() => finish(true));
+      return pc;
+    },fail).catch(fail);
+  }
   function end() {
+    for (const cancel of attempts.values()) cancel();
     consent = internet = false;
     if (shown) $("internetPair").checked = false;
     if (shown) $("consent").checked = false;
@@ -211,16 +252,19 @@ function devices(workspace,receive,standard) {
   }
   function show(on) {
     if (!on) {
+      for (const cancel of attempts.values()) cancel();
       consent = $("consent").checked;
       internet = $("internetPair").checked;
       panel.incoming = $("incoming").value;
     }
     shown = on;
     if (!on) return;
+    refresh();
+    $("findPeer").onclick = () => dial(Number($("partner").value));
     $("consent").checked = consent;
     $("internetPair").checked = internet;
     $("internetPair").onchange = () => {
-      if (!$("internetPair").checked && peers.size) end();
+      if (!$("internetPair").checked && (peers.size || attempts.size)) end();
     };
     for (const id in panel) $(id).value = panel[id];
     $("copyPair").disabled = !panel.outgoing;
@@ -233,5 +277,5 @@ function devices(workspace,receive,standard) {
     $("disconnect").onclick = end;
     $("consent").onchange = () => { if (!$("consent").checked) end(); };
   }
-  return {send(packet) { for (const send of links) send(packet); },show,end};
+  return {dial,refresh,send(packet) { for (const send of links) send(packet); },show,end};
 }

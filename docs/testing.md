@@ -439,3 +439,16 @@ the draft. Only that job can write to the repository. It has no checkout.
 - The screens for a removed member and for a workspace with no route, in Chrome.
 - Screen readers.
 - Real network egress outside the page. Chrome's log shows the page's requests, not the browser's own.
+
+### Temporary Standard introductions
+
+Use an isolated test network with a local MQTT WebSocket broker on 127.0.0.1:9100 at `/mqtt` and two browser profiles. Give Chrome a default route inside the lab for host candidates, with no outside access. The test refuses the public broker before dialing.
+
+```sh
+sed 's|wss://broker.emqx.io:8084/mqtt|ws://127.0.0.1:9100/mqtt|' web/bundle >web/local-bundle
+sh web/local-bundle online build/index.html
+rm web/local-bundle
+.toolchain/blood-0.0.24/blood build arterial.e2e.baseline.main -o build/baseline
+# Serve build/index.html at http://127.0.0.1:8791/ in the lab.
+build/baseline "$CHROME" "$PWD/build/index.html" "$(mktemp -d)" introductions
+```
