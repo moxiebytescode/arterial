@@ -73,7 +73,7 @@ Release 10 is built into the page that draws scenes. It says what release 3 says
 
 ## Privacy and trust
 
-- **Tor profiles never ask the website.** The website would see the person’s network address. A page with a Tor network and a website asks only for a Standard profile.
+- **Tor profiles skip conversation updates.** Only Standard profiles ask the website for conversation releases. Desktop releases have a separate policy below.
 - A check tells the website the network address and the time. It sends no cookie, account or referrer. A browser may add the address of the page’s own site.
 - The signer decides what conversations look like. A bad release can show wrong text or buttons. It cannot read keys or connect, and the page’s policy stops images, forms and requests in what it draws. In HTML it could still draw a link or a redirect that carries the open conversation to another site. A scene cannot. Protect the key like the page itself.
 - A release that loops forever freezes the page, because it runs in the page’s main thread. Opening the page again starts with the built-in release. The page may then load the bad one again, so publish a list without it at once.
@@ -130,27 +130,36 @@ It builds the releases, signs the list, and writes `releases.txt` or `scenes.txt
 
 A desktop signer has the privileges of the application itself, including access to keys and conversations. Use a dedicated offline Ed25519 key. Keep it separate from the conversation signer, the GitHub account and the build machine. Generate it as above with different filenames. Distribute only the public key to page builders. A page with only the conversation key cannot install a desktop release.
 
-Build the page from reviewed sources. The example has no Tor configuration. The usual network arguments can follow the two public keys.
+Use the existing GitHub Pages feed for desktop files alongside conversation updates. Build the page from reviewed sources. This first example has no Tor configuration.
 
 ```sh
-web/bundle native updates github scene.pub.pem desktop desktop.pub.pem
+feed=https://moxiebytescode.github.io/arterial/updates/
+web/bundle native updates "$feed" scene.pub.pem desktop desktop.pub.pem
 ```
 
-A Standard profile checks the latest stable GitHub Release in `moxiebytescode/arterial` four seconds after opening and then every six hours when automatic updates are on. **Settings → Updates → Check for updates** shares one discovery with the scene check. With automatic updates off, choose **Update desktop** to apply the offer. GitHub discovery is limited to once a minute and backs off on rate limits. Tor profiles skip these GitHub and HTTPS update requests. A check can reveal the IP address, time, browser origin and requested public filenames to GitHub. It sends no profile data, cookie, token or referrer. A configured HTTPS folder also works in place of `github`.
+To use the latest stable GitHub Release in `moxiebytescode/arterial` instead, replace `"$feed"` with `github` throughout the build and handoff commands. Each page uses only its selected source. Switching sources changes the host script and requires distributing a new page.
+
+A Standard profile checks four seconds after opening and then every six hours when automatic updates are on. **Settings → Updates → Check for updates** also checks the conversation scene. With automatic updates off, choose **Update desktop** to apply the offer. GitHub Releases discovery is limited to once a minute and backs off on rate limits. A Standard check can reveal the IP address, time, browser origin and requested public filenames to the server. It sends no profile data, cookie, token or referrer.
 
 ### Desktop delivery for Tor profiles
 
-With an onion mirror configured, **Settings → Updates → Check for updates** checks the mirror through the active community’s Tor client. The mirror serves the three signed desktop release files published through GitHub Releases. The client never contacts GitHub directly. A failed mirror check does not try another route or install a cached release.
+**Settings → Updates → Check for updates** uses HTTPS through the active community’s embedded Tor client. The client verifies TLS certificates, the desktop signature, revision, sizes and hashes. No separate service is needed.
+
+- **GitHub Pages** uses exactly `https://moxiebytescode.github.io/arterial/updates/` with `desktop.txt`, `desktop.wasm` and `desktop.assets`. A redirect fails the check.
+- **GitHub Releases** uses the fixed repository API. An asset redirect selects the matching filename under the release’s raw tag. The client ignores the redirect destination.
+- Other HTTPS folders support only local desktop files for Tor profiles.
+
+GitHub sees a Tor exit address, request times and filenames. The exit can observe the destination and traffic patterns. A failed network check never switches feeds, uses browser networking or installs a cached release.
 
 Automatic checks run four seconds after opening and every six hours. If Tor is still connecting, the page retries when that connection is usable. Turning off automatic updates cancels the pending check. With automatic updates off, check manually, then choose **Update desktop**. If the signed offer changes, review it and press again. A disconnect invalidates the offer. Conversation updates remain disabled for Tor.
 
 #### Offline import
 
-Use the same offline signing command below. Copy the three files from its output directory together to removable storage or another trusted offline channel. Keep the exact filenames and never transfer the signing key. No mirror or GitHub release is required for this path. Give recipients a page with the matching desktop pin and Tor configuration.
+Use the same offline signing command below. Copy the three files from its output directory together to removable storage or another trusted offline channel. Keep the exact filenames and never transfer the signing key. No GitHub release is required for this path. Give recipients a page with the matching desktop pin and Tor configuration.
 
 In **Settings → Updates → Import desktop files**, select `desktop.txt`, `desktop.wasm` and `desktop.assets` together. The page verifies the signature, revision and both files before saving the public release in IndexedDB. **Update desktop** installs the offered release. Turn automatic updates off before importing if you want to approve each installation yourself.
 
-Without a configured mirror, automatic and manual checks use only the local cache. With a mirror configured, the import button still works offline. Choose **Update desktop** immediately after importing to install those files. Subsequent checks use the mirror. Each installation verifies the files again.
+Choose **Update desktop** immediately after importing to install those files. Subsequent checks on GitHub builds use Tor again. Each installation verifies the files again.
 
 The cache is shared by pages with the same browser storage origin and desktop pin. Other profiles there can learn which public release was imported. No profile identifier is stored with the files. Clearing site data removes both the cache and the rollback history.
 
@@ -179,14 +188,15 @@ The host verifies both files before staging either. It commits both changes in o
 
 ### Prepare and publish
 
-To pin an [optional onion mirror](desktop-mirror.md) for Tor profiles, set `MIRROR` to the service’s lowercase v3 hostname including `.onion`. Use the same mirror, network file and signing pins for the distributed page and the page you sign for updates. Changing the mirror changes the script hash and requires distributing a new page.
+For a Tor-enabled page use the same network file and signing pins for the distributed page and the page you sign for updates. A page built for the older onion service needs a fresh build to switch transports.
 
 ```sh
-web/native/preview updates github scene.pub.pem desktop desktop.pub.pem onion "$MIRROR" client.conf desktop.html
-web/native/check-handoff desktop.html client.conf public updates github scene.pub.pem desktop desktop.pub.pem onion "$MIRROR"
+feed=https://moxiebytescode.github.io/arterial/updates/
+web/native/preview updates "$feed" scene.pub.pem desktop desktop.pub.pem client.conf desktop.html
+web/native/check-handoff desktop.html client.conf public updates "$feed" scene.pub.pem desktop desktop.pub.pem
 ```
 
-The equivalent bundle command is `web/bundle native updates github scene.pub.pem desktop desktop.pub.pem onion "$MIRROR" public client.conf desktop.html`. For a private test network, use `web/native/preview test` and omit `public` from the handoff check or bundle. The build checks the hostname’s encoding, version and checksum. Schemes, paths and ports are rejected. The mirror uses the embedded Tor client on service port 80. The browser’s connection policy grants no direct access to the mirror. Omit `onion "$MIRROR"` to keep Tor updates local. Offline file import remains available with either configuration. When signing the example preview below, substitute `desktop.html` for `build/native.html`.
+The equivalent bundle command is `web/bundle native updates "$feed" scene.pub.pem desktop desktop.pub.pem public client.conf desktop.html`. For a private test network, use `web/native/preview test` and omit `public` from the handoff check or bundle. When signing the example preview below, substitute `desktop.html` for `build/native.html`.
 
 1. Reproduce the reviewed native build on a second machine. Check the page, its embedded public network settings and its hashes. Transfer the reviewed page to the offline signer with a trusted copy of this checkout and the matching `build/embed` executable built from `arterial.embed.main`. No signing key belongs on GitHub or in CI.
 2. On the offline machine run the following command. It creates a new directory. Use a unique number greater than the built-in release and all previous offers. The optional last argument is the host interface, currently 1.
@@ -195,9 +205,15 @@ The equivalent bundle command is `web/bundle native updates github scene.pub.pem
 web/release-desktop build/native.html /secure/desktop.pem 2 public-files
 ```
 
-3. Transfer only `desktop.txt`, `desktop.wasm` and `desktop.assets` to the publishing machine. Include the independently signed `scenes.txt` and its `view-SHA256.wasm` files in the same folder for scene updates. Attach the individual files to a draft GitHub Release. Keep the private keys, page build directory and any private test configuration out of the folder.
-4. Use the draft's **numeric release ID** to create a local, parentless mirror tag in the publishing checkout. For example, run `web/release-mirror 123456 public-files`. Inspect the tree with `git ls-tree arterial-assets-123456`. Push just that tag to the release repository, compare the mirrored bytes with the draft assets and then publish the stable release. Neither tool pushes or publishes anything. Use a fresh release ID and tag for each release.
-5. The browser asks the GitHub API for each asset by numeric ID. If it responds with a redirect, the browser refuses to follow it and reads the same filename under `raw.githubusercontent.com/moxiebytescode/arterial/refs/tags/arterial-assets-123456/`. Both paths require the same signed bytes. Test with a Standard profile before announcing the release.
+3. Transfer only `desktop.txt`, `desktop.wasm` and `desktop.assets` to the publishing machine. Keep signing keys, build directories and private test configurations offline.
+
+#### Publish to the existing GitHub Pages feed
+
+Add the three files together under `updates/` on the `gh-pages` branch. Keep `updates/releases.txt` and the existing `view-*.wasm` files. For native scene updates, include the separately signed `scenes.txt` and its referenced view files. Deploy the folder together and verify the served bytes before announcing the update. This path needs no release tag or GitHub Release.
+
+#### Publish to GitHub Releases instead
+
+For builds using `github`, attach the individual files to a draft release. Include the independently signed scene files if needed. Use the draft’s **numeric release ID** to create a local, parentless tag in the publishing checkout. For example, run `web/release-mirror 123456 public-files`. Inspect the tree with `git ls-tree arterial-assets-123456`. Push just that tag to the release repository, compare the raw bytes at `raw.githubusercontent.com/moxiebytescode/arterial/refs/tags/arterial-assets-123456/` with the draft assets and then publish the stable release. Neither tool pushes or publishes anything. Use a fresh release ID and tag for each release.
 
 ## Run the proof
 

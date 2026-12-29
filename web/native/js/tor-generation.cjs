@@ -13,6 +13,7 @@ const port = Number(process.argv[3]);
 const html = readFileSync(file("after.html"),"utf8");
 const original = html.split('<script type="module">')[1].split("</script>")[0];
 const script = original + `
+${port ? "" : 'releaseSite.url = "https://offline.invalid/";'}
 window.routeReady = () => !!front?.tor && !!torLine?.up;
 window.results = [];
 window.reads = [];
@@ -44,7 +45,7 @@ window.watchRoute = () => {
   });
   const read = line.client.readRelease;
   line.client.readRelease = async (...args) => {
-    reads.push(args[1]);
+    reads.push(args[0]);
     return read(...args);
   };
 };`;
@@ -126,14 +127,20 @@ async function test(ada,bo) {
   await exchange(ada,bo,"before rotation");
 
   await compose(ada,"send while reconnecting");
-  const parts = ["desktop.txt","desktop.wasm","desktop.assets"];
+  const api = "https://api.github.com/repos/moxiebytescode/arterial/releases/";
+  const raw = "https://raw.githubusercontent.com/moxiebytescode/arterial/refs/tags/arterial-assets-17/";
+  const pages = "https://moxiebytescode.github.io/arterial/updates/";
+  const folder = process.argv[4] === pages;
+  const discovery = folder ? [pages+"desktop.txt"] : [api+"latest",api+"assets/71"];
+  const parts = folder ? [pages+"desktop.txt",pages+"desktop.wasm",pages+"desktop.assets"] :
+    [api+"assets/71",api+"assets/72",raw+"desktop.wasm",api+"assets/73",raw+"desktop.assets"];
   if (port) {
     await ada.ask('watchRoute();update("check");0');
     await outcome(ada,"discover","available");
-    assert.deepEqual(await ada.ask("reads"),["desktop.txt"]);
+    assert.deepEqual(await ada.ask("reads"),discovery);
     await ada.ask('update("desktop");0');
     await outcome(ada,"manual","updated");
-    assert.deepEqual(await ada.ask("reads"),["desktop.txt",...parts]);
+    assert.deepEqual(await ada.ask("reads"),[...discovery,...parts]);
   } else {
     const result = await ada.ask("applyLocal("+JSON.stringify(files)+")");
     assert.equal(result.status,"updated");
@@ -153,7 +160,7 @@ async function test(ada,bo) {
     // The initial automatic deadline has elapsed while Bo was opted out.
     await bo.ask('watchRoute();update("auto");0');
     await outcome(bo,"automatic","updated");
-    assert.deepEqual(await bo.ask("reads"),parts);
+    assert.deepEqual(await bo.ask("reads"),folder ? parts : [api+"latest",...parts]);
     await wait(bo,"routeReady()","automatic reconnect");
     const automatic = await bo.ask("inspectRoute()");
     assert(automatic.changed && automatic.fresh && automatic.retained && automatic.same);
@@ -166,16 +173,17 @@ async function test(ada,bo) {
 }
 
 async function run() {
-  let server;
+  let fixture;
   if (port) {
-    const {mirror,fixture,serve} = require("../../desktop-mirror");
-    const key = require("node:crypto").createPublicKey(readFileSync(file("desktop.pub")));
-    const source = await mirror(key);
-    await source.refresh(fixture(file("release")));
-    server = serve(source,port);
-    await require("node:events").once(server,"listening");
+    fixture = require("./github-fixture.cjs").github(process.argv[2]);
+    fixture.server.listen(port,"127.0.0.1");
+    await require("node:events").once(fixture.server,"listening");
   }
-  try { await drive("Ada",ada => drive("Bo",bo => test(ada,bo),options),options); }
-  finally { server?.close(); }
+  try {
+    await drive("Ada",ada => drive("Bo",async bo => {
+      await test(ada,bo);
+      if (fixture) assert.deepEqual(fixture.reads,[...await ada.ask("reads"),...await bo.ask("reads")]);
+    },options),options);
+  } finally { fixture?.server.close(); }
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });
