@@ -25,7 +25,7 @@ A release is a Wasm module built from [`view/`](../view). It imports nothing. Th
 3. The release starts beside the running one. It takes a copy of the running one’s state, migrates it, reads back what it would save, and draws the open conversation.
 4. Only then do new calls go to it. The release before stays loaded with its own state.
 
-If any step fails, the running release goes on and nothing was changed. If the new release stops later, the one before it takes over again. Choices made in between, such as a filter, are lost. Opening a notification sets its conversation back to **All**, so a filter cannot hide what it was about. Messages and drafts are not affected, because the view never holds them.
+If any step fails, the running release goes on and nothing was changed. If the new release stops later, the one before it takes over again. Choices made in between, such as a filter, are lost. Messages and drafts are not affected, because the view never holds them.
 
 A page checks four seconds after a profile opens and then every six hours. **Settings → Updates** shows the release, checks now, updates now, and switches automatic updates off or on. That switch is saved in the profile.
 
@@ -41,7 +41,7 @@ After a reload the page starts with the release built into it and loads the late
 | Revision | The list. It rises with every list, and a page refuses a lower one than it has seen, also after a restart |
 | Floor | The oldest release still supported |
 
-The repository has three releases. Release 1 is built into every page. Release 2 filters a community’s conversations by files or polls. Release 3 adds links and remembers the filter for each conversation.
+The repository has three releases. Release 1 is built into every page. Release 2 filters a community’s conversations by files or polls. Release 3 adds links and remembers the filter for each conversation. Opening a notification sets the filter back to **All**, so it cannot hide what the notification was about.
 
 **Migrations.** Each release contains the ordered steps from every form it reads. Release 3 takes form 1 to form 2 to form 3. The original state stays with the running release until the new one has proved that it works, so an interrupted migration starts again from the original. A state that a release cannot read is refused before anything changes.
 
@@ -103,7 +103,7 @@ It builds the releases, signs the list, and writes `releases.txt` and one `view-
 | A new release | Add it in `view/` with its own number and package, and a step from the last form. Publish a list with a higher revision |
 | Withdraw a bad release | Publish a list without it. If nothing else is left, list release 1. Then publish a fixed one with a higher number. Pages never go back to a lower release |
 | End support | Raise the floor in the next list. Keep a release in between at or above the floor while pages still need it |
-| A change of the interface or the core | Publish a new page. Open pages say that they need one |
+| A change of the interface or the core | Publish a new page. Open pages do not notice that by themselves. A list with a release for the new interface, and a floor at that release, tells them |
 | Replace or lose the key | Build the page with a new key and a **new folder**. Open pages keep asking the old folder until they are reloaded |
 
 ## Run the proof
