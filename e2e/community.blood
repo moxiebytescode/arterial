@@ -303,11 +303,13 @@ fn rooms(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sy
         check("Ada's tab used only Snowflake", only_tor(mut ada, s)?)?
         // Locking ends her connection and leaves nothing open.
         lock(mut ada)?
+        check("the locked page is new, shows no Tor state and nothing private, and calls nobody", true)?
         grace.choose_file("#file", "$dir/room.bin")?
         say(mut grace, GONE)?
         hears(mut dee, GONE)?
         dee.click("#thread [data-act=files-take]")?
         dee.wait_for("the second file", "document.querySelectorAll('#thread [data-state=received] [data-testid=save]').length===2", 60_000)?
+        for b in [met(mut grace, 1)?, met(mut dee, 1)?] { check("the others see that Ada's connection ended", b)? }
         grace.wait_for("a sent message", "!document.querySelector('[data-state=queued]')")?
         check("with the creator gone, a message and a file still arrive", true)?
         // Then the sender leaves too. Only Dee's tab still holds the creator's copy.
@@ -349,6 +351,7 @@ fn rooms(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sy
     grace.wait_for("a sent message", "!document.querySelector('[data-state=queued]')")?
     check("it arrived once after Tor returned", true)?
     check("Ada's and Grace's tabs used only Snowflake", only_tor(mut ada, s)? && only_tor(mut grace, s)?)?
+    bad_locks(mut ada, s)?
     for b in [ada.requested.clone(), grace.requested.clone(), dee.requested.clone()] {
         check("Chrome requested nothing but the local page", b.all({ u => u.starts_with("file://") || u.starts_with("data:") || u.starts_with("blob:") || u == "http://127.0.0.1:${s.port}/client" || u == "about:blank" }))?
     }
@@ -553,8 +556,7 @@ fn two(s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.
     check("and the other way round, while nothing of one shows in the other", ada.eval("!document.body.innerText.includes('$HELLO')")?.as_bool() ?? false)?
     check("Dee and Grace see only their own community", dee.eval("!document.body.innerText.includes('$HELD') && !document.body.innerText.includes('Grace')")?.as_bool() ?? false)?
 
-    ada.click("#lock")?
-    ada.wait_for("the locked page", "document.body?.dataset.ready==='yes' && document.querySelector('#gate')")?
+    lock(mut ada)?
     // A page that gives everything to the first community. It opens the same profile.
     let source = arterial.e2e.rules.any_script(std.text.from_utf8_lossy(std.sys.Fs.read("${s.pages}/tor.html")?))?
     std.sys.Fs.write("${s.pages}/mixed.html", std.bytes.of_str(arterial.e2e.rules.swap(source, "home = joined.get(at);", "home = joined.values().next().value;")?))?
@@ -661,10 +663,66 @@ fn more(mut b: arterial.e2e.Browser, n: u64) needs { std.sys.Clock } fails { art
     b.wait_for("Space $n on screen", "!document.querySelector('#adding').open && document.querySelector('[data-testid=join-status]').textContent==='Space $n'", 60_000)?
 }
 
+/// Locks an open Tor profile, and leaves the locked page.
 fn lock(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
-    b.click("#lock")?
-    b.wait_for("the locked page", "document.body?.dataset.ready==='yes' && document.querySelector('#gate') && !document.querySelector('#torState')")?
+    let wrong = locking(mut b)?
+    if !wrong.is_empty() {
+        let page = b.text("document.body.innerText")?
+        fail arterial.e2e.Problem { what: "${b.name}: after Lock, $wrong. The page says:\n$page" }
+    }
     leave(mut b)?
+}
+
+/// Every address on a network that this document asked for. The browser keeps this list, and a reload empties it.
+const ASKED: str = "performance.getEntriesByType('resource').filter(x=>/^(http|ws)/.test(x.name)).length"
+
+/// Presses Lock. Returns the first thing wrong with the page that follows, or nothing. The connection to Tor ends
+/// with the document that held it, so the page has to be a new one. `load` marked the old one with `dialed`.
+fn locking(mut b: arterial.e2e.Browser) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    // Without these the absences below would prove nothing.
+    b.wait_for("a Tor profile to lock", "window.dialed?.length>0 && $ASKED>0 && document.querySelector('#torState').checkVisibility() && document.querySelector('#torState').dataset.state")?
+    // The community, the members and the messages on screen.
+    let known = b.text("JSON.stringify([...new Set([...document.querySelectorAll('#account bdi, #people bdi, #thread .text')].map(x=>x.textContent.trim()).filter(Boolean))])")?
+    if !(b.eval("$known.length>=2")?.as_bool() ?? false) { fail arterial.e2e.Problem { what: "${b.name}: nothing private was on screen before Lock: $known" } }
+    b.click("#lock")?
+    if !becomes(mut b, "typeof dialed==='undefined' && document.body?.dataset.ready==='yes'")? { return "the old page is still there" }
+    if !becomes(mut b, "document.querySelector('#resume')?.checkVisibility() && document.querySelector('#pass').checkVisibility() && !document.querySelector('#pass').value")? { return "it does not ask for the password" }
+    // The control for Tor is always in the page. Only an open Tor community may show it or fill it in.
+    if !becomes(mut b, "(chip => chip.hidden && !chip.checkVisibility() && !chip.dataset.state && !chip.dataset.count && !chip.title && !document.querySelector('#torPanel').checkVisibility() && ['torLabel','torTitle','torDetail','torRetry','torTime','torStage'].every(id=>!document.getElementById(id).textContent))(document.querySelector('#torState'))")? { return "it still shows the state of Tor" }
+    if !becomes(mut b, "['#thread','#account','#communities','#composer','#alerts','#catalog'].every(x=>!document.querySelector(x).textContent) && [...document.querySelectorAll('textarea,input:not([type=radio]):not([type=checkbox])')].every(x=>!x.value)")? { return "it still holds a part of the desktop" }
+    let words = "[...document.body.children].filter(x=>!x.matches('script,style')).map(x=>x.textContent).join(' ')"
+    if !becomes(mut b, "(text => $known.every(x=>!new RegExp('(^|\\\\W)'+x.replace(/\\W/g,'\\\\$&')+'(\\\\W|$)').test(text)))($words)")? { return "it still says something private" }
+    // A Tor client that kept running would call the broker again within this time.
+    b.idle(3000)?
+    if b.count(ASKED)? != 0 { return "it asked the network for something" }
+    ""
+}
+
+/// Whether `js` becomes true within a few seconds.
+fn becomes(mut b: arterial.e2e.Browser, js: str) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    try { b.wait_for("that", js, 10_000)?; true } catch {
+        arterial.e2e.Problem { what } => if what.contains("waited for that.") { false } else { fail arterial.e2e.Problem { what } }
+    }
+}
+
+/// Copies of the page that lock badly. Each opens Ada's profile, and has to be caught for its own fault.
+fn bad_locks(mut b: arterial.e2e.Browser, s: Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let source = arterial.e2e.rules.any_script(std.text.from_utf8_lossy(std.sys.Fs.read("${s.pages}/tor.html")?))?
+    let ready = "  document.body.dataset.ready = \"yes\";"
+    let status = "$(\"status\").textContent = known ? \"Profile locked\" : \"\";"
+    for (name, old, new, caught) in [
+        ("stays", "    document.body.replaceChildren();\n", "    return;\n", "the old page is still there"),
+        ("shows", "popovertarget=\"torPanel\" hidden>", "popovertarget=\"torPanel\">", "it still shows the state of Tor"),
+        ("tells", status, "$(\"status\").textContent = known ? \"$COMMUNITY locked\" : \"\";", "it still says something private"),
+        ("calls", ready, "$ready\n  if (known) fetch(\"http://127.0.0.1:${s.port}/client\",{mode:\"no-cors\"}).catch(() => {});", "it asked the network for something"),
+    ] {
+        std.sys.Fs.write("${s.pages}/$name.html", std.bytes.of_str(arterial.e2e.rules.swap(source, old, new)?))?
+        reopen(mut b, s.page(name))?
+        let wrong = locking(mut b)?
+        if wrong != caught { fail arterial.e2e.Problem { what: "the broken copy '$name' was to fail because $caught, and not because '$wrong'" } }
+        leave(mut b)?
+    }
+    check("four copies of the page that lock badly are caught, each for its own fault", true)?
 }
 
 fn leave(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
