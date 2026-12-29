@@ -1,0 +1,101 @@
+/// Where the parts of the desktop lie, and what a hand does to its windows.
+namespace arterial.native
+
+/// What only the page knows. `typing` is a phone's keyboard, up for the composer.
+pub struct Facts { pub clock: str = "", pub coarse: bool = false, pub typing: bool = false, pub keys: bool = false, pub onion: Option<arterial.web.OnionWords> = .None }
+
+/// One per tab. `held` is a window under the hand, and `menu` the member's own menu.
+pub struct Desktop { phone: bool = false, coarse: bool = false, plan: Plan = Plan {}, held: bool = false, menu: bool = false }
+
+const NOWHERE: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+
+/// The parts, none over another. One that is not there has no size. `icon` is the side of a drawing in the dock.
+struct Plan { bar: ui.Rect = NOWHERE, seats: ui.Rect = NOWHERE, stage: ui.Rect = NOWHERE, dock: ui.Rect = NOWHERE, icon: f32 = 0.0 }
+
+const BAR: f32 = 48.0
+
+/// What the parts depend on besides the size.
+@derive(Copy)
+struct Mood { joined: bool, phone: bool, typing: bool }
+
+fn Plan.of(vp: ui.Size, seats: u64, m: Mood) -> Plan {
+    let phone = m.phone
+    let hidden = phone && m.typing
+    let bar: f32 = if hidden { 0.0 } else { BAR }
+    let some = seats > 1 && !hidden
+    let side: f32 = if some && !phone { 184.0 } else { 0.0 }
+    let row: f32 = if some && phone { 44.0 } else { 0.0 }
+    let icon: f32 = if phone { 28.0 } else if vp.h <= 530.0 { 25.0 } else if vp.h <= 790.0 { 40.0 } else { std.num.min<f32>(48.0, vp.h * 0.057) }
+    let dock: f32 = if hidden || !m.joined { 0.0 } else if phone { 59.0 } else { icon + BENEATH + 2.0 * dock_pad(vp.h) + DOCK_GAP }
+    let below = std.num.max<f32>(0.0, vp.h - bar - row)
+    dock = std.num.min<f32>(dock, below)
+    Plan {
+        bar: ui.Rect.new(0.0, 0.0, vp.w, bar)
+        seats: if !some { NOWHERE } else if phone { ui.Rect.new(0.0, bar, vp.w, row) } else { ui.Rect.new(0.0, bar, side, below) }
+        stage: ui.Rect.new(side, bar + row, std.num.max<f32>(0.0, vp.w - side), below - dock)
+        dock: if dock == 0.0 { NOWHERE } else { ui.Rect.new(side, vp.h - dock, std.num.max<f32>(0.0, vp.w - side), dock) }
+        icon
+    }
+}
+
+/// The name and the mark under a drawing in the dock.
+const BENEATH: f32 = 26.0
+/// Between the dock and the lower edge of the screen.
+const DOCK_GAP: f32 = 10.0
+fn dock_pad(height: f32) -> f32 { if height <= 790.0 { 3.0 } else { 6.0 } }
+
+/// Before each step. Tells the community on screen how much room its windows have.
+pub fn Desktop.fit(mut d: Desktop, mut s: arterial.web.Shell, window: arterial.web.Window, vp: ui.Size, facts: Facts) {
+    d.phone = vp.w <= 720.0 || facts.coarse && vp.h <= 500.0
+    d.coarse = facts.coarse
+    d.plan = Plan.of(vp, window.seats.len(), .{ joined: s.is_joined(), phone: d.phone, typing: facts.typing })
+    s.screen.measure(d.plan.stage.w.to_i64(), d.plan.stage.h.to_i64(), d.phone)
+    if d.phone { d.held = false }
+}
+
+priv fn desk_whole_number(text: str) -> Option<i64> { (try std.num.parse_i64(text)).ok() }
+
+/// Where the hand is, in whole pixels, as `desk-press` and `desk-drag` take it.
+fn desk_spot(x: f32, y: f32) -> str { "${x.to_i64()} ${y.to_i64()}" }
+
+priv fn desk_place_of(s: arterial.web.Shell, app: arterial.web.Program) -> Option<arterial.web.Bounds> {
+    if s.screen.placed(s.front.program()).find({ p => p.app == app }) is .Some(p) { .Some(p.at) } else { .None }
+}
+
+/// What has to happen before a message from the pane of `app`: a window behind the others comes forward.
+pub fn Desktop.front_first(_d: Desktop, s: arterial.web.Shell, app: arterial.web.Program) -> Option<Msg> {
+    if s.front.program() == .Some(app) || !(s.screen.showing(app) is .Open) { .None } else { .Some(.Act { name: "window", arg: "front ${app.label()}" }) }
+}
+
+/// Runs a message whose name starts with `desk-`. What it returns goes to `Shell.handle`, but `desk-save` asks for
+/// `Shell.save_windows`.
+pub fn Desktop.act(mut d: Desktop, mut s: arterial.web.Shell, name: str, arg: str) -> Option<Msg> {
+    let words = arg.split(" ")
+    let save: Msg = .Act { name: "desk-save", arg: "" }
+    match name {
+        "desk-front" => if arterial.web.Program.named(arg) is .Some(app) { return d.front_first(s, app) }
+        "desk-press" => if words.len() == 4 && arterial.web.Program.named(words[0]) is .Some(app) && desk_whole_number(words[2]) is .Some(x) && desk_whole_number(words[3]) is .Some(y) {
+            if desk_place_of(s, app) is .Some(at) { d.held = s.screen.grab(app, words[1], x, y, at) }
+            return d.front_first(s, app)
+        }
+        "desk-drag" => if d.held && words.len() == 2 && desk_whole_number(words[0]) is .Some(x) && desk_whole_number(words[1]) is .Some(y) { s.screen.drag(x, y) }
+        "desk-drop" => {
+            let held = std.mem.replace(mut d.held, false)
+            s.screen.drop(arg == "keep")
+            if held && arg == "keep" { return .Some(move save) }
+        }
+        "desk-nudge" => if words.len() == 3 && arterial.web.Program.named(words[0]) is .Some(app) && desk_place_of(s, app) is .Some(at) {
+            let _ = s.screen.nudge(app, words[1], words[2] == "size", at)
+        }
+        "desk-settle" => return .Some(move save)
+        "desk-menu" => d.menu = arg == "open"
+        // Something chosen in the menu, which closes it.
+        "desk-pick" => {
+            d.menu = false
+            let end = words[0].len()
+            return .Some(.Act { name: words[0].clone(), arg: if arg.len() > end { arg[end + 1..].clone() } else { "" } })
+        }
+        _ => {}
+    }
+    .None
+}
