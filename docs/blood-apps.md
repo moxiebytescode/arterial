@@ -46,7 +46,7 @@ The evaluator takes a small part of the language. These runs were tried on it on
 | `if`, `match`, `for`, `while`, `loop`, `let ... else` and comprehensions | Traits of your own |
 | Your own `struct`, `enum` and `const`, with `@derive(Copy)` | Other derives. Write the `impl` of `Eq`, `Ord`, `Show` or `Default` yourself |
 | `Vec`, `Option` and `Result`, and closures for `map`, `filter`, `sort_by` and the like | `Map` and `Set`, and types that contain each other |
-| Closures that fail, in `sort_by`, `retain` and your own functions, with `?` after the call | Closures that fail in `map`, `fold`, `filter` or `for_each` |
+| Closures that fail, in `sort_by`, `retain` and your own functions, with `?` after the call | Closures that fail in `map`, `fold`, `filter`, `for_each` or `find_index` of a `Vec`, or in `unwrap_or_else` of an `Option` |
 | Values in text, such as `"$count"`, and `std.text`: split, trim, find, replace, join and more | A fraction as text |
 | Numbers from text, such as `std.text.parse_u64(text)`, and between their types, such as `n.to_u32()` | Files, network, time and everything else outside the app |
 

@@ -43,10 +43,12 @@ do not run yet. Where Blood itself has a limit, it holds here too: a closure sto
 before it is called, a function can't call itself with ever other types, and arrays nested more than 64 deep are refused with a message
 about linear values.
 
-One difference remains. Blood puts the bodies of `retain`, `map`, `fold`, `filter` and `for_each` in place of a call, so a
-closure literal that fails there leaves the function around it by itself. Here they are ordinary calls. `v.retain({ x => keep(x)? })?`
-needs the second `?`, which Blood itself refuses, and the other four take no closure that fails. `sort_by` and functions of the app
-work as they do in Blood. `sort_by` gives the same order as Blood's, but can compare other pairs on the way.
+One difference remains. Blood puts the bodies of some functions in place of a call, so a closure literal that fails there leaves
+the function around it by itself. Here they are ordinary calls. `Vec.map`, `Vec.fold`, `Vec.filter`, `Vec.for_each`,
+`Vec.find_index` and `Option.unwrap_or_else` take no closure that fails. `Vec.retain`, and `map`, `map_err`, `and_then` and
+`unwrap_or_else` of `Result`, do: `v.retain({ x => keep(x)? })?` needs the second `?`, which Blood itself refuses.
+`sort_by` and functions of the app work as they do in Blood. `sort_by` gives the same order as Blood's, but can compare other
+pairs on the way.
 
 | Call | Kind | Value | Label |
 | --- | --- | --- | --- |
