@@ -1,0 +1,112 @@
+/// The onion in the bar, held against a small account of who is there: its words, its spoken name and its size.
+namespace arterial.native
+
+/// `way` is how Tor is and `peers` how many other members are connected. The rest is what somebody sees and hears then.
+@derive(Eq, Hash, Show)
+struct OnionBar { way: str, peers: u64, shown: str, spoken: str, framed: bool, roomy: bool, heart: bool }
+@derive(Copy)
+struct OnionBarRule { phone: bool }
+fn OnionBarRule.settled(m: OnionBarRule, way: str, peers: u64) -> OnionBar {
+    let (long, brief, spoken): (str, str, str) = match way {
+        "none" => ("", "", "")
+        "starting" => ("Connecting", "", "Tor: Connecting to Tor")
+        "lost" => ("Reconnecting", "", "Tor: Reconnecting. Tor connection lost")
+        "interrupted" => ("Interrupted", "", "Tor: Interrupted. Tor connection interrupted")
+        "unreachable" => ("Not reachable", "", "Tor: Not reachable. Connected to Tor, but not reachable")
+        _ => match peers {
+            0 => ("Only you", "0", "Tor: Only you. Connected to Tor")
+            1 => ("1 peer", "1", "Tor: 1 peer. Connected to Tor and 1 other member")
+            2 => ("2 peers", "2", "Tor: 2 peers. Connected to Tor and 2 other members")
+            _ => ("3 peers", "3", "Tor: 3 peers. Connected to Tor and 3 other members")
+        }
+    }
+    OnionBar { way: way.clone(), peers, shown: if m.phone { brief.clone() } else { long.clone() }, spoken: spoken.clone(), framed: false, roomy: true, heart: true }
+}
+impl verify.Named<str> for OnionBarRule { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<OnionBar, str> for OnionBarRule {
+    fn init(m: Self, mut out: Vec<OnionBar>) { out.push(m.settled("none", 0)) }
+    fn actions(_m: Self, s: OnionBar, mut out: Vec<str>) {
+        match s.way {
+            "none" => out.push("starting")
+            "up" => { for w in ["lost", "interrupted", "unreachable", "none"] { out.push(w.clone()) }; if s.peers < 3 { out.push("arrives") }; if s.peers > 0 { out.push("leaves") } }
+            _ => { out.push("up"); out.push("none") }
+        }
+    }
+    fn step(m: Self, s: OnionBar, a: str) -> Option<OnionBar> {
+        .Some(match a { "arrives" => m.settled("up", s.peers + 1), "leaves" => m.settled("up", s.peers - 1), _ => m.settled(a, 0) })
+    }
+}
+
+/// Whether something within `at` has a line around it.
+fn DeskPage.framed(p: DeskPage, at: ui.Rect) -> bool {
+    p.ui.shell.core.fb.quads.any({ q => {
+        let (r, line) = (std.simd.f32x4.to_array(q.rect), std.simd.f16x4.to_array(q.border))
+        r[0] >= at.x - 1.0 && r[1] >= at.y - 1.0 && r[0] + r[2] <= at.x + at.w + 1.0 && r[1] + r[3] <= at.y + at.h + 1.0 && r[2] > 0.0 && line.any({ w => w.to_f32() > 0.0 })
+    } })
+}
+/// The words drawn within `at`.
+fn DeskPage.words_in(p: DeskPage, at: ui.Rect) -> str {
+    let out = ""
+    for r in p.ui.runs {
+        let b = std.simd.f32x4.to_array(r.rect)
+        if b[0] >= at.x && b[1] >= at.y && b[0] + b[2] <= at.x + at.w + 0.5 && b[1] + b[3] <= at.y + at.h + 0.5 { if out != "" { out.push(" ") }; out.push(desk_words(p.ui.win.slab.v.decl.bytes, r.byte_off, r.byte_len)) }
+    }
+    out
+}
+
+struct OnionBarCheck { fresh: arterial.web.Shell, page: DeskPage, way: str = "none", peers: u64 = 0 }
+impl verify.Sut<OnionBar, str> for OnionBarCheck {
+    fn reset(mut t: Self) {
+        t.page.s = t.fresh.clone()
+        t.page.d = Desktop {}
+        t.page.facts = Facts {}
+        t.page.ui = ui.web.Surface.open<Msg>(t.page.size.w, t.page.size.h, true)
+        t.way = "none"
+        t.peers = 0
+        t.page.look()
+        t.page.look()
+    }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        match a { "arrives" => t.peers += 1, "leaves" => t.peers -= 1, _ => { t.way = a.clone(); t.peers = 0 } }
+        let counted = if t.page.slip == "the bar counts this member too" { t.peers + 1 } else { t.peers }
+        let state: Option<arterial.web.OnionState> = match t.way {
+            "none" => .None, "starting" => .Some(.Starting), "lost" => .Some(.Lost), "interrupted" => .Some(.Interrupted), "unreachable" => .Some(.Unreachable)
+            _ => .Some(if counted == 0 { .Alone } else { .Met })
+        }
+        if t.page.slip == "a lost connection still counts" && t.way == "lost" { state = .Some(.Alone) }
+        t.page.facts.onion = if state is .Some(s) { .Some(arterial.web.Onion { state: s, members: counted, mine: false, failed: 0, seconds: 9 }.words()) } else { .None }
+        t.page.look()
+        t.page.look()
+    }
+    fn observe(t: Self) -> OnionBar {
+        let all = t.page.controls()
+        let heart = all.any({ c => c.name == "Online. Pulse" })
+        let least: (f32, f32) = if t.page.size.w <= 720.0 { (36.0, 44.0) } else { (34.0, 34.0) }
+        let .Some(c) = all.find({ c => c.name.starts_with("Tor: ") }) else { return OnionBar { way: t.way.clone(), peers: t.peers, shown: "", spoken: "", framed: false, roomy: true, heart } }
+        OnionBar { way: t.way.clone(), peers: t.peers, shown: t.page.words_in(c.at), spoken: c.name.clone(), framed: t.page.framed(c.at), roomy: c.at.w >= least.0 && c.at.h >= least.1 && in_reach(all, t.page.size), heart }
+    }
+}
+fn onion_bar_replay(w: f32, h: f32, slip: str) -> verify.Proof<str> needs { std.test.Asserts } fails { arterial.port.Unavailable, std.Malformed } {
+    let spec = verify.spec<OnionBarRule, OnionBar, str>(OnionBarRule { phone: w <= 720.0 })
+    let space = spec.explore(.{ name: "onion bar", deadlock: true })
+    let page = DeskPage.open(w, h)?
+    page.slip = slip.clone()
+    let t = OnionBarCheck { fresh: page.s.clone(), page }
+    spec.try_conform(space, mut t, .{ name: "onion bar" })
+}
+test "the onion says how Tor is and who is there, in few words on the screen and in full ones aloud" { for (w, h) in [(1400.0f32, 900.0f32), (900.0, 600.0), (390.0, 844.0), (320.0, 568.0)] { onion_bar_replay(w, h, "")?.assert_proved() } }
+test "an onion that counts its own member must be noticed" { for w in [1400.0f32, 390.0] { verify.breaks("the bar counts this member too", onion_bar_replay(w, 844.0, "the bar counts this member too")?, .{ kind: .Some(.ConformDrift) }).assert_caught() } }
+test "an onion that looks connected after Tor was lost must be noticed" { for w in [1400.0f32, 390.0] { verify.breaks("a lost connection still counts", onion_bar_replay(w, 844.0, "a lost connection still counts")?, .{ kind: .Some(.ConformDrift) }).assert_caught() } }
+
+test "a line around something in the bar would be seen" {
+    let p = DeskPage.open(1400.0, 900.0)?
+    p.facts.onion = .Some(desk_onion("connected"))
+    p.real = true
+    p.look()
+    p.look()
+    // The panel has one, and the button that opens it has none, also while it is open.
+    assert !p.framed(ui.Rect.new(0.0, 0.0, 1400.0, 48.0))
+    assert p.press("Tor: Only you. Connected to Tor")
+    p.look()
+    assert p.d.over is .Tor && p.framed(ui.Rect.new(0.0, 48.0, 1400.0, 852.0)) && !p.framed(ui.Rect.new(0.0, 0.0, 1400.0, 48.0))
+}
