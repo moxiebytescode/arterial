@@ -506,13 +506,15 @@ function previewFile(bytes) {
   }
 }
 
-function stageFile(peer, name, bytes) {
+function stageFile(peer, name, bytes, ask = false) {
   const input = $("file");
   if (input?.form?.dataset.peer !== peer) return;
   const transfer = new DataTransfer();
   transfer.items.add(new File([bytes], name));
   input.files = transfer.files;
   input.dispatchEvent(new Event("change", {bubbles:true}));
+  // A file that is new here starts as Download. Only a restored draft keeps its choice.
+  if ($("for-all")) $("for-all").checked = ask;
   $("text").focus();
 }
 
@@ -730,20 +732,23 @@ document.addEventListener("submit", async (event) => {
   const form = event.target;
   const file = $("file").files[0];
   const words = $("text").value;
+  const at = tab, peer = form.dataset.peer, ask = !!$("for-all")?.checked;
   try {
     // Detach this draft while the browser reads the file. Typing and
     // sending another message must not overwrite either draft.
-    const sending = file ? writeFile(tab,file,form,"chat",words) : call("app_compose",tab,utf8.encode(words));
+    const sending = file ? writeFile(at,file,form,"chat",words) : call("app_compose",tab,utf8.encode(words));
     if (!sending || !form.isConnected) return;
     form.reset();
     if ($("ask-all")) $("ask-all").hidden = true;
     $("picked").textContent = "";
     $("remove-file").hidden = true;
     toNewest();
-    if (file && !await sending && form.isConnected && !$("text").value && !$("file").files.length) {
-      $("text").value = words;
-      stageFile(form.dataset.peer,file.name,file);
-    }
+    if (!file || await sending) return;
+    const empty = !!$("text") && !$("text").value && !$("file").files.length;
+    const back = call("app_restore_file",at,utf8.encode(peer),ask,empty);
+    if (!back) return;
+    $("text").value = words;
+    stageFile(peer,file.name,file,back === 2);
   } catch {
     if (form.isConnected) act("unreadable-file", "");
   }
