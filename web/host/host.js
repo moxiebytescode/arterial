@@ -1,7 +1,9 @@
 // The thin browser side of web/wasm/exports.blood. It moves bytes between the Wasm core, IndexedDB and
 // the DOM, and decides nothing about the workspace.
 
-const PANES = ["status", "nav", "people", "thread", "composer", "notice", "announce", "dock", "titlebar", "account", "asking", "bell", "alerts", "communities"];
+const PANES = ["windows", "status", "nav", "people", "thread", "composer", "notice", "announce",
+  "app-Directory", "app-Files", "app-Pulse", "app-Settings", "account", "asking", "bell", "alerts",
+  "title-Chat", "title-Directory", "title-Files", "title-Pulse", "title-Settings", "communities"];
 const TICK_MS = 1000;
 
 const $ = (id) => document.getElementById(id);
@@ -231,9 +233,6 @@ function commit() {
 // Requests. Each ends in exactly one app_reply or app_lost. Blood names the community of every frame, and only
 // that community's own link carries it.
 
-// Window placement is local to this tab. The Blood shell owns which window is visible.
-const frame = $("desktop");
-const titlebar = $("titlebar");
 const clock = $("clock");
 function showTime() {
   const now = new Date();
@@ -261,36 +260,58 @@ window.visualViewport?.addEventListener("resize",fitPhone);
 window.visualViewport?.addEventListener("scroll",fitPhone);
 mobileView.addEventListener("change",fitPhone);
 fitPhone();
-function centerWindow() {
-  frame.style.removeProperty("transform");
+
+// Windows. web/windows.blood decides which are on screen, where, and what a hand or a key does to them. The page
+// measures, and passes on what happens to a title bar (`data-edge=move`) or an edge.
+const yard = $("yard");
+function measure() {
+  if (tab) call("app_measure",tab,BigInt(yard.clientWidth),BigInt(yard.clientHeight),Number(mobileView.matches));
 }
-window.addEventListener("resize", centerWindow);
-new ResizeObserver((_, observer) => {
-  if (!frame.isConnected) return observer.disconnect();
-  const rect = frame.getBoundingClientRect();
-  if (rect.top < $("bar").offsetHeight || rect.bottom > $("shelf").offsetTop) centerWindow();
-}).observe(frame);
-let drag;
-titlebar.addEventListener("pointerdown", event => {
-  if (event.button || event.target.closest("button") || !titlebar.querySelector("[data-wide=false]") ||
-      mobileView.matches) return;
-  const rect = frame.getBoundingClientRect();
-  const transform = getComputedStyle(frame).transform;
-  const offset = transform === "none" ? new DOMMatrix() : new DOMMatrix(transform);
-  drag = { x: event.clientX - offset.e, y: event.clientY - offset.f,
-    left: rect.left - offset.e, top: rect.top - offset.f };
-  titlebar.setPointerCapture(event.pointerId);
+new ResizeObserver(measure).observe(yard);
+mobileView.addEventListener("change",measure);
+const appOf = el => el?.closest?.("[data-window]")?.dataset.window;
+const frontApp = () => $("titlebar")?.dataset.app;
+function boundsOf(app) {
+  const base = yard.getBoundingClientRect(), at = document.querySelector("[data-window=" + app + "]").getBoundingClientRect();
+  return [at.left-base.left,at.top-base.top,at.width,at.height].map(n => BigInt(Math.round(n)));
+}
+const whole = (...values) => values.map(n => BigInt(Math.round(n)));
+function choose(app) { if (tab && app && app !== frontApp()) act("window","front " + app); }
+let holding = null;
+$("desktop").addEventListener("pointerdown", event => {
+  const edge = event.target.closest("button, [data-edge]")?.dataset.edge, app = appOf(event.target);
+  if (event.button || !edge || !app || holding) return;
+  choose(app);
+  // Its parts are painted again while it moves. The header they are in stays.
+  const header = $("title-" + app);
+  if (!call("app_grab",tab,utf8.encode(app),utf8.encode(edge),...whole(event.clientX,event.clientY),...boundsOf(app))) return;
+  holding = {tab,id:event.pointerId};
+  header.setPointerCapture(event.pointerId);
 });
-titlebar.addEventListener("lostpointercapture", () => { drag = null; });
-titlebar.addEventListener("pointermove", event => {
-  if (!drag || !titlebar.hasPointerCapture(event.pointerId)) return;
-  const x = Math.max($("communities").getBoundingClientRect().right + 6 - drag.left, Math.min(event.clientX - drag.x, innerWidth - frame.offsetWidth - drag.left - 6));
-  const y = Math.max($("bar").offsetHeight - drag.top, Math.min(event.clientY - drag.y,
-    $("shelf").offsetTop - frame.offsetHeight - drag.top));
-  frame.style.transform = "translate(" + x + "px," + y + "px)";
+document.addEventListener("pointermove", event => {
+  if (event.pointerId === holding?.id) call("app_drag",holding.tab,...whole(event.clientX,event.clientY));
 });
-titlebar.addEventListener("dblclick", event => {
-  if (!event.target.closest("button")) titlebar.querySelector("[data-arg=resize]")?.click();
+function letGo(keep) {
+  if (!holding) return;
+  const {tab:at} = holding;
+  holding = null;
+  call("app_drop",at,Number(keep));
+}
+for (const [name,keep] of [["pointerup",true],["pointercancel",false],["lostpointercapture",true]])
+  document.addEventListener(name, event => { if (event.pointerId === holding?.id) letGo(keep); });
+$("desktop").addEventListener("dblclick", event => {
+  const app = appOf(event.target.closest("[data-window] > header"));
+  if (app && !event.target.closest("button")) act("window","resize " + app);
+});
+// A press anywhere in a window brings it forward before the press does anything. Buttons of a title bar act on their
+// own window and leave the order alone. The keyboard brings a window forward by going into it.
+$("desktop").addEventListener("click", event => {
+  if (!event.target.closest(".title button")) choose(appOf(event.target));
+}, true);
+$("desktop").addEventListener("focusin", event => {
+  if (!event.target.matches(":focus-visible")) return;
+  // Blood may be painting. It cannot be called again before it is done.
+  queueMicrotask(() => { if (!holding && document.activeElement === event.target) choose(appOf(event.target)); });
 });
 
 // Painting. Every room and person has an ID of its own, so the drafts of two communities cannot meet.
@@ -361,7 +382,7 @@ function paint(pane, html) {
   const focused = active && spotOf(active);
   // Keep the control under the pointer and let an in-flight beat finish
   // when several replies arrive together or the chart rolls over.
-  if (el.id === "dock" && el.firstElementChild?.matches(".pulse")) {
+  if (el.id === "app-Pulse" && el.firstElementChild?.matches(".pulse")) {
     const fragment = document.createElement("template");
     fragment.innerHTML = html;
     const next = fragment.content.querySelector(".pulse");
@@ -393,7 +414,6 @@ function paint(pane, html) {
   const peer = thread && el.querySelector("ol")?.dataset.peer;
   const atEnd = thread && nearEnd(el);
 
-  if (el === titlebar) centerWindow();
   const menuOpen = $("me")?.open;
   el.innerHTML = html;
   if (el.id === "account" && $("me")) $("me").open = !!menuOpen;
@@ -402,7 +422,7 @@ function paint(pane, html) {
   const draft = el.querySelector("form") && drafts.get(el.querySelector("form").dataset.peer);
   if (draft) $("text").value = draft;
   for (const box of el.querySelectorAll("[data-draft]")) box.value = drafts.get("poll/" + box.dataset.draft) ?? box.value;
-  if (el.id === "dock") {
+  if (el.id === "app-Files") {
     if (previousPreview && previousPreview.dataset.key === $("file-preview")?.dataset.key) {
       $("file-preview").replaceWith(previousPreview);
       $("file-info").closest("details").replaceWith(previousDetails);
@@ -412,10 +432,10 @@ function paint(pane, html) {
     }
     if (editing && $("file-value") && editMode === el.querySelector(".file-editor")?.dataset.mode) $("file-value").value = editing.value;
   }
-  if (el === titlebar || el.id === "dock") wireExplorer();
+  if (el.id === "windows" || el.id === "app-Files") wireExplorer();
   // What had the focus may be gone: a file was accepted, or its details closed.
   if (active) land(active,focused,row < 0 ? "" : [...el.querySelectorAll(".drop")].slice(0,row+1).at(-1),el.id === "alerts" ? "#alertsTitle" : "",editMode ? "[data-act=files-edit][data-arg=" + editMode + "]" : "",chosen,
-    el.id === "account" ? "#me > summary" : "",el.id === "dock" ? ".crumbs button:last-child" : "",el.id === "thread" ? el : "","#titlebar");
+    el.id === "account" ? "#me > summary" : "",el.id === "app-Files" ? ".crumbs button:last-child" : "",el.id === "thread" ? el : "","#titlebar");
   if (caret !== null) $("file-search")?.setSelectionRange(caret, caret);
   if (thread && (atEnd || peer !== el.querySelector("ol")?.dataset.peer)) toNewest();
 }
@@ -547,8 +567,9 @@ function showHome(home) {
   front = home;
   tab = home.tab;
   home.show();
-  centerWindow();
+  letGo(false);
   if (tab) call("app_show",tab);
+  measure();
 }
 
 function stamp(time) {
@@ -776,7 +797,7 @@ document.addEventListener("click", (event) => {
   const button = event.target.closest("[data-act]");
   if (!button) return;
   if (id === "alertSettings") $("alerts").hidePopover();
-  const before = titlebar.firstElementChild;
+  const before = frontApp();
   const action = button.dataset.act;
   if (action === "poll-close") clearPoll();
   if (action === "outside-on") return allowNotifications(tab).catch(crash);
@@ -792,15 +813,12 @@ document.addEventListener("click", (event) => {
   if (action === "poll-open") $("question")?.focus();
   if (action === "poll-close") $("poll-open")?.focus();
   if (action === "files-cancel") $("choose-file")?.focus();
-  if (before !== titlebar.firstElementChild) {
-    if (titlebar.firstElementChild) {
-      titlebar.focus({preventScroll:true});
-      if (titlebar.firstElementChild.dataset.app === "Chat") toNewest();
-    } else {
-      const app = before?.dataset.app;
-      const launcher = $("nav-" + ({Chat:"chat",Directory:"directory"}[app] ?? app));
-      (launcher ?? $("nav-chat"))?.focus();
-    }
+  const now = frontApp();
+  if (now && now !== before) {
+    $("titlebar").focus({preventScroll:true});
+    if (now === "Chat") toNewest();
+  } else if (before && !now) {
+    land("#nav-" + ({Chat:"chat",Directory:"directory"}[before] ?? before),"#nav-chat");
   }
   if (action === "files-open") land(".inspector .primary");
   if (action === "talk") $("text")?.focus();
@@ -827,6 +845,12 @@ document.addEventListener("input", event => {
   if (event.target.id === "file-search" && !event.isComposing) act("files-search", event.target.value);
 });
 document.addEventListener("keydown", (event) => {
+  if (event.target.id === "titlebar" && event.key.startsWith("Arrow") && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    const app = appOf(event.target);
+    if (call("app_nudge",tab,utf8.encode(app),utf8.encode(event.key),Number(event.shiftKey),...boundsOf(app))) event.preventDefault();
+    return;
+  }
+  if (event.key === "Escape" && holding) return letGo(false);
   if (event.target.closest?.(".ask")) {
     if (event.key === "Escape") $("poll-close").click();
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing && !event.target.closest("button")) {

@@ -1,0 +1,345 @@
+/// Two models of the desktop, each replayed against the real shell through the buttons and the style sheet it draws.
+/// `StackRule` says which windows lie where and which has the focus. `YardLimits` says where a window may be: it walks
+/// one cell at a time and stops at the first obstacle, where the shell computes the place at once.
+namespace arterial.web
+
+/// `over` lists what is on screen, the topmost last. `small` lists what is minimized. `front` is empty for the desktop.
+@derive(Eq, Hash, Show)
+struct Stack { over: Vec<str>, small: Vec<str>, front: str }
+
+struct StackRule { apps: Vec<str> }
+
+fn but(list: Vec<str>, name: str) -> Vec<str> { [n.clone() for n in list if n != name] }
+
+impl verify.Named<str> for StackRule {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+impl verify.Model<Stack, str> for StackRule {
+    fn init(_m: Self, mut out: Vec<Stack>) { out.push(Stack { over: [], small: [], front: "" }) }
+    fn actions(m: Self, s: Stack, mut out: Vec<str>) {
+        for n in m.apps { out.push("open $n") }
+        for n in s.over { for verb in ["front", "minimize", "close"] { out.push("$verb $n") } }
+        out.push("home")
+        out.push("unlock")
+    }
+    fn step(_m: Self, s: Stack, a: str) -> Option<Stack> {
+        if a == "unlock" { return .Some(Stack { over: [], small: [], front: "" }) }
+        let small = s.small.clone()
+        if a == "home" {
+            for n in s.over { small.push(n.clone()) }
+            small.sort()
+            return .Some(Stack { over: [], small, front: "" })
+        }
+        let (verb, name) = (a.split(" ")[0].clone(), a.split(" ")[1].clone())
+        let over = but(s.over, name)
+        small = but(small, name)
+        if verb == "open" || verb == "front" { over.push(name.clone()); return .Some(Stack { over, small, front: name }) }
+        if verb == "minimize" { small.push(name.clone()); small.sort() }
+        // Nothing else gets the focus: a conversation that nobody chose would count as read.
+        .Some(Stack { over, small, front: if s.front == name { "" } else { s.front.clone() } })
+    }
+}
+
+struct StackCheck { bench: Bench, shell: Shell, slip: str }
+
+/// What the sheet says about one window, or nothing if it is hidden.
+fn laid(sheet: str, name: str) -> str {
+    let parts = sheet.split("[data-window=$name]{")
+    if parts.len() != 2 { return "" }
+    let how = parts[1].split("}")[0].clone()
+    if how.contains("display:none") { "" } else { how }
+}
+
+impl verify.Sut<Stack, str> for StackCheck {
+    fn reset(mut t: Self) {
+        t.bench = Bench.new()
+        let .Some(s) = (try t.bench.joined("Grace")).ok() else { assert false; return }
+        t.shell = s
+    }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        if a == "unlock" {
+            let .Some(s) = (try t.bench.start("")).ok() else { assert false; return }
+            t.shell = s
+            return
+        }
+        let event = act("home", "")
+        if a != "home" {
+            let (verb, name) = (a.split(" ")[0].clone(), a.split(" ")[1].clone())
+            let app = Program.named(name) ?? .Chat
+            if verb == "open" {
+                event = match app { .Chat => act("show", "chat"), .Directory => act("show", "directory"), _ => act("dock", name) }
+            } else if verb == "front" { event = act("window", a) }
+            else {
+                // Press the button as drawn.
+                let arg = if t.shell.front.program() == .Some(app) { verb.clone() } else { a.clone() }
+                assert t.shell.render(.Title(app)).contains("data-act='window' data-arg='$arg'")
+                if t.slip == "keeps" && verb == "close" { arg = arg.replace("close", "minimize") }
+                event = act("window", arg)
+            }
+            if t.slip == "flat" && verb == "front" { return }
+        }
+        assert (try t.bench.send(mut t.shell, event)).is_ok()
+        if t.slip == "next" && t.shell.front is .Desktop && t.shell.screen.showing(.Files) is .Open { t.shell.bring(.Files) }
+    }
+    fn observe(t: Self) -> Stack {
+        let s = t.shell
+        let sheet = s.render(.Windows)
+        let seen = Stack { over: [], small: [], front: "" }
+        for z in 1..9 { for p in PROGRAMS { if laid(sheet, p.label()).contains("z-index:$z") { seen.over.push(p.label()) } } }
+        assert sheet.contains("#desktop{display:none}") == seen.over.is_empty()
+        for p in PROGRAMS {
+            let name = p.label()
+            let title = s.render(.Title(p))
+            let shown = seen.over.contains(name)
+            assert shown == title.contains("data-app='$name'")
+            if title.contains("id='titlebar'") { assert seen.front == ""; seen.front = name.clone() }
+            let full = !s.render(.Inside(p)).is_empty()
+            if s.screen.showing(p) is .Minimized { seen.small.push(name.clone()) }
+            // Closing gives up the contents. Minimizing keeps them, but Pulse has nothing to keep.
+            if p is .Directory | .Files | .Settings { assert full == (shown || seen.small.contains(name)) }
+            if p is .Pulse { assert full == shown }
+            if !(p is .Pulse) {
+                let button = s.render(.Nav).split("data-arg='${if p is .Chat { "chat" } else if p is .Directory { "directory" } else { name.clone() }}'")[1].split(">")[0].clone()
+                assert button.contains("data-open='open'") == shown && button.contains("data-open='minimized'") == seen.small.contains(name)
+            }
+        }
+        assert s.render(.Nav).contains("data-front='${if seen.front == "" { "Desktop" } else { seen.front.clone() }}'")
+        seen.small.sort()
+        seen
+    }
+}
+
+test "windows lie in the order they were chosen, and putting one away gives the focus to no other" {
+    for apps in [["Chat", "Files", "Settings"], ["Directory", "Files", "Pulse"]] {
+        let spec = verify.spec<StackRule, Stack, str>(StackRule { apps: [a.clone() for a in apps] })
+        let space = spec.explore(.{ name: "stack", deadlock: true })
+        // 8, 24, 24 and 6 with none, one, two or three on screen. With all three there, one was just chosen.
+        assert space.states_len() == 62
+        let bench = Bench.new()
+        let t = StackCheck { bench, shell: bench.joined("Grace")?, slip: "" }
+        spec.try_conform(space, mut t, .{ name: "stack" }).assert_proved()
+        for slip in ["keeps", "flat", "next"] {
+            t.slip = slip.clone()
+            verify.breaks(slip, spec.try_conform(space, mut t, .{ name: "stack" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+        }
+    }
+}
+
+const YARD_CELL: i64 = 40
+
+/// In cells. The window may shrink to 8 by 6.
+@derive(Copy, Eq, Hash, Show)
+struct Lot { x: i64, y: i64, w: i64, h: i64 }
+
+@derive(Copy, Eq, Hash, Show)
+enum Yardage { Wide, Low, Phone }
+
+/// `kept` is what the member chose, and `seen` where that is drawn now: nowhere if the style is not the member's.
+@derive(Copy, Eq, Hash, Show)
+struct Plot { kept: Option<Lot>, on: Yardage, full: bool, seen: Option<Lot> }
+
+fn yard(on: Yardage) -> (i64, i64) { match on { .Wide => (25i64, 15i64), .Low => (14i64, 10i64), .Phone => (9i64, 16i64) } }
+
+/// Where a window without a place is found by the page.
+fn middle(on: Yardage) -> Lot { if on is .Wide { Lot { x: 4, y: 2, w: 16, h: 10 } } else { Lot { x: 0, y: 0, w: 14, h: 10 } } }
+
+fn settle(p: Lot, on: Yardage) -> Lot {
+    let (w, h) = yard(on)
+    let q = p
+    while q.w > w { q.w -= 1 }
+    while q.h > h { q.h -= 1 }
+    while q.x + q.w > w { q.x -= 1 }
+    while q.y + q.h > h { q.y -= 1 }
+    q
+}
+
+fn has_room(p: Lot, on: Yardage) -> bool {
+    let (w, h) = yard(on)
+    p.x >= 0 && p.y >= 0 && p.x + p.w <= w && p.y + p.h <= h && p.w >= 8 && p.h >= 6
+}
+
+/// One cell along each axis at a time, for as long as there is room.
+fn walk(p: Lot, edge: str, dx: i64, dy: i64, on: Yardage) -> Lot {
+    let q = p
+    for _ in 0..40 {
+        for axis in 0..2 {
+            let far = if axis == 0 { if edge == "move" { q.x - p.x } else if edge.contains("e") { q.w - p.w } else { q.x - p.x } }
+                else { if edge == "move" { q.y - p.y } else if edge.contains("s") { q.h - p.h } else { q.y - p.y } }
+            let want = if axis == 0 { dx } else { dy }
+            if far == want { continue }
+            let one: i64 = if want > 0 { 1 } else { -1 }
+            let r = q
+            if axis == 0 {
+                if edge == "move" { r.x += one }
+                else if edge.contains("e") { r.w += one }
+                else if edge.contains("w") { r.x += one; r.w -= one }
+            } else {
+                if edge == "move" { r.y += one }
+                else if edge.contains("s") { r.h += one }
+                else if edge.contains("n") { r.y += one; r.h -= one }
+            }
+            if has_room(r, on) { q = r }
+        }
+    }
+    q
+}
+
+fn pull(a: str) -> Option<(str, i64, i64)> {
+    match a {
+        "left" => .Some(("move", -7, 0)), "far" => .Some(("move", 60, 60)), "back" => .Some(("move", -60, -60))
+        "grow" => .Some(("se", 9, 9)), "shrink" => .Some(("se", -30, -30))
+        _ => .None
+    }
+}
+
+@derive(Copy)
+struct YardLimits {}
+
+impl verify.Named<str> for YardLimits {
+    fn action_name(_m: Self, a: str) -> str { a.clone() }
+}
+impl verify.Model<Plot, str> for YardLimits {
+    fn init(_m: Self, mut out: Vec<Plot>) { out.push(Plot { kept: .None, on: .Wide, full: false, seen: .None }) }
+    fn actions(_m: Self, _s: Plot, mut out: Vec<str>) {
+        for a in ["left", "far", "back", "grow", "shrink", "tremble", "cancel", "maximize", "wide", "low", "phone", "reload"] { out.push(a.clone()) }
+    }
+    fn step(_m: Self, s: Plot, a: str) -> Option<Plot> {
+        let n = s
+        match a {
+            "wide" => n.on = .Wide
+            "low" => n.on = .Low
+            "phone" => n.on = .Phone
+            "maximize" => n.full = !n.full
+            _ => if pull(a) is .Some((edge, dx, dy)) && !(s.on is .Phone) && !s.full {
+                n.kept = .Some(walk(s.seen ?? middle(s.on), edge, dx, dy, s.on))
+            }
+        }
+        n.seen = if n.on is .Phone || n.full { .None } else if n.kept is .Some(p) { .Some(settle(p, n.on)) } else { .None }
+        .Some(n)
+    }
+}
+
+struct YardCheck { bench: Bench, shell: Shell, on: Yardage, slip: str }
+
+fn pixels_after(how: str, before: str, after: str) -> i64 {
+    let parts = how.split(before)
+    if parts.len() != 2 { return -1 }
+    let n: Option<i64> = try std.num.parse_i64(parts[1].split(after)[0])
+    n ?? -1
+}
+
+fn cells(p: Bounds) -> Lot { Lot { x: p.x / YARD_CELL, y: p.y / YARD_CELL, w: p.w / YARD_CELL, h: p.h / YARD_CELL } }
+fn pixels(p: Lot) -> Bounds { Bounds { x: p.x * YARD_CELL, y: p.y * YARD_CELL, w: p.w * YARD_CELL, h: p.h * YARD_CELL } }
+
+fn YardCheck.measure(mut t: YardCheck) {
+    let (w, h) = if t.slip == "free" { (1000i64, 1000i64) } else { yard(t.on) }
+    t.shell.screen.measure(w * YARD_CELL, h * YARD_CELL, t.on is .Phone && t.slip != "phone")
+}
+
+fn YardCheck.found(t: YardCheck) -> Option<Lot> {
+    let how = laid(t.shell.render(.Windows), "Files")
+    if !how.contains("left:") { return .None }
+    .Some(cells(Bounds { x: pixels_after(how, "left:", "px"), y: pixels_after(how, "top:", "px"), w: pixels_after(how, "width:", "px"), h: pixels_after(how, ";height:", "px") }))
+}
+
+impl verify.Sut<Plot, str> for YardCheck {
+    fn reset(mut t: Self) {
+        // One bench for thousands of walks. What an earlier one saved has to go.
+        provide { arterial.port.Store.InMemory(t.bench.store) } { for key in ["windows", "desk"] { assert (try arterial.port.Store.remove(key)).is_ok() } }
+        t.on = .Wide
+        let .Some(s) = (try t.bench.start("")).ok() else { assert false; return }
+        t.shell = s
+        t.measure()
+        assert (try t.bench.send(mut t.shell, act("dock", "Files"))).is_ok()
+    }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        match a {
+            "wide" | "low" | "phone" => { t.on = if a == "wide" { .Wide } else if a == "low" { .Low } else { .Phone }; t.measure() }
+            "maximize" => assert (try t.bench.send(mut t.shell, act("window", "resize"))).is_ok()
+            "reload" => {
+                let .Some(s) = (try t.bench.start("")).ok() else { assert false; return }
+                t.shell = s
+                if t.slip == "forget" { t.shell.screen = Screen {} }
+                t.measure()
+                assert (try t.bench.send(mut t.shell, act("dock", "Files"))).is_ok()
+            }
+            _ => {
+                let at = pixels(t.found() ?? middle(t.on))
+                let (edge, dx, dy) = pull(a) ?? ("move", 5, 5)
+                let held = t.shell.screen.grab(.Files, edge, 100, 50, at)
+                assert held == (t.slip == "phone" && t.on is .Phone || !(t.on is .Phone)) || t.shell.screen.wide(.Files)
+                if a == "tremble" { t.shell.screen.drag(103, 48) }
+                else {
+                    // Out past the end and back again: only where the hand stops counts.
+                    t.shell.screen.drag(100 + 900, 50 - 700)
+                    t.shell.screen.drag(100 + dx * YARD_CELL, 50 + dy * YARD_CELL)
+                }
+                t.shell.screen.drop(a != "cancel" || t.slip == "stays")
+                provide { arterial.port.Store.InMemory(t.bench.store) } { assert (try t.shell.save_windows()).is_ok() }
+            }
+        }
+    }
+    fn observe(t: Self) -> Plot {
+        let kept = t.shell.screen.keep()
+        assert kept.len() == 1
+        let how = laid(t.shell.render(.Windows), "Files")
+        assert how.contains("calc(100% - 24px)") == (kept[0].wide && !(t.on is .Phone))
+        Plot { kept: if kept[0].place is .Some(p) { .Some(cells(p)) } else { .None }, on: t.on, full: kept[0].wide, seen: t.found() }
+    }
+}
+
+test "every edge pulled any way stops where a walk would, and leaves the far edge alone" {
+    for on in [Yardage.Wide, .Low] {
+        for from in [middle(on), Lot { x: 0, y: 0, w: 8, h: 6 }, Lot { x: 5, y: 3, w: 9, h: 7 }] {
+            for edge in ["move", "n", "ne", "e", "se", "s", "sw", "w", "nw"] {
+                for dx in [-26i64, -9, -5, -1, 0, 1, 5, 9, 26] {
+                    for dy in [-17i64, -4, 0, 3, 17] {
+                        let s = Screen {}
+                        s.raise(.Files, false)
+                        let (w, h) = yard(on)
+                        s.measure(w * YARD_CELL, h * YARD_CELL, false)
+                        assert s.grab(.Files, edge, 0, 0, pixels(from))
+                        s.drag(dx * YARD_CELL, dy * YARD_CELL)
+                        s.drop(true)
+                        let got = s.keep()[0].place
+                        // A pull along an edge moves nothing that way, but the hand has moved, so the window has a place.
+                        if dx == 0 && dy == 0 { assert got.is_none() }
+                        else { assert got == .Some(pixels(walk(from, edge, dx, dy, on))) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "the arrow keys move and size a window, and other keys are left to the page" {
+    let s = Screen {}
+    let at = Bounds { x: 100, y: 100, w: 400, h: 300 }
+    s.raise(.Pulse, false)
+    assert !s.nudge(.Pulse, "ArrowLeft", false, at)
+    s.measure(1000, 600, false)
+    assert s.nudge(.Pulse, "ArrowLeft", false, at) && s.keep()[0].place == .Some(Bounds { x: 76, ..at })
+    assert s.nudge(.Pulse, "ArrowDown", true, at) && s.keep()[0].place == .Some(Bounds { h: 324, ..at })
+    assert !s.nudge(.Pulse, "Tab", false, at) && !s.nudge(.Files, "ArrowLeft", false, at)
+}
+
+test "saved places that cannot be read leave the windows in the middle and the profile open" {
+    let b = Bench.new()
+    let _ = b.joined("Grace")?
+    provide { arterial.port.Store.InMemory(b.store) } { assert (try arterial.port.Store.put("windows", b"\xff\xff\xff")).is_ok() }
+    let s = b.start("")?
+    assert s.is_joined() && s.screen.keep().is_empty()
+}
+
+test "a window stays on the desktop, comes back from a phone and a reload, and only the hand moves it" {
+    let spec = verify.spec<YardLimits, Plot, str>(YardLimits {})
+    let space = spec.explore(.{ name: "yard", deadlock: true })
+    assert space.states_len() == 2610
+    let bench = Bench.new()
+    let t = YardCheck { bench, shell: bench.joined("Grace")?, on: .Wide, slip: "" }
+    spec.try_conform(space, mut t, .{ name: "yard" }).assert_proved()
+    for slip in ["free", "phone", "forget", "stays"] {
+        t.slip = slip.clone()
+        verify.breaks(slip, spec.try_conform(space, mut t, .{ name: "yard" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

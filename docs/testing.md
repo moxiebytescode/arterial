@@ -40,6 +40,17 @@ blood=.toolchain/blood-0.0.24/blood
 
 ### Exhaustive checks
 
+- **Windows** in `web/windows_tests.blood`. Two models, each replayed through the buttons and the style sheet the
+  real shell draws. The first follows three of the five apps through open, focus, minimize, close and the desktop button, in all
+  62 states and for two choices of three apps. It says which windows lie where, which has the focus and what the
+  dock marks. Broken copies keep a closed window, ignore a press on a window behind, or hand the focus to the
+  next window. The second puts one window on a coarse grid and walks it one cell at a time until something stops it. The
+  shell computes the same place at once. It covers moving, sizing, maximizing, a smaller and larger browser
+  window, a phone and a reload, in 2,610 states. Broken copies leave the desktop, use the place on a phone,
+  forget it, or keep it from the browser window. Another test pulls all eight edges every way. Three apps are
+  enough to see an order, but all five together are not explored. `e2e/windows.blood` (`windows`, in Chrome and
+  Firefox) uses a real pointer and keys, and checks that Close empties every app and Minimize keeps its contents. Six
+  broken copies of the page are caught. Not covered: touch dragging, and placement after a switch of community.
 - **Live updates** in `web/updates_tests.blood`, `web/releases_tests.blood`, `web/release_site_tests.blood`
   and `view/migration_tests.blood`. A model that knows only numbers follows checks, late and forged answers,
   damaged files, releases that fail to start, to take the state or to draw, Tor profiles and restarts. It is
@@ -450,7 +461,7 @@ Run `onion` and `alerts` in full headless Chrome as well as the headless shell w
 by wheel. Full Chrome can pause animation frames and wheel input in a hidden tab. Keep the tab hidden for the checks
 that exercise notifications while the user is away.
 
-The window and community access models in `web/web_tests.blood` and the approval model in
+The model of the app in front and the community access model in `web/web_tests.blood` and the approval model in
 `web/device_link_tests.blood` cover the underlying actions. For placement, the three-state Blood model
 in `e2e/panels.blood` covers raising and lowering the keyboard and turning the phone to landscape and
 back. Chrome’s `switching` scenario exercises these four transitions on Help, Add a community, Connections

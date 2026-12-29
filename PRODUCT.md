@@ -12,7 +12,7 @@ People in small private communities who want a desktop inside an ordinary browse
 
 ## Purpose
 
-Unlock once to reach a desktop with labeled apps in the dock. People need to recognize what each app does, open one directly, and get back to the desktop. Chat connects rooms and direct conversations, and a room can vote on a poll. Directory lets members opt in to listing a profile. Files organizes personal files and shared attachments and supplies the Chat file picker. Pulse opens from the heartbeat in the system bar and shows delivery activity. The bell lists new messages, offers, polls and ended downloads, and each one leads to its place without acting for the person. Settings controls motion, turns on browser notifications and shows workspace details.
+Unlock once to reach a desktop with labeled apps in the dock. People need to recognize what each app does, open one directly, keep several open side by side, and get back to the desktop. Chat connects rooms and direct conversations, and a room can vote on a poll. Directory lets members opt in to listing a profile. Files organizes personal files and shared attachments and supplies the Chat file picker. Pulse opens from the heartbeat in the system bar and shows delivery activity. The bell lists new messages, offers, polls and ended downloads, and each one leads to its place without acting for the person. Settings controls motion, turns on browser notifications and shows workspace details.
 
 ## Constraints
 

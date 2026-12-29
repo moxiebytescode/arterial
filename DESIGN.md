@@ -108,13 +108,13 @@ components:
 
 Arterial borrows the look of [blood-lang.org](https://blood-lang.org): near-black paper, one red ink, halftone dots, square corners and one monospace face. A dotted drop with a heartbeat cut through it hangs at the right of the wallpaper. The desktop stays clear between the system bar and the dock.
 
-Opening an app brings up one opaque window. The app keeps its icon in the title bar and its place in the dock. Workspace identity and connection controls stay above the window.
+Each app opens in its own opaque window. Several can stand open, and the last one used is in front. The app keeps its icon in the title bar and its place in the dock. Workspace identity and connection controls stay above the window.
 
 **Key Characteristics:**
 
 - Black, paper white and red. No other hue
 - One illustrated icon, name and plain-language purpose per app
-- A centered dock with a red rule under the current app
+- A centered dock with a red rule under the app in front
 - Solid reading surfaces and brief, optional motion
 
 ## Colors
@@ -149,7 +149,7 @@ Use OpenMono Kinky for controls and reading, and OpenMono Cond in capitals for f
 
 ## Layout
 
-Use four rows in a full-height viewport (100dvh). The system bar and dock size to their contents. The remaining row shows the wallpaper or the open window. Scroll long lists and window contents inside that row.
+Use four rows in a full-height viewport (100dvh). The system bar and dock size to their contents. The remaining row shows the wallpaper and the open windows. Scroll long lists and window contents inside that row.
 
 Use small gaps for related controls, 16px around groups and 20px along the sides of a conversation. Utilities use 26px by 32px padding.
 
@@ -163,6 +163,8 @@ With two or more communities, a list of them takes a 184px column on the left. A
 | Settings | Up to 610px or 96% | One scrolling column |
 | Directory | Up to 760px or 96% | Profile listing control above member rows |
 | Chat | Up to 1080px or 96% | 248px conversation list beside a flexible thread |
+
+These are the sizes a window opens at. It opens in the middle, a step lower and to the right for each window already there. Moved and resized windows stay whole inside the row between the bar and the dock, and no smaller than 320 by 240px. A phone, up to 720px wide or a touch screen up to 500px high, shows only the app in front, over the whole row.
 
 At 950px wide and below, hide the clock and extra brand label. At 720px and below, keep the system bar on one row and give the app the available height. At 420px and below, the community name takes the place of the mark and may use two small lines, so that every button keeps its place and size. Show the conversation list or thread with a back control. At 420px and below, stack the creation fields. Short screens compact the shelf at 790px high and again at 530px.
 
@@ -184,9 +186,9 @@ Corners are square everywhere. Draw icons for Arterial in its 64-unit SVG view b
 
 ## Components
 
-**Dock.** Render the app list in `web/render.blood`. Use the same SVG from `web/host/index.html` in the dock and title bar. The dock adds a 14px by 3px underline to the current launcher. Locked launchers dim to 64% opacity. Show desktop sits before the available apps.
+**Dock.** Render the app list in `web/render.blood`. Use the same SVG from `web/host/index.html` in the dock and title bar. A mark under the icon tells the state: a 34px red rule for the app in front, a 14px gray one for an open window behind it and a 5px gray dot for a minimized one. The accessible name says the same in words. Locked launchers dim to 64% opacity. Show desktop sits before the available apps.
 
-**System bar and window.** The bar holds the community name, then icon buttons for connection, Tor, connections, lock, help, notifications and the member menu. Invitations live in Chat and Directory. The connection and Tor icons change shape with their state, and every icon button carries its state in its accessible name and tooltip. The member menu at the right edge shows the name and leads to the Directory listing, Settings, **Add a community**, profile help and, for a profile that opens with a passkey or security key, **Unlock keys**. The title bar puts minimize, resize and close after the app name. Hide resize on small screens. Close turns red on hover.
+**System bar and window.** The bar holds the community name, then icon buttons for connection, Tor, connections, lock, help, notifications and the member menu. Invitations live in Chat and Directory. The connection and Tor icons change shape with their state, and every icon button carries its state in its accessible name and tooltip. The member menu at the right edge shows the name and leads to the Directory listing, Settings, **Add a community**, profile help and, for a profile that opens with a passkey or security key, **Unlock keys**. The title bar puts minimize, resize and close after the app name. Resize shows two sheets while the window is maximized. A window behind the front one has dimmer title text, and its buttons name their app to screen readers. Drag the title bar to move a window and any edge or corner to resize it. Arrow keys on the title bar move it by 24px, and with Shift they resize it. Hide minimize and resize on phones. Close turns red on hover.
 
 **Buttons and fields.** A stamp brightens on hover. A secondary action has a 1px border and fills with a warm gray on hover. Keyboard focus uses a 2px accent outline offset by 2px, flush against textareas. Profile access sets Create, Join and Unlock as tabs and underlines the pressed choice in red. Put labels above fields and errors beside the affected task. A refused form moves the focus to the first field still empty. When a control disappears, the focus goes to what replaced it or to what opened the dialog.
 

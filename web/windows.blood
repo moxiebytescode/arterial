@@ -1,0 +1,205 @@
+/// The windows of the apps: which are on screen, how they lie over each other, and where. The page measures, sends
+/// what the hand and the keyboard do, and applies the style that `Screen.style` writes. It decides none of this.
+namespace arterial.web
+
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub enum Program { Chat, Directory, Files, Pulse, Settings }
+
+pub const PROGRAMS: [Program; 5] = [.Chat, .Directory, .Files, .Pulse, .Settings]
+
+pub fn Program.label(p: Program) -> str {
+    match p { .Chat => "Chat", .Directory => "Directory", .Files => "Files", .Pulse => "Pulse", .Settings => "Settings" }
+}
+
+pub fn Program.named(name: str) -> Option<Program> {
+    for p in PROGRAMS { if p.label() == name { return .Some(p) } }
+    .None
+}
+
+/// A place on the desktop in pixels, between the system bar and the dock.
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub struct Bounds { pub x: i64, pub y: i64, pub w: i64, pub h: i64 }
+
+/// A window is never smaller than this, unless the desktop is.
+pub const LEAST_WIDTH: i64 = 320
+pub const LEAST_HEIGHT: i64 = 240
+
+/// A hand that rests on a title bar trembles. Below this it moves nothing.
+priv const STILL: i64 = 4
+priv const NUDGE: i64 = 24
+
+priv fn bound(v: i64, low: i64, high: i64) -> i64 { std.num.max(low, std.num.min(v, high)) }
+
+/// The nearest place that is wholly on a desktop of this size.
+priv fn Bounds.within(p: Bounds, width: i64, height: i64) -> Bounds {
+    let w = bound(p.w, std.num.min(LEAST_WIDTH, width), width)
+    let h = bound(p.h, std.num.min(LEAST_HEIGHT, height), height)
+    Bounds { x: bound(p.x, 0, width - w), y: bound(p.y, 0, height - h), w, h }
+}
+
+/// A minimized window keeps its contents. A closed one gives them up. Both keep their place.
+@derive(Copy, Eq, Hash, Show)
+pub enum Showing { Closed, Minimized, Open }
+
+@derive(Copy)
+priv struct AppWindow {
+    app: Program, showing: Showing = .Closed, wide: bool, place: Option<Bounds> = .None
+    /// How far a window without a place of its own sits from the middle, so that the title bar under it stays in reach.
+    step: u64 = 0
+}
+
+/// What is saved with the profile. Every unlock starts at a clear desktop, so this does not say what was open.
+@derive(Copy, Eq, bind.Pack)
+pub struct KeptWindow { app: Program, wide: bool, place: Option<Bounds> }
+
+/// A press on a title bar (`move`) or on an edge, named by compass points such as `se`.
+priv struct Grip { app: Program, edge: str, x: i64, y: i64, from: Bounds, before: Option<Bounds>, moved: bool = false }
+
+pub struct Screen {
+    width: i64 = 0
+    height: i64 = 0
+    /// A phone shows the app in front alone, over the whole screen.
+    phone: bool = false
+    /// Only the apps opened so far. The last one lies on top.
+    windows: Vec<AppWindow> = []
+    grip: Option<Grip> = .None
+}
+
+pub fn Screen.restore(kept: Vec<KeptWindow>) -> Screen {
+    let windows: Vec<AppWindow> = []
+    for k in kept { if !windows.any({ w => w.app == k.app }) { windows.push(AppWindow { app: k.app, wide: k.wide, place: k.place }) } }
+    Screen { windows }
+}
+
+pub fn Screen.keep(s: Screen) -> Vec<KeptWindow> {
+    // In a fixed order, so that bringing a window forward is nothing to save.
+    let out: Vec<KeptWindow> = []
+    for app in PROGRAMS { if s.find(app) is .Some(w) { out.push(KeptWindow { app, wide: w.wide, place: w.place }) } }
+    out
+}
+
+priv fn Screen.find(s: Screen, app: Program) -> Option<AppWindow> { s.windows.find({ w => w.app == app }) }
+
+pub fn Screen.showing(s: Screen, app: Program) -> Showing { if s.find(app) is .Some(w) { w.showing } else { .Closed } }
+
+pub fn Screen.wide(s: Screen, app: Program) -> bool { if s.find(app) is .Some(w) { w.wide } else { false } }
+
+pub fn Screen.measure(mut s: Screen, width: i64, height: i64, phone: bool) {
+    s.width = std.num.max(width, 0)
+    s.height = std.num.max(height, 0)
+    if phone { s.drop(false) }
+    s.phone = phone
+}
+
+/// Puts a window on top, opening it if need be. `wide` is for one that has never been open.
+pub fn Screen.raise(mut s: Screen, app: Program, wide: bool) {
+    let w = AppWindow { app, wide }
+    if s.windows.find_index({ o => o.app == app }) is .Some(i) {
+        w = s.windows[i]
+        s.windows.retain({ o => o.app != app })
+    }
+    if !(w.showing is .Open) { w.step = s.windows.count({ o => o.showing is .Open }) % 3 }
+    w.showing = .Open
+    s.windows.push(w)
+}
+
+pub fn Screen.put_away(mut s: Screen, app: Program, close: bool) {
+    if s.grip is .Some(g) && g.app == app { s.drop(false) }
+    for w in mut s.windows { if w.app == app { w.showing = if close { .Closed } else { .Minimized } } }
+}
+
+pub fn Screen.clear(mut s: Screen) {
+    s.drop(false)
+    for w in mut s.windows { if w.showing is .Open { w.showing = .Minimized } }
+}
+
+/// Maximizes a window or restores it, and returns which.
+pub fn Screen.resize(mut s: Screen, app: Program) -> bool {
+    for w in mut s.windows { if w.app == app { w.wide = !w.wide; return w.wide } }
+    false
+}
+
+priv fn Screen.put(mut s: Screen, app: Program, place: Option<Bounds>) {
+    for w in mut s.windows { if w.app == app { w.place = place } }
+}
+
+/// Takes hold of a window at `x`, `y`. `at` is where the page found it. False if it cannot be moved.
+pub fn Screen.grab(mut s: Screen, app: Program, edge: str, x: i64, y: i64, at: Bounds) -> bool {
+    s.drop(false)
+    let .Some(w) = s.find(app) else { return false }
+    if s.phone || w.wide || !(w.showing is .Open) || s.width == 0 || s.height == 0 { return false }
+    if !["move", "n", "ne", "e", "se", "s", "sw", "w", "nw"].any({ e => e == edge }) { return false }
+    s.grip = .Some(Grip { app, edge: edge.clone(), x, y, from: at.within(s.width, s.height), before: w.place })
+    true
+}
+
+/// The hand is at `x`, `y` now.
+pub fn Screen.drag(mut s: Screen, x: i64, y: i64) {
+    let .Some(g) = std.mem.replace(mut s.grip, .None) else { return }
+    let (dx, dy) = (x - g.x, y - g.y)
+    if dx >= STILL || dx <= -STILL || dy >= STILL || dy <= -STILL { g.moved = true }
+    if g.moved { s.put(g.app, .Some(stretch(g.from, g.edge, dx, dy, s.width, s.height))) }
+    s.grip = .Some(g)
+}
+
+/// Lets go. Without `keep` the window goes back to where it was.
+pub fn Screen.drop(mut s: Screen, keep: bool) {
+    if std.mem.replace(mut s.grip, .None) is .Some(g) && !keep { s.put(g.app, g.before) }
+}
+
+/// The arrow keys move a window, and with Shift they size it. False if that key or window does neither.
+pub fn Screen.nudge(mut s: Screen, app: Program, key: str, size: bool, at: Bounds) -> bool {
+    let (dx, dy) = match key {
+        "ArrowLeft" => (-NUDGE, 0i64), "ArrowRight" => (NUDGE, 0i64)
+        "ArrowUp" => (0i64, -NUDGE), "ArrowDown" => (0i64, NUDGE)
+        _ => return false
+    }
+    if !s.grab(app, if size { "se" } else { "move" }, 0, 0, at) { return false }
+    s.drag(dx, dy)
+    s.drop(true)
+    true
+}
+
+/// `p` after its `edge` went `dx`, `dy`. The far edge stays where it is, and nothing leaves the desktop.
+priv fn stretch(p: Bounds, edge: str, dx: i64, dy: i64, width: i64, height: i64) -> Bounds {
+    if edge == "move" { return (Bounds { x: p.x + dx, y: p.y + dy, ..p }).within(width, height) }
+    let (x, w) = if edge.contains("e") { (p.x, bound(p.w + dx, std.num.min(LEAST_WIDTH, p.w), width - p.x)) }
+        else if edge.contains("w") {
+            let x = bound(p.x + dx, 0, p.x + p.w - std.num.min(LEAST_WIDTH, p.w))
+            (x, p.x + p.w - x)
+        } else { (p.x, p.w) }
+    let (y, h) = if edge.contains("s") { (p.y, bound(p.h + dy, std.num.min(LEAST_HEIGHT, p.h), height - p.y)) }
+        else if edge.contains("n") {
+            let y = bound(p.y + dy, 0, p.y + p.h - std.num.min(LEAST_HEIGHT, p.h))
+            (y, p.y + p.h - y)
+        } else { (p.y, p.h) }
+    Bounds { x, y, w, h }
+}
+
+/// The style sheet that lays the windows out. style.css gives a window without a place its size in the middle.
+/// Before a workspace is open there is no sheet, and style.css shows the one frame that holds the profile form.
+pub fn Screen.style(s: Screen, front: Option<Program>) -> str {
+    let out = ""
+    let any = false
+    for app in PROGRAMS { if !s.windows.any({ w => w.app == app }) { out.push(rule(app, "display:none")) } }
+    for i in 0..s.windows.len() {
+        let w = s.windows[i]
+        if !(w.showing is .Open) || (s.phone && front != .Some(w.app)) { out.push(rule(w.app, "display:none")); continue }
+        any = true
+        let how = "display:flex;z-index:${i + 1}"
+        if s.phone { out.push(rule(w.app, how)); continue }
+        if w.wide { how.push(";width:calc(100% - 24px);height:calc(100% - 20px);max-height:none") }
+        else if w.place is .Some(place) {
+            let p = if s.width == 0 || s.height == 0 { place } else { place.within(s.width, s.height) }
+            how.push(";top:${p.y}px;left:${p.x}px;right:auto;bottom:auto;width:${p.w}px;height:${p.h}px;max-height:none;margin:0")
+        } else if w.step > 0 {
+            // Twice the distance, because the margins share it. Every size in style.css leaves at least this much room.
+            let far = w.step * 56
+            how.push(";inset:min(${far}px,6%,32px) 0 0 min(${far}px,4%)")
+        }
+        out.push(rule(w.app, how))
+    }
+    if any { out } else { "#desktop{display:none}" }
+}
+
+priv fn rule(app: Program, how: str) -> str { "#desktop [data-window=${app.label()}]{$how}" }
