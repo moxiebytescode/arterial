@@ -118,7 +118,12 @@ async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
     const {binary,data,manifest,offer} = checked;
     const assets = await stageDesktopAssets(data);
     if (assets.status !== "ready") return result("restart-required");
-    let core, committed = false;
+    let core, settled = false;
+    function rollback() {
+      if (settled) return;
+      settled = true;
+      try { assets.rollback(); } finally { core?.rollback?.(); }
+    }
     try {
       if (cancelled()) return result("cancelled");
       core = await stageNativeGeneration(binary);
@@ -136,21 +141,21 @@ async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
               return result("cancelled");
             if (performance.now() >= deadline) return result("busy");
             if (nativeWriterBusy()) return null;
-            if (!core.activate() || !assets.activate()) return result("restart-required");
-            desktopRunning = offer;
-            committed = true;
-            core.finalize?.();
-            assets.finalize?.();
-            return result("updated");
+            // The core can retire its previous memory in a microtask. Reverse
+            // a failed activation before returning from this lock callback.
+            try {
+              if (!core.activate() || !assets.activate()) return result("restart-required");
+              desktopRunning = offer;
+              settled = true;
+              core.finalize?.();
+              assets.finalize?.();
+              return result("updated");
+            } finally { rollback(); }
           });
           if (answer) return answer;
         }
         await new Promise(resolve => setTimeout(resolve,250));
       }
-    } finally {
-      if (!committed) {
-        try { assets.rollback(); } finally { core?.rollback?.(); }
-      }
-    }
+    } finally { rollback(); }
   } catch { return result("failed"); }
 }

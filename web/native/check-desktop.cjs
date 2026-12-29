@@ -67,7 +67,22 @@ async function check() {
   const stage = name => async () => {
     stageCount++;
     if (late && name === "core") writer = true;
-    return {status:"ready",activate() { active.add(name); return !(reject && name === "assets"); },rollback() { active.delete(name); }};
+    let finalized = false, reversed = false;
+    return {
+      status:"ready",
+      activate() {
+        active.add(name);
+        // The native generation can discard the old memory at the first microtask.
+        if (name === "core") queueMicrotask(() => { finalized = true; });
+        if (reject === "throw" && name === "assets") throw Error("late asset rejection");
+        return !(reject && name === "assets");
+      },
+      rollback() {
+        if (reversed) active.add("duplicate rollback");
+        reversed = true;
+        if (!finalized) active.delete(name);
+      }
+    };
   };
   const page = () => Function("env","releaseSite","front","navigator","localStorage","wasm","stageNativeGeneration","stageDesktopAssets","nativeWriterBusy","setTimeout","performance",`
     const text = new TextDecoder(), utf8 = new TextEncoder(), stopped = false;
@@ -132,6 +147,9 @@ async function check() {
   assert.equal(stageCount,0);
   reject = true;
   await ask("restart-required");
+  assert.equal(active.size,0);
+  reject = "throw";
+  await ask("failed");
   assert.equal(active.size,0);
   reject = false;
   await ask("updated");
