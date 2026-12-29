@@ -57,7 +57,7 @@ async function onionLine(derive, side, signal, hear, failed, {again, reach}) {
       if (act === "heard") hear(bytes);
     }
   }
-  line.heard = step;
+  line.heard = line.found = step;
   line.changed.add(up => step(8,up ? 1n : 0n));
   signal.addEventListener("abort",() => {
     client.end();

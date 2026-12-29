@@ -291,7 +291,7 @@ $("shortLink").onclick = async () => {
         Number(/^[a-f0-9]{32}$/.test(request?.challenge)),clock.age(),utf8.encode(code),utf8.encode(torNetwork))) return;
       last = now;
       await send({challenge:request.challenge,code});
-    },done,{reach:on => { $("shortState").textContent = on ? works : "Tor disconnected. Keep this invite open while it reconnects."; }});
+    },done,{reach:on => { $("shortState").textContent = on ? works : "The link cannot be reached right now. Keep this invite open."; }});
     if (signal.aborted) return;
     $("shortValue").value = location.origin + location.pathname + "#live=" + capability.toHex();
     $("shortState").textContent = works;

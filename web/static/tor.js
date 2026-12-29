@@ -6,15 +6,16 @@ const PORT = 80;
 
 // The tab has one Tor client. Opening a saved Tor profile starts it for all its communities.
 // `changed` runs whenever Tor becomes ready or is lost. web/static/peers.js sets `heard(what, line,
-// bytes)`, which gets the events 1 to 5 and 7 of tor/wasm/exports.blood, and 0 once a second.
+// bytes)`, which gets the events 1 to 5 and 7 of tor/wasm/exports.blood, and 0 once a second. `found` gets event 6.
 let torLine = null;
 function newTorLine(carrier) {
-  const line = {up:false,paused:false,carrier,changed:new Set(),heard() {}};
+  const line = {up:false,paused:false,carrier,changed:new Set(),heard() {},found() {}};
   line.client = torClient(torNetwork,carrier,ready => {
     line.up = ready;
     line.paused = false;
     for (const hears of line.changed) hears(ready);
   },(kind,id,data) => {
+    if (kind === 6) return line.found(kind,id,data);
     if (!line.invite?.receive(kind,id,data)) line.heard(kind,id,data);
   }, paused => {
     line.paused = paused;
@@ -144,7 +145,7 @@ function torClient(config, carrier, changed, heard, paused) {
       if (kind === 8) return saveRelayRecord(profile,data).catch(() => {});
       if (kind === 0) return step(2,n);
       if (kind === 4 && !id) return lost();
-      if (kind !== 6) heard(kind,id,data);
+      heard(kind,id,data);
     }
     async function start() {
       // Blood saves the stamp of a descriptor while it runs, so this needs a store that answers at once.
