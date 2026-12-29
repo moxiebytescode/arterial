@@ -148,9 +148,25 @@ Behind the server is `tor/stand`, a stand-in for the bridge. It has the bridge's
 
 The Tor client's memory grows to 19 MB. The tab's process needs up to 60 MB more than before. The longest pause of the page is 0.14 s, or 0.9 s with the slower processor, while it checks the list. How fast real volunteers are is not known.
 
+- The client requests the bridge description (when applicable), authority certificates and consensus on separate streams of the same directory circuit. If the consensus arrives first, only that circuit holds it. The client checks it after the other replies succeed and before requesting microdescriptors. A retry starts with an empty batch. `tor/loading_tests.blood` checks both orders of the certificate and consensus replies, a failed bridge and a deliberately dropped early reply.
 - The client asks for compressed documents. It gives up after a minute in which no document grows, and after ten minutes in any case.
 - An open tab replaces its list once, at a random time as dir-spec says, but in the first half of the time standard Tor allows, because a volunteer can be slow or leave. For a list from 1:00 that is between 2:45 and 3:22. If the bridge has no newer one yet, the client asks again after one to three minutes, then after up to ten. `tor/refresh_tests.blood` checks this.
 - Every visit loads the whole list again. If the page saved it, about 0.9 MB would be left, because the signed list is new every hour and 300 to 650 relays change their details each day. That is not built.
+
+## Measuring startup
+
+With the private Snowflake fixture configured below, run `web/check tor change`. Its two-profile test records time from the Join click to the first broker offer, the first open volunteer channel, the verified directory and the first received chat message. The last time includes browser automation and the sender opening the conversation. The test logs the number of broker requests so a retry is visible. Measurements stay in the test harness.
+
+On 29 December 2026, two fresh Chrome profiles exchanged synthetic messages in each of four public Snowflake runs. The creator was online before Join. Times are seconds from each click. The candidate combines the early offer, overlapping directory requests and interleaved publication. The baseline was the hosted build from `8cfeddb`. A temporary browser driver timed the clicks, the disappearance of the connection screen and the recipient seeing the message. No WebSockets opened during these runs.
+
+| Run order | Create to Tor ready | Join to Tor ready | Join to first delivery | Creator / guest broker attempts |
+| --- | ---: | ---: | ---: | ---: |
+| Candidate | 33.11 | 6.42 | 12.65 | 1 / 1 |
+| Baseline | 20.68 | 26.70 | 68.65 | 2 / 2 |
+| Baseline | 18.69 | 30.23 | 36.77 | 1 / 1 |
+| Candidate | 50.19 | 20.84 | 41.89 | 3 / 1 |
+
+The two comparisons disagree on first delivery, and creator startup took longer in both candidate runs. Different volunteers, retries and relay paths make these observations unsuitable for claiming an end-to-end speedup.
 
 ## First tests on the public network
 

@@ -120,3 +120,88 @@ test "a compressed document is unpacked, and one that is damaged or unpacks to t
     let liar = std.bytes.of_str("$head\r\n\r\ncontent-encoding: deflate\r\n")
     assert unpacked(liar)? == std.bytes.of_str("\r\ncontent-encoding: deflate\r\n")
 }
+
+/// The initial requests share a circuit. A bad consensus cannot be
+/// evaluated until the other replies arrive, regardless of completion order.
+@derive(Copy, Eq, Hash, Show)
+struct DirectoryBatch { remaining: u8, held: bool, rejected: bool }
+
+@derive(Copy)
+struct DirectoryOrder {}
+impl verify.Named<u8> for DirectoryOrder {
+    fn action_name(_m: Self, a: u8) -> str { "reply $a" }
+}
+impl verify.Model<DirectoryBatch, u8> for DirectoryOrder {
+    fn init(_m: Self, mut out: Vec<DirectoryBatch>) {
+        out.push(DirectoryBatch { remaining: 3, held: false, rejected: false })
+    }
+    fn actions(_m: Self, s: DirectoryBatch, mut out: Vec<u8>) {
+        for bit in [1u8, 2] { if s.remaining & bit != 0 { out.push(bit) } }
+    }
+    fn step(_m: Self, s: DirectoryBatch, a: u8) -> Option<DirectoryBatch> {
+        if s.remaining & a == 0 { return .None }
+        let left = s.remaining - a
+        .Some(DirectoryBatch { remaining: left, held: left == 1, rejected: left == 0 })
+    }
+}
+
+struct DirectoryTrial { c: Client, discard_early: bool, rejected: bool }
+impl verify.Sut<DirectoryBatch, u8> for DirectoryTrial {
+    fn reset(mut t: Self) {
+        t.c = ready_fixture()
+        t.c.consensus = .None
+        t.c.tls.stage = .Open
+        t.c.link = .Open
+        t.c.load_directory()
+        t.c.circuits[0].hops.push(Hop.relay(std.rand.stream_bytes(1, 72)))
+        t.rejected = false
+        assert (try t.c.built(0)).is_ok()
+    }
+    fn apply(mut t: Self, bit: u8) fails { verify.Refused } {
+        let job = if bit == 1 { Job.Authorities } else { Job.Consensus }
+        let .Some(i) = t.c.circuits[0].streams.find_index({ s => s.job == job }) else { fail verify.Refused {} }
+        let stream = t.c.circuits[0].streams[i].id
+        t.c.circuits[0].streams[i].body = std.bytes.of_str("HTTP/1.0 200 OK\r\n\r\ninvalid")
+        t.rejected = (try t.c.stream_cell(0, RelayCell { hop: 0, command: 3, stream, data: [], digest: [0; 20] })).is_err()
+        if t.discard_early { t.c.circuits[0].pending_consensus = .None }
+        assert !t.c.is_ready()
+    }
+    fn observe(t: Self) -> DirectoryBatch {
+        let left = 0u8
+        for s in t.c.circuits[0].streams { left |= if s.job is .Authorities { 1u8 } else { 2 } }
+        DirectoryBatch { remaining: left, held: t.c.circuits[0].pending_consensus.is_some(), rejected: t.rejected }
+    }
+}
+
+test "directory requests overlap and validation waits for the authority reply" {
+    let spec = verify.spec<DirectoryOrder, DirectoryBatch, u8>(DirectoryOrder {})
+    let space = spec.explore(.{ name: "directory batch", deadlock: false })
+    assert space.states_len() == 4
+    let t = DirectoryTrial { c: ready_fixture(), discard_early: false, rejected: false }
+    spec.try_conform(space, mut t, .{ name: "directory batch" }).assert_proved()
+    t.discard_early = true
+    verify.breaks("discard a consensus that arrives before the keys", spec.try_conform(space, mut t, .{ name: "directory batch" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "a failed bridge reply discards the entire batch and a retry starts fresh" {
+    let c = ready_fixture()
+    c.config.bridge = .Some([2; 20])
+    c.consensus = .None
+    c.tls.stage = .Open
+    c.link = .Open
+    c.load_directory()
+    c.circuits[0].hops.push(Hop.relay(std.rand.stream_bytes(1, 72)))
+    c.built(0)?
+    assert c.circuits[0].streams.len() == 3
+    for job in [Job.Consensus, .Authorities, .Bridge] {
+        let i = c.circuits[0].streams.find_index({ s => s.job == job }) ?? 99
+        let stream = c.circuits[0].streams[i].id
+        c.circuits[0].streams[i].body = std.bytes.of_str(if job is .Bridge { "HTTP/1.0 503 Busy\r\n\r\n" } else { "HTTP/1.0 200 OK\r\n\r\ninvalid" })
+        c.stream_cell(0, RelayCell { hop: 0, command: 3, stream, data: [], digest: [0; 20] })?
+        assert !c.is_ready()
+    }
+    assert c.circuits[0].dead
+    c.tick(1001)?
+    c.tick(c.directory_ms)?
+    assert c.circuits.len() == 1 && c.circuits[0].pending_consensus.is_none()
+}

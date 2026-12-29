@@ -90,6 +90,8 @@ struct Circuit {
     hops: Vec<Hop>
     secret: [u8; 32]
     streams: Vec<Stream>
+    /// A consensus may finish before its certificates. Never carry it across retries.
+    pending_consensus: Option<Vec<u8>> = .None
     next_stream: u64
     /// Data cells this side may still send, and the digests the far side must prove it received.
     credit: u64
@@ -552,7 +554,12 @@ fn Client.extend(mut c: Client, i: u64) fails { Bad } {
 /// The circuit has all its hops.
 fn Client.built(mut c: Client, i: u64) fails { Bad } {
     match c.circuits[i].goal {
-        .Directory => if c.config.bridge.is_some() { c.get(i, .Bridge, "/tor/server/authority") } else { c.get(i, .Authorities, "/tor/keys/all") }
+        .Directory => {
+            // Use the same directory circuit, overlapping the independent HTTP requests.
+            if c.config.bridge.is_some() { c.get(i, .Bridge, "/tor/server/authority") }
+            c.get(i, .Authorities, "/tor/keys/all")
+            c.get(i, .Consensus, "/tor/status-vote/current/consensus-microdesc")
+        }
         .Descriptor(conn) => {
             let .Some(x) = c.conns.find_index({ x => x.id == conn }) else { return }
             c.get(i, .Descriptor(conn), "/tor/hs/3/${std.enc.base64_str(c.conns[x].blinded, .StandardNoPad)}")
@@ -720,7 +727,15 @@ fn Client.stream_cell(mut c: Client, i: u64, cell: RelayCell) fails { Bad } {
                 c.events.push(.Closed(conn))
             } else {
                 match try unpacked(body) {
-                    .Ok(document) => c.document(i, job, document)?
+                    .Ok(document) => {
+                        if job is .Consensus { c.circuits[i].pending_consensus = .Some(move document) }
+                        else { c.document(i, job, document)? }
+                        if job is .Bridge | .Authorities | .Consensus && c.circuits[i].streams.is_empty() {
+                            if std.mem.take(mut c.circuits[i].pending_consensus) is .Some(list) {
+                                c.document(i, .Consensus, list)?
+                            }
+                        }
+                    }
                     .Err(e) => if c.circuits[i].goal is .Directory { c.directory_later(i) } else { fail e }
                 }
             }
@@ -788,14 +803,8 @@ fn Client.load_directory(mut c: Client) { c.open_circuit(.Directory, []) }
 fn Client.document(mut c: Client, i: u64, job: Job, body: [u8]) fails { Bad } {
     let now = c.now_ms / 1000
     match job {
-        .Bridge => {
-            c.bridge = .Some(read_bridge(body, c.config)?)
-            c.get(i, .Authorities, "/tor/keys/all")
-        }
-        .Authorities => {
-            c.authorities = read_authorities(body, c.config.authorities, now)?
-            c.get(i, .Consensus, "/tor/status-vote/current/consensus-microdesc")
-        }
+        .Bridge => c.bridge = .Some(read_bridge(body, c.config)?)
+        .Authorities => c.authorities = read_authorities(body, c.config.authorities, now)?
         .Consensus => {
             c.loading = .Some(read_consensus(body, c.authorities, c.config.authorities, now)?)
             c.load_relays(i)
