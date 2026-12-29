@@ -1,0 +1,52 @@
+#!/bin/sh
+# Uses the gate on its canvas in Chrome as a person does: every part of e2e/gate_canvas.blood and e2e/gate_links.blood,
+# with their broken copies.
+#   e2e/gate-check PLAIN.html PREVIEW.html
+# PLAIN is the page without a network, build/native.html. PREVIEW has a made-up one, build/native-test.html from
+# web/native/check-preview, and only the choice of a network runs on it.
+# CHROME names the browser. Port 17912 has to be free, because a passkey needs a hostname.
+# Every profile, passkey and camera picture is made here, and the Tor client is a stand-in. Pictures stay after a failure.
+set -eu
+cd "$(dirname "$0")/.."
+unset BLOOD_DB
+if [ "${1:-}" = --part ]; then # DIR PROGRAM PART PAGE
+  own=$2/$3-$4-$(basename "$5" .html)
+  mkdir "$own"
+  code=0
+  if [ "$3" = canvas ]; then set -- "$@" http://localhost:17912/live; fi
+  timeout 280 "$2/$3" "$CHROME" "$5" "$own" "$4" ${6:+"$6"} >"$own/log" 2>&1 || code=$?
+  { echo "gate-check: $3 $4, $(basename "$5"): $([ "$code" = 0 ] && echo PASS || echo "FAIL $code")"; cat "$own/log"; } >"$own/told"
+  cat "$own/told"
+  [ "$code" = 0 ]
+  exit
+fi
+[ $# = 2 ] || { echo "usage: e2e/gate-check PLAIN.html PREVIEW.html" >&2; exit 2; }
+CHROME=${CHROME:-$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || true)}
+[ -x "$CHROME" ] || { echo "gate-check: set CHROME to a Chrome binary" >&2; exit 1; }
+export CHROME
+plain=$(realpath "$1") preview=$(realpath "$2")
+if grep -q 'id="network"' "$plain"; then echo "gate-check: $1 has a network" >&2; exit 1; fi
+grep -q 'id="network"' "$preview" || { echo "gate-check: $2 has no network" >&2; exit 1; }
+blood=.toolchain/blood-0.0.24/blood
+dir=$(mktemp -d)
+site=
+trap '[ -z "$site" ] || kill "$site"' EXIT
+"$blood" build arterial.e2e.gate_canvas.main -o "$dir/canvas"
+"$blood" build arterial.e2e.gate_links.main -o "$dir/links"
+"$blood" build arterial.e2e.site.main -o "$dir/passkey-site"
+# The site reads a page of its own from build/ too.
+mkdir -p "$dir/site/build"
+ln -s "$plain" "$dir/site/live.html"
+ln -s "$plain" "$dir/site/build/arterial.html"
+(cd "$dir/site" && exec "$dir/passkey-site" "$dir/site") &
+site=$!
+curl -sf --retry 20 --retry-connrefused --retry-delay 1 http://localhost:17912/live | cmp - "$plain" || { echo "gate-check: port 17912 does not serve $1" >&2; exit 1; }
+failed=0
+{
+  for part in broken friend phone live tor; do echo "links $part $plain"; done
+  for part in place password tor camera key startup broken; do echo "canvas $part $plain"; done
+  echo "canvas tor $preview"
+} | xargs -P 4 -L 1 "$0" --part "$dir" || failed=1
+if [ "$failed" = 1 ]; then echo "gate-check: FAIL. Pictures are in $dir" >&2; exit 1; fi
+rm -r "$dir"
+echo "gate-check: PASS"
