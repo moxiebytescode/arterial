@@ -95,7 +95,7 @@ test "the output scrolls, a press keeps its place, and a start begins at the top
 }
 
 test "a long failure takes two fifths of the height, and the rest of it is reached by scrolling" {
-    for (w, h) in SIZES {
+    for (w, h) in [(900.0f32, 600.0f32), (320.0, 700.0), (640.0, 560.0)] {
         let s = Screen.sized(w, h)
         s.run(counter(5))
         s.desk.workshop.act("apps-press", "1")
@@ -115,8 +115,8 @@ test "a long failure takes two fifths of the height, and the rest of it is reach
 /// Every button on the right is known by its own identity, and found again by it.
 fn Screen.found(s: Screen, name: str) -> Option<Spot> {
     let .Some(c) = s.control(name) else { return .None }
-    let held = holding(s.desk.pane, s.desk.workshop, s.desk.size, ui.Id.root(), ui.Id { bits: c.id })
-    if held is .Some(spot) { assert landing(s.desk.pane, s.desk.workshop, s.desk.size, ui.Id.root(), spot).bits == c.id }
+    let held = holding(s.desk.pane, s.desk.workshop, s.desk.size, s.base(), ui.Id { bits: c.id })
+    if held is .Some(spot) && !(spot is .Drawn { .. } && s.desk.workshop.failure().is_some() && bench(s.desk.size).stage.h < LOW) { assert landing(s.desk.pane, s.desk.workshop, s.desk.size, s.base(), spot).bits == c.id }
     held
 }
 
@@ -150,7 +150,7 @@ test "two buttons with one number are two places for the focus" {
     assert s.found("One") is .Some(.Drawn { event: 3, twin: 0 }) && s.found("Two") is .Some(.Drawn { event: 3, twin: 1 })
 }
 
-test "what an app writes is shown letter by letter, with tabs as spaces" {
+test "what an app writes is shown letter by letter, with tabs as in a browser" {
     for text in ["<img src=x onerror=alert(1)>", "\"'&lt;b>", "$$name {x}"] {
         for kind in [4u8, 5, 7] {
             let s = Screen.sized(900.0, 600.0)
@@ -165,7 +165,7 @@ test "what an app writes is shown letter by letter, with tabs as spaces" {
     a.node(5, 0, "a\tb")
     a.node(7, 1, "two\nlines")
     s.run(a.bytes())
-    assert s.says("a    b") && s.says("two") && s.says("lines")
+    assert s.says("a       b") && s.says("two") && s.says("lines")
 }
 
 test "drafts outlive the window, and each text has its own" {
@@ -198,4 +198,142 @@ test "on a phone the source is written in 16 points, so that the page does not z
     s.redraw()
     assert s.letters() >= 16.0
     s.tidy()
+}
+
+/// Turns the wheel over the output, up to `n` times, until this is seen.
+fn Screen.reaches(mut s: Screen, text: str) -> bool {
+    for _ in 0..60 {
+        if s.texts().any({ t => t.text.contains(text) }) { return true }
+        s.send(ui.engine.EV_MOVE, ((s.desk.size.w - 40.0) * 16.0).to_i32(), ((s.desk.size.h - 24.0) * 16.0).to_i32())
+        s.send(ui.engine.EV_SCROLL, 0, -30 * 16)
+    }
+    false
+}
+
+test "in a low window a failure and the app below it are reached with one wheel" {
+    for (w, h) in [(320.0f32, 240.0f32), (640.0, 300.0), (900.0, 240.0)] {
+        for within in [false, true] {
+            let s = Screen.sized(w, h)
+            s.desk.within = within
+            s.redraw()
+            s.run(counter(5))
+            let before = s.controls().len()
+            s.desk.workshop.act("apps-press", "1")
+            s.answer(complaint())
+            s.tidy()
+            // The reason is seen at once, with room for more than itself. The editor and the head keep their place.
+            assert s.says("Blood refused this source.") && s.says("Something went wrong") == (w > 400.0 || s.reaches("Something went wrong"))
+            assert s.controls().len() <= before
+            assert s.reaches("the last one") && s.reaches("5") && s.control("Run") is .Some(_)
+            for _ in 0..60 { if s.control("Add") is .None { s.send(ui.engine.EV_SCROLL, 0, -30 * 16) } }
+            assert s.press("Add") && s.desk.workshop.busy()
+        }
+    }
+}
+
+test "a second failure is seen at once, even after the first was scrolled away" {
+    let s = Screen.sized(320.0, 240.0)
+    s.run(counter(5))
+    for _ in 0..2 {
+        update(mut s.desk.pane, mut s.desk.workshop, .Press(1))
+        s.answer(complaint())
+        assert s.says("Blood refused this source.")
+        assert s.reaches("the last one") && !s.says("Blood refused this source.")
+    }
+}
+
+/// The identity of the group that `view` draws in, as the desktop would name it.
+fn Screen.base(s: Screen) -> ui.Id { if s.desk.within { ui.key("window").child("apps-pane") } else { ui.Id.root() } }
+
+test "inside a scope of the desktop the focus finds its buttons as well" {
+    for (w, h) in SIZES {
+        let s = Screen.sized(w, h)
+        s.desk.within = true
+        s.redraw()
+        s.run(wide())
+        for (i, name) in [(0u64, "Run"), (1, "Stop"), (2, "Reset")] { assert s.found(name) is .Some(.Tool(n)) && n == i }
+        let .Some(held) = s.found("Button 2") else { assert h < 300.0; continue }
+        // With the identity of another place nothing is found, and the focus would be lost.
+        let .Some(c) = s.control("Button 2") else { assert false; return }
+        assert holding(s.desk.pane, s.desk.workshop, s.desk.size, ui.Id.root(), ui.Id { bits: c.id }) is .None
+        // It really has the focus, and keeps it on the same button when a failure comes and goes.
+        s.focus(c.id)
+        assert s.surface.win.eph.focus.bits == c.id
+        update(mut s.desk.pane, mut s.desk.workshop, .Press(2))
+        s.answer(trouble())
+        let to = landing(s.desk.pane, s.desk.workshop, s.desk.size, s.base(), held)
+        s.focus(to.bits)
+        assert s.surface.win.eph.focus == to
+        let low = bench(s.desk.size).stage.h < LOW
+        assert s.found("Run") is .Some(_) && s.control("Run") is .Some(first) && (first.id == to.bits) == low
+        assert s.found("Button 2") is .None || s.found("Button 2") == .Some(held)
+        s.run(counter(0))
+        assert s.control("Run") is .Some(run) && landing(s.desk.pane, s.desk.workshop, s.desk.size, s.base(), held).bits == run.id
+    }
+}
+
+test "the source reaches the evaluator as it was typed, with its tabs" {
+    let s = Screen.sized(900.0, 600.0)
+    let typed = "\tlet a\t= 1\n\t\t\u{5d0}  \n"
+    assert s.type_in(typed)
+    assert s.press("Run")
+    assert s.desk.workshop.take_order() is .Some(.Run { source, .. }) && source == "${arterial.web.SAMPLES[0].2}$typed"
+    assert s.editor().1.ends_with(typed)
+}
+
+/// Where a low window stands. `app` is whether what the app drew is scrolled to its end, which a failure must not
+/// change, and `failure` the same for the failure and all below it, if there is one.
+@derive(Copy, Eq, Hash, Show)
+struct Place { app: bool, failure: Option<bool> }
+@derive(Copy)
+struct Low {}
+impl verify.Named<str> for Low { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<Place, str> for Low {
+    fn init(_m: Self, mut out: Vec<Place>) { out.push(Place { app: false, failure: .None }) }
+    fn actions(_m: Self, _s: Place, mut out: Vec<str>) { for a in ["breaks", "works", "wheel"] { out.push(a.clone()) } }
+    fn step(_m: Self, s: Place, a: str) -> Option<Place> {
+        .Some(match a {
+            "breaks" => Place { failure: .Some(false), ..s }
+            "works" => Place { failure: .None, ..s }
+            _ => if s.failure is .Some(_) { Place { failure: .Some(true), ..s } } else { Place { app: true, ..s } }
+        })
+    }
+}
+/// `seen` is where the app stood when it was last on the window.
+struct Stand { screen: Screen, seen: bool, slip: str }
+fn low_screen() -> Screen { let s = Screen.sized(320.0, 240.0); s.run(wide()); s }
+impl verify.Sut<Place, str> for Stand {
+    fn reset(mut t: Self) { t.screen = low_screen(); t.seen = false }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        if a == "wheel" {
+            t.screen.send(ui.engine.EV_MOVE, 160i32 * 16, 220i32 * 16)
+            t.screen.send(ui.engine.EV_SCROLL, 0, -9000i32 * 16)
+            if t.screen.desk.workshop.failure().is_none() { t.seen = t.screen.says("line 39") }
+            return
+        }
+        update(mut t.screen.desk.pane, mut t.screen.desk.workshop, .Press(1))
+        // Broken copies: every failure has the same place, or no press keeps the place of the app.
+        if t.slip == "same" { t.screen.desk.pane.presses = 0 }
+        if t.slip == "forgets" { t.screen.desk.pane.runs += 1 }
+        t.screen.answer(if a == "breaks" { complaint() } else { wide() })
+        if a == "works" { t.seen = t.screen.says("line 39") }
+    }
+    fn observe(t: Self) -> Place {
+        let failed = t.screen.desk.workshop.failure().is_some()
+        let end = t.screen.says("line 39")
+        let reason = t.screen.says("Blood refused this source.")
+        if failed { assert reason != end || t.slip != "" }
+        Place { app: if failed { t.seen } else { end }, failure: if failed { .Some(!reason) } else { .None } }
+    }
+}
+
+test "in a low window every failure begins at the top, and what works again is where it was" {
+    let spec = verify.spec<Low, Place, str>(Low {})
+    let space = spec.explore(.{ name: "low", deadlock: false })
+    let t = Stand { screen: low_screen(), seen: false, slip: "" }
+    spec.try_conform(space, mut t, .{ name: "low" }).assert_proved()
+    for slip in ["same", "forgets"] {
+        t.slip = slip.clone()
+        verify.breaks(slip, spec.try_conform(space, mut t, .{ name: "low" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
 }

@@ -2,10 +2,12 @@
 /// draws. A narrow window has one above the other. What runs is in `arterial.web.Workshop`, and only `update` tells it.
 namespace arterial.native.apps
 
-/// One for each community. The drafts stay when the window closes, and end with the page. `runs` counts the starts.
+/// One for each community. The drafts stay when the window closes, and end with the page. `runs` counts the starts, and
+/// `presses` the presses since the page opened.
 pub struct Pane {
     drafts: Vec<arterial.native.input.Area>
     runs: u64 = 0
+    presses: u64 = 0
 }
 
 pub fn Pane.new() -> Pane { Pane { drafts: [arterial.native.input.Area.new(source) for (_, _, source) in arterial.web.SAMPLES] } }
@@ -27,7 +29,7 @@ pub fn update(mut p: Pane, mut w: arterial.web.Workshop, move m: Msg) {
         .Run => { p.runs += 1; w.act("apps-run", p.drafts[w.chosen()].value()) }
         .Reset => if w.can_reset() { p.runs += 1; w.act("apps-reset", "") }
         .Stop => w.act("apps-stop", "")
-        .Press(event) => w.act("apps-press", "$event")
+        .Press(event) => { p.presses += 1; w.act("apps-press", "$event") }
     }
 }
 
@@ -129,51 +131,74 @@ priv fn head_widths(w: arterial.web.Workshop) -> Vec<f32> {
     out
 }
 
-/// The head stays in view, so that a failed press is seen wherever the output is scrolled to.
+/// Lower than this, there is no room for a failure and the output one above the other. They scroll as one.
+priv const LOW: f32 = 300.0
+
+/// Whether the words go into what scrolls, because the buttons leave no room beside them and the window is low.
+priv fn words_below(w: arterial.web.Workshop, size: ui.Size) -> bool {
+    size.h < LOW && lines_of(head_widths(w), arterial.native.look.RELATED, size.w - 2.0 * EDGE).len() > 1
+}
+
+/// The head stays in view, so that a failed press is seen wherever the output is scrolled to. In a low window the
+/// output begins with the failure instead, and at the top.
 priv fn stage(p: Pane, w: arterial.web.Workshop, mut v: ui.View<Msg>, size: ui.Size) {
     let style = ground(mut v, .Panel)
     v.col("stage", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style }) { mut v =>
-        head(w, mut v, size.w)
-        if w.failure() is .Some((trouble, remarks)) { failure(p, mut v, trouble, remarks, size) }
-        output(p, w, mut v, size.w)
+        head(w, mut v, size)
+        if size.h >= LOW { if w.failure() is .Some((trouble, remarks)) {
+            // At most two fifths of the height, and the rest by scrolling.
+            v.scroll("failure-${p.runs}", ui.Box { h: .Hug, max_h: size.h * 0.4, pad: ui.Insets.all(arterial.native.look.TOOLS) }) { mut v =>
+                failure(mut v, trouble, remarks, size.w - 2.0 * arterial.native.look.TOOLS)
+            }
+        } }
+        output(p, w, mut v, size)
     }
 }
 
-priv fn head(w: arterial.web.Workshop, mut v: ui.View<Msg>, width: f32) {
-    let low = arterial.native.look.TOOLS
-    v.col("head", ui.Box { gap: arterial.native.look.RELATED, pad: ui.Insets.xy(EDGE, low) }) { mut v =>
-        let words = w.words()
-        let said = arterial.native.look.Type.Small.width(words)
-        wrapped(mut v, "tools", head_widths(w), arterial.native.look.RELATED, width - 2.0 * EDGE) { mut v, i =>
+priv fn words(w: arterial.web.Workshop, mut v: ui.View<Msg>) {
+    let words = w.words()
+    arterial.native.look.status(mut v, "status", words, if w.failure().is_some() { .Error } else { .Muted }, arterial.native.look.Type.Small.width(words))
+}
+
+priv fn head(w: arterial.web.Workshop, mut v: ui.View<Msg>, size: ui.Size) {
+    let widths = head_widths(w)
+    if words_below(w, size) { widths.truncate(TOOLS.len()) }
+    v.col("head", ui.Box { pad: ui.Insets.xy(EDGE, if size.h < LOW { arterial.native.look.TIGHT } else { arterial.native.look.TOOLS }) }) { mut v =>
+        wrapped(mut v, "tools", widths, arterial.native.look.RELATED, size.w - 2.0 * EDGE) { mut v, i =>
             if i < TOOLS.len() { arterial.native.look.button(mut v, "tool-$i", TOOLS[i].0, tool(w, i), TOOLS[i].1.clone()) }
-            else { arterial.native.look.status(mut v, "status", words, if w.failure().is_some() { .Error } else { .Muted }, said) }
+            else { words(w, mut v) }
         }
     }
     line(mut v, "under", .Fill, .Fixed(1.0))
 }
 
-/// At most two fifths of the height, and the rest by scrolling.
-priv fn failure(p: Pane, mut v: ui.View<Msg>, trouble: str, remarks: Vec<arterial.web.Remark>, size: ui.Size) {
-    let room = size.w - 2.0 * arterial.native.look.TOOLS
-    let inside = room - 2.0 * arterial.native.look.TOOLS
-    v.scroll("failure-${p.runs}", ui.Box { h: .Hug, max_h: size.h * 0.4, pad: ui.Insets.all(arterial.native.look.TOOLS) }) { mut v =>
-        arterial.native.look.error_panel(mut v, "box") { mut v =>
-            arterial.native.look.para(mut v, "trouble", trouble, .Small, .Bad, inside)
-            for i in 0..remarks.len() {
-                let r = remarks[i]
-                if r.line > 0 { arterial.native.look.words(mut v, "place-$i", "Line ${r.line}, column ${r.column}", .Small, .Soft) }
-                arterial.native.look.para(mut v, "remark-$i", tabless(r.text), .Small, .Ink, inside)
-            }
+priv fn failure(mut v: ui.View<Msg>, trouble: str, remarks: Vec<arterial.web.Remark>, width: f32) {
+    let inside = width - 2.0 * arterial.native.look.TOOLS
+    arterial.native.look.error_panel(mut v, "box") { mut v =>
+        arterial.native.look.para(mut v, "trouble", trouble, .Small, .Bad, inside)
+        for i in 0..remarks.len() {
+            let r = remarks[i]
+            if r.line > 0 { arterial.native.look.words(mut v, "place-$i", "Line ${r.line}, column ${r.column}", .Small, .Soft) }
+            arterial.native.look.para(mut v, "remark-$i", r.text, .Small, .Ink, inside)
         }
     }
 }
 
 priv fn output_width(size: ui.Size) -> f32 { std.num.max(size.w - 2.0 * ROUND_OUTPUT, 1.0) }
 
-/// Every start is a new place to scroll in, so it begins at the top. A press keeps the place.
-priv fn output(p: Pane, w: arterial.web.Workshop, mut v: ui.View<Msg>, width: f32) {
-    v.scroll("output-${p.runs}", ui.Box { h: .Fill, pad: ui.Insets.all(ROUND_OUTPUT) }) { mut v =>
-        let inside = output_width(ui.Size { w: width, h: 0.0 })
+/// Every start is a new place to scroll in, so it begins at the top. A press keeps the place. In a low window every
+/// failure begins at the top as well, or nobody would see it, and what works again is where it was.
+priv fn output_key(p: Pane, w: arterial.web.Workshop, size: ui.Size) -> str {
+    if size.h < LOW && w.failure().is_some() { "output-${p.runs}-failed-${p.presses}" } else { "output-${p.runs}" }
+}
+
+priv fn output(p: Pane, w: arterial.web.Workshop, mut v: ui.View<Msg>, size: ui.Size) {
+    let low = size.h < LOW
+    let pad = if low { ui.Insets.xy(ROUND_OUTPUT, arterial.native.look.RELATED) } else { ui.Insets.all(ROUND_OUTPUT) }
+    v.scroll(output_key(p, w, size), ui.Box { h: .Fill, gap: GAP, pad }) { mut v =>
+        let inside = output_width(size)
+        if words_below(w, size) { words(w, mut v) }
+        if low { if w.failure() is .Some((trouble, remarks)) { failure(mut v, trouble, remarks, inside) } }
         match w.drawn() {
             .Some(nodes) => draw(nodes, inside, mut v, { event => Msg.Press(event) })
             .None => if w.stage is .Idle | .Stopped { arterial.native.look.para(mut v, "empty", "Press Run to see your app here.", .Body, .Soft, inside) }
@@ -197,7 +222,7 @@ priv fn spots(p: Pane, w: arterial.web.Workshop, size: ui.Size, base: ui.Id) -> 
         for i in from..to { if i < TOOLS.len() && !tool(w, i).disabled { out.push((.Tool(i), stage.child("head").child("tools").index(n).child("tool-$i").child("action"))) } }
     }
     let .Some(nodes) = w.drawn() else { return out }
-    let groups: Vec<ui.Id> = [stage.child("output-${p.runs}").child("frame")]
+    let groups: Vec<ui.Id> = [stage.child(output_key(p, w, bench(size).stage)).child("frame")]
     for step in plan(nodes, output_width(bench(size).stage)) {
         let last = groups[groups.len() - 1]
         match step {
@@ -215,9 +240,11 @@ pub fn holding(p: Pane, w: arterial.web.Workshop, size: ui.Size, base: ui.Id, fo
     .None
 }
 
-/// Where that button is now. If it is gone, or off, Run is the way on.
+/// Where that button is now. If it is gone, or off, Run is the way on. A failure in a low window may have pushed the
+/// button out of view, and `ui` gives the focus to nothing that cannot be seen. Run stands right above the failure.
 pub fn landing(p: Pane, w: arterial.web.Workshop, size: ui.Size, base: ui.Id, held: Spot) -> ui.Id {
     let all = spots(p, w, size, base)
+    if held is .Drawn { .. } && bench(size).stage.h < LOW && w.failure().is_some() { return all[0].1 }
     for (spot, id) in all { if spot == held { return id } }
     all[0].1
 }
