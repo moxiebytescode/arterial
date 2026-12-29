@@ -118,7 +118,7 @@ function devices(workspace,receive,standard,at) {
   const links = new Set();
   let pendingOffer;
   const report = () => say("paired",links.size + " direct connections");
-  function attach(dc, connected) {
+  function attach(dc, connected, lost) {
     dc.binaryType = "arraybuffer";
     let frame, offset;
     function send({id,reply,bytes,rev}) {
@@ -129,7 +129,7 @@ function devices(workspace,receive,standard,at) {
       } catch { dc.close(); }
     }
     dc.onopen = () => { if (!allowed() || stopped) return dc.close(); connected?.(); links.add(send); report(); };
-    dc.onclose = () => { links.delete(send); report(); };
+    dc.onclose = () => { links.delete(send); report(); lost?.(); };
     dc.onmessage = ({data}) => {
       if (!allowed() || stopped) return dc.close();
       try {
@@ -152,14 +152,14 @@ function devices(workspace,receive,standard,at) {
       } catch { dc.close(); }
     };
   }
-  function connection(route, gathered, connected) {
+  function connection(route, gathered, connected, lost) {
     if (peers.size >= 7) throw Error();
     const iceServers = route === 2 ? [{urls:"stun:stun.cloudflare.com:3478"}] : [];
     const pc = new RTCPeerConnection({iceServers});
     peers.add(pc);
     pc.ondatachannel = e => {
       if (e.channel.label !== workspace || e.channel.id > 1) return e.channel.close();
-      attach(e.channel,connected);
+      attach(e.channel,connected,lost);
     };
     pc.oniceconnectionstatechange = () => {
       if (peers.has(pc) && pc.iceConnectionState === "failed" && !links.size)
@@ -201,20 +201,60 @@ function devices(workspace,receive,standard,at) {
       }
     } catch { say("paired","Cannot pair. Check that both sides opened the same community and pasted the whole code."); }
   }
-  const attempts = new Map();
+  const attempts = new Map(), active = new Map();
+  const record = "standard-reconnect/v1/" + workspace;
+  let retries = 0, retryTimer;
+  function remembered() {
+    const bytes = saved.get(record);
+    return bytes?.length === 33 ? bytes[0] : 0;
+  }
+  function updateRemembered() {
+    if (!shown || !introductionBroker) return;
+    const other = remembered();
+    $("forgetPeer").hidden = !other;
+    $("remembered").textContent = other ? "Reconnect enabled for " + (front.auth.names[other-1] || "unavailable member") : "";
+    $("rememberPeer").disabled = !active.has(Number($("partner").value));
+  }
+  function forget() {
+    clearTimeout(retryTimer);
+    retries = 0;
+    if (saved.delete(record)) persist();
+    updateRemembered();
+  }
+  function reconnect() {
+    clearTimeout(retryTimer);
+    const other = remembered();
+    if (!other || !shown || stopped || !introductionBroker || !standard) return;
+    const role = call("app_introduction",at,other,1,1);
+    const same = role && outputs[31].every((v,i) => v === saved.get(record)[i+1]);
+    if (!same) return forget();
+    const delay = call("app_reconnect",Number(shown),1,Number(same),Number(active.has(other) || attempts.has(other)),retries);
+    if (delay) retryTimer = setTimeout(() => {
+      if (!shown || stopped || other !== remembered() || active.has(other)) return;
+      if (!call("app_introduction",at,other,1,1) || !outputs[31].every((v,i) => v === saved.get(record)[i+1])) return forget();
+      dial(other,true);
+    },delay);
+  }
+  function retry(other) {
+    if (other !== remembered()) return;
+    retries++;
+    reconnect();
+  }
   function refresh() {
     if (!shown) return;
     const {names,slot,rooms} = front.auth;
     $("automatic").hidden = !introductionBroker || !slot || !rooms || names.length < 2;
     $("partner").replaceChildren(...names.flatMap((name,i) => i+1 === slot ? [] : [new Option(name,String(i+1))]));
+    updateRemembered();
   }
   function dial(other, shortcut = false) {
+    if (active.has(other)) return;
     if (!shown || !introductionBroker || !standard || stopped) return;
     if (shortcut) $("internetPair").checked = $("consent").checked = true;
     const role = call("app_introduction",at,other,Number(allowed() && $("internetPair").checked),Number(shown));
     if (!role) return say("paired","Choose a member and allow both direct and internet connections.");
     if (attempts.has(other)) return say("paired","Already waiting for this member.");
-    const key = outputs[30].slice();
+    const key = outputs[30].slice(), identity = outputs[31].slice();
     const control = new AbortController();
     let pc;
     function finish(success = false) {
@@ -225,6 +265,7 @@ function devices(workspace,receive,standard,at) {
       if (!success) {
         pc?.close();
         peers.delete(pc);
+        retry(other);
         say("paired","Could not connect. Retry or exchange codes manually.");
       }
     }
@@ -233,12 +274,28 @@ function devices(workspace,receive,standard,at) {
     attempts.set(other,fail);
     say("paired","Waiting for the other member to connect…");
     introduce(key,workspace,role,control,ready => {
-      pc = connection(2,ready,() => finish(true));
+      pc = connection(2,ready,() => {
+        if (control.signal.aborted) return pc.close();
+        finish(true);
+        active.set(other,{pc,identity});
+        if (remembered() === other) retries = 0;
+        updateRemembered();
+      },() => {
+        if (active.get(other)?.pc !== pc) return;
+        active.delete(other);
+        peers.delete(pc);
+        pc.close();
+        updateRemembered();
+        retry(other);
+      });
       return pc;
     },fail).catch(fail);
   }
   function end() {
+    clearTimeout(retryTimer);
+    active.clear();
     for (const cancel of attempts.values()) cancel();
+    clearTimeout(retryTimer);
     consent = internet = false;
     if (shown) $("internetPair").checked = false;
     if (shown) $("consent").checked = false;
@@ -249,10 +306,12 @@ function devices(workspace,receive,standard,at) {
     say("incoming","");
     say("outgoing","");
     report();
+    updateRemembered();
   }
   function show(on) {
     if (!on) {
       for (const cancel of attempts.values()) cancel();
+      clearTimeout(retryTimer);
       consent = $("consent").checked;
       internet = $("internetPair").checked;
       panel.incoming = $("incoming").value;
@@ -260,11 +319,24 @@ function devices(workspace,receive,standard,at) {
     shown = on;
     if (!on) return;
     refresh();
+    $("partner").onchange = updateRemembered;
+    $("rememberPeer").onclick = () => {
+      const other = Number($("partner").value);
+      if (!active.has(other) || !call("app_introduction",at,other,Number(allowed() && $("internetPair").checked),Number(shown))) return;
+      if (!outputs[31].every((v,i) => v === active.get(other).identity[i])) return;
+      saved.set(record,Uint8Array.of(other,...outputs[31]));
+      persist();
+      retries = 0;
+      updateRemembered();
+    };
+    $("forgetPeer").onclick = () => { const other = remembered(); forget(); attempts.get(other)?.(); };
+    updateRemembered();
+    reconnect();
     $("findPeer").onclick = () => dial(Number($("partner").value));
     $("consent").checked = consent;
     $("internetPair").checked = internet;
     $("internetPair").onchange = () => {
-      if (!$("internetPair").checked && (peers.size || attempts.size)) end();
+      if (!$("internetPair").checked) { forget(); end(); }
     };
     for (const id in panel) $(id).value = panel[id];
     $("copyPair").disabled = !panel.outgoing;
@@ -274,8 +346,8 @@ function devices(workspace,receive,standard,at) {
     };
     $("offer").onclick = () => pair(true);
     $("apply").onclick = () => pair(false);
-    $("disconnect").onclick = end;
-    $("consent").onchange = () => { if (!$("consent").checked) end(); };
+    $("disconnect").onclick = () => { forget(); end(); };
+    $("consent").onchange = () => { if (!$("consent").checked) { forget(); end(); } };
   }
   return {dial,refresh,send(packet) { for (const send of links) send(packet); },show,end};
 }
