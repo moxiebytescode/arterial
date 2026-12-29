@@ -246,3 +246,9 @@ The numbers are in `message.blood`: composer 1, source editor 2, picture 3, came
 - `CHROME=... web/native/js/surface-check [PAGE]` puts a button, an input and a textarea over the canvas under every style of
   the page, and fails if one of them would hide what is drawn. The styles of the old page are stronger than those of
   `ui.web`, so `surface.css` has to clear them.
+- **A page to hand out is always made with `web/native/preview CONF OUT.html`.** CONF is the client file of the public Tor
+  network, which is not in the repository. Create then offers Standard and Tor and selects neither, and the page asks no
+  online broker. `build/native.html` has no network, so it offers only Standard: it is for checks, not for people.
+  `preview` replaces no file. `web/native/check-handoff PAGE CONF public` checks a page that is already there.
+  `web/native/check-preview OUT.html` does all this with a made-up network on this computer, also in CI, which can never build
+  for the public one.
