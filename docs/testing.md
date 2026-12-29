@@ -234,6 +234,15 @@ blood=.toolchain/blood-0.0.24/blood
   Ten copies of the page with one rule taken out must each fail at their own step: another introducer, a broker when Tor breaks down, Tor
   that stays, a public STUN server, an inviter, a guest, a desktop and a phone whose page each agrees by itself, a 15-minute link shown while nobody can find its address, and a guest who keeps Tor after one.
 
+- **Friend links on the native desktop** in `e2e/native_tor.blood`. Run `web/check tor "canvasmeet canvastor"` with the private
+  Snowflake fixture. Chrome and Firefox each open two profiles. The model tracks what each person sees, who has approved,
+  when a direct connection is allowed and which messages each person has read. Both people compare the same three words.
+  In `canvasmeet` either person can approve first. The other can still refuse. Once both approve and the guest joins,
+  they chat both ways over a direct connection with Tor closed. In `canvastor` only the inviter approves and the devices
+  must never connect directly. Each part checks a decline and a cancellation before joining.
+  The model tests include early connections, exposure on Tor, an invite after refusal, a lost cancellation and a missing
+  message. The browser checks also run altered pages that approve automatically or omit the guest’s cancellation.
+
 - **Link a device** in `replay/membership_tests.blood`. The phone model checks a valid creator transfer,
   a wrong network, a volunteer ticket, roster updates, management attempts and reopening. It catches a
   broken copy that makes the phone a second writer. A separate test follows an admin edit from both

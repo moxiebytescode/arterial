@@ -149,7 +149,7 @@ Each row is one part of `web/check` on the HTML page. The Blood models and the c
 ### Tor on the native page
 
 - **By hand, on the public Tor network:** the owner of the Tor checks reports one run on `b625387` in Chrome. A full Tor community chatted both ways and came back after a reload, and a new Standard community contacted nobody by itself. It had no Standard introduction.
-- **Automated, on a private Tor network:** nothing yet. `web/check tor` builds the HTML page. Two native parts for it are being written.
+- **Automated, on a private Tor network:** `web/check tor "canvasmeet canvastor"` runs two native profiles in Chrome and again in Firefox. It covers Standard introductions and full Tor communities, including refusal, cancellation and chat in both directions.
 - **In CI:** no job runs `web/check tor`, for either page.
 
 All of this has run in Chrome’s headless shell and in headless Firefox on Linux. Nothing here has run in Safari, on a phone or with a screen reader.
