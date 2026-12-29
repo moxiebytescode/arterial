@@ -1,0 +1,433 @@
+/// Models of the window that edits and runs Blood apps.
+///
+/// `BenchRule` says what is on the stage. Its app is a counter, so it knows what each frame has to show without
+/// asking the shell. `Nesting` says where each node of a frame belongs, by the path of its groups. The answers are
+/// built here by hand from runtime/ABI.md.
+namespace arterial.web
+
+/// One answer of the evaluator, written as runtime/ABI.md says.
+struct Answer { version: u32 = 1, status: u32 = 0, next: u64 = 0, count: u32 = 0, body: Vec<u8> = [] }
+
+fn Answer.node(mut a: Answer, kind: u8, value: u64, label: str) {
+    a.body.push(kind)
+    a.body.push(0)
+    a.body.push_u16_le(label.len().to_u16())
+    a.body.push_u64_le(value)
+    for b in std.bytes.of_str(label) { a.body.push(b) }
+    a.count += 1
+}
+
+fn Answer.message(mut a: Answer, line: u32, column: u32, text: str) {
+    a.body.push_u32_le(line)
+    a.body.push_u32_le(column)
+    a.body.push_u32_le(text.len().to_u32())
+    for b in std.bytes.of_str(text) { a.body.push(b) }
+    a.count += 1
+}
+
+fn Answer.bytes(a: Answer) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(a.version)
+    out.push_u32_le(a.status)
+    out.push_u64_le(a.next)
+    out.push_u32_le(a.count)
+    out.push_u32_le(a.body.len().to_u32())
+    for b in a.body { out.push(b) }
+    out
+}
+
+/// What the counter draws: the number, a button that adds one, and one that fails.
+fn counter(n: u64) -> Vec<u8> {
+    let a = Answer { next: n }
+    a.node(6, n, "")
+    a.node(7, 1, "Add")
+    a.node(7, 9, "Break")
+    a.bytes()
+}
+
+fn trouble(status: u32, line: u32, words: str) -> Vec<u8> {
+    let a = Answer { status }
+    a.message(line, 3, words)
+    a.bytes()
+}
+
+/// The run that the page was told to start, if that was the last order: its number, the state, the event, the source.
+fn asked(mut s: Shell) -> Option<(u64, u64, u64, str)> {
+    if s.workshop.take_order() is .Some(.Run { id, state, event, source }) { .Some((id, state, event, source)) } else { .None }
+}
+
+fn state_of(html: str) -> str { if html.is_empty() { "none" } else { html.split("data-state='")[1].split("'")[0].clone() } }
+
+test "an app opens from the dock, runs what was typed, and shows what it draws" {
+    let bench = Bench.new()
+    let s = bench.joined("Grace")?
+    assert s.render(.Nav).contains("id='nav-Apps'")
+    assert s.render(.Stage) == "" && s.render(.Inside(.Apps)) == ""
+    bench.send(mut s, act("dock", "Apps"))?
+    assert s.front.label() == "Apps"
+    assert s.render(.Title(.Apps)).contains("data-app='Apps'")
+    assert s.render(.Inside(.Apps)).contains("<textarea id='app-source'")
+    assert state_of(s.render(.Stage)) == "idle"
+
+    bench.send(mut s, act("apps-run", "fn app"))?
+    assert state_of(s.render(.Stage)) == "running"
+    let .Some((id, state, event, source)) = asked(mut s) else { assert false; return }
+    assert state == 0 && event == 0 && source == "fn app"
+    assert s.workshop.done(id, 0, counter(0))
+    let stage = s.render(.Stage)
+    assert state_of(stage) == "ready"
+    assert stage.contains("data-ui='number'>0<")
+    assert stage.contains("data-ui='button' data-event='1' data-act='apps-press' data-arg='1' dir='auto'>Add</button>")
+}
+
+/// What an answer is worth: the frame as markup, or nothing if it is refused.
+fn guest_html(bytes: Vec<u8>) -> str {
+    let .Some(.Frame { nodes, .. }) = GuestAnswer.read(bytes) else { return "refused" }
+    let m = arterial.view.Markup.new()
+    draw_guest(nodes, mut m)
+    m.finish()
+}
+
+fn plain(kind: u8, value: u64, label: str) -> str {
+    let a = Answer {}
+    a.node(kind, value, label)
+    guest_html(a.bytes())
+}
+
+fn times(text: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(text) }
+    out
+}
+
+test "an app draws only text: no tag, attribute or action of its own reaches the page" {
+    for text in [HOSTILE, "'><img src=x onerror=alert(1)>", "</section></div><script>", "\" data-act='home' x=\"", "&lt;b&gt;"] {
+        for kind in [4u8, 5, 7] {
+            let html = plain(kind, if kind == 7 { 1 } else { 0 }, text)
+            // One element, with one tag that opens it and one that closes it. Quotes in the label are escaped.
+            assert html.split("<").len() == 3 && html.split(">").len() == 3
+            let label = html.split(">")[1].split("<")[0].clone()
+            for mark in ["'", "\""] { assert !label.contains(mark) }
+            assert label.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&") == text
+        }
+        // A message is as strange as a label.
+        let s = Workshop {}
+        s.act("apps-run", "fn app")
+        assert s.done(1, 0, trouble(1, 2, text))
+        assert s.remarks[0].text == text
+    }
+    let bench = Bench.new()
+    let s = bench.joined("Grace")?
+    bench.send(mut s, act("dock", "Apps"))?
+    bench.send(mut s, act("apps-run", "<img>"))?
+    assert s.workshop.done(1, 0, trouble(1, 7, "<img src=x>"))
+    let stage = s.render(.Stage)
+    assert !stage.contains("<img") && stage.contains("&lt;img src=x&gt;") && stage.contains("Line 7, column 3")
+    // The buttons of an app do nothing but send their number.
+    assert plain(7, 18446744073709551615, "x").contains("data-act='apps-press' data-arg='18446744073709551615'")
+}
+
+test "every limit of the format holds here too, whatever the worker says" {
+    assert plain(5, 0, times("x", 1024)) != "refused"
+    assert plain(5, 0, times("x", 1025)) == "refused"
+    for (kind, value, label) in [(0u8, 0u64, ""), (8, 0, ""), (3, 0, ""), (1, 0, ""), (2, 0, ""), (7, 0, "x"), (4, 1, "x"), (5, 1, "x"), (6, 1, "x")] {
+        assert plain(kind, value, label) == "refused"
+    }
+    // 256 nodes, 16 open groups, 32,768 bytes of labels.
+    for (depth, good) in [(16u64, true), (17, false)] {
+        let a = Answer {}
+        for _ in 0..depth { a.node(1, 0, "") }
+        for _ in 0..depth { a.node(3, 0, "") }
+        assert (guest_html(a.bytes()) != "refused") == good
+    }
+    for (count, size, good) in [(256u64, 0u64, true), (257, 0, false), (32, 1024, true), (33, 1024, false)] {
+        let a = Answer {}
+        for _ in 0..count { a.node(5, 0, times("x", size)) }
+        assert (guest_html(a.bytes()) != "refused") == good
+    }
+    let a = Answer {}
+    a.node(5, 0, "é")
+    let good = a.bytes()
+    assert guest_html(good) == "<p data-ui='text' dir='auto'>é</p>"
+    // Cut anywhere, or with one byte too many, it is refused. So is another version, a wrong count and broken UTF-8.
+    for n in 0..good.len() { assert guest_html(std.slice.to_vec(good[..n])) == "refused" }
+    for (at, byte) in [(0u64, 2u8), (4, 7), (16, 0), (16, 2), (20, 200), (25, 1), (26, 1), (27, 1), (good.len() - 1, 65)] {
+        let bad = good.clone()
+        bad[at] = byte
+        assert guest_html(bad) == "refused"
+    }
+    let longer = good.clone()
+    longer.push(0)
+    assert guest_html(longer) == "refused"
+    // A refusal without a word, or with too many of them.
+    for count in [0u64, 9] {
+        let t = Answer { status: 1 }
+        for _ in 0..count { t.message(1, 1, "x") }
+        assert GuestAnswer.read(t.bytes()).is_none()
+    }
+}
+
+test "source that is empty or too long is never given to the evaluator" {
+    for (source, runs) in [("", false), (" \n", false), (times("x", 65536), true), (times("x", 65537), false)] {
+        let w = Workshop {}
+        w.act("apps-run", source)
+        assert (w.take_order() is .Some(.Run { .. })) == runs
+        assert (w.stage is .Error) != runs
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum Asked { Nothing, Start, Add, Break }
+
+/// `shown` is the number on the stage. `asked` is what the evaluator works on. `ran` is whether Reset has something
+/// to start.
+@derive(Eq, Hash, Show)
+struct StagePlay { place: Showing, state: str, shown: Option<u64>, asked: Asked, ran: bool }
+
+@derive(Copy)
+struct BenchRule {}
+
+impl verify.Named<str> for BenchRule { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<StagePlay, str> for BenchRule {
+    fn init(_m: Self, mut out: Vec<StagePlay>) { out.push(StagePlay { place: .Closed, state: "none", shown: .None, asked: .Nothing, ran: false }) }
+    fn actions(_m: Self, s: StagePlay, mut out: Vec<str>) {
+        // Late: an answer to a call that nobody waits for.
+        out.push("late")
+        out.push("open")
+        if !(s.asked is .Nothing) { out.push("fail"); out.push("time"); if !(s.asked is .Break) { out.push("answer") } }
+        if !(s.place is .Open) { return }
+        for a in ["minimize", "close", "run", "empty", "reset", "stop", "ghost"] { out.push(a.clone()) }
+        if s.shown is .Some(n) { out.push("break"); if n < 2 { out.push("add") } }
+    }
+    fn step(_m: Self, s: StagePlay, a: str) -> Option<StagePlay> {
+        let n = s.clone()
+        let busy = !(s.asked is .Nothing)
+        match a {
+            "open" => { n.place = .Open; if s.place is .Closed { n.state = "idle" } }
+            "minimize" => n.place = .Minimized
+            "close" => return .Some(StagePlay { place: .Closed, state: "none", shown: .None, asked: .Nothing, ran: false })
+            "run" => { n.state = "running"; n.shown = .None; n.asked = .Start; n.ran = true }
+            "reset" => if s.ran { n.state = "running"; n.shown = .None; n.asked = .Start }
+            "empty" => { n.state = "error"; n.shown = .None; n.asked = .Nothing }
+            "stop" => if busy || s.shown.is_some() { n.state = "stopped"; n.shown = .None; n.asked = .Nothing }
+            "add" => if !busy { n.state = "running"; n.asked = .Add }
+            "break" => if !busy { n.state = "running"; n.asked = .Break }
+            "answer" => { n.state = "ready"; n.shown = if s.asked is .Start { .Some(0) } else { .Some((s.shown ?? 0) + 1) }; n.asked = .Nothing }
+            // A failed start shows nothing. A failed press leaves the app as it was.
+            "fail" | "time" => { n.state = "error"; n.asked = .Nothing }
+            _ => {}
+        }
+        .Some(n)
+    }
+}
+
+/// `work` is the call that a worker would have, by the orders alone. The page does what they say and nothing else.
+struct BenchCheck { bench: Bench, shell: Shell, work: Option<(u64, u64, u64)>, slip: str }
+
+fn BenchCheck.obey(mut t: BenchCheck) {
+    match t.shell.workshop.take_order() {
+        .Some(.Run { id, state, event, source }) => { assert source == "fn app"; t.work = .Some((id, state, event)) }
+        .Some(.Stop) => if t.slip != "deaf" { t.work = .None }
+        .None => {}
+    }
+}
+
+impl verify.Sut<StagePlay, str> for BenchCheck {
+    fn reset(mut t: Self) {
+        t.bench = Bench.new()
+        let .Some(s) = (try t.bench.joined("Grace")).ok() else { assert false; return }
+        t.shell = s
+        t.work = .None
+    }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        if a == "late" {
+            // The number of a call that ended, or of one that is still to come.
+            let ended = t.shell.workshop.calls + 1
+            if t.work is .Some((id, _, _)) { ended = if t.slip == "late" { id } else { id - 1 } }
+            assert t.slip == "late" || !t.shell.workshop.done(ended, 0, counter(7))
+            if t.slip == "late" { let _ = t.shell.workshop.done(ended, 0, counter(7)) }
+            return
+        }
+        if a == "answer" || a == "fail" || a == "time" {
+            let .Some((id, state, event)) = t.work else { return }
+            t.work = .None
+            let good = match a { "answer" => t.shell.workshop.done(id, 0, counter(state + event)), "fail" => t.shell.workshop.done(id, 0, trouble(3, 2, "overflow")), _ => t.shell.workshop.done(id, 3, []) }
+            assert good
+            if t.slip == "forgets" && a == "answer" { t.shell.workshop.state = 0 }
+            if t.slip == "wipes" && a != "answer" { t.shell.workshop.frame = .None }
+            return
+        }
+        let event = match a {
+            "open" => act("dock", "Apps")
+            "minimize" => act("window", "minimize Apps")
+            "close" => act("window", if t.slip == "keeps" { "minimize Apps" } else { "close Apps" })
+            "run" => act("apps-run", "fn app")
+            "empty" => act("apps-run", " ")
+            "add" => act("apps-press", "1")
+            "break" => act("apps-press", "9")
+            // No button on the stage sends this.
+            "ghost" => act("apps-press", "5")
+            _ => act("apps-$a", "")
+        }
+        assert (try t.bench.send(mut t.shell, event)).is_ok()
+        t.obey()
+    }
+    fn observe(t: Self) -> StagePlay {
+        let html = t.shell.render(.Stage)
+        let shown: Option<u64> = .None
+        if html.contains("data-ui='number'>") { shown = (try std.num.parse_u64(html.split("data-ui='number'>")[1].split("<")[0])).ok() }
+        assert shown.is_some() == html.contains("data-event='1'")
+        let honest = t.slip == ""
+        assert !honest || html.contains("aria-busy='true'") == t.work.is_some()
+        assert (state_of(html) == "error") == html.contains("id='app-diagnostics'")
+        let place = t.shell.screen.showing(.Apps)
+        assert (place is .Closed) == t.shell.render(.Inside(.Apps)).is_empty()
+        if honest && !html.is_empty() {
+            assert html.contains("data-act='apps-stop' disabled") == (shown.is_none() && t.work.is_none())
+        }
+        let asked: Asked = match t.work { .None => .Nothing, .Some((_, _, 0)) => .Start, .Some((_, _, 1)) => .Add, _ => .Break }
+        StagePlay { place, state: state_of(html), shown, asked, ran: !html.is_empty() && !html.contains("data-act='apps-reset' disabled") }
+    }
+}
+
+test "the stage follows the last call only, and a failed press leaves the app as it was" {
+    let spec = verify.spec<BenchRule, StagePlay, str>(BenchRule {})
+    let space = spec.explore(.{ name: "stage", deadlock: true })
+    // Closed, and with an open or minimized window: idle, 6 calls under way, 3 numbers, 5 failures, stopped.
+    assert space.states_len() == 1 + 2 * 16
+    let bench = Bench.new()
+    let t = BenchCheck { bench, shell: bench.joined("Grace")?, work: .None, slip: "" }
+    spec.try_conform(space, mut t, .{ name: "stage" }).assert_proved()
+    for slip in ["late", "deaf", "forgets", "wipes", "keeps"] {
+        t.slip = slip.clone()
+        verify.breaks(slip, spec.try_conform(space, mut t, .{ name: "stage" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+/// A frame as an app writes it, call by call. `path` is the groups that are open. `out` has each text and the groups
+/// around it, or is broken for good once a group is closed that was never open.
+@derive(Eq, Hash, Show)
+struct Outline { path: str, out: str, calls: u64, broken: bool }
+
+const MOST_CALLS: u64 = 5
+
+@derive(Copy)
+struct Nesting {}
+
+impl verify.Named<str> for Nesting { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<Outline, str> for Nesting {
+    fn init(_m: Self, mut out: Vec<Outline>) { out.push(Outline { path: "", out: "", calls: 0, broken: false }) }
+    fn actions(_m: Self, s: Outline, mut out: Vec<str>) {
+        if s.calls < MOST_CALLS { for a in ["col", "row", "end", "text"] { out.push(a.clone()) } }
+    }
+    fn step(_m: Self, s: Outline, a: str) -> Option<Outline> {
+        let (path, out) = (s.path.clone(), s.out.clone())
+        let broken = s.broken
+        match a {
+            "col" => path.push("c")
+            "row" => path.push("r")
+            "end" => if path.is_empty() { broken = true } else { path = path[..path.len() - 1].clone() }
+            _ => out.push("$path.")
+        }
+        if broken { path = ""; out = "" }
+        .Some(Outline { path, out, calls: s.calls + 1, broken })
+    }
+}
+
+struct NestingCheck { calls: Vec<str>, slip: str }
+
+/// Where every text of this markup stands, read back from its tags. Unclosed tags are an error of the test's own.
+fn places_of(html: str) -> str {
+    let (path, out) = ("", "")
+    for part in html.split("<") {
+        if part.starts_with("div data-ui='col'") { path.push("c") }
+        if part.starts_with("div data-ui='row'") { path.push("r") }
+        if part.starts_with("/div") { path = path[..path.len() - 1].clone() }
+        if part.starts_with("p ") { out.push("$path.") }
+    }
+    assert path.is_empty()
+    out
+}
+
+/// The markup of these calls, then one more text, then `ends` groups closed.
+fn NestingCheck.probe(t: NestingCheck, ends: u64) -> str {
+    let a = Answer {}
+    for c in t.calls { a.node(match c { "col" => 1, "row" => 2, "end" => 3, _ => 5 }, 0, if c == "text" { "x" } else { "" }) }
+    a.node(5, 0, "probe")
+    for _ in 0..ends { a.node(3, 0, "") }
+    let html = guest_html(a.bytes())
+    if html == "refused" { return html }
+    if t.slip == "late" { html = "${html.replace("</div>", "")}${times("</div>", html.split("</div>").len() - 1)}" }
+    if t.slip == "turned" { html = html.replace("'row'", "'col'") }
+    places_of(html)
+}
+
+impl verify.Sut<Outline, str> for NestingCheck {
+    fn reset(mut t: Self) { t.calls = [] }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } { t.calls.push(a.clone()) }
+    fn observe(t: Self) -> Outline {
+        // The one number of closed groups that makes the frame whole says how many are open, and the probe where.
+        let whole: Vec<str> = []
+        for ends in 0..MOST_CALLS + 1 {
+            let places = t.probe(ends)
+            if places != "refused" { assert whole.is_empty(); whole.push(places) }
+        }
+        let calls = t.calls.len()
+        if whole.is_empty() { return Outline { path: "", out: "", calls, broken: true } }
+        let all = whole[0].split(".")
+        let path = all[all.len() - 2].clone()
+        Outline { out: whole[0][..whole[0].len() - path.len() - 1].clone(), path, calls, broken: false }
+    }
+}
+
+test "every text stands in the groups that the app opened around it, and an unbalanced frame is refused whole" {
+    let spec = verify.spec<Nesting, Outline, str>(Nesting {})
+    let space = spec.explore(.{ name: "nesting" })
+    let t = NestingCheck { calls: [], slip: "" }
+    spec.try_conform(space, mut t, .{ name: "nesting" }).assert_proved()
+    for slip in ["late", "turned"] {
+        t.slip = slip.clone()
+        verify.breaks(slip, spec.try_conform(space, mut t, .{ name: "nesting" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "nothing of an app is saved, sent or left after a reload" {
+    let bench = Bench.new()
+    let s = bench.joined("Grace")?
+    let secret = "fn app /* canary */"
+    let items = if s.client is .Some(c) { c.items.len() } else { 9 }
+    for (name, arg) in [("dock", "Apps"), ("apps-run", secret.clone()), ("apps-press", "1"), ("apps-example", "score"), ("apps-stop", ""), ("apps-run", secret.clone()), ("window", "minimize Apps")] {
+        bench.send(mut s, act(name, arg))?
+        if name == "apps-run" { let _ = s.workshop.done(s.workshop.calls, 0, counter(0)) }
+    }
+    assert s.client is .Some(c) && c.items.len() == items
+    let saved = std.hot.with_box<Map<str, Vec<u8>>, bool>(bench.store, { m =>
+        let clean = true
+        for key in m.keys_view() { if m.lookup(key) is .Some(value) && std.text.from_utf8_lossy(value).contains("canary") { clean = false } }
+        clean
+    })
+    assert saved
+    let again = bench.start("")?
+    assert again.workshop.stage is .Idle && again.workshop.source == "" && again.render(.Stage) == ""
+}
+
+test "each example starts with its own text and its own draft, and choosing one leaves the running app alone" {
+    let bench = Bench.new()
+    let s = bench.joined("Grace")?
+    bench.send(mut s, act("dock", "Apps"))?
+    bench.send(mut s, act("apps-run", "fn app"))?
+    assert s.workshop.done(1, 0, counter(1))
+    let seen: Vec<str> = []
+    for (key, _, source) in SAMPLES {
+        bench.send(mut s, act("apps-example", key))?
+        let html = s.render(.Inside(.Apps))
+        assert html.contains("id='app-sample-$key' data-act='apps-example' data-arg='$key' aria-current='true'")
+        let draft = html.split("data-draft='")[1].split("'")[0].clone()
+        assert draft.ends_with("/apps/$key") && !seen.contains(draft)
+        seen.push(draft)
+        assert source.contains("fn app(state: u64, event: u64) -> u64 {")
+        assert state_of(s.render(.Stage)) == "ready"
+    }
+    bench.send(mut s, act("apps-example", "nonsense"))?
+    assert s.render(.Inside(.Apps)).contains("data-arg='score' aria-current='true'")
+}
