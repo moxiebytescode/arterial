@@ -214,6 +214,26 @@ blood=.toolchain/blood-0.0.24/blood
   measure Request to Tor ready. Count offers and distinguish an explicit empty pool from
   a broker error. The invitation and Save measurements use the driver's clock.
 
+- **Introductions in a Standard community** in `e2e/introduction.blood`. The model has two members who look for each other over
+  Tor and then connect directly. Each must ask. Tor may live only while its member looks, a broker may never be asked, and
+  a wait that ends must say so. Two devices that cannot reach each other directly must both hear of it and be able to try again.
+  Broken copies connect before consent, ask a broker when Tor breaks down or when the time is over, keep Tor after the
+  introduction or after a cancel, stay silent at the end, or stay stuck on a connection that failed.
+  The browser part `introduction` (Chrome and Firefox, in `./check`) takes every step of the model in two tabs of the real page. Only the
+  Tor client is a stand-in, so the test decides when both can meet. It runs the page as deployed, and a copy that also
+  knows a broker, which must stay unused. A member who reloads and asks again must reach the one who still waits. Friend invites and device links are checked as well: until
+  both people have said that the words or the codes match, in either order, neither tab may have made a direct connection. A refusal by either side, a late approval and a Tor that never comes must leave none.
+  A 15-minute link shows nothing to share until callers can find its address, says so when they no longer can, and brings the exact invite twice with no direct connection at all.
+  These links ask Tor for an address of one use, which leaves no record in the browser.
+  `web/check tor introduction` repeats this with two browser profiles on the private Tor network, in Chrome and Firefox. After the introduction it
+  kills the only volunteer and sends messages and a 400,000-byte file, so they cannot have used Tor. It then disconnects, tries again
+  without a volunteer, cancels, and connects with codes exchanged by hand. Public STUN addresses are recorded, never used, and fail the check.
+  `web/check tor links` does the same for the other two links. A 15-minute link starts with no volunteer, so nothing may be shown to
+  share until one is there and the address is published; it then brings the exact invite with no direct connection. A device link connects only after
+  phone and desktop have both approved.
+  Ten copies of the page with one rule taken out must each fail at their own step: another introducer, a broker when Tor breaks down, Tor
+  that stays, a public STUN server, an inviter, a guest, a desktop and a phone whose page each agrees by itself, a 15-minute link shown while nobody can find its address, and a guest who keeps Tor after one.
+
 - **Link a device** in `replay/membership_tests.blood`. The phone model checks a valid creator transfer,
   a wrong network, a volunteer ticket, roster updates, management attempts and reopening. It catches a
   broken copy that makes the phone a second writer. A separate test follows an admin edit from both
