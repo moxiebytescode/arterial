@@ -2,7 +2,51 @@
 
 What a Blood desktop on `experimental/blood-desktop` must keep from `0d86f99`, which tests hold it, and what is still unchecked.
 
-The coverage below comes from reading. The first [run of the gate](#first-run-of-the-gate) on the new shell tested `334538a` and **did not pass**. It has to run again on the finished branch. [What changed since](#after-the-first-run) goes up to `25cecf5` and rests on single checks only.
+The [full gate](#full-gate-on-5ff900e) **passed** on `5ff900e`. Nothing found in it blocks parity with `0d86f99` in headless Chrome and Firefox. **It does not cover later commits.** `980e3ac` adds small Blood apps and changes the page, so the gate has to run again there. [What it leaves open](#what-it-leaves-open) is listed below. The coverage tables come from reading, and the [first run](#first-run-of-the-gate) and the notes [after it](#after-the-first-run) are kept as history.
+
+## Full gate on 5ff900e
+
+29 December 2026, by an agent that wrote neither the shell nor the checks. Clean exports of the exact commits. The page, the drivers and the page of `0d86f99` were built from source. Chrome 159.0.8154.112 and Firefox 162.0.2, headless.
+
+The tested page has 1,930,467 bytes and SHA-256 `8586dd873b7fcb5b4256d7daa71ca0418d0c30adebf9b014a9c6137945eb4bd8`. `49378ae`, `3776ff5` and `5ff900e` build the same bytes, and only tests and notes differ between them. Results from `3776ff5` therefore hold for this page.
+
+| Check | Commit | Result |
+| --- | --- | --- |
+| `./check` | `5ff900e` | **Passed** in 1,240 s. 454 optimized Blood tests and 1 with `tape`, none skipped. All 20 parts in Chrome and 19 in Firefox, with the whole of `windows` in both |
+| `web/check peers` with `EARLIER` | `3776ff5` | Passed, all 20 parts |
+| `web/check firefox` with `EARLIER` | `3776ff5` | 18 of 19 parts passed, with every step that uses the page of `0d86f99`. `windows` **failed** by the race below |
+| `alerts` and `onion` in full Chrome | `3776ff5` | Passed |
+| `tabs`, `alerts` and `updates` in Firefox without the synthetic settings | `3776ff5` | Passed |
+| `web/check tor "rooms tabs two admins"` | `3776ff5` | Passed in both browsers |
+| `web/check files` | `3776ff5` | Passed. 256 MiB crossed between two Chrome profiles with reloads, byte for byte, and one byte more was refused. Import took 52 s and the transfer 50 s. The memory readings came out empty |
+| `web/check interop`, Chrome | `3776ff5` | Passed |
+| `web/check tor "mesh change hidden"` | `3776ff5` | `mesh` and `change` passed in both browsers, `hidden` in Firefox. `hidden` **failed** in the headless Chrome shell, which never hides a tab, not even with two blank pages. In full Chrome 159 it passed, and in Firefox again |
+| `./check` | `49378ae` | **Failed** in Firefox `windows`, by the race below. Everything else passed |
+| `./check` | `0093354` | Passed, with an earlier page |
+
+**The race** was in the check, not in the page. `half_saved.blood` has a copy that skips a save. A late call from the opening of the profile sometimes saved everything anyway, so the copy was caught one step later than required. A trace showed it in 4 of 30 walks. `5ff900e` counts a save only for the change that made it.
+
+**Compared with `0d86f99`**
+
+- All 436 of its test names are still there.
+- Desktop, Chat, Directory, Files, Pulse and Settings look the same at 1280 × 800, 844 × 390, 393 × 852 and 320 × 568, in Chrome with an empty community. Different are the focus frame around a title bar, the marks in the dock, and the frame of 8 pixels at 1280.
+- The page is 35,259 bytes larger. It was ready in 0.44 s, and in 0.43 s before. The first window took 27 ms, and 20 ms before. These are single readings on a busy computer.
+- With a simulated finger in Chrome, taps, **Back**, and moving and sizing a window on a tablet work, and nothing drags on a phone. With the mouse, windows stop at every edge and each community keeps its places.
+
+### What it leaves open
+
+| | State |
+| --- | --- |
+| An arrow key still held while the page is left | The move is lost, in 10 of 10 tries in Chrome. `334538a` lost none. A key that was released loses nothing |
+| A drag that ended less than about 5 ms before the page is left | The move is lost, in 3 of 10 tries, and 4 of 10 on `334538a` |
+| A long file name in an offer at 780 × 380 | By the author’s report, a name of 44 characters can cover words above the offer. **Accept** and **Decline** stay in view |
+| Firefox `windows` together with `EARLIER` | Not repeated after the race was fixed. No step of `windows` uses the earlier page |
+| Memory with large files | Not measured. The readings of `web/check files` came out empty |
+| Not run | A visible browser window, Safari, a real phone or tablet, touch in Firefox, the system’s own notification, screen readers, a real camera or security key, public Tor. [G5](#gaps-to-close) is not written |
+
+`0d86f99` did not save the place of a window at all, so the first two are not lost parity.
+
+**Evidence**, on this computer only, in `~/.cache/arterial-full`: the page is `tested-5ff900e.html` and the old one `0d86f99.html`. Each log in `logs/` names its commit, page, load, time and exit code: `5ff900e-check.log`, `3776ff5-*.log`, `49378ae-check.log`, `0093354-check.log`, `5ff900e-probe-*.log`, `*-leave-*.log`, `hide-probe.log` and `diag-idle-*.log`. Pictures and probes are in `probe/`. Its `env.sh` sets `BLOOD_DB` to another workspace. Unset it first, or `blood check` passes without looking at Arterial.
 
 ## Evidence for the baseline
 
@@ -102,7 +146,7 @@ Logs and the probe are on this computer only, in `~/.cache/arterial-verify`: `lo
 
 ## After the first run
 
-Up to `25cecf5`, 29 December 2026. **No full `./check` has run on any of these commits.** The runs below are reports of the authors, on the parts they changed. Some logs are still on this computer, but they do not name the commit they ran on. The reviewer read the commits and ran nothing.
+Up to `25cecf5`, 29 December 2026, before the [full gate](#full-gate-on-5ff900e). The runs below are reports of the authors, on the parts they changed. Some logs are still on this computer, but they do not name the commit they ran on.
 
 | Commit | Change | Reported runs |
 | --- | --- | --- |
@@ -112,17 +156,13 @@ Up to `25cecf5`, 29 December 2026. **No full `./check` has run on any of these c
 | `5e55765` | Something saved during a drag keeps the place before it. A model, with the old save as a broken copy | See `25cecf5` |
 | `25cecf5` | Selected text no longer takes the pointer from a window. A held arrow key is also saved at `blur`, `visibilitychange` and `pagehide`, which `5e55765` had dropped. A model of 8 states for the text | Before the commit, on a clean export: 449 Blood tests and the one with `tape`, `windows` and `focus` in Chrome, `windows` in Firefox without the steps that need the focus |
 
-What these runs do not show:
+What these runs did not show, and what settled it:
 
-- **Lock over Tor.** The check reads HTTP requests from Resource Timing for three seconds. That leaves out WebRTC, and generally WebSockets. The others count one member fewer only after Ada also leaves the page, so it does not tell Lock from leaving. A check for that is pending.
-- **Leaving the page.** The events are sent by hand and show that a write starts, not that it ends. An immediate shutdown can lose the whole run of a held arrow key, not only its last step.
-- **Tab in Firefox.** No committed check has taken the tour of Tab and Shift+Tab there, although an earlier note said so. `windows` skips it and says why. Its reason, also in [testing.md](testing.md), is out of date: a probe on `5e55765` that starts at `data:text/html,start` instead of `about:blank` had the focus in headless Firefox and ran all 12 steps and their broken copies. A change to the check is pending.
-- **Small windows.** More checks of a profile with one community, and of private messages, are pending.
-
-**Open crashes in Firefox, not explained**
-
-- With the focus, the Wasm trapped in `app_presence` or `app_settle` while the page was left, in 5 of 30 walks. Someone is working on it.
-- `app_ask` crashed once in the copy with a slow disk. It did not come back in 8 full runs of `windows` or 135 departures with the focus. It is not known whether the two are related.
+- **Lock over Tor.** Since `e95ef67` the locked page stays open until both others count one member fewer, so the check tells Lock from leaving. It passed in both browsers. For the locked page it still reads HTTP requests only, which leaves out WebRTC and generally WebSockets.
+- **Leaving the page.** Still open, see [what the gate leaves open](#what-it-leaves-open).
+- **Tab in Firefox.** `d452df8` starts Firefox on a small page instead of `about:blank`. The tour of Tab and Shift+Tab and its broken copies now run there, and a page without the focus fails the check.
+- **Small windows.** `e8e048e` adds two models and the checks at 780 × 380 and on a phone held sideways.
+- **The crashes in Firefox.** `d452df8` explains the ones in `app_presence` and `app_settle`: Firefox ended the running script while the page was left, and the next event entered Blood in the middle of that call. The page now lets nothing in after such a call, and `49378ae` saves nothing by itself after one. Both have a model and broken copies. The single crash in `app_ask` was never traced. No run of the gate showed it.
 
 ## What decides what today
 
@@ -253,13 +293,13 @@ web/check files                                      # if Files or storage chang
 
 Pass means:
 
-- [ ] Every part of `browser-plan` says `ok`: 20 in Chrome, 19 in Firefox. `./check` only prints a warning when it finds no Firefox, so look for both `PASS peers` and `PASS firefox`
-- [ ] At least 450 Blood tests, one of them with `tape`, none skipped, and none of today’s removed
-- [ ] G1 to G4 pass on the old page and on the new one, with R1 to R3 fixed and R4 answered
-- [ ] A page from `0d86f99` and the new page exchange messages, and each opens the other’s profile
-- [ ] Releases 2 and 3, as built from `0d86f99`, install in the new page
-- [ ] Screenshots of each app at 1280 × 800, 844 × 390, 393 × 852 and 320 × 568 are compared by eye with the old page
-- [ ] Size of `arterial.html` and the time to the first window are written down for both
+- [x] Every part of `browser-plan` says `ok`: 20 in Chrome, 19 in Firefox. `./check` only prints a warning when it finds no Firefox, so look for both `PASS peers` and `PASS firefox`
+- [x] At least 450 Blood tests, one of them with `tape`, none skipped, and none of today’s removed
+- [x] G1 to G4 pass on the old page and on the new one, with R1 to R3 fixed and R4 answered. G1 and G2 on the old page rest on a probe
+- [x] A page from `0d86f99` and the new page exchange messages, and each opens the other’s profile
+- [x] Releases 2 and 3, as built from `0d86f99`, install in the new page. Built there, they have the same bytes as the ones the gate installed
+- [x] Screenshots of each app at 1280 × 800, 844 × 390, 393 × 852 and 320 × 568 are compared by eye with the old page
+- [x] Size of `arterial.html` and the time to the first window are written down for both
 
 Build the `0d86f99` page before the comparison and keep it outside `build/`, which the next build overwrites.
 
@@ -300,9 +340,11 @@ exec "$HOME/.cache/arterial-browsers/firefox.sh" "$@"
 - [x] G3 and G4 on the present page, within the [limits above](#g3-and-g4-on-the-present-page)
 - [x] G1 and G2 on the present page, by a probe
 - [x] R1 to R4
-- [ ] F2 of the [first run](#first-run-of-the-gate). The fixes of F1 and F3 to F6 wait for the full run
-- [ ] The crashes in Firefox, and the checks that are pending [after the first run](#after-the-first-run)
-- [ ] G1 to G4 on the finished shell, in both browsers. They passed on `334538a`, apart from the reload in F2
+- [x] F1 and F3 to F6 of the [first run](#first-run-of-the-gate)
+- [ ] F2: a move is lost if the page is left at once, see [what the gate leaves open](#what-it-leaves-open)
+- [x] The crashes in Firefox while a page is left
+- [x] G1 to G4 on the finished shell, in both browsers
 - [ ] A hidden message’s notification with touch, and with the system’s own notification. **Back** passed with simulated touch
-- [ ] The gate on the finished branch, by someone who did not write it. The first run failed
+- [x] The gate on the finished branch, by someone who did not write it
+- [ ] The gate again on `980e3ac` or later, which changes the page
 - [ ] Not covered by any run here: Safari and iPhone keyboards, screen readers, real cameras and security keys
