@@ -18,7 +18,6 @@ pub enum GateCover {
     Tor { detail: str, stage: str, retry: bool, seconds: u64 }
     /// The profile is open. The desktop is next.
     Open
-    Stopped { title: str, words: str }
 }
 
 /// What the page knows once it has started.
@@ -105,7 +104,8 @@ pub enum GateOrder {
     Enter(GateEntry)
     /// Draw a password.
     Draw
-    Copy(str)
+    /// `id` comes back with the answer.
+    Copy { text: str, id: u32 }
     /// Films until the errand is over, or a code was read: `Pasted`.
     Scan
     /// Open the encrypted device code with its link key.
@@ -116,7 +116,6 @@ pub enum GateOrder {
     /// Open Help over the gate. The loop does it, and calls `Gate.help_closed` afterwards.
     Help(str)
     RetryTor
-    Reload
 }
 
 pub enum GateMsg {
@@ -154,7 +153,6 @@ pub enum GateMsg {
     RetryTor
     /// To the desktop while Tor connects.
     Continue
-    Reload
 }
 
 @derive(Eq, Show, std.Json)
@@ -174,7 +172,7 @@ pub enum GateNews {
     Compare(Vec<str>)
     Parted { title: str, words: str }
     Drawn(str)
-    Copied(bool)
+    Copied { id: u32, done: bool }
     /// How the camera is doing. It is off once `on` is false.
     Scanning { on: bool, words: str }
     /// The profiles that the password opens.
@@ -185,7 +183,6 @@ pub enum GateNews {
     /// The profile is saved and open. `tor` says that it still waits for Tor.
     Opened { tor: bool }
     Tor { stage: str, retry: bool, seconds: u64, up: bool }
-    Stopped { title: str, words: str }
 }
 
 /// The buttons that open Help.
@@ -216,6 +213,10 @@ pub struct Gate {
     /// A live link that waits until the person asks for its invite.
     pub live: str = ""
     priv helped: Option<GateHelp> = .None
+    /// A link that came while the form was covered.
+    priv next: str = ""
+    /// Which password the form holds, for the clipboard's answer.
+    priv copy_id: u32 = 0
     pub dial: bool = false
     pub scanning: bool = false
     pub about: bool = false
@@ -233,6 +234,8 @@ pub struct Gate {
 
 /// Whatever begins on the form ends what was under way there, so no answer is about an older press or an older invite.
 pub fn Gate.take_order(mut g: Gate) -> Option<Ask<GateOrder>> { (try g.orders.remove(0)).ok() }
+/// The profile is open and nothing waits for Tor any more, or the person went on without it. The desktop is next.
+pub fn Gate.is_done(g: Gate) -> bool { g.cover is .Open }
 pub fn Gate.take_spot(mut g: Gate) -> Option<GateSpot> { std.mem.replace(mut g.spot, .None) }
 
 pub fn Gate.words(g: Gate) -> arterial.web.GateWords { arterial.web.gate_words(g.mode.word(), g.key) }
@@ -261,6 +264,7 @@ priv fn Gate.method(mut g: Gate, key: bool) {
     g.found = []
     g.problem = ""
     g.key = key
+    g.copy_id += 1
     if key { g.pass.show(false) }
 }
 
@@ -443,7 +447,6 @@ pub fn Gate.update(mut g: Gate, move m: GateMsg) {
             }
             return
         }
-        .Stopped { .. } => { if m is .Reload { g.also(.Reload) }; return }
         .Waiting { .. } | .Open => return
     }
     if g.meet is .Some(with) {
@@ -464,6 +467,7 @@ pub fn Gate.update(mut g: Gate, move m: GateMsg) {
         .Ticket(c) => if g.ticket.apply(c) { g.end_scan(); g.inspect() }
         .LinkKey(c) => { let _ = g.link_key.apply(c) }
         .Pass(c) => if g.pass.apply(c) {
+            g.copy_id += 1
             g.found = []
             g.generated = false
             g.kept = false
@@ -474,7 +478,7 @@ pub fn Gate.update(mut g: Gate, move m: GateMsg) {
         .Method => { g.method(!g.key); if !g.key { g.spot = .Some(.Pass) } }
         .Show => g.pass.show(!g.pass.shown())
         .Generate => g.also(.Draw)
-        .CopyPass => if !g.pass.value().is_empty() { g.also(.Copy(g.pass.value().clone())) }
+        .CopyPass => if !g.pass.value().is_empty() { g.also(.Copy { text: g.pass.value().clone(), id: g.copy_id }) }
         .Kept => g.kept = !g.kept
         .Dial => g.dial = !g.dial
         .Go => if g.found.is_empty() { g.press(false, "") } else { g.spot = .Some(.Choice) }
@@ -497,33 +501,24 @@ pub fn Gate.update(mut g: Gate, move m: GateMsg) {
             g.helped = match topic { "Privacy" => .Some(.Privacy), "Invites" => .Some(.Invites), _ => .Some(.Profiles) }
             g.also(.Help(topic))
         }
-        .RetryTor | .Continue | .Reload => {}
+        .RetryTor | .Continue => {}
     }
 }
 
 /// What the page did, or found out. None of it opens a key prompt: that takes a person.
 pub fn Gate.tell(mut g: Gate, move n: GateNews) {
-    // Nothing comes back from a stop, and an open profile is not entered again.
-    if g.cover is .Stopped { .. } { return }
     match move n {
-        .Stopped { title, words } => {
-            g.close()
-            g.cover = .Stopped { title, words }
-        }
         .Doing { title, detail } => if g.starting() { g.cover = .Waiting { title, detail } }
         .Ready(facts) => if g.starting() {
             let mode: GateMode = match arterial.web.landing(facts.joining, facts.passwords || facts.keys) { "join" => .Join, "resume" => .Unlock, _ => .Create }
             g.facts = facts
             g.cover = .Form
             g.turn(mode)
+            g.take_next()
         }
         .Pasted(text) => {
-            // What this came from is done, and has nothing left to forget.
-            g.meet = .None
-            g.live = ""
-            g.ticket.set(text)
-            // A link that comes while the page starts is read once it is ready.
-            if g.cover is .Form { g.turn(.Join) }
+            // The form still shows the invite that is being saved, and may come back with it.
+            if g.cover is .Waiting { .. } { g.next = text } else if g.cover is .Form { g.paste(text) }
         }
         .Invited(i) => if g.reading() {
             g.ticket_note = if i.device {
@@ -567,6 +562,7 @@ pub fn Gate.tell(mut g: Gate, move n: GateNews) {
         }
         .Drawn(password) => if g.cover is .Form && !(g.mode is .Unlock) && !g.key {
             g.pass.set(password)
+            g.copy_id += 1
             g.found = []
             g.generated = true
             g.kept = false
@@ -574,7 +570,7 @@ pub fn Gate.tell(mut g: Gate, move n: GateNews) {
             g.problem = ""
             g.hint = "Save this password in your password manager before continuing."
         }
-        .Copied(done) => if g.cover is .Form {
+        .Copied { id, done } => if g.cover is .Form && id == g.copy_id {
             if !done { g.pass.show(true); g.spot = .Some(.Pass) }
             g.hint = if done { "Copied to clipboard. Save it in your password manager." } else { "Use your browser’s Copy command." }
         }
@@ -583,12 +579,14 @@ pub fn Gate.tell(mut g: Gate, move n: GateNews) {
         .Failed(words) => if g.entering.is_some() {
             g.back(words)
             g.spot = .Some(g.missing())
+            g.take_next()
         }
         .Found(profiles) => if g.entering is .Some(e) && !e.fresh && e.key is .No && e.id.is_empty() {
             match arterial.web.profile_route(profiles.len().to_u32()) {
                 .Retry => {
                     g.back("No profile opened with that password. Use the original browser and address.")
                     g.spot = .Some(.Pass)
+                    g.take_next()
                 }
                 .Open => {
                     let known = GateEntry { id: profiles[0].id.clone(), ..e.clone() }
@@ -599,6 +597,7 @@ pub fn Gate.tell(mut g: Gate, move n: GateNews) {
                     g.back("")
                     g.found = profiles
                     g.spot = .Some(.Choice)
+                    g.take_next()
                 }
             }
         }
@@ -624,6 +623,23 @@ priv fn Gate.starting(g: Gate) -> bool { g.cover is .Waiting { .. } && g.enterin
 /// An answer about the invite box still has a use.
 priv fn Gate.reading(g: Gate) -> bool { g.cover is .Form && g.mode is .Join }
 
+/// Reads a link on the form that is there.
+priv fn Gate.paste(mut g: Gate, text: str) {
+    // What this came from is done, and has nothing left to forget.
+    g.meet = .None
+    g.live = ""
+    g.ticket.set(text)
+    g.turn(.Join)
+}
+/// Goes on with the link that came meanwhile. What went wrong before it still stands.
+priv fn Gate.take_next(mut g: Gate) {
+    let text = std.mem.replace(mut g.next, "")
+    if text.is_empty() { return }
+    let why = g.problem.clone()
+    g.paste(text)
+    g.problem = why
+}
+
 /// To the form as it was, with the reason.
 priv fn Gate.back(mut g: Gate, words: str) {
     g.entering = .None
@@ -631,13 +647,23 @@ priv fn Gate.back(mut g: Gate, words: str) {
     g.problem = words.clone()
 }
 
+/// What nobody may hear announced, for the loop's `Herald`: what is typed or was drawn, and the links that let people in.
+pub fn Gate.secrets(g: Gate) -> Vec<str> {
+    let out: Vec<str> = [g.pass.value().clone(), g.link_key.value().trim(), g.ticket.value().trim(), g.live.clone(), g.next.clone()]
+    if g.meet is .Some(m) { out.push(m.link.clone()) }
+    if g.entering is .Some(e) { out.push(e.password.clone()); out.push(e.ticket.clone()) }
+    out.retain({ s => !s.is_empty() })
+    out
+}
+
 /// Nothing secret stays once the form is done.
 priv fn Gate.close(mut g: Gate) {
     g.end_scan()
     g.entering = .None
-    g.orders = g.orders.filter({ o => !(o is .Instead(.Enter(_)) | .Also(.Copy(_))) })
+    g.orders = g.orders.filter({ o => !(o is .Instead(.Enter(_)) | .Also(.Copy { .. })) })
     g.pass.clear()
     g.pass.show(false)
     g.link_key.clear()
     g.ticket.set("")
+    g.next = ""
 }

@@ -1,0 +1,136 @@
+/// `Late` says what may still reach the gate after the person went on: a link that comes while a profile is being saved,
+/// and an answer of the clipboard about an older password. It says nothing of how the gate tells them apart.
+namespace arterial.native
+
+/// `box` is the invite that the form goes by, and `next` one that has to wait. `fresh` and `old` are copies under way, of
+/// what the form holds now and of what it held. `heard` and `entered` are only about the last step.
+@derive(Eq, Hash, Show)
+priv struct Late { place: str, mode: str, box: str = "", next: str = "", fresh: bool = false, old: bool = false, shown: bool = false, heard: str = "", entered: str = "" }
+
+@derive(Copy)
+priv struct LateRule {}
+/// Another form, or another password in it.
+priv fn Late.moves(mut s: Late) { s.old = s.old || s.fresh; s.fresh = false }
+priv fn Late.takes(mut s: Late, invite: str) { s.moves(); s.mode = "Join"; s.box = invite.clone(); s.next = "" }
+
+impl verify.Named<str> for LateRule { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<Late, str> for LateRule {
+    fn init(_m: Self, mut out: Vec<Late>) { out.push(Late { place: "form", mode: "Create" }) }
+    fn actions(_m: Self, s: Late, mut out: Vec<str>) {
+        for a in ["Alpha", "Beta", "drawn", "failed", "opened"] { out.push(a.clone()) }
+        if s.place == "form" { for a in ["Create", "Join", "Unlock", "show", "copy"] { out.push(a.clone()) }; if s.mode != "Join" || s.box != "" { out.push("go") } }
+        if s.fresh { out.push("copied"); out.push("refused") }
+        if s.old { out.push("late copied"); out.push("late refused") }
+    }
+    fn step(_m: Self, s: Late, a: str) -> Option<Late> {
+        let n = Late { heard: "", entered: "", ..s.clone() }
+        let form = s.place == "form"
+        match a {
+            // What is being saved is what the person saw. A newer link waits for its turn.
+            "Alpha" | "Beta" => if form { n.takes(a) } else if s.place == "busy" { n.next = a.clone() }
+            "Create" | "Join" | "Unlock" => { n.moves(); n.mode = a.clone(); if a == "Unlock" { n.shown = false } }
+            "show" => n.shown = !s.shown
+            "copy" => n.fresh = true
+            "drawn" => if form && s.mode != "Unlock" { n.moves(); n.shown = true }
+            "go" => { n.place = "busy"; n.entered = if s.mode == "Join" { s.box.clone() } else { s.mode.clone() } }
+            "failed" => if s.place == "busy" { n.place = "form"; if s.next != "" { n.takes(s.next) } }
+            "opened" => if s.place == "busy" { return .Some(Late { place: "open", mode: "", old: s.old || s.fresh }) }
+            "copied" => if form { n.heard = "copied" }
+            "refused" => if form { n.heard = "refused"; n.shown = true }
+            _ => {}
+        }
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum LateSlip { Nothing, Swaps, Loses, Reveals, Praises }
+priv struct LateCheck { gate: Gate, slip: LateSlip, copies: Vec<u32>, heard: str, entered: str }
+
+priv fn LateCheck.serve(mut t: LateCheck) {
+    while t.gate.take_order() is .Some(ask) {
+        let order = match move ask { .Also(o) | .Instead(o) => o, .Drop => continue }
+        match order {
+            // An invite names its own community here, so the page can be held to it.
+            .Inspect(text) => t.gate.tell(.Invited(GateInvite { community: text, name: "Grace" }))
+            .Enter(e) => t.entered = if e.action == "accept" { e.ticket } else if e.action == "resume" { "Unlock" } else { "Create" }
+            .Copy { id, .. } => if !t.copies.contains(id) { t.copies.push(id) }
+            _ => {}
+        }
+    }
+}
+
+impl verify.Sut<Late, str> for LateCheck {
+    fn reset(mut t: Self) {
+        t.gate = Gate {}
+        t.copies = []
+        t.serve()
+        t.gate.tell(.Ready(GateFacts {}))
+        t.gate.community.set("The Lab")
+        t.gate.name.set("Ada")
+        t.gate.pass.set("correct horse battery")
+        t.serve()
+        t.heard = ""
+        t.entered = ""
+    }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        t.heard = ""
+        t.entered = ""
+        t.gate.hint = ""
+        let busy = t.gate.entering.is_some()
+        let late = a.starts_with("late")
+        if a.ends_with("copied") || a.ends_with("refused") {
+            if t.copies.is_empty() { fail verify.Refused {} }
+            let wrong = late && (t.slip is .Reveals && a.ends_with("refused") || t.slip is .Praises && a.ends_with("copied"))
+            let id = if late && !wrong { t.copies[0] } else { t.copies[t.copies.len() - 1] }
+            if wrong { t.gate.copy_id = id }
+            t.gate.tell(.Copied { id, done: a.ends_with("copied") })
+            t.heard = if t.gate.hint.starts_with("Copied") { "copied" } else if t.gate.hint.starts_with("Use your") { "refused" } else { "" }
+            return
+        }
+        match a {
+            "Alpha" | "Beta" => {
+                t.gate.tell(.Pasted(a.clone()))
+                if busy && t.slip is .Swaps { t.gate.ticket.set(a); t.gate.next = "" }
+                if busy && t.slip is .Loses { t.gate.next = "" }
+            }
+            "Create" => t.gate.update(.Mode(.Create))
+            "Join" => t.gate.update(.Mode(.Join))
+            "Unlock" => t.gate.update(.Mode(.Unlock))
+            "show" => t.gate.update(.Show)
+            "copy" => t.gate.update(.CopyPass)
+            "drawn" => { t.gate.tell(.Drawn("correct horse battery")); t.gate.kept = true }
+            "go" => t.gate.update(.Go)
+            "failed" => t.gate.tell(.Failed("Could not save."))
+            _ => t.gate.tell(.Opened { tor: false })
+        }
+        t.serve()
+        if a == "failed" && busy && t.gate.problem != "Could not save." { fail verify.Refused {} }
+    }
+    fn observe(t: Self) -> Late {
+        let g = t.gate
+        let old = t.copies.any({ id => id != g.copy_id })
+        let fresh = t.copies.contains(g.copy_id)
+        if g.cover is .Open { return Late { place: if g.pass.value().is_empty() { "open" } else { "open with the password" }, mode: "", old: old || fresh } }
+        let mode = match g.mode { .Create => "Create", .Join => "Join", .Unlock => "Unlock" }
+        // On Join the page shows this community, and enters with this ticket. They must be the same.
+        let seen = if g.mode is .Join && g.invite is .Some(i) { i.community.clone() } else { g.ticket.value().clone() }
+        let box = if seen == g.ticket.value() { seen } else { "$seen, and ${g.ticket.value()}" }
+        Late { place: if g.entering.is_some() { "busy" } else { "form" }, mode, box, next: g.next.clone(), fresh, old, shown: g.pass.shown(), heard: t.heard.clone(), entered: t.entered.clone() }
+    }
+}
+
+test "a link that comes during an entry waits for it, and the clipboard only answers for the password it was given" {
+    let spec = verify.spec<LateRule, Late, str>(LateRule {})
+    let space = spec.explore(.{ name: "late", deadlock: false })
+    let t = LateCheck { gate: Gate {}, slip: .Nothing, copies: [], heard: "", entered: "" }
+    spec.try_conform(space, mut t, .{ name: "late" }).assert_proved()
+    assert space.states_len() == 384
+    for (what, slip) in [
+        ("the page shows one community and joins another", LateSlip.Swaps), ("a link that came during an entry is lost", .Loses)
+        ("a late refusal shows another password", .Reveals), ("a late answer says that another password was copied", .Praises)
+    ] {
+        t.slip = slip
+        verify.breaks(what, spec.try_conform(space, mut t, .{ name: "late" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
