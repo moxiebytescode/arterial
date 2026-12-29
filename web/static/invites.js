@@ -91,17 +91,16 @@ function stopFrames() {
   $("qrCount").textContent = "";
 }
 
-async function showFrames(code, device = false) {
-  const pause = $(device ? "pauseDevice" : "pauseQR"), next = $(device ? "nextDevice" : "nextQR");
-  const counter = $(device ? "deviceCount" : "qrCount");
-  const help = $(device ? "deviceHelp" : "formatHelp");
+async function showFrames(code) {
+  const pause = $("pauseQR"), next = $("nextQR");
+  const counter = $("qrCount");
+  const help = $("formatHelp");
   const count = Math.ceil(code.length / 400);
   const state = animation = {timer:null};
-  const canvas = $(device ? "deviceQR" : "inviteQR");
+  const canvas = $("inviteQR");
   pause.disabled = next.disabled = true;
   if (count > 512) {
-    if (device) $("deviceFrames").hidden = true;
-    help.textContent = device ? "Unable to display this device link." : "This invite is too large for the scanner. Choose Code.";
+    help.textContent = "This invite is too large for the scanner. Choose Code.";
     return;
   }
   try {
@@ -135,8 +134,7 @@ async function showFrames(code, device = false) {
     draw();
     play(true);
   } catch {
-    if (device && animation === state) $("deviceFrames").hidden = true;
-    if (animation === state) help.textContent = device ? "Unable to display this device link." : "QR unavailable. Choose Code.";
+    if (animation === state) help.textContent = "QR unavailable. Choose Code.";
   }
 }
 
@@ -154,13 +152,14 @@ function stopScan(message = "") {
 
 $("scanInvite").onclick = async () => {
   if (camera) return stopScan();
+  stopTransfer();
   clearDevice();
   const state = camera = {};
   const video = $("inviteCamera");
   $("scanInvite").textContent = "Stop scanning";
   $("scanProgress").textContent = "Allow camera access to scan the invitation.";
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:"environment"}},audio:false});
+    const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:"environment"},width:{ideal:1920},height:{ideal:1080}},audio:false});
     if (camera !== state) return stream.getTracks().forEach(t => t.stop());
     state.stream = video.srcObject = stream;
     video.hidden = false;
@@ -170,15 +169,24 @@ $("scanInvite").onclick = async () => {
     const canvas = document.createElement("canvas");
     const ctx = canvas.getContext("2d",{willReadFrequently:true});
     const parts = new Map();
-    let group = "";
+    let zoom = false, group = "", last = performance.now(), missing = 0;
     async function read() {
       if (camera !== state) return;
       try {
-        const scale = Math.min(1,960/Math.max(video.videoWidth,video.videoHeight));
-        const w = canvas.width = Math.round(video.videoWidth*scale);
-        const h = canvas.height = Math.round(video.videoHeight*scale);
-        ctx.drawImage(video,0,0,w,h);
-        const raw = self.jsQR(ctx.getImageData(0,0,w,h).data,w,h,{inversionAttempts:"dontInvert"})?.data;
+        const w = video.videoWidth, h = video.videoHeight;
+        if (!w || !h || video.readyState < 2) {
+          state.timer = setTimeout(read,110);
+          return;
+        }
+        // Match the square preview. Keep the camera's detail instead of shrinking
+        // a small code along with the unused sides of a landscape video.
+        zoom = !zoom;
+        const side = Math.floor(Math.min(w,h) * (zoom ? 0.5 : 1));
+        const size = Math.min(1080,zoom ? side * 2 : side);
+        if (canvas.width !== size || canvas.height !== size) canvas.width = canvas.height = size;
+        ctx.drawImage(video,(w-side)/2,(h-side)/2,side,side,0,0,size,size);
+        const raw = self.jsQR(ctx.getImageData(0,0,size,size).data,size,size,{inversionAttempts:"dontInvert"})?.data;
+        if (raw?.startsWith("art-pair-1.")) { stopScan(); return offerDevice(raw); }
         const match = /^art1:([a-f0-9]{64}):([1-9]\d{0,2}):(0|[1-9]\d{0,2}):([ -~]{1,400})$/.exec(raw);
         if (match) {
           const [,digest,total,index,piece] = match;
@@ -187,6 +195,9 @@ $("scanInvite").onclick = async () => {
           if (action) {
             group = key;
             parts.set(+index,piece);
+            last = performance.now();
+            missing = 0;
+            while (parts.has(missing)) missing++;
             $("scanProgress").textContent = parts.size + " of " + total + " frames scanned";
             if (action === 2) {
               const code = Array.from({length:+total},(_,i) => parts.get(i)).join("");
@@ -200,6 +211,12 @@ $("scanInvite").onclick = async () => {
               return;
             }
           }
+        }
+        if (performance.now()-last > 3500) {
+          $("scanProgress").textContent = parts.size
+            ? parts.size + " collected. Waiting for frame " + (missing+1) + ". Keep scanning or use Pause and Next."
+            : "No frames read. Move closer until the white square fills the preview. For device linking, you can paste the encrypted code instead.";
+          last = performance.now();
         }
         state.timer = setTimeout(read,110);
       } catch { if (camera === state) stopScan("Could not read the camera. Try again or paste the code."); }
@@ -264,6 +281,7 @@ function offerLive(hash) {
   $("retrieve").hidden = !match || !introductionBroker;
   if (!match || !introductionBroker) return;
   $("retrieveLink").onclick = async () => {
+    if (phonePair) return;
     const challenge = crypto.getRandomValues(new Uint8Array(16)).toHex();
     const start = performance.now();
     function failed() {
@@ -295,6 +313,7 @@ addEventListener("pagehide",stopTransfer);
 const devicePrefix = "art-device-1.";
 let pendingDevice, deviceTicket, sendingDevice;
 function clearDevice() {
+  cancelPhone();
   pendingDevice = null;
   deviceTicket?.fill(0);
   deviceTicket = null;
@@ -308,7 +327,7 @@ function scannedDevice(code) {
   $("ticket").value = "";
   pendingDevice = code;
   $("unlockDevice").hidden = false;
-  $("scanProgress").textContent = "On the original device choose Show link key. Type it here.";
+  $("scanProgress").textContent = "Choose Show link key on the original device. Type it here. Never send the key with the code.";
   $("deviceKey").focus();
 }
 $("cancelDevice").onclick = () => { clearDevice(); stopScan(); };
@@ -327,7 +346,7 @@ $("readDevice").onclick = async () => {
     inspectInvite(true);
   } catch {
     if (code === pendingDevice) {
-      $("scanProgress").textContent = "Could not unlock. Check the link key or scan again.";
+      $("scanProgress").textContent = "Could not unlock. Check the link key or paste the code again.";
       $("deviceKey").focus();
       $("deviceKey").select();
     }
@@ -336,12 +355,14 @@ $("readDevice").onclick = async () => {
 function endDevice() {
   if (!sendingDevice) return;
   clearTimeout(sendingDevice.timeout);
+  sendingDevice.pair?.abort();
+  $("compareDevice").hidden = true;
+  $("desktopDigits").textContent = "";
+  $("approveDevice").onclick = null;
   sendingDevice = null;
-  stopFrames();
-  $("pauseDevice").onclick = $("nextDevice").onclick = null;
   if (!$("deviceQR")) return;
   $("deviceQR").width = 0;
-  $("linkSecret").textContent = $("deviceCount").textContent = "";
+  $("linkSecret").textContent = $("offlineCode").value = "";
   $("devicesDialog").close();
 }
 $("linkDevice").onclick = () => {
@@ -349,9 +370,12 @@ $("linkDevice").onclick = () => {
   if (!auth.linkable) return;
   $("links").open = false;
   $("linkIdentity").textContent = auth.names[auth.slot-1] + " · " + auth.community;
-  $("deviceHelp").textContent = "On your phone open this site and choose Join → Scan QR Code.";
   $("makeDevice").hidden = false;
-  $("deviceFrames").hidden = true;
+  $("deviceFrames").hidden = $("deviceOptions").hidden = true;
+  $("copyDevice").textContent = "Copy encrypted code";
+  $("liveDevice").hidden = !front.tor && !introductionBroker;
+  $("deviceQR").hidden = false;
+  $("deviceHelp").textContent = front.tor ? "Live linking uses Tor on both devices. If Tor is slow, use offline transfer." : "Live linking shares your IP with the other device, EMQX and Cloudflare STUN.";
   sendingDevice = {at:auth.at};
   $("devicesDialog").showModal();
 };
@@ -359,7 +383,7 @@ $("makeDevice").onclick = async () => {
   const state = sendingDevice;
   if (!state || state.at !== front.auth.at || !call("app_device_ticket",state.at)) return;
   const ticket = outputs[24];
-  $("makeDevice").hidden = true;
+  $("liveDevice").hidden = $("makeDevice").hidden = true;
   try {
     const raw = random(16), iv = random(12);
     const key = await crypto.subtle.importKey("raw",raw,"AES-GCM",false,["encrypt"]);
@@ -369,19 +393,31 @@ $("makeDevice").onclick = async () => {
     bytes.set(iv); bytes.set(new Uint8Array(encrypted),12);
     state.secret = raw.toHex().match(/.{4}/g).join(" ");
     state.timeout = setTimeout(endDevice,300000);
-    $("deviceFrames").hidden = false;
-    $("deviceHelp").textContent = "Keep scanning through the sequence. This screen closes after five minutes.";
-    await showFrames(devicePrefix + bytes.toBase64(),true);
+    state.code = devicePrefix + bytes.toBase64();
+    $("offlineCode").value = state.code;
+    $("deviceOptions").hidden = false;
+    $("deviceHelp").textContent = "Paste the encrypted code into Join on the phone. Then show the key and type it separately. This window closes in five minutes.";
   } catch {
     if (state === sendingDevice) $("deviceHelp").textContent = "Could not prepare the link. Close and try again.";
   } finally { ticket.fill(0); }
 };
+$("copyDevice").onclick = async () => {
+  const state = sendingDevice;
+  if (!state?.code) return;
+  try {
+    await navigator.clipboard.writeText(state.code);
+    if (state === sendingDevice) $("copyDevice").textContent = "Copied · Paste into Join";
+  } catch {
+    if (state === sendingDevice) {
+      $("offlineCode").select();
+      $("deviceHelp").textContent = "Copy the selected code manually and paste it into Join on the phone.";
+    }
+  }
+};
 $("showDeviceKey").onclick = () => {
   if (!sendingDevice?.secret) return;
-  $("pauseDevice").onclick = $("nextDevice").onclick = null;
-  stopFrames();
-  $("deviceQR").width = 0;
-  $("deviceFrames").hidden = true;
+  $("offlineCode").value = "";
+  $("deviceOptions").hidden = true;
   $("deviceHelp").textContent = "Enter this key on your phone, then close this window.";
   $("linkSecret").textContent = sendingDevice.secret;
 };

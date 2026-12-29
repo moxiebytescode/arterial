@@ -39,8 +39,8 @@ pub fn main() -> u8 {
             if a[3] == "tabs" { local_tabs(s)?; return 0 }
             if a[3] == "relay" { relay_tabs(s)?; return 0 }
             if a[3] == "direct" { direct(s)?; return 0 }
-            if a[3] == "linktest" { linked_phone(s, a[1])?; return 0 }
-            if a[3] == "devices" { linked_phone(s, a[1])?; devices(s)?; return 0 }
+            if a[3] == "linktest" { linked_phone(s, a[1], false)?; linked_phone(s, a[1])?; return 0 }
+            if a[3] == "devices" { linked_phone(s, a[1], false)?; linked_phone(s, a[1])?; devices(s)?; return 0 }
             if a[3] == "interop" {
                 let b = arterial.e2e.Browser.start(s.chrome, "${s.dir}/reference", "Web Crypto")?
                 defer b.quit()
@@ -979,40 +979,50 @@ fn relay_tabs(s: Lab) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std
     std.sys.Stdio.eprintln("ok   one-hop browser relay between separate profiles")
 }
 
-/// Two profiles. Decode the actual QR pixels without needing a camera or waiting for the frame timer.
-fn linked_phone(s: Lab, page: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
+/// Check offline paste separately from single-scan live approval.
+fn linked_phone(s: Lab, page: str, tor: bool = true) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
     fails { arterial.e2e.Problem, std.sys.IoError } {
     let source = arterial.e2e.rules.any_script(std.text.from_utf8_lossy(std.sys.Fs.read(page)?))?
-    let patched = arterial.e2e.rules.swap(arterial.e2e.rules.with_fake_tor(source)?, "boot().catch(crash);", "window.receiveScan = scannedDevice; boot().catch(crash);")?
-    let path = "${s.dir}/link.html"
+    let base = arterial.e2e.rules.with_fake_tor(source)?
+    let patched = arterial.e2e.rules.swap(base, "boot().catch(crash);", "${arterial.e2e.onion.FAKE_CLIENT} boot().catch(crash);")?
+    let patched = arterial.e2e.rules.swap(patched, "torLine ??= {up:true}", "torLine ??= {up:true,carrier:()=>{}}")?
+    let old = std.enc.base64_str(b"entry 127.0.0.1:1\nonion synthetic\n", .Standard)
+    let network = std.enc.base64_str(b"authority 0123456789abcdef0123456789abcdef01234567\nentry 127.0.0.1:9001 key\nbridge 0123456789abcdef0123456789abcdef01234567\nbroker 127.0.0.1:9002\nstun 127.0.0.1:9003\n", .Standard)
+    let patched = arterial.e2e.rules.swap(patched, old, network)?
+    // Standard uses real data channels with local candidates only. Substitute
+    // an in-browser rendezvous for the public broker.
+    let tag = if tor { "onion" } else { "standard" }
+    if !tor {
+        patched = arterial.e2e.rules.swap(source, "const introductionBroker = \"\";", "const introductionBroker = 'local';")?
+        patched = arterial.e2e.rules.swap(patched, "boot().catch(crash);", r#"
+            signalBox = async (secret,scope,side,signal,receive) => {
+                const bus = new BroadcastChannel(secret.toHex());
+                bus.onmessage = e => receive(e.data);
+                signal.addEventListener('abort',()=>bus.close());
+                return async msg => bus.postMessage(msg);
+            };
+            const Local = RTCPeerConnection;
+            window.RTCPeerConnection = class extends Local { constructor() { super({iceServers:[]}); } };
+            boot().catch(crash);"#)?
+    }
+    let path = "${s.dir}/$tag.html"
     std.sys.Fs.write(path, std.bytes.of_str(patched))?
     let url = "file://$path"
-    let b = arterial.e2e.Browser.start(s.chrome, "${s.dir}/primary", "Device link")?
+    let b = arterial.e2e.Browser.start(s.chrome, "${s.dir}/primary-$tag", "Device link")?
     defer b.quit()
     arterial.e2e.communities.gate(mut b, url)?
     b.click("[data-mode=new]")?
     b.type_into("#community", "Lab")?
     b.type_into("#myname", "Ada")?
-    b.click("#useTor")?
+    if tor { b.click("#useTor")? }
     b.type_into("#pass", "synthetic primary password")?
     b.click("#create")?
     finish_open(mut b, "create")?
     let _ = b.eval("document.querySelector('#links').open=true")?
     b.click("#linkDevice")?
     b.click("#makeDevice")?
-    b.wait_for("encrypted frames", "document.querySelector('#deviceCount').textContent.includes('/')")?
-    let code = b.text(r#"(() => {
-        const q = document.querySelector('#deviceQR'), pieces = [];
-        document.querySelector('#pauseDevice').click();
-        for (let i=0; i<512; i++) {
-            const pixels = q.getContext('2d').getImageData(0,0,q.width,q.height);
-            const [,digest,count,index,part] = jsQR(pixels.data,q.width,q.height).data.split(':');
-            pieces[index]=part;
-            if (i+1===Number(count)) return pieces.join('');
-            document.querySelector('#nextDevice').click();
-        }
-        return '';
-    })()"#)?
+    b.wait_for("offline code without QR", "document.querySelector('#offlineCode').checkVisibility() && !document.querySelector('#deviceQR').checkVisibility()")?
+    let code = b.text("document.querySelector('#offlineCode').value")?
     if !code.starts_with("art-device-1.") { fail arterial.e2e.Problem { what: "expected a sealed device transfer" } }
     b.click("#showDeviceKey")?
     let key = b.text("document.querySelector('#linkSecret').textContent")?
@@ -1020,13 +1030,47 @@ fn linked_phone(s: Lab, page: str) needs { std.sys.Clock, std.sys.Stdio, std.sys
     let primary = b.new_tab()?
     arterial.e2e.communities.gate(mut b, url)?
     b.click("[data-mode=join]")?
-    let _ = b.eval("window.receiveScan('$code'); 0")?
+    b.type_into("#ticket", code)?
+    b.wait_for("paste asks for a key", "document.querySelector('#deviceKey').checkVisibility()")?
     b.type_into("#deviceKey", "00000000000000000000000000000000")?
     b.click("#readDevice")?
     b.wait_for("wrong key refused", "document.querySelector('#scanProgress').textContent.includes('Could not unlock') && document.querySelector('#preview').hidden")?
     b.type_into("#deviceKey", key)?
     b.click("#readDevice")?
     b.wait_for("creator preview", "document.querySelector('#joinName').textContent==='Ada' && !document.querySelector('#ticket').value")?
+    b.click("#replaceInvite")?
+    let recipient = b.session.clone()
+    b.switch_tab(primary)
+    let _ = b.eval("document.querySelector('#links').open=true")?
+    b.click("#linkDevice")?
+    b.click("#liveDevice")?
+    if tor { b.wait_for("desktop client", "!!window.sky", 2000)?
+        let _ = b.eval("sky.ready(true); 0")?
+    }
+    let fixed = b.text("document.querySelector('#deviceQR').toDataURL()")?
+    b.switch_tab(recipient)
+    let _ = b.eval("window.picture='$fixed'; 0")?
+    install_camera(mut b)?
+    b.click("#scanInvite")?
+    b.wait_for("single QR confirmation", "document.querySelector('#phoneStart').checkVisibility() && track.readyState==='ended'", 8000)?
+    let _ = b.eval("clearInterval(drawing); 0")?
+    b.switch_tab(primary)
+    if b.text("document.querySelector('#deviceQR').toDataURL()")? != fixed {
+        fail arterial.e2e.Problem { what: "device QR changed while scanning" }
+    }
+    b.switch_tab(recipient)
+    b.click("#phoneStart")?
+    if tor { b.wait_for("phone Tor client", "!!window.sky")?
+        let _ = b.eval("sky.ready(true); 0")?
+    }
+    b.wait_for("comparison", "document.querySelector('#phoneDigits').textContent.length===14 && document.querySelector('#preview').hidden")?
+    let digits = b.text("document.querySelector('#phoneDigits').textContent")?
+    b.switch_tab(primary)
+    b.wait_for("matching desktop request", "document.querySelector('#desktopDigits').textContent==='$digits'")?
+    b.click("#approveDevice")?
+    b.switch_tab(recipient)
+    b.wait_for("approved identity", "document.querySelector('#joinName').textContent==='Ada' && !document.querySelector('#preview').hidden && !document.querySelector('#joinRoute').hidden===$tor")?
+    if !tor { std.sys.Stdio.eprintln("ok   one QR and desktop approval over local WebRTC"); return }
     b.type_into("#pass", "synthetic vault only")?
     b.click("#accept")?
     finish_open(mut b, "accept")?
@@ -1053,4 +1097,28 @@ fn linked_phone(s: Lab, page: str) needs { std.sys.Clock, std.sys.Stdio, std.sys
     b.switch_tab(primary)
     b.wait_for("phone post", "[...document.querySelectorAll('#thread .text')].filter(x=>x.textContent==='hello from phone').length===1")?
     std.sys.Stdio.eprintln("ok   creator QR, wrong key, linked profile after unlock and a message from the phone")
+}
+
+fn install_camera(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.eval(r#"(async () => {
+        const source = new Image();
+        source.src = window.picture;
+        await source.decode();
+        const c = document.createElement('canvas');
+        c.width = 1920; c.height = 1080;
+        const ctx = c.getContext('2d');
+        function paint() {
+            ctx.fillStyle = '#333';
+            ctx.fillRect(0,0,c.width,c.height);
+            ctx.drawImage(source,780,360,360,360);
+        }
+        paint();
+        navigator.mediaDevices.getUserMedia = async () => {
+            const stream = c.captureStream(10);
+            window.track = stream.getVideoTracks()[0];
+            window.drawing = setInterval(paint,100);
+            return stream;
+        };
+        return true;
+    })()"#)?
 }
