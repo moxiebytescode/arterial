@@ -216,6 +216,7 @@ These parts open the page that `web/native/bundle` made, as in `PAGE=build/nativ
 | `page-side` | The member’s menu, Notifications, Help, Pulse and Settings open, are laid out and go away |
 
 | `page-directory` | Two people in two tabs list themselves and take themselves off, the creator makes an admin and undoes it, thinks again at the question, and both come back after a reload. The walk takes every step of a model from every state. Faults: a canvas that does not hear of the other tab, and names that say the opposite |
+| `page-files` | Files with a text and a picture: an empty folder in the middle in a wide window and a narrow one, a chooser with and without a choice, both previews in the picture, a readable copy only after a yes, and an encrypted copy that comes back. The walk takes every step of a model from every state. Faults: a title beside the middle, an import that is lost, a preview without its bytes, and a picture that is not drawn. Not looked at: an import that fails in another community |
 | `page-updates`, `page-updates-away` | Signed releases, see [above](#signed-live-updates) |
 | `page-enter`, `page-follow` | Enter sends once and Shift+Enter makes a line, and a full conversation follows new messages. Faults in `page-enter-spoilt`: keys that send nothing, twice, on Shift or while a word is composed. Only in Chrome |
 | `page-evaluator` | [blood-apps.md](blood-apps.md) |
