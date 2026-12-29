@@ -97,7 +97,7 @@ const nativeOrders = {
       $("lock").click();
     }
     else if (name === "copy") navigator.clipboard.writeText(arg).catch(console.warn);
-    else if (name === "tor-retry") nativeRetryTor();
+    else if (name === "tor-retry") { nativeRetryTor(); nativeFacts(); }
     else console.warn("Not on the canvas yet: " + name);
     answer();
   },
@@ -138,7 +138,7 @@ function nativeFacts() {
   const typing = document.documentElement.hasAttribute("data-short") && document.activeElement?.matches("#access textarea, #access-overlay textarea");
   const facts = [clock.textContent, matchMedia("(pointer: coarse)").matches, !!typing, JSON.stringify(front?.onion() || ""),
     JSON.stringify({mark:String(front?.auth.rev ?? ""),has_invites:!!front?.auth.invites?.length,
-      seasons:nativeSeasons(),keys:!!vault?.used,tor:nativeUi.tor,by:introduction().by ?? ""})];
+      seasons:nativeSeasons(),keys:!!vault?.used,tor:nativeUi.tor,by:introduction().by ?? "",...nativeAttempt(front?.tor && torLine)})];
   if (JSON.stringify(facts) === nativeUi.facts) return;
   nativeUi.facts = JSON.stringify(facts);
   const [time,coarse,short,onion,about] = facts;
@@ -213,6 +213,11 @@ function nativePasted(link) {
   if (stopped || !nativeUi.canvas) return;
   nativeCall("pasted",nativeUi.canvas,utf8.encode(link));
   wakeNative();
+}
+// What is said of a Tor community that is not connected.
+function nativeAttempt(line) {
+  const trying = !!line && !line.up;
+  return {stage:trying ? line.client?.stage || "" : "",retry:trying && !!line.client?.canRetry};
 }
 function nativeRetryTor() {
   if (!stopped && torLine && !torLine.up && torLine.client?.canRetry) torLine.client.retry();
