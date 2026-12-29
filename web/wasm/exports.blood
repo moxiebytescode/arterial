@@ -32,7 +32,8 @@ pub extern service Host {
     fn view_take(slot: u32, form: u64, state: [u8]) -> bool = "host_view_take";
     fn view_answer(mut out: [u8]) = "host_view_answer";
     fn view_stop(slot: u32) = "host_view_stop";
-    /// Asks for the file `name` of a release, or for the list if that is empty.
+    fn desktop_fetch(apply: bool) = "host_desktop_fetch";
+    /// Asks for the list or one module named by it.
     fn view_fetch(attempt: u64, name: [u8], size: u64) = "host_view_fetch";
 }
 
@@ -111,9 +112,10 @@ priv fn Switcher.paint(mut f: Switcher) needs { Host } {
 /// page was built with a website and a key for later ones. `scenes` is for a page that draws the conversations by itself:
 /// its releases answer with scenes, and it asks for the list of those. Returns 0 if the release did not start.
 @export("app_switcher")
-pub fn app_switcher(view: u32, updates: bool, scenes: bool) -> u64 needs { Host } {
+pub fn app_switcher(view: u32, updates: bool, scenes: bool, github: bool, desktop: bool) -> u64 needs { Host } {
     provide { arterial.web.Modules.Browser } {
         let .Some(views) = arterial.web.Views.start(view, updates, if scenes { arterial.view.SCENES } else { arterial.view.INTERFACE }) else { return 0 }
+        views.sources(github, desktop)
         std.hot.box_new<Switcher>(Switcher { window: arterial.web.Window {}, views })
     }
 }
@@ -138,7 +140,7 @@ priv fn Tab.model(t: Tab) -> str { std.json.encode(t.shell.conversation(t.at)) }
 
 /// What the page tells the views, apart from the passing of time.
 priv enum Turn {
-    Act(str), Press(str), Heard { attempt: u64, reached: arterial.web.Reached, text: str }, Started { attempt: u64, slot: u32 }
+    Desktop(str, u32), Act(str), Press(str), Heard { attempt: u64, reached: arterial.web.Reached, text: str }, Started { attempt: u64, slot: u32 }
 }
 
 /// Saves, fetches and paints what follows from it.
@@ -147,12 +149,14 @@ priv fn turn(tab: u64, what: Turn) needs { Host } {
     let f = std.hot.box_take<Switcher>(t.switcher)
     let next: Option<arterial.web.UpdateFetch> = provide { arterial.web.Modules.Browser } {
         match what {
+            .Desktop(status, release) => { f.views.desktop_answer(status, release); .None }
             .Act(arg) => { f.views.act(t.at, arg); .None }
             .Press(name) => f.views.press(name, Host.now())
             .Heard { attempt, reached, text } => f.views.heard(attempt, reached, text)
             .Started { attempt, slot } => f.views.started(attempt, slot, t.model())
         }
     }
+    if f.views.desktop_request() is .Some(apply) { Host.desktop_fetch(apply) }
     f.keep()
     std.hot.box_put<Switcher>(t.switcher, move f)
     fetch(next)
@@ -160,12 +164,19 @@ priv fn turn(tab: u64, what: Turn) needs { Host } {
     std.hot.box_put<Tab>(tab, move t)
 }
 
+@export("app_desktop_heard")
+pub fn app_desktop_heard(tab: u64, status: [u8], release: u32) needs { Host } {
+    turn(tab, .Desktop(std.text.from_utf8_lossy(status), release))
+}
+
 /// The website's answer to a fetch of a list. `reached` is 0 without one, 1 if it was not signed with this
-/// page's key, and 2 if it was.
+/// page's key, and 2 if it was. Pin the corresponding reader only if Blood accepted this list.
 @export("app_update_heard")
-pub fn app_update_heard(tab: u64, attempt: u64, reached: u32, text: [u8]) needs { Host } {
+pub fn app_update_heard(tab: u64, attempt: u64, reached: u32, text: [u8]) -> bool needs { Host } {
     let how: arterial.web.Reached = match reached { 2 => .Signed, 1 => .Unsigned, _ => .Nothing }
     turn(tab, .Heard { attempt, reached: how, text: std.text.from_utf8_lossy(text) })
+    let switcher = std.hot.with_box<Tab, u64>(tab, { t => t.switcher })
+    std.hot.with_box<Switcher, bool>(switcher, { f => f.views.list_attempt == attempt })
 }
 
 /// Whether these are the bytes that the signed list names. Only then may the page start them.

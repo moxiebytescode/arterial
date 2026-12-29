@@ -396,7 +396,7 @@ function manageCommunities() {
 
 // Opens every community of the profile. The first one is on screen.
 function openProfile(ats, action) {
-  switcher = call("app_switcher",firstView,!!releaseSite,drawsScenes);
+  switcher = call("app_switcher",firstView,!!releaseSite,drawsScenes,releaseSite?.url === "github",!!releaseSite?.desktopKey);
   if (!switcher) return stop("Conversations unavailable","The part of this page that shows conversations could not start. Reopen a verified copy.");
   const opened = ats.map(connect), [first] = opened;
   $("pass").value = "";

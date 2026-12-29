@@ -33,7 +33,7 @@ pub enum Reached { Nothing, Unsigned, Signed }
 priv enum Doing { Idle, Asking, Loading(Offer) }
 
 @derive(Copy, Eq, Show)
-priv enum Said { Nothing, Unreachable, Unsigned, Unreadable, Older, Checked, Damaged, Failed(u64), Updated(u64), Returned(u64) }
+priv enum Said { Nothing, Limited, Unreachable, Unsigned, Unreadable, Older, Checked, Damaged, Failed(u64), Updated(u64), Returned(u64) }
 
 /// Tor profiles never ask, because the website would see the person's address. Before a profile is open its kind is
 /// unknown, so nothing asks either.
@@ -60,6 +60,7 @@ pub struct Views {
     built_in: u64
     older: Option<Loaded> = .None
     list: Option<ReleaseList> = .None
+    pub list_attempt: u64 = 0
     kept: Kept = Kept { by_itself: true, revision: 0, floor: 1 }
     /// Releases that failed in this page.
     failed: Vec<u64> = []
@@ -68,6 +69,8 @@ pub struct Views {
     /// Someone pressed Update. It holds until the newest release that fits is running, or one fails.
     wanted: bool = false
     due_ms: u64 = 0
+    github: bool = false, retry_ms: u64 = 0
+    desktop: DesktopStep = .Off, desktop_status: str = ""
     said: Said = .Nothing
     news: str = ""
     warned: u64 = 0
@@ -109,6 +112,38 @@ pub fn Views.ended(v: Views) -> bool { v.release() < v.kept.floor }
 
 priv fn Views.next(v: Views) -> Option<Offer> { v.list?.next(v.running.about, v.failed) }
 
+/// Check the desktop once the conversation release has settled, even when there was no scene list.
+/// Both checks share one GitHub release. With automatic updates off, applying needs a second press.
+@derive(Copy, Eq, Show)
+priv enum DesktopStep { Off, Idle, Waiting, Checking, Available, Requested, Applying }
+
+pub fn Views.sources(mut v: Views, github: bool, desktop: bool) {
+    v.github = github
+    if desktop { v.desktop = .Idle }
+}
+
+priv fn Views.desktop_busy(v: Views) -> bool { v.desktop is .Checking | .Applying }
+
+pub fn Views.desktop_request(mut v: Views) -> Option<bool> {
+    if !v.asks() || !(v.doing is .Idle) || !(v.desktop is .Waiting | .Requested) { return .None }
+    let apply = v.kept.by_itself || v.desktop is .Requested
+    v.desktop = if apply { .Applying } else { .Checking }
+    v.desktop_status = if apply { "Checking for desktop updates and applying any that fit…" } else { "Checking for desktop updates…" }
+    .Some(apply)
+}
+
+pub fn Views.desktop_answer(mut v: Views, status: str, release: u32) {
+    if !v.desktop_busy() { return }
+    v.desktop = if status == "available" { .Available } else { .Idle }
+    v.desktop_status = match status {
+        "available" => "A desktop update is available."
+        "updated" => "Updated the desktop to release $release."
+        "current" => "The desktop is up to date at release $release."
+        "restart-required" => "Open a newer copy of Arterial to finish the desktop update."
+        _ => "Couldn’t update the desktop. Try again later."
+    }
+}
+
 /// Time passed.
 pub fn Views.tick(mut v: Views, now: u64) -> Option<UpdateFetch> {
     if !v.asks() { return .None }
@@ -120,7 +155,9 @@ pub fn Views.tick(mut v: Views, now: u64) -> Option<UpdateFetch> {
 /// Someone pressed a button in Settings. `name` is what follows `update-`.
 pub fn Views.press(mut v: Views, name: str, now: u64) -> Option<UpdateFetch> {
     if !v.asks() { return .None }
+    if v.desktop_busy() && name != "auto" { return .None }
     match name {
+        "desktop" => { if v.desktop is .Available && v.doing is .Idle { v.desktop = .Requested }; .None }
         // A release that failed gets another chance when someone asks for it.
         "check" => { if v.doing is .Idle { v.failed = [] }; v.ask(now) }
         "now" => { v.wanted = true; v.go() }
@@ -134,6 +171,10 @@ pub fn Views.press(mut v: Views, name: str, now: u64) -> Option<UpdateFetch> {
 
 priv fn Views.ask(mut v: Views, now: u64) -> Option<UpdateFetch> {
     if !(v.doing is .Idle) { return .None }
+    if v.desktop_busy() { return .None }
+    if now < v.retry_ms { v.said = .Limited; return .None }
+    if v.github { v.retry_ms = now + 60000 }
+    if !(v.desktop is .Off) { v.desktop = .Waiting }
     v.due_ms = now + CHECK_MS
     v.attempt += 1
     v.doing = .Asking
@@ -154,6 +195,7 @@ pub fn Views.heard(mut v: Views, attempt: u64, reached: Reached, text: str) -> O
     v.kept.revision = l.revision
     v.kept.floor = l.floor
     v.list = .Some(l.clone())
+    v.list_attempt = attempt
     let fetch = if v.wanted || v.kept.by_itself { v.go() } else { .None }
     if v.ended() && fetch.is_none() && v.warned != l.floor {
         v.warned = l.floor
@@ -165,6 +207,7 @@ pub fn Views.heard(mut v: Views, attempt: u64, reached: Reached, text: str) -> O
 /// Fetches the next release, if there is one.
 priv fn Views.go(mut v: Views) -> Option<UpdateFetch> {
     if !(v.doing is .Idle) { return .None }
+    if v.desktop_busy() { return .None }
     let .Some(o) = v.next() else { v.wanted = false; return .None }
     v.attempt += 1
     v.doing = .Loading(o.clone())
@@ -305,6 +348,7 @@ pub struct Standing {
     pub ended: str = "", pub advice: str = ""
     /// Announce it when it changes.
     pub status: str = ""
+    pub source: str = "", pub desktop: str = "", pub install: bool = false
     /// The next release that fits, and what it brings.
     pub next: Option<(u64, str)> = .None
     /// Something is being fetched, so neither `update-now` nor `update-check` can be pressed.
@@ -328,9 +372,13 @@ pub fn Views.standing(v: Views) -> Standing {
             else { "The next release needs a newer copy of this page. Finish what you are writing, then open Arterial again and unlock it. Your messages stay on this device." }
         s.advice = "It still works, and nothing is deleted. $how"
     }
+    s.source = if v.github { "Updates come from GitHub Releases. Automatic checks run on opening and every six hours." }
+        else { "Automatic checks run on opening and every six hours." }
+    s.desktop = v.desktop_status.clone()
+    s.install = v.desktop is .Available
     s.status = v.status()
     if next is .Some(o) { s.next = .Some((o.release, o.news.clone())) }
-    s.busy = !(v.doing is .Idle)
+    s.busy = !(v.doing is .Idle) || v.desktop_busy()
     s.automatic = v.kept.by_itself
     s
 }
@@ -344,6 +392,7 @@ pub fn Views.settings(v: Views) -> str {
         return m.finish()
     }
     if !s.ended.is_empty() { m.raw("<p id='view-ended'><strong>${s.ended}</strong> ${s.advice}</p>") }
+    m.raw("<p>${s.source}</p>")
     m.raw("<p id='view-status' role='status'>${s.status}</p>")
     if s.next is .Some(n) {
         m.raw("<p>Release ${n.0}: ")
@@ -369,7 +418,8 @@ priv fn Views.status(v: Views) -> str {
     }
     match v.said {
         .Nothing => ""
-        .Unreachable => "The website didn’t answer. Nothing changed."
+        .Limited => "Please wait a minute between GitHub checks."
+        .Unreachable => if v.github { "Couldn’t get the conversation list from GitHub. Try again later." } else { "The website didn’t answer. Nothing changed." }
         .Unsigned => "The answer wasn’t signed by the publisher of this copy, so it was ignored."
         .Unreadable => "This copy can’t read the answer, so it was ignored."
         .Older => "The website sent an older list than before, so it was ignored."
@@ -379,6 +429,7 @@ priv fn Views.status(v: Views) -> str {
         .Updated(n) => "Updated to release $n without reloading."
         .Checked => if v.next().is_some() { "An update is available." }
             else if v.list is .Some(l) && l.offers[0].release > v.release() { if v.stuck() { "The update didn’t work in this page." } else { "A newer release exists, but this page can’t load it." } }
-            else { "You have the newest release." }
+            else if v.desktop is .Off { "You have the newest release." }
+            else { "Conversations are up to date." }
     }
 }

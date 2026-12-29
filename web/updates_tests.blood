@@ -497,3 +497,93 @@ test "a page without a release to return to says so instead of stopping" {
     let _ = t.settle(shelf(1))
     assert t.views.release() == 1
 }
+
+test "GitHub checks pin one desktop offer until applied, with no requests while busy or rate limited" {
+    let t = UpdatePage.new(.Nothing)
+    t.views.sources(true, true)
+    let _ = t.views.press("auto", 1)
+    assert t.views.press("check", 2).is_some()
+    assert t.views.desktop_request().is_none()
+    let _ = t.views.heard(1, .Nothing, "")
+    assert t.views.desktop_request() == .Some(false)
+    assert t.views.press("check", CHECK_MS).is_none()
+    t.views.desktop_answer("available", 1)
+    assert t.views.standing().install
+    let _ = t.views.press("desktop", 3)
+    assert t.views.desktop_request() == .Some(true)
+    t.views.desktop_answer("updated", 2)
+    assert t.views.standing().desktop.contains("2") && !t.views.standing().install
+    assert t.views.press("check", 4).is_none()
+    assert t.views.press("check", 60002).is_some()
+}
+
+/// A release may lack scenes. Its desktop still gets exactly one decision after the scene response.
+/// A minute represents the discovery cooldown. No assumptions about network progress are needed.
+@derive(Copy, Eq, Hash, Show)
+priv enum CheckStep { Press, Minute, Toggle, NoScenes, Offer, Fail, Install }
+@derive(Copy, Eq, Hash, Show)
+priv enum Checking { Free, List, Read, Apply, Ready }
+@derive(Copy, Eq, Hash, Show)
+priv struct CheckState { at: Checking = .Free, automatic: bool = true, limited: bool = false }
+@derive(Copy)
+priv struct Checks {}
+impl verify.Named<CheckStep> for Checks { fn action_name(_m: Self, a: CheckStep) -> str { "$a" } }
+impl verify.Model<CheckState, CheckStep> for Checks {
+    fn init(_m: Self, mut out: Vec<CheckState>) { out.push(CheckState {}) }
+    fn actions(_m: Self, s: CheckState, mut out: Vec<CheckStep>) {
+        for a in [CheckStep.Press, .Toggle, .Minute, .Install] { out.push(a) }
+        if s.at is .List { out.push(.NoScenes) }
+        if s.at is .Read { out.push(.Offer) }
+        if s.at is .Read | .Apply { out.push(.Fail) }
+    }
+    fn step(_m: Self, s: CheckState, a: CheckStep) -> Option<CheckState> {
+        let n = s
+        match a {
+            .Press => if !s.limited && (s.at is .Free | .Ready) { n.at = .List; n.limited = true }
+            .Toggle => n.automatic = !s.automatic
+            .Minute => n.limited = false
+            .NoScenes => n.at = if s.automatic { .Apply } else { .Read }
+            .Offer => n.at = .Ready
+            .Fail => n.at = .Free
+            .Install => if s.at is .Ready { n.at = .Apply }
+        }
+        .Some(n)
+    }
+}
+
+priv struct CheckPage { v: Views, now: u64 = 1, at: Checking = .Free, broken: bool = false }
+impl verify.Sut<CheckState, CheckStep> for CheckPage {
+    fn reset(mut t: Self) {
+        t.v = UpdatePage.new(.Nothing).views
+        t.v.sources(true, true)
+        t.now = 1
+        t.at = .Free
+    }
+    fn apply(mut t: Self, a: CheckStep) fails { verify.Refused } {
+        match a {
+            .Press => if t.v.press("check", t.now).is_some() { t.at = .List }
+            .Toggle => { let _ = t.v.press("auto", t.now) }
+            .Minute => t.now += 60000
+            .NoScenes => { let _ = t.v.heard(t.v.attempt, .Nothing, ""); t.at = .Free }
+            .Offer | .Fail => {
+                t.v.desktop_answer(if a is .Offer { "available" } else { "failed" }, 1)
+                t.at = if t.v.standing().install { .Ready } else { .Free }
+            }
+            .Install => { let _ = t.v.press("desktop", t.now) }
+        }
+        if t.v.desktop_request() is .Some(apply) { t.at = if apply || t.broken { .Apply } else { .Read } }
+    }
+    fn observe(t: Self) -> CheckState {
+        CheckState { at: t.at, automatic: t.v.standing().automatic, limited: t.now < t.v.retry_ms }
+    }
+}
+
+test "only automatic consent or an explicit install can apply a GitHub desktop offer" {
+    let spec = verify.spec<Checks, CheckState, CheckStep>(Checks {})
+    let space = spec.explore(.{ name: "desktop checks" })
+    assert space.states_len() == 20
+    let page = CheckPage { v: UpdatePage.new(.Nothing).views }
+    spec.try_conform(space, mut page, .{ name: "desktop" }).assert_proved()
+    page.broken = true
+    verify.breaks("check installs despite opt-out", spec.try_conform(space, mut page, .{ name: "desktop" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
