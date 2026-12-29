@@ -20,6 +20,20 @@ async function run() {
   let script = old.replace(/^const releaseSite = .*;$/m,
     `const releaseSite = {url:"github",key:"${pin(generateKeyPairSync("ed25519"))}",desktopKey:"${pin(pair)}"};`);
   if (!script.includes("async function checkDesktopUpdate(")) script += fs.readFileSync(join(__dirname,"desktop_release.js"),"utf8");
+  // A signature mismatch must stop before trial calls. A refresh-only
+  // fault must pass the gate trial and trap on the migrated desktop.
+  if (expected === "numeric" || expected === "refresh") script += `
+const stageFixture = stageNativeGeneration, drawFixture = nativeSmoke;
+globalThis.trials = [];
+stageNativeGeneration = async bytes => {
+  const staged = await stageFixture(bytes);
+  trials.push(staged.status);
+  return staged;
+};
+nativeSmoke = (...args) => {
+  try { drawFixture(...args); trials.push("drawn"); }
+  catch (error) { trials.push("trapped"); throw error; }
+};`;
   // A late participant refuses only after the new core has been selected.
   if (expected === "rollback") script += `
 const prepareAssets = stageDesktopAssets;
@@ -38,6 +52,8 @@ const installFixture = checkDesktopUpdate;
 checkDesktopUpdate = async (...args) => {
   const live = wasm, profile = front, workspace = tab, canvas = nativeUi.canvas;
   const result = await installFixture(...args);
+  // Let any queued retirement run before checking which runtime survived.
+  await Promise.resolve();
   globalThis.observed = {
     status:result.status, changed:wasm !== live, newMemory:wasm.memory !== live.memory,
     adapter:desktopAdapter.features, late:!!globalThis.lateRefusal,
@@ -158,6 +174,8 @@ checkDesktopUpdate = async (...args) => {
     assert(after.includes("Pair trusted devices"));
     await snap("after");
     assert.equal(result.status,accepted ? "updated" : "restart-required");
+    if (expected === "numeric") assert.deepEqual(await b.ask("trials"),["restart-required"]);
+    if (expected === "refresh") assert.deepEqual(await b.ask("trials"),["drawn","ready","trapped"]);
     assert.equal(result.changed,accepted);
     assert.equal(result.newMemory,accepted);
     assert.equal(result.late,expected === "rollback");
