@@ -538,3 +538,9 @@ Each pair derives a separate signaling key from its existing shared key. Each si
 ### Remember a Standard connection
 
 After a successful automatic pairing, both people select each other in **Pair trusted devices** and choose **Remember selected member**. Each encrypted profile remembers one peer per community and checks a pairing fingerprint before reconnecting. Unlocking that community starts a new introduction. A lost channel retries after 2, 8 and 30 seconds, with up to two minutes per attempt. Keep both tabs open. **Forget automatic reconnect** cancels future attempts. **Disconnect devices** also closes live connections and clears consent. A person who never chooses Remember still needs to opt in after reload.
+
+### Experimental relay for Standard chat
+
+If two devices cannot pair directly but each can pair with a trusted third browser, use **Pair trusted devices → Browser relay**. The helper can use the community’s volunteer mailbox profile. Pair each endpoint with just the helper. Each endpoint chooses **Use helper** and the helper chooses **Forward between two devices**. Keep all three tabs open. The helper sees both network addresses, message sizes, timing and routing metadata. A member acting as helper retains their normal access to rooms.
+
+This is one hop. The helper forwards up to 256 packets and 8 MiB of payload per minute in fixed windows, with a 256 KiB packet limit. Use chat for testing. Large transfers may stall. **Stop relay**, a change in direct links, switching communities or locking stops forwarding. No automatic helper discovery or guarantee of connectivity across arbitrary NATs.
