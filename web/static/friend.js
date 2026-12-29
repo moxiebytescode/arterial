@@ -96,8 +96,8 @@ function startFriend(home,hash,seed,remote,factor,existing = null) {
     $("friendTrust").textContent = "";
     show(title,message);
   }
-  function fail() {
-    finish(!clock.left() ? "Link expired" : "Invite interrupted",saving
+  function fail(why) {
+    finish(!clock.left() ? "Link expired" : "Invite interrupted",typeof why === "string" && why ? why : saving
       ? "Check saved invites before trying again. The member may already have been added."
       : "Ask for a new link or use a saved invite. Both tabs need to stay open.");
   }
@@ -121,7 +121,9 @@ function startFriend(home,hash,seed,remote,factor,existing = null) {
     clearShare();
     $("friendWords").textContent = words;
     show(existing ? "Share the invite for "+existing.name+"?" : home ? "Let "+name+" in?" : "Compare these words",
-      "Call your friend or use a chat you already trust. "+(home ? "Ask them to read all three words in order. Cancel if any differ." : "Read all three words in order. Keep this open while they approve.") + (home && !tor ? " "+introduction().approve : ""));
+      "Call your friend or use a chat you already trust. "+(home ? "Ask them to read all three words in order. Cancel if any differ."
+        : tor ? "Read all three words in order. Keep this open while they approve." : "Read all three words in order. Cancel if any differ.") + (tor ? "" : " "+introduction().approve));
+    if (!tor) session.shown();
     if (home) {
       cancel.textContent = "Decline";
       cancel.focus();
@@ -134,7 +136,6 @@ function startFriend(home,hash,seed,remote,factor,existing = null) {
           step(2,2);
           // Nobody is added if the devices cannot reach each other.
           if (!tor) {
-            note("Connecting directly…");
             await session.direct();
           }
           if (existing) {
@@ -150,6 +151,15 @@ function startFriend(home,hash,seed,remote,factor,existing = null) {
           if (!active() || !home.auth.invites.includes(slot) || !call("app_invitation",home.auth.at,slot)) throw Error();
           await release(decoded(0));
         } catch { fail(); }
+      };
+    } else if (!tor) {
+      // The address of this device leaves only after this. In a Tor community there is no address to share.
+      action.hidden = false;
+      action.textContent = "Words match · Approve";
+      action.onclick = () => {
+        action.hidden = true;
+        action.onclick = null;
+        session.direct();
       };
     }
   }

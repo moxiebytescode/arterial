@@ -875,15 +875,15 @@ function desktop() {
   };
   return mode;
 }
+// Gives the fragment. A live link is offered by the caller, since Blood has to run first.
 function readGuestLink() {
   const hash = location.hash;
-  if (hash !== "#join" && !hash.startsWith("#join=") && !hash.startsWith("#friend=") && !hash.startsWith("#live=")) return false;
+  if (hash !== "#join" && !hash.startsWith("#join=") && !hash.startsWith("#friend=") && !hash.startsWith("#live=")) return "";
   history.replaceState(null, "", location.href.split("#")[0]);
-  if (!$("gate")) return false;
-  offerLive(hash);
+  if (!$("gate")) return "";
   endFriend();
   $("ticket").value = hash.startsWith("#friend=") ? hash : inviteFromHash(hash);
-  return true;
+  return hash;
 }
 async function boot() {
   const joining = readGuestLink();
@@ -912,14 +912,20 @@ async function boot() {
   $("standardOnly").hidden = !!torNetwork;
   $("routes").hidden = !torNetwork;
   for (const {id,text} of introduction().places ?? []) $(id).textContent = text;
+  if (joining) offerLive(joining);
   call("app_tor",utf8.encode(torNetwork));
   $("torNote").textContent = decoded(15);
   $("gate").dataset.preferKey = keys && !passwords && available ? "yes" : "no";
-  call("app_landing", Number(joining), Number(known));
+  call("app_landing", Number(!!joining), Number(known));
   $("status").textContent = known ? "Profile locked" : "";
   mode(decoded(15));
   // A guest link selects Join once. Locking this tab must return to Unlock.
-  addEventListener("hashchange", () => { if (readGuestLink()) mode("join"); });
+  addEventListener("hashchange", () => {
+    const link = readGuestLink();
+    if (!link) return;
+    offerLive(link);
+    mode("join");
+  });
   loading();
   $("gate").inert = false;
   for (const id of ["create","accept","resume","volunteer"]) $(id).onclick = () => enter(id);

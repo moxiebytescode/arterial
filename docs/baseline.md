@@ -28,7 +28,7 @@ Use throwaway profiles. The inviter creates and retains the guest’s keys and c
 3. Approve only if all three words match in order. Otherwise choose **Decline** and start again. Approval creates the membership immediately. If delivery fails after approval, check **Saved invites** before creating another one.
 4. Your friend checks the community and name in Join and saves a separate profile. When the creator invites someone in Standard, choose **Connect to guest** and have the guest check **Join and connect to the creator**. The invitation channel closes after delivery.
 
-In Standard the page needs an [introducer](introductions.md): Tor in a page with a Tor network, or EMQX in an `online` one. Approving connects the two devices directly and shows them each other’s IP address. If they cannot connect, nobody is added. That can happen on restrictive networks. Tor communities use a temporary onion service on the configured Tor network. Both sides need compatible builds. Use the saved invite flow above if you cannot be online together.
+In Standard the page needs an [introducer](introductions.md): Tor in a page with a Tor network, or EMQX in an `online` one. Both people compare and approve. Only then do the two devices connect directly and see each other’s IP address. If they cannot connect, nobody is added. That can happen on restrictive networks. Tor communities use a temporary onion service on the configured Tor network. Both sides need compatible builds. Use the saved invite flow above if you cannot be online together.
 
 ### Resend a Tor invite to its original recipient
 

@@ -280,7 +280,8 @@ $("shortLink").onclick = async () => {
   }
   const signal = liveWindow(clock,done,() => { $("shortTime").textContent = clock.words(); });
   $("shortLink").disabled = true;
-  $("shortState").textContent = "Starting…";
+  $("shortState").textContent = introduction().by === "onion" ? "Connecting to Tor…" : "Starting…";
+  const works = "Keep this invite open. Link works for 15 minutes.";
   try {
     let last = -Infinity;
     const send = await signalBox(capability,"live-invite",1,signal,async request => {
@@ -290,10 +291,10 @@ $("shortLink").onclick = async () => {
         Number(/^[a-f0-9]{32}$/.test(request?.challenge)),clock.age(),utf8.encode(code),utf8.encode(torNetwork))) return;
       last = now;
       await send({challenge:request.challenge,code});
-    },done);
+    },done,{reach:on => { $("shortState").textContent = on ? works : "Tor disconnected. Keep this invite open while it reconnects."; }});
     if (signal.aborted) return;
     $("shortValue").value = location.origin + location.pathname + "#live=" + capability.toHex();
-    $("shortState").textContent = "Keep this invite open. Link works for 15 minutes.";
+    $("shortState").textContent = works;
     $("shortResult").hidden = false;
   } catch { if (!signal.aborted) done(); }
 };

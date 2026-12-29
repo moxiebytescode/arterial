@@ -140,41 +140,47 @@ impl verify.Model<bool, InviteAction> for TemporaryModel {
         .Some(match a { .Offer => true, .Close => false, .WrongAddress => open })
     }
 }
-priv struct InviteHost { c: Client, broken: bool }
+/// `own` is how many community addresses the client has. A page that only introduces two people has none.
+priv struct InviteHost { c: Client, broken: bool, own: u64 }
 impl verify.Sut<bool, InviteAction> for InviteHost {
     fn reset(mut s: Self) {
         let network = calls_town(8)
         let host = network.enter()
         assert (try network.list(host, CALLS_LIST, [])).is_ok()
         s.c = network.ends[host].c.clone()
-        assert s.c.host(hall_key(0), 80, .Listed([calls_member(1)])) == 1
+        if s.own == 1 { assert s.c.host(hall_key(0), 80, .Listed([calls_member(1)])) == 1 }
     }
     fn apply(mut s: Self, a: InviteAction) fails { verify.Refused } {
         match a {
             .Offer => {
-                let busy = s.c.service.len() == 2
+                let busy = s.c.service.len() == s.own + 1
                 let now = s.c.now_ms
                 let address = s.c.invite(hall_key(1), 80, calls_member(2), now)
-                assert address == if busy { 0 } else { 2 }
+                assert address == if busy { 0 } else { s.own + 1 }
             }
-            .Close => if !s.broken { s.c.end_invite(2) }
-            .WrongAddress => s.c.end_invite(1)
+            .Close => if !s.broken { s.c.end_invite(s.own + 1) }
+            .WrongAddress => for wrong in [s.own, s.own + 2] { s.c.end_invite(wrong) }
         }
-        assert s.c.service[0].key.onion().key == hall_key(0).onion().key
-        assert s.c.service.len() <= 2
-        if s.c.service.len() == 1 {
+        // Only the community's address may leave a stamp.
+        let kept = s.c.stamps()
+        assert kept.all({ x => s.own == 1 && x.0 == hall_key(0).stamp_name() })
+        if s.own == 1 { assert s.c.service[0].key.onion().key == hall_key(0).onion().key }
+        assert s.c.service.len() <= s.own + 1
+        if s.c.service.len() == s.own {
             for circuit in s.c.circuits {
-                if circuit.goal is .Point(1, _) | .Upload(1, _) { assert circuit.dead }
+                if circuit.goal is .Point(at, _) | .Upload(at, _) && at == s.own { assert circuit.dead }
             }
         }
     }
-    fn observe(s: Self) -> bool { s.c.service.len() == 2 && s.c.invite_caller == .Some(calls_member(2)) }
+    fn observe(s: Self) -> bool { s.c.service.len() == s.own + 1 && s.c.invite_caller == .Some(calls_member(2)) }
 }
 test "a temporary invitation leaves the original host alone" {
     let spec = verify.spec<TemporaryModel, bool, InviteAction>(TemporaryModel {})
     let space = spec.explore(.{ name: "invite host", deadlock: true })
-    let t = InviteHost { c: ready_fixture(), broken: false }
-    spec.try_conform(space, mut t, .{ name: "invitation lifetime" }).assert_proved()
-    t.broken = true
-    verify.breaks("keep publishing a closed invite", spec.try_conform(space, mut t, .{ name: "orphan address" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    for own in [1u64, 0] {
+        let t = InviteHost { c: ready_fixture(), broken: false, own }
+        spec.try_conform(space, mut t, .{ name: "invitation lifetime" }).assert_proved()
+        t.broken = true
+        verify.breaks("keep publishing a closed invite", spec.try_conform(space, mut t, .{ name: "orphan address" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
 }

@@ -167,7 +167,11 @@ function devices(workspace,receive,standard,at) {
       } catch { dc.close(); }
     }
     dc.onopen = () => { if (!allowed() || stopped) return dc.close(); connected?.(); links.add(send); setRelay(0); report(); };
-    dc.onclose = () => { links.delete(send); setRelay(0); report(); lost?.(); };
+    dc.onclose = () => {
+      // One that never opened changes no count, and why it failed stays on screen.
+      if (links.delete(send)) { setRelay(0); report(); }
+      lost?.();
+    };
     dc.onmessage = ({data}) => {
       if (!allowed() || stopped) return dc.close();
       try {
@@ -316,7 +320,9 @@ function devices(workspace,receive,standard,at) {
     const left = () => Math.max(0,Math.ceil(wait_ms-Math.max(performance.now()-start,Date.now()-wall)));
     attempts.set(other,fail);
     let words;
-    const meeting = introduce(key,workspace,role === 1,control,{left,fail,note(now) { if (now !== words) say("paired",words = now); },make(ready) {
+    const meeting = introduce(key,workspace,role === 1,control,{known:true,left,fail,note(now) { if (now !== words) say("paired",words = now); },make(ready) {
+      // The other member started over, and its first connection is closed.
+      peers.delete(pc);
       pc = connection(2,ready,() => {
         if (control.signal.aborted) return pc.close();
         meeting.connected();
