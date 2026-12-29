@@ -60,6 +60,8 @@ function runNativeOrders() {
     // `news` is what the pane hears. An order that has nothing to tell only ends.
     const say = last => (news = null) => {
       if (stopped) return;
+      // An answer can speak of what changed just now, such as the member who was added.
+      if (nativeAreas[area] === "dialog") nativeSecond();
       nativeCall("answer",nativeUi.canvas,ticket,Number(last),utf8.encode(news === null ? "" : JSON.stringify(news)));
       wakeNative();
     };
@@ -151,8 +153,8 @@ function nativeSecond() {
   if (front?.tab && front.tab === nativeUi.tab && typeof nativeDialogPlace !== "undefined") {
     const place = JSON.stringify(nativeDialogPlace(front)), known = String(front.tab) + place;
     if (known !== nativeUi.place) {
-      nativeUi.place = known;
-      nativeCall("dialogs",nativeUi.canvas,now,utf8.encode(place));
+      // While the gate is still on the canvas nobody takes it, so it is said again.
+      if (nativeCall("dialogs",nativeUi.canvas,now,utf8.encode(place))) nativeUi.place = known;
       wakeNative();
     }
   }
