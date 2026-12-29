@@ -43,10 +43,12 @@ The evaluator takes a small part of the language. These runs were tried on it on
 
 | Runs | Does not run yet |
 | --- | --- |
-| Plain functions beside `app`, which may also draw and return text or a tuple | Recursion, and functions with type parameters |
-| `if` and `else`, `match`, `for`, `while`, `loop` and `break` | `struct`, `enum` and `const` |
-| `let`, whole numbers, `bool`, fixed text, tuples and arrays | The standard library: `std`, `Option`, `Vec` and methods such as `.len()` |
-| Groups inside groups | Values in text, such as `"$count"`. Use `ui.number(count)` |
+| Functions beside `app`, which may call themselves and each other, with or without type parameters | A function that calls itself with ever other types, and a stored closure that uses something around it |
+| `if`, `match`, `for`, `while`, `loop`, `let ... else` and comprehensions | Traits of your own |
+| Your own `struct`, `enum` and `const`, with `@derive(Copy)` | Other derives. Write the `impl` of `Eq`, `Ord`, `Show` or `Default` yourself |
+| `Vec` and `Option`, and closures for `map`, `filter`, `sort_by` and the like | `Map` and `Set`, and types that contain each other |
+| Values in text, such as `"$count"`, and `std.text`: split, trim, find, replace, join and more | A fraction as text |
+| Numbers from text, such as `std.text.parse_u64(text)`, and between their types, such as `n.to_u32()` | Files, network, time and everything else outside the app |
 
 What is outside is refused with a message, and nothing is drawn. A number that gets too large or goes below 0 stops the
 app, so test before you subtract.
