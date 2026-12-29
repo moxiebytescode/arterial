@@ -132,15 +132,17 @@ test("concurrent demand shares one download, readers see the old set until compl
   const m = await mirror(publicKey);
   const two = release(2), three = release(3);
   await m.refresh(simulated(two));
-  const waiting = Promise.withResolvers(), resume = Promise.withResolvers();
+  let signalWaiting, resume;
+  const waiting = new Promise(resolve => { signalWaiting = resolve; });
+  const resumed = new Promise(resolve => { resume = resolve; });
   const pending = m.refresh(async () => async name => {
-    if (name === "desktop.assets") { waiting.resolve(); await resume.promise; }
+    if (name === "desktop.assets") { signalWaiting(); await resumed; }
     return three[name];
   });
-  await waiting.promise;
+  await waiting;
   assert.equal(m.refresh(simulated(two)),pending);
   assert.deepEqual(m.current(),two);
-  resume.resolve();
+  resume();
   await pending;
   assert.deepEqual(m.current(),three);
 });
