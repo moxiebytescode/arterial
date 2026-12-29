@@ -1,0 +1,71 @@
+/// Opening a profile again in the tab that just had it. A page holds the profile's lock until the browser has done away with
+/// it, and in Firefox that can come after the next page is ready. A person would press Unlock again. The checks wait for the
+/// lock instead. Which of two tabs gets it is the page's own rule: `web/keys_tests.blood` has its model, where the second
+/// one is told that the profile is busy, and here the real page must say so too.
+namespace arterial.e2e.windows
+
+/// The longest wait seen was 1.3 seconds, for a page that was busy for 1.5.
+const RELEASE_MS: u64 = 10_000
+/// How long the page that is left stays busy.
+const BUSY: str = "addEventListener('pagehide', () => { for (const end=performance.now()+1500; performance.now()<end;); }); 0"
+const IS_FREE: str = "navigator.locks.query().then(({held}) => !held.some(({name}) => name.startsWith('arterial-peer/')))"
+
+/// Waits until no page has a profile open. Fails if one keeps it: nothing is unlocked then.
+fn released(mut b: arterial.e2e.Browser, limit_ms: u64) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let from = std.sys.Clock.now() / 1_000_000
+    while !is_true(mut b, IS_FREE)? {
+        if std.sys.Clock.now() / 1_000_000 - from >= limit_ms { fail arterial.e2e.Problem { what: "another page still has the profile open" } }
+        b.idle(20)?
+    }
+}
+
+fn reopen(browser: str, source: str, dir: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write("$dir/page.html", std.bytes.of_str(source))?
+    let url = "file://$dir/page.html"
+    let busy = "document.querySelector('#problem')?.textContent.includes('already open in another tab')"
+    let b = arterial.e2e.Browser.start(browser, "$dir/profile", "Reopen")?
+    defer b.quit()
+    enter(mut b, url, "reopen", true)?
+
+    // In Firefox the lock outlives a busy page. Pressing Unlock at once, as the checks used to, has to fail in one of these.
+    if b.firefox {
+        let (late, refused) = (0u64, 0u64)
+        for _ in 0..12 {
+            if late >= 2 && refused >= 1 { break }
+            let _ = b.eval(BUSY)?
+            arrive(mut b, url)?
+            if !is_true(mut b, IS_FREE)? {
+                late += 1
+                if refused == 0 {
+                    b.type_into("#pass", "synthetic vault reopen")?
+                    b.click("#resume")?
+                    if !holds(mut b, "$busy || !document.querySelector('#gate')")? { fail arterial.e2e.Problem { what: "Unlock did nothing" } }
+                    if !is_true(mut b, "Boolean($busy)")? { continue }
+                    refused += 1
+                    let _ = b.eval("document.querySelector('#pass').value=''; 0")?
+                }
+            }
+            released(mut b, RELEASE_MS)?
+            unlock(mut b, "reopen", false)?
+        }
+        if late < 2 || refused < 1 { fail arterial.e2e.Problem { what: "Firefox kept the lock $late times and refused $refused, and this needs 2 and 1" } }
+    }
+
+    // A tab that really has the profile open is not waited away.
+    let holder = b.new_tab()?
+    arrive(mut b, url)?
+    let waited = try released(mut b, 1000)
+    if waited.is_ok() { fail arterial.e2e.Problem { what: "the lock of another tab counts as released" } }
+    b.type_into("#pass", "synthetic vault reopen")?
+    b.click("#resume")?
+    if !holds(mut b, busy)? { fail arterial.e2e.Problem { what: "a second tab was not told that the profile is open" } }
+    let second = b.session.clone()
+    b.switch_tab(holder)
+    if !is_true(mut b, "!document.querySelector('#gate') && !document.querySelector('#stopped') && Boolean(document.querySelector('.launchers'))")? { fail arterial.e2e.Problem { what: "the first tab lost the profile" } }
+    b.visit("about:blank")?
+    b.switch_tab(second)
+    enter(mut b, url, "reopen", false)?
+    std.sys.Stdio.eprintln("ok   a profile opens again in its tab once its lock is gone, and another tab's lock stands")
+}

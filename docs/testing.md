@@ -132,6 +132,11 @@ blood=.toolchain/blood-0.0.24/blood
   profile must open again with everything. Whole calls and the same saves in a sound page must reach the disk. Copies without either
   guard, one that never saves by itself and, in Chrome, a silent one are caught. Not covered: a real security key,
   and Forget for a paired device, which needs a broker. It shares its code with Disconnect.
+- **Opening again in the same tab** in `e2e/reopen.blood`, part of `windows`. Firefox can keep a page's profile lock for a moment
+  after the next page is ready, if the page that was left is still busy. The checks in `windows` wait up to 10 seconds for it before they press
+  Unlock. In Firefox a page that is left busy must keep its lock twice, and Unlock pressed without the wait must be refused
+  once. In both browsers the wait must fail while another tab has the profile, that tab must keep it, and Unlock must say so. The rule for two
+  tabs is in the model of `web/keys_tests.blood`.
 - **Live updates** in `web/updates_tests.blood`, `web/releases_tests.blood`, `web/release_site_tests.blood`
   and `view/migration_tests.blood`. A model that knows only numbers follows checks, late and forged answers,
   damaged files, releases that fail to start, to take the state or to draw, Tor profiles and restarts. It is
