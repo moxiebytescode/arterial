@@ -83,11 +83,13 @@ async function inviteDigest(code) {
 let animation;
 function stopFrames() {
   stopTransfer();
+  clearInterval(animation?.timer);
+  animation = null;
+  // Lock and fatal errors replace the whole page before pagehide.
+  if (!$("shortState")) return;
   $("shortValue").value = $("shortState").textContent = "";
   $("shortResult").hidden = true;
   $("shortLink").disabled = false;
-  clearInterval(animation?.timer);
-  animation = null;
   $("pauseQR").onclick = $("nextQR").onclick = null;
   $("inviteQR").width = 0;
   $("qrCount").textContent = "";

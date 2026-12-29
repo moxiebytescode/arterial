@@ -235,3 +235,29 @@ test("a remembered member is read, and a damaged entry is not", () => {
     assert.equal(p.log.filter(line => line === "persist").length,1);
   }
 });
+
+test("pagehide ends an invite and stops the scanner even after lock or a fatal error removed the controls", () => {
+  const invites = fs.readFileSync(path.join(__dirname,"../../static/invites.js"),"utf8");
+  for (const removed of [false,true]) {
+    const controls = {}, hidden = [], ended = [];
+    let gone = false;
+    const scope = vm.createContext({
+      $: id => gone ? null : controls[id] ??= {children:[]},
+      document:{querySelectorAll: () => []},
+      addEventListener(name,fn) { if (name === "pagehide") hidden.push(fn); },
+      discardTor() {}, cancelPhone() {}, clearTimeout() {}, clearInterval: id => { if (id) ended.push(id); },
+      ended
+    });
+    vm.runInContext(invites,scope);
+    vm.runInContext(`
+      liveTransfer = {abort() { ended.push("transfer"); }};
+      animation = {timer:"frames"};
+      camera = {stream:{getTracks: () => [{stop() { ended.push("camera"); }}]}};
+      $("shortValue").value = "private";
+    `,scope);
+    gone = removed;
+    for (let i=0;i<2;i++) for (const hide of hidden) hide();
+    assert.deepEqual(ended.sort(),["camera","frames","transfer"]);
+    if (!removed) assert.equal(controls.shortValue.value,"");
+  }
+});
