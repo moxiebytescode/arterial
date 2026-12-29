@@ -91,13 +91,17 @@ function stopFrames() {
   $("qrCount").textContent = "";
 }
 
-async function showFrames(code) {
+async function showFrames(code, device = false) {
+  const pause = $(device ? "pauseDevice" : "pauseQR"), next = $(device ? "nextDevice" : "nextQR");
+  const counter = $(device ? "deviceCount" : "qrCount");
+  const help = $(device ? "deviceHelp" : "formatHelp");
   const count = Math.ceil(code.length / 400);
   const state = animation = {timer:null};
-  const canvas = $("inviteQR");
-  $("pauseQR").disabled = $("nextQR").disabled = true;
+  const canvas = $(device ? "deviceQR" : "inviteQR");
+  pause.disabled = next.disabled = true;
   if (count > 512) {
-    $("formatHelp").textContent = "This invite is too large for the scanner. Choose Code.";
+    if (device) $("deviceFrames").hidden = true;
+    help.textContent = device ? "Unable to display this device link." : "This invite is too large for the scanner. Choose Code.";
     return;
   }
   try {
@@ -117,21 +121,22 @@ async function showFrames(code) {
       for (let y=0; y<n; y++) for (let x=0; x<n; x++) {
         if (qr.isDark(y,x)) ctx.fillRect((x+4)*5,(y+4)*5,5,5);
       }
-      $("qrCount").textContent = (i+1) + " / " + count;
+      counter.textContent = (i+1) + " / " + count;
       i = (i+1)%count;
     }
     function play(on) {
       clearInterval(state.timer);
       state.timer = on ? setInterval(draw,500) : null;
-      $("pauseQR").textContent = on ? "Pause" : "Resume";
+      pause.textContent = on ? "Pause" : "Resume";
     }
-    $("pauseQR").disabled = $("nextQR").disabled = false;
-    $("pauseQR").onclick = () => play(!state.timer);
-    $("nextQR").onclick = () => { play(false); draw(); };
+    pause.disabled = next.disabled = false;
+    pause.onclick = () => play(!state.timer);
+    next.onclick = () => { play(false); draw(); };
     draw();
     play(true);
   } catch {
-    if (animation === state) $("formatHelp").textContent = "QR unavailable. Choose Code.";
+    if (device && animation === state) $("deviceFrames").hidden = true;
+    if (animation === state) help.textContent = device ? "Unable to display this device link." : "QR unavailable. Choose Code.";
   }
 }
 
@@ -149,6 +154,7 @@ function stopScan(message = "") {
 
 $("scanInvite").onclick = async () => {
   if (camera) return stopScan();
+  clearDevice();
   const state = camera = {};
   const video = $("inviteCamera");
   $("scanInvite").textContent = "Stop scanning";
@@ -188,6 +194,7 @@ $("scanInvite").onclick = async () => {
               if (camera !== state) return;
               if (actual !== digest) return stopScan("Frames did not match. Scan again.");
               stopScan();
+              if (code.startsWith(devicePrefix)) return scannedDevice(code);
               $("ticket").value = code;
               inspectInvite();
               return;
@@ -282,3 +289,101 @@ function offerLive(hash) {
   };
 }
 addEventListener("pagehide",stopTransfer);
+
+// A transfer is local to these screens. Only ciphertext goes to the QR encoder.
+// The second screen asks for the random key after the camera stops.
+const devicePrefix = "art-device-1.";
+let pendingDevice, deviceTicket, sendingDevice;
+function clearDevice() {
+  pendingDevice = null;
+  deviceTicket?.fill(0);
+  deviceTicket = null;
+  if ($("deviceKey")) {
+    $("deviceKey").value = "";
+    $("unlockDevice").hidden = true;
+  }
+}
+function scannedDevice(code) {
+  clearDevice();
+  $("ticket").value = "";
+  pendingDevice = code;
+  $("unlockDevice").hidden = false;
+  $("scanProgress").textContent = "On the original device choose Show link key. Type it here.";
+  $("deviceKey").focus();
+}
+$("cancelDevice").onclick = () => { clearDevice(); stopScan(); };
+$("readDevice").onclick = async () => {
+  const code = pendingDevice;
+  if (!code) return;
+  try {
+    const bytes = Uint8Array.fromBase64(code.slice(devicePrefix.length));
+    const raw = Uint8Array.fromHex(field("deviceKey").replace(/[ -]/g,""));
+    if (raw.length !== 16) throw Error();
+    const key = await crypto.subtle.importKey("raw",raw,"AES-GCM",false,["decrypt"]);
+    const ticket = new Uint8Array(await crypto.subtle.decrypt({name:"AES-GCM",iv:bytes.slice(0,12),additionalData:utf8.encode(devicePrefix)},key,bytes.subarray(12)));
+    if (code !== pendingDevice) { ticket.fill(0); return; }
+    clearDevice();
+    deviceTicket = ticket;
+    inspectInvite(true);
+  } catch {
+    if (code === pendingDevice) {
+      $("scanProgress").textContent = "Could not unlock. Check the link key or scan again.";
+      $("deviceKey").focus();
+      $("deviceKey").select();
+    }
+  }
+};
+function endDevice() {
+  if (!sendingDevice) return;
+  clearTimeout(sendingDevice.timeout);
+  sendingDevice = null;
+  stopFrames();
+  $("pauseDevice").onclick = $("nextDevice").onclick = null;
+  if (!$("deviceQR")) return;
+  $("deviceQR").width = 0;
+  $("linkSecret").textContent = $("deviceCount").textContent = "";
+  $("devicesDialog").close();
+}
+$("linkDevice").onclick = () => {
+  const {auth} = front;
+  if (!auth.linkable) return;
+  $("links").open = false;
+  $("linkIdentity").textContent = auth.names[auth.slot-1] + " · " + auth.community;
+  $("deviceHelp").textContent = "On your phone open this site and choose Join → Scan QR Code.";
+  $("makeDevice").hidden = false;
+  $("deviceFrames").hidden = true;
+  sendingDevice = {at:auth.at};
+  $("devicesDialog").showModal();
+};
+$("makeDevice").onclick = async () => {
+  const state = sendingDevice;
+  if (!state || state.at !== front.auth.at || !call("app_device_ticket",state.at)) return;
+  const ticket = outputs[24];
+  $("makeDevice").hidden = true;
+  try {
+    const raw = random(16), iv = random(12);
+    const key = await crypto.subtle.importKey("raw",raw,"AES-GCM",false,["encrypt"]);
+    const encrypted = await crypto.subtle.encrypt({name:"AES-GCM",iv,additionalData:utf8.encode(devicePrefix)},key,ticket);
+    if (state !== sendingDevice || stopped) return;
+    const bytes = new Uint8Array(12+encrypted.byteLength);
+    bytes.set(iv); bytes.set(new Uint8Array(encrypted),12);
+    state.secret = raw.toHex().match(/.{4}/g).join(" ");
+    state.timeout = setTimeout(endDevice,300000);
+    $("deviceFrames").hidden = false;
+    $("deviceHelp").textContent = "Keep scanning through the sequence. This screen closes after five minutes.";
+    await showFrames(devicePrefix + bytes.toBase64(),true);
+  } catch {
+    if (state === sendingDevice) $("deviceHelp").textContent = "Could not prepare the link. Close and try again.";
+  } finally { ticket.fill(0); }
+};
+$("showDeviceKey").onclick = () => {
+  if (!sendingDevice?.secret) return;
+  $("pauseDevice").onclick = $("nextDevice").onclick = null;
+  stopFrames();
+  $("deviceQR").width = 0;
+  $("deviceFrames").hidden = true;
+  $("deviceHelp").textContent = "Enter this key on your phone, then close this window.";
+  $("linkSecret").textContent = sendingDevice.secret;
+};
+$("closeDevice").onclick = $("devicesDialog").onclose = endDevice;
+addEventListener("pagehide", () => { endDevice(); clearDevice(); });

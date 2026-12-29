@@ -67,7 +67,7 @@ A member who sends faster than the tab can take, or keeps many connections open,
 - 20 MiB of the tab's own files at once.
 - An answer that comes in pieces keeps its question waiting only while at least 16 KiB arrive in each wait.
 
-Members and admins can [use three devices](decisions.md#several-devices) and catch up for a week. The creator uses one.
+Members, admins and creators can [use three devices](decisions.md#several-devices) and catch up for a week. Keep community management on the original device.
 
 ## Limits for the whole tab
 

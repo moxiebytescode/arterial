@@ -21,7 +21,18 @@ Run `./web/bundle` from the project root. Open `build/arterial.html` in recent d
 
 ### Using several devices
 
-A member or admin can join with the same invite on up to three devices at once. The creator uses one.
+Use up to three devices for the same identity, including the creator. A member or admin can still reuse a personal invite.
+
+1. On the original device open the community, then **Connections → Link a device → Show encrypted QR code**.
+2. On the phone open the same site and choose **Join → Scan QR Code**. Keep scanning until the camera stops.
+3. On the original device choose **Finished scanning · Show link key**. Enter that key on the phone and choose **Unlock link**.
+4. Check the community and your name, set a local password or passkey and join. Use **Unlock** on later visits.
+
+This makes a separate profile for this one community. Manage rooms, invitations and admins on the original device.
+Only link a fully trusted device. Anyone who gets the QR sequence and link key can reuse your identity.
+Closing the screen after five minutes does not invalidate a saved copy. There is no remote revocation.
+
+Tor devices look for each other automatically. In Standard, pair the devices through Connections.
 Connect each to the same community and wait for the notice on each. In Standard, pair each with
 the same helper. From then on they show new messages, including your own. Each keeps its earlier
 history, drafts and read marks to itself. Reconnect each within a week to catch up.

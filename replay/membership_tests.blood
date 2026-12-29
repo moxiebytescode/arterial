@@ -573,3 +573,96 @@ const READ: [(str, str, str, str, str, bool, str, str); 88] = [
     ("Dee.invite>open.packet", "body", "\"rev\":4", "\"rev\":4,\"tor\":\"\"", "", false, "1a387cf8cacb87ae", "refused"),
     ("tor.Dee.invite>tor.moved.packet", "", "", "", "synthetic network\n", false, "f28435bf6b41f5f9", "ok"),
 ]
+
+/// A second screen can follow the signed roster but never becomes its editor.
+@derive(Copy, Eq, Hash, Show)
+priv enum PhoneAction { Scan, WrongNetwork, Volunteer, Receive, Reopen, Manage }
+@derive(Copy, Eq, Hash, Show)
+priv struct PhoneView { revision: u64 = 0, writer: bool = false }
+@derive(Copy)
+priv struct PhoneModel {}
+impl verify.Named<PhoneAction> for PhoneModel { fn action_name(_m: Self, a: PhoneAction) -> str { "$a" } }
+impl verify.Model<PhoneView, PhoneAction> for PhoneModel {
+    fn init(_m: Self, mut out: Vec<PhoneView>) { out.push(PhoneView {}) }
+    fn actions(_m: Self, s: PhoneView, mut out: Vec<PhoneAction>) {
+        if s.revision == 0 { out.push(.Scan); out.push(.WrongNetwork); out.push(.Volunteer) }
+        else { out.push(.Receive); out.push(.Reopen); out.push(.Manage) }
+    }
+    fn step(_m: Self, s: PhoneView, a: PhoneAction) -> Option<PhoneView> {
+        .Some(match a { .Scan => PhoneView { revision: 1 }, .Receive => PhoneView { revision: 2 }, _ => s })
+    }
+}
+
+priv struct SecondScreen { story: Story, disk: Disk, view: PhoneView, promote: bool }
+impl verify.Sut<PhoneView, PhoneAction> for SecondScreen {
+    fn reset(mut t: Self) { t.disk = Disk.empty(); t.view = PhoneView {} }
+    fn apply(mut t: Self, a: PhoneAction) fails { verify.Refused } {
+        let disk = std.hot.box_new<Disk>(t.disk.clone())
+        let count = std.hot.box_new<u64>(0)
+        provide { Draws(count), Toy(true), DiskStore(disk, .Nothing) } {
+            let how: arterial.mailbox.Arrival = match a {
+                .Scan | .WrongNetwork => .Link(t.story.value("tor.ticket"))
+                .Volunteer => .Link(t.story.value("Grace.host"))
+                _ => .Return
+            }
+            let net = if a is .WrongNetwork | .Volunteer { "" } else { NETWORK }
+            if (try arterial.mailbox.enter(how, net)).ok() is .Some(e) {
+                assert (try arterial.mailbox.save_entries(e.entries)).is_ok()
+                let m = e.member
+                if a is .Receive && (try m.follow(t.story.value("tor.Grace.packet"), net)).ok() is .Some(change) {
+                    assert (try arterial.mailbox.save_entries(change.entries)).is_ok()
+                    m = change.member
+                }
+                if a is .Manage && t.promote { m.linked = false }
+                let writes = false
+                if a is .Manage {
+                    let invite: Option<arterial.mailbox.Change> = try m.invite("other", net)
+                    let .Some(roster) = m.roster() else { fail verify.Refused {} }
+                    let appoint: Option<arterial.mailbox.Change> = try m.appoint(roster.members[roster.members.len()-1].id, true, net)
+                    writes = (try m.edit_room("", "other", 0, net)).is_ok() || invite.is_some() || appoint.is_some()
+                }
+                t.view = PhoneView { revision: m.revision(), writer: writes || m.manages() || m.for_device().is_some() }
+            } else { t.view = PhoneView {} }
+        }
+        t.disk = std.hot.box_into_inner<Disk>(disk)
+        let _ = std.hot.box_into_inner<u64>(count)
+    }
+    fn observe(t: Self) -> PhoneView { t.view }
+}
+
+test "a creator phone follows changes across unlock and never edits the roster" {
+    let t = SecondScreen { story: told()?, disk: Disk.empty(), view: PhoneView {}, promote: false }
+    let spec = verify.spec<PhoneModel, PhoneView, PhoneAction>(PhoneModel {})
+    let space = spec.explore(.{ name: "linked creator", deadlock: true })
+    spec.try_conform(space, mut t, .{ name: "phone" }).assert_proved()
+    t.promote = true
+    verify.breaks("second creator writer", spec.try_conform(space, mut t, .{ name: "promoted phone" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "linked creators and admins follow the same charter without signing a replacement" {
+    let story = Story {}
+    story.tell("tor.", NETWORK)?
+    let disk = std.hot.box_new<Disk>(story.disk.clone())
+    let count = std.hot.box_new<u64>(50)
+    provide { Draws(count), Toy(true), DiskStore(disk, .Nothing) } {
+        let original = arterial.mailbox.Membership.read(story.value("tor.moved.ticket"), false, NETWORK)?
+        let grace = arterial.mailbox.Membership.read(story.value("tor.Grace.invite"), false, NETWORK)?
+        let roster = original.roster() ?? fail std.NotFound {}
+        let charter = original.appoint(roster.members[1].id, true, NETWORK)?.member
+        let admin = grace.follow(charter.packet(), NETWORK)?.member
+        assert admin.manages()
+        let room = admin.edit_room("", "new room", 0, NETWORK)?.member
+        for primary in [charter, admin] {
+            let ticket = primary.for_device() ?? fail std.NotFound {}
+            let linked = arterial.mailbox.enter(.Link(ticket), NETWORK)?.member
+            assert linked.linked && !linked.manages()
+            assert (try linked.edit_room("", "wrong", 0, NETWORK)).is_err()
+            let remove: Option<arterial.mailbox.Change> = try linked.appoint(roster.members[1].id, false, NETWORK)
+            assert remove.is_none()
+            let change = linked.follow(room.packet(), NETWORK)?
+            assert change.member.packet() == room.packet() && change.member.linked && !change.member.manages()
+        }
+    }
+    let _ = std.hot.box_into_inner<Disk>(disk)
+    let _ = std.hot.box_into_inner<u64>(count)
+}

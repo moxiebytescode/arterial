@@ -174,7 +174,8 @@ function showOnion() {
 function showConnections(home) {
   const {auth, member, tor} = home, title = titleOf(home);
   $("links").open = false;
-  $("role").textContent = title + (auth.owner ? " · Creator" : member ? " · Member" : " · Volunteer");
+  $("linkDevice").hidden = !auth.linkable;
+  $("role").textContent = title + (auth.linked ? " · Linked device" : auth.owner ? " · Creator" : member ? " · Member" : " · Volunteer");
   $("connectNote").textContent = tor
     ? "This community only uses Tor. Members can join from any device that can open this page. Every open tab helps deliver. If nobody else is here, messages wait."
     : member && !auth.rooms ? "This is an earlier two-person community. Create a new community to use rooms."
@@ -206,6 +207,7 @@ function showRole({auth, tor}) {
   document.body.toggleAttribute("data-invites", auth.manages && auth.invites.length > 0);
   $("existingInvite").hidden = !auth.invites.length;
   $("anotherGuest").hidden = !auth.space || !auth.manages;
+  if ($("devicesDialog").open) return;
   const shown = Number($("inviteSelect").value);
   if (auth.invites.includes(shown)) showInvite(shown);
   else if (shown) {
@@ -628,24 +630,27 @@ async function accessProfile(action,selectedId) {
       default: throw Error("Could not select a profile.");
     }
   }
+  const link = action === "accept" && deviceTicket;
   const first = action === "create" ? field("community") : field("ticket");
   const onion = Number($("useTor").checked);
   loading(title, step === 1 ? "Setting up your encrypted profile…" : "Opening your encrypted profile…");
   return unlock(id, pass, step === 1, async () => {
-    const entered = call("app_enter",utf8.encode(action),utf8.encode(first),utf8.encode(field("myname")),onion,utf8.encode(torNetwork));
+    const entered = call("app_enter",utf8.encode(link ? "device" : action),link || utf8.encode(first),utf8.encode(field("myname")),onion,utf8.encode(torNetwork));
     if (!entered) throw refusal();
     loading(title, "Opening your workspace…");
     const ats = decoded(23).trim().split("\n").map(handle);
     await durable;
     if (vault.used) rememberKey(vault.used);
     const dial = action === "accept" && !$("joinAuto").hidden && $("dialOwner").checked;
+    clearDevice();
     openProfile(ats,action);
     if (dial) front.dial(1,true);
   });
 }
 // Check a pasted ticket before asking the guest to create a profile. Keep the
 // input local and recheck on submit.
-function inspectInvite() {
+function inspectInvite(link = false) {
+  if (link !== true) clearDevice();
   stopScan();
   $("joinAuto").hidden = true;
   $("dialOwner").checked = false;
@@ -658,15 +663,17 @@ function inspectInvite() {
   $("volunteer").hidden = true;
   inviteTor = null;
   networkStart();
-  if (!value || $("join").hidden) return;
-  if (!call("app_preview_invite",utf8.encode(value),utf8.encode(torNetwork))) {
+  if ((!deviceTicket && !value) || $("join").hidden) return;
+  if (deviceTicket ? !call("app_device_preview",deviceTicket,utf8.encode(torNetwork)) :
+      !call("app_preview_invite",utf8.encode(value),utf8.encode(torNetwork))) {
+    if (deviceTicket) { clearDevice(); $("ticketStatus").textContent = "This device link cannot open in this build."; return; }
     if (!stopped) $("ticketStatus").textContent = decoded(31);
     return;
   }
   const {community,name,volunteer:hosting,onion} = JSON.parse(decoded(24));
   $("joinAuto").hidden = !introductionBroker || hosting || onion || !value.startsWith("arterial-rooms-1.");
   $("joinCommunity").textContent = community;
-  $("joinRole").textContent = hosting ? "Volunteer mailbox" : "Joining as ";
+  $("joinRole").textContent = deviceTicket ? "Linking as " : hosting ? "Volunteer mailbox" : "Joining as ";
   $("joinName").textContent = name;
   inviteTor = onion;
   $("joinRoute").hidden = !inviteTor;
@@ -675,7 +682,7 @@ function inspectInvite() {
   $("preview").hidden = false;
   $("accept").hidden = hosting;
   $("volunteer").hidden = !hosting;
-  $("ticketStatus").textContent = hosting
+  $("ticketStatus").textContent = deviceTicket ? "Choose a password for this device. Manage members and rooms on your original device." : hosting
     ? "This tab will store the private member list and sealed messages. Keep it open to host."
     : "Check the name and community, then choose your own password.";
   if (!$("gate").inert) ($("keyInfo").hidden ? $("pass") : hosting ? $("volunteer") : $("accept")).focus();
@@ -748,7 +755,7 @@ function desktop() {
     }
     if (returning) visibility(false);
     networkStart();
-    if (id === "join") inspectInvite();
+    if (id === "join") inspectInvite(); else clearDevice();
   }
   for (const id of ["useStandard","useTor"]) $(id).onchange = () => { $("problem").textContent = ""; networkStart(); };
   $("ticket").oninput = () => { stopTransfer(); inspectInvite(); };
