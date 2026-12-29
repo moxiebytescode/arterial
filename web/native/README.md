@@ -110,7 +110,10 @@ page’s `Notices`. `help` needs neither, so the gate shows it too. Its text is 
   browser notifications during the press, then calls `Shell.presence` and `outside-on`. `read-lost` clears what
   `Shell.lost` says. Only `copy` has an answer.
 - `Notices.show(session)` goes before the first drawing of a community, `end(session)` when it closes, and
-  `file(session, shell, before)` after files are done or failed.
+  `file(session, shell, before)` after files are done or failed. That last notice can stay when another community comes
+  on screen, so it is no status. `Herald.hear_page` gets it from `Notices.page_words`.
+- For `alert-open`, take `alert_topic(shell, arg)` before `Shell.handle`. Once Chat has its new scene, `alert_focus` gives
+  the ids that may get the focus. The first one that the next frame has gets it.
 - `side-key-text` is an `Edit` of a field that can’t change. Drop it.
 
 Their tests compare the text with the HTML of the page at every size, press every button, and run `ui.lint_layout`.
