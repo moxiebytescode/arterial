@@ -24,6 +24,13 @@ if (wrong[alloc] >= 128 || wrong[free] >= 128) throw Error("fixture requires sho
 if (!WebAssembly.validate(wrong)) throw Error("invalid fixture");
 async function exercise({next,wrongType}) {
   function check(ok,what) { if (!ok) throw Error(what); }
+  // ui.web prepends its own positioning rules before the desktop stylesheet.
+  const host = document.createElement("style");
+  host.id = "blood-ui-host-style";
+  host.textContent = "#access button { position: absolute }";
+  document.head.prepend(host);
+  const positioned = () => getComputedStyle(document.querySelector("#access button")).position === "absolute";
+  check(positioned(),"host fixture");
   await loadProvider();
   const old = provider;
   const script = new Uint8Array(await crypto.subtle.digest("SHA-256",utf8.encode(document.querySelector('script[type="module"]').textContent))).toHex();
@@ -48,9 +55,11 @@ async function exercise({next,wrongType}) {
   const worker = guests.get(1).worker;
   const first = await stage();
   check(first.status === "ready" && provider === old && color() === before,"stage");
-  check(first.activate() && provider !== old && color() === "rgb(255, 0, 0)","activate");
+  check(first.activate() && provider !== old,"activate");
+  check(positioned(),"host positioning lost during activation");
+  check(color() === "rgb(255, 0, 0)","desktop stylesheet");
   first.rollback();
-  check(provider === old && color() === before && !first.activate(),"rollback");
+  check(provider === old && positioned() && color() === before && !first.activate(),"rollback");
   for (const [name,module] of originals) check(await embeddedModule(name) === module,"restore "+name);
   const second = await stage(), stale = await stage();
   // The real Tor client writes its first flight to an in-memory carrier.
@@ -109,7 +118,7 @@ const digest = createHash("sha256").update(script).digest("base64");
 const dir = mkdtempSync(require("node:os").tmpdir()+"/arterial-assets-");
 drive("desktop assets",async browser => {
   const data = JSON.stringify({next:candidate,wrongType:gzipSync(wrong).toString("base64")});
-  writeFileSync(dir+"/test.html",`<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-${digest}' 'wasm-unsafe-eval'; worker-src blob:"><style>body {color: blue}</style><body>${tags.join("")}<script type="application/json" id="assets">${data}</script><script type="module">${script}</script>`);
+  writeFileSync(dir+"/test.html",`<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-${digest}' 'wasm-unsafe-eval'; worker-src blob:"><style>body {color: blue}</style><body><div id="access"><button>Settings</button></div>${tags.join("")}<script type="application/json" id="assets">${data}</script><script type="module">${script}</script>`);
   await browser.call("Page.navigate",{url:pathToFileURL(dir+"/test.html").href});
   while (!await browser.ask("typeof window.checkAssets === 'function'")) {
     if (browser.errors.length) throw Error(browser.errors.join("\n"));

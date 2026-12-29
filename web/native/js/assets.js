@@ -47,7 +47,8 @@ async function stageDesktopAssets(bytes) {
   try {
     const raw = new TextDecoder("utf-8",{fatal:true}).decode(bytes);
     const {version,script,style,evaluator,tor,pq,network} = JSON.parse(raw);
-    const sheet = document.querySelector("head > style");
+    // ui.web prepends its own named stylesheet for accessibility controls.
+    const sheet = document.querySelector("head > style:not([id])");
     if (!previous || !sheet || version !== 1 || typeof style !== "string" || !style.trim() ||
         raw !== JSON.stringify({version,script,style,evaluator,tor,pq,network}) ||
         network !== ($("network")?.textContent ?? "") || (!$("tor") && tor !== "")) return restart;
