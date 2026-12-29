@@ -13,7 +13,9 @@ test "Settings says and asks for what the page does, for every permission" {
                 p.look()
                 whole.on.s = p.on.s.clone()
                 whole.look()
-                let html = p.on.s.render(.Inside(.Settings))
+                // The window already supplies the app heading.
+                let html = p.on.s.render(.Inside(.Settings)).replace("<h2>Settings</h2>", "")
+                assert !whole.shows("SETTINGS")
                 // The key has buttons of its own, and Updates comes from `Views`.
                 side_same(whole.misses(html.split("<details>")[0]), [], "missing")
                 side_same(whole.untitled(html.split("<details>")[0]), [], "headings")
@@ -45,7 +47,7 @@ test "Updates shows what Views says, and each button only while it can be used" 
     let u = arterial.web.Standing { release: 4, from: "It came with this page.", asks: false, why: "This copy of Arterial doesn’t check for updates.", ended: "", advice: "", status: "", next: .None, busy: false, automatic: false }
     p.on.p.updates = .Some(u.clone())
     p.look()
-    assert p.shows("Conversations use release 4. It came with this page.") && p.shows(u.why)
+    assert p.shows("Conversations Release 4 It came with this page.") && p.shows(u.why)
     assert !p.asks().any({ a => a.1.starts_with("update-") })
     u.asks = true
     u.source = "Updates come from GitHub Releases."
@@ -190,4 +192,77 @@ test "a missing GitHub release stays visible in Settings without two live errors
     p.on.p.updates = .Some(u.clone())
     p.look()
     assert p.shows(u.status) && p.shows(u.desktop) && side_news(p).is_empty()
+}
+
+/// An offer has two numbers. Only the running number belongs beside Desktop.
+@derive(Eq, Hash, Show)
+priv struct SettingsRelease { stage: str, shown: str }
+@derive(Copy)
+priv struct SettingsRule {}
+impl verify.Named<str> for SettingsRule { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<SettingsRelease, str> for SettingsRule {
+    fn init(_m: Self, mut out: Vec<SettingsRelease>) { out.push(SettingsRelease { stage: "start", shown: "bundled" }) }
+    fn actions(_m: Self, s: SettingsRelease, mut out: Vec<str>) {
+        if s.stage == "offer" { out.push("install"); out.push("fail") }
+        else if s.stage == "install" { out.push("start") } else { out.push("offer") }
+    }
+    fn step(_m: Self, _s: SettingsRelease, a: str) -> Option<SettingsRelease> {
+        .Some(SettingsRelease { stage: a.clone(), shown: match a { "start" => "bundled", "install" => "8", _ => "7" } })
+    }
+}
+priv struct SettingsCheck { p: SidePage, slip: bool }
+impl verify.Sut<SettingsRelease, str> for SettingsCheck {
+    fn reset(mut t: Self) {
+        t.p.on.p.updates = .Some(arterial.web.Standing { release: 10, from: "It came with this page.", asks: true, local_desktop: true })
+        t.p.look()
+    }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        if a == "start" { t.reset(); return }
+        let .Some(u) = t.p.on.p.updates.clone() else { fail verify.Refused {} }
+        u.install = a == "offer"
+        u.reports = [arterial.web.ReleaseReport { part: .Desktop, result: match a { "offer" => .Available, "install" => .Installed, _ => .Failed },
+            target: 8, running: if a == "install" || t.slip { 8 } else { 7 } }]
+        u.desktop = a.clone()
+        t.p.on.p.updates = .Some(u)
+        t.p.look()
+    }
+    fn observe(t: Self) -> SettingsRelease {
+        let p = t.p
+        let stage = if p.shows("fail") { "fail" } else if p.shows("install") { "install" }
+            else if p.controls().any({ c => c.name == "Update desktop" }) { "offer" } else { "start" }
+        let shown = if p.shows("Desktop Bundled release 1") { "bundled" } else if p.shows("Desktop Release 7") { "7" } else if p.shows("Desktop Release 8") { "8" } else { "missing" }
+        SettingsRelease { stage, shown }
+    }
+}
+test "Settings distinguishes a desktop offer from the running release" {
+    let spec = verify.spec<SettingsRule, SettingsRelease, str>(SettingsRule {})
+    let space = spec.explore(.{ name: "Settings releases", deadlock: true })
+    for slip in [false, true] {
+        let t = SettingsCheck { p: SidePage.open("settings", 320.0, SIDE_TALL)?, slip }
+        let proof = spec.try_conform(space, mut t, .{ name: "Settings releases" })
+        if slip { verify.breaks("offer shown as installed", proof, .{ kind: .Some(.ConformDrift) }).assert_caught() }
+        else { proof.assert_proved() }
+    }
+}
+
+test "Settings keeps desktop actions ahead of offline import and marks automatic updates" {
+    for width in [320.0f32, 546.0, 700.0] {
+        let p = SidePage.open("settings", width, SIDE_TALL)?
+        p.on.p.touch = width == 320.0
+        for on in [true, false] {
+            p.on.p.updates = .Some(arterial.web.Standing {
+                asks: true, release: 10, from: "It came with this page.", local_desktop: true, automatic: on, install: true
+            })
+            p.look()
+            let labels = p.controls()
+            let .Some(check) = labels.find({ c => c.name == "Check for updates" }) else { assert false; return }
+            let .Some(install) = labels.find({ c => c.name == "Update desktop" }) else { assert false; return }
+            let .Some(files) = labels.find({ c => c.name == "Import desktop files" }) else { assert false; return }
+            let .Some(auto) = labels.find({ c => c.name.starts_with("Update automatically") }) else { assert false; return }
+            assert check.at.y < install.at.y && install.at.y < files.at.y && auto.at.y <= files.at.y
+            assert (auto.flags & ui.SELECTED != 0) == on
+            assert p.shows("GitHub Releases mirror over Tor") && !p.shows("desktop.assets")
+            side_same(p.faults(if p.on.p.touch { 44.0 } else { 24.0 }), [], "Settings")
+        }
+    }
 }

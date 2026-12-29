@@ -375,11 +375,11 @@ async function automatic(path,site) {
     }
     await readNotice(/^New: Desktop release 2 installed/);
     await b.place("Update automatically: on");
-    async function scrollToSwitch() {
-      await b.call("Input.dispatchMouseEvent",{type:"mouseWheel",x:600,y:550,deltaX:0,deltaY:1000});
+    async function scrollToUpdates() {
+      await b.call("Input.dispatchMouseEvent",{type:"mouseWheel",x:600,y:550,deltaX:0,deltaY:-1000});
       await pause(400);
     }
-    await scrollToSwitch();
+    await scrollToUpdates();
     await press("Update automatically: on");
     await b.place("Update automatically: off");
     await b.ask("testSixHoursLater(3)");
@@ -414,7 +414,7 @@ async function automatic(path,site) {
     await press("Check for updates");
     await readNotice(/^New: Desktop release 4 available/);
     assert.equal(await b.ask("testRelease()"),3);
-    await scrollToSwitch();
+    await scrollToUpdates();
     await press("Update automatically: off");
     await b.place("Update automatically: on");
     await b.ask("testSixHoursLater(5)");
