@@ -8,6 +8,10 @@ pub struct Pane {
     drafts: Vec<arterial.native.input.Area>
     runs: u64 = 0
     presses: u64 = 0
+    /// The button of the window that had the focus after the last drawing, and its identity then.
+    held: Option<(Spot, ui.Id)> = .None
+    /// The node of `view`, as last found.
+    root: Option<ui.Id> = .None
 }
 
 pub fn Pane.new() -> Pane { Pane { drafts: [arterial.native.input.Area.new(source) for (_, _, source) in arterial.web.SAMPLES] } }
@@ -21,15 +25,16 @@ pub enum Msg {
     Press(u64)
 }
 
-/// Does what somebody asked for. What the page has to do next is in `Workshop.take_order`.
-pub fn update(mut p: Pane, mut w: arterial.web.Workshop, move m: Msg) {
+/// Takes what somebody did. What it returns is an act and its argument for `Shell.handle`, by the names that the page
+/// uses as well. That tells the workshop, and hands its order to the worker.
+pub fn Pane.hear(mut p: Pane, w: arterial.web.Workshop, move m: Msg) -> Option<(str, str)> {
     match m {
-        .Choose(i) => if i < arterial.web.SAMPLES.len() { w.act("apps-example", arterial.web.SAMPLES[i].0) }
-        .Edit { draft, change } => if draft < p.drafts.len() { let _ = p.drafts[draft].apply(change) }
-        .Run => { p.runs += 1; w.act("apps-run", p.drafts[w.chosen()].value()) }
-        .Reset => if w.can_reset() { p.runs += 1; w.act("apps-reset", "") }
-        .Stop => w.act("apps-stop", "")
-        .Press(event) => { p.presses += 1; w.act("apps-press", "$event") }
+        .Choose(i) => if i < arterial.web.SAMPLES.len() { .Some(("apps-example", arterial.web.SAMPLES[i].0)) } else { .None }
+        .Edit { draft, change } => { if draft < p.drafts.len() { let _ = p.drafts[draft].apply(change) }; .None }
+        .Run => { p.runs += 1; .Some(("apps-run", p.drafts[w.chosen()].value())) }
+        .Reset => { if !w.can_reset() { return .None }; p.runs += 1; .Some(("apps-reset", "")) }
+        .Stop => .Some(("apps-stop", ""))
+        .Press(event) => { p.presses += 1; .Some(("apps-press", "$event")) }
     }
 }
 
@@ -211,10 +216,10 @@ priv fn output(p: Pane, w: arterial.web.Workshop, mut v: ui.View<Msg>, size: ui.
 @derive(Copy, Eq, Show)
 pub enum Spot { Tool(u64), Drawn { event: u64, twin: u64 } }
 
-/// Every button that can be pressed now, with its identity. `base` is the identity of the group that `view` draws in.
-priv fn spots(p: Pane, w: arterial.web.Workshop, size: ui.Size, base: ui.Id) -> Vec<(Spot, ui.Id)> {
+/// Every button that can be pressed now, with its identity. `root` is the outermost node of `view`.
+priv fn spots(p: Pane, w: arterial.web.Workshop, size: ui.Size, root: ui.Id) -> Vec<(Spot, ui.Id)> {
     let out: Vec<(Spot, ui.Id)> = []
-    let stage = base.child("apps").child("stage")
+    let stage = root.child("stage")
     let width = bench(size).stage.w
     let lines = lines_of(head_widths(w), arterial.native.look.RELATED, width - 2.0 * EDGE)
     for n in 0..lines.len() {
@@ -234,17 +239,41 @@ priv fn spots(p: Pane, w: arterial.web.Workshop, size: ui.Size, base: ui.Id) -> 
     out
 }
 
-/// What has the focus, to ask before the workshop changes. Nothing if it is not one of these buttons.
-pub fn holding(p: Pane, w: arterial.web.Workshop, size: ui.Size, base: ui.Id, focused: ui.Id) -> Option<Spot> {
-    for (spot, id) in spots(p, w, size, base) { if id == focused { return .Some(spot) } }
+/// What has the focus. Nothing if it is not one of these buttons.
+priv fn holding(p: Pane, w: arterial.web.Workshop, size: ui.Size, root: ui.Id, focused: ui.Id) -> Option<Spot> {
+    for (spot, id) in spots(p, w, size, root) { if id == focused { return .Some(spot) } }
     .None
 }
 
 /// Where that button is now. If it is gone, or off, Run is the way on. A failure in a low window may have pushed the
 /// button out of view, and `ui` gives the focus to nothing that cannot be seen. Run stands right above the failure.
-pub fn landing(p: Pane, w: arterial.web.Workshop, size: ui.Size, base: ui.Id, held: Spot) -> ui.Id {
-    let all = spots(p, w, size, base)
+priv fn landing(p: Pane, w: arterial.web.Workshop, size: ui.Size, root: ui.Id, held: Spot) -> ui.Id {
+    let all = spots(p, w, size, root)
     if held is .Drawn { .. } && bench(size).stage.h < LOW && w.failure().is_some() { return all[0].1 }
     for (spot, id) in all { if spot == held { return id } }
     all[0].1
+}
+
+/// Whether this is the outermost node of `view`. What it is in need not be a node: `v.scope` makes none.
+priv fn is_root(tree: ui.engine.Decl, id: ui.Id) -> bool { tree.find(id.child("stage")) is .Some(_) && tree.find(id.child("source").child("parts").child("samples")) is .Some(_) }
+
+/// Call it after every drawing, whatever changed the window: a press, an answer or its size. What it returns is to get
+/// the focus, because the button that had it is gone, off, or somewhere else. Nothing if the focus is in order, if
+/// somebody took it elsewhere, or if the window is not drawn.
+pub fn Pane.follow<M>(mut p: Pane, w: arterial.web.Workshop, scene: ui.Scene<M>) -> Option<ui.Id> {
+    let tree = scene.slab.v.decl
+    let was = std.mem.replace(mut p.held, .None)
+    if !(p.root is .Some(id) && is_root(tree, id)) {
+        p.root = .None
+        for id in tree.id { if is_root(tree, id) { p.root = .Some(id); break } }
+    }
+    let root = p.root?
+    let at = scene.rect_of(root)?
+    let size = ui.Size { w: at.w, h: at.h }
+    let focused = scene.focused()
+    if holding(p, w, size, root, focused) is .Some(spot) { p.held = .Some((spot, focused)); return .None }
+    let (spot, before) = was?
+    // Another control has it, or none has although the button is still where it was: somebody went there.
+    if focused != before && ((!focused.is_none() && tree.find(focused) is .Some(_)) || spots(p, w, size, root).any({ x => x.1 == before })) { return .None }
+    .Some(landing(p, w, size, root, spot))
 }

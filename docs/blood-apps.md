@@ -110,9 +110,16 @@ page uses it yet. It shares the workshop, the checks of a frame and the evaluato
 two panes: `pane.blood` is the window, and `frame.blood` breaks the rows of a frame into lines and draws them, which `ui`
 does not do by itself.
 
-`holding` and `landing` keep the focus. The desktop asks `holding` before it changes the workshop or the size, and moves
-the focus to what `landing` says once the window is drawn again. A window with less than 300 for the output scrolls a
-failure and the output as one, and there the focus goes to **Run** after a failed press.
+`Pane.hear` takes what somebody did and returns the act that the page uses for the same thing, such as `apps-run`.
+`Shell.handle` carries it out, so the worker gets its orders and the answers come back on the same way as on the page, and
+the canvas needs nothing of its own from the browser. `Pane.follow` is called after every drawing and says where the focus
+goes if its button is gone, off or moved. It needs no warning before a change, because an answer comes from the worker
+at any time. A window with less than 300 for the output scrolls a failure and the output as one, and there the focus goes
+to **Run** after a failed press.
+
+#### The window by itself
+
+These tests run no program. The answers of the evaluator are written by hand, by the rules of its format.
 
 The tests press and scroll a real `ui.web.Surface` without a browser, and replay these models against it:
 
@@ -121,6 +128,16 @@ The tests press and scroll a real `ui.web.Surface` without a browser, and replay
 | `Placing` | Where every text, heading, number and button stands and how large it is, for all sequences of up to 5 groups and texts, and of up to 3 with every kind | Rows drawn as columns, lines that never break, parts of a row that stand a point off, and a heading, a number or a button drawn as text |
 | `Playing` | What the window shows and asks for after every button, example, edit and answer, and which reason it gives for each way a call can end | A Stop that nothing hears, a Run of the example instead of the draft, drafts that mix, an example too far, a window that is not drawn again, a late answer that counts, one reason for all |
 | `Scrolling` | That each failure begins at its reason, a start at the top, and that the app is where it was after a failure, in a tall and a low window | Failures that share a place, a press that loses the place, a start that is taken for a press |
-| `Focusing` | Which button has the focus after every press, answer, failure, stop and change of size, in a wide, a narrow and a low window | A focus nobody moves, the wrong one of two buttons with the same number, no way on from a button that is gone, a button that a failure pushed out of view |
+| `Focusing` | Which button has the focus after every press, answer, failure, stop and change of size, in a wide, a narrow and a low window, and that nobody takes it back from the editor or from a press beside everything | A focus nobody moves, the wrong one of two buttons with the same number, no way on from a button that is gone, a button that a failure pushed out of view, a focus that is taken back |
 
-They do not show that a browser moves its focus, reads the window aloud or scrolls it by touch.
+They do not show that a browser moves its focus, reads the window aloud or scrolls it by touch, or that any program runs.
+
+On 29 December 2026 the window alone was opened in Chrome and Firefox, on a page made for that, again with answers from a
+list. In both, the focus stayed on its button and went to **Run** as the model says, and the source kept its tabs. That page
+lacked Arterial's fonts and was larger than the screen, so what it said about the direction of text and about a low window
+does not count.
+
+#### Programs in the window
+
+No check runs a program behind the canvas yet. That the page above runs real programs, with the same worker and the same
+evaluator, is what `e2e/apps.blood` checks. It says nothing about this window.
