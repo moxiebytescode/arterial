@@ -23,10 +23,10 @@ The second line speaks for that fault only, and for no other part of the page. N
 | --- | --- |
 | The mirror’s buttons have the ground and border of the old page’s buttons and hide every label under them | all |
 | The old `#wallpaper` is still displayed behind the canvas | `page` |
-| The bar and the dock keep their old size when the window changes | `page-size`, `page-text` |
-| Text is cut at the right by 1 to 11 pixels, such as the community in the bar and the tip of Settings | `page-side` |
+| The bar and the dock keep their old size when the window changes. Firefox does the same | `page-size`, `page-text` |
+| Text is cut at the right by 1 to 11 pixels, such as the community in the bar and the tip of Settings. Firefox cuts none in `page-side` | `page`, `page-side` |
 
-On a copy with one style rule against the first two, `page-chat`, `page-menu` and `page-desk` pass in Chrome and Firefox. The copy only shows what comes after those faults. It is no substitute for the page.
+On a copy with one style rule against the first two, `page-chat`, `page-menu` and `page-desk` pass in Chrome and Firefox, and `page-side` and `page-text` in Firefox. `page` has not run in Firefox. The copy only shows what comes after those faults. It is no substitute for the page.
 
 ## Rules for every surface
 
