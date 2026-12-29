@@ -7,10 +7,14 @@ priv enum Note { Sent }
 
 /// Ways to get a control wrong.
 @derive(Copy, Eq, Show)
-priv enum Slip { None, StillSends, NotAButton, OnlySaysCurrent, NeverTicked, OneLineOfNews }
+priv enum Slip { None, StillSends, NotAButton, OnlySaysCurrent, NeverTicked, OneLineOfNews, NoName, SmallCode, NarrowOnly }
+
+/// The page that a field is on, and whether it is one for code.
+@derive(Copy, Eq, Hash, Show)
+priv struct Page { width: u64, touch: bool, code: bool }
 
 @derive(Copy)
-priv enum Kind { Button, Square(Icon), Check(bool), Status, Boxes }
+priv enum Kind { Button, Square(Icon), Check(bool), Status, Boxes, Field(Page) }
 priv struct Bench { label: str, press: Press, kind: Kind = .Button, sent: u64 = 0, slip: Slip = .None, lines: str = "" }
 priv fn bench_draw(b: Bench, mut v: ui.View<Note>) {
     v.col("root", ui.Box { gap: 4.0 }) { mut v =>
@@ -30,10 +34,17 @@ priv fn bench_draw(b: Bench, mut v: ui.View<Note>) {
                 // Says that it is disabled, and what is under it still sends.
                 if b.slip is .StillSends && b.press.disabled { v.on_click(.Sent) }
             }
-            .Square(name) => icon_button(mut v, "b", b.label, name, 32.0, b.press, .Sent)
+            .Square(name) => icon_button(mut v, "b", if b.slip is .NoName && b.press.chosen { "" } else { b.label }, name, 32.0, b.press, .Sent)
             .Check(on) => check(mut v, "b", b.label, on && !(b.slip is .NeverTicked), 160.0, .Sent)
             .Status => status(mut v, "b", if b.slip is .OneLineOfNews { broken(b.label, 10)[0] } else { b.label }, .Error, 84.0)
             .Boxes => error_panel(mut v, "b") { mut v => badge(mut v, "n", b.label) }
+            .Field(p) => {
+                let t: Type = if p.code { .Code } else { .Body }
+                let phone = if b.slip is .NarrowOnly { is_phone(p.width.to_f32(), false) } else { is_phone(p.width.to_f32(), p.touch) }
+                let style = if b.slip is .SmallCode && p.code { code_style() } else { field_on(t, phone) }
+                let look = v.style(style)
+                v.field("b", "Name", b.label, ui.FieldSpec { h: .Fixed { pt: 44.0 }, style: look }) { move _text => .Sent }
+            }
         }
         if b.lines != "" { para(mut v, "p", b.lines, .Body, .Ink, 84.0) }
     }
@@ -106,11 +117,11 @@ impl verify.Model<Desk, Hand> for Pressing {
         })
     }
 }
-priv struct Real { slip: Slip, seen: Seen }
-priv fn run(slip: Slip) -> Bench { Bench { label: "Run", press: Press { choice: true }, slip } }
-priv fn real(slip: Slip) -> Real { Real { slip, seen: seen(run(slip)) } }
+priv struct Real { slip: Slip, kind: Kind, seen: Seen }
+priv fn run(slip: Slip, kind: Kind) -> Bench { Bench { label: "Run", press: Press { choice: true }, slip, kind } }
+priv fn real(slip: Slip, kind: Kind) -> Real { Real { slip, kind, seen: seen(run(slip, kind)) } }
 impl verify.Sut<Desk, Hand> for Real {
-    fn reset(mut r: Self) { r.seen = seen(run(r.slip)) }
+    fn reset(mut r: Self) { r.seen = seen(run(r.slip, r.kind)) }
     fn apply(mut r: Self, a: Hand) fails { verify.Refused } {
         match a {
             .Click => r.seen.click()
@@ -132,12 +143,21 @@ impl verify.Sut<Desk, Hand> for Real {
 test "a button counts each press once unless it is disabled, and the browser is told every state" {
     let spec = verify.spec<Pressing, Desk, Hand>(Pressing {})
     let space = spec.explore(.{ name: "presses", deadlock: false })
-    let fine = real(.None)
+    let fine = real(.None, .Button)
     spec.try_conform(space, mut fine, .{ name: "button" }).assert_proved()
     for (what, slip) in [("it says disabled and still sends", Slip.StillSends), ("the browser loses it when it is disabled", .NotAButton), ("the current one says so without the flag that browsers need", .OnlySaysCurrent)] {
-        let wrong = real(slip)
+        let wrong = real(slip, .Button)
         verify.breaks(what, spec.try_conform(space, mut wrong, .{ name: "button" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
     }
+}
+
+test "a button with a drawing alone keeps the same rules, and has a name" {
+    let spec = verify.spec<Pressing, Desk, Hand>(Pressing {})
+    let space = spec.explore(.{ name: "presses", deadlock: false })
+    let fine = real(.None, .Square(.Close))
+    spec.try_conform(space, mut fine, .{ name: "icon button" }).assert_proved()
+    let wrong = real(.NoName, .Square(.Close))
+    verify.breaks("it loses its name while it is chosen", spec.try_conform(space, mut wrong, .{ name: "icon button" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
 }
 
 test "tabs always say whether they are current, and a plain button says nothing about it" {
@@ -300,6 +320,48 @@ test "a brief paragraph says that it leaves something out, and only then" {
     }
 }
 
-test "a page 720 wide is a phone, and so is every touch screen" {
-    assert is_phone(720.0, false) && is_phone(1366.0, true) && !is_phone(721.0, false)
+// Phones zoom in on a field with text under 16 points, and they do not zoom out again. Narrow pages and touch screens
+// count as phones, for every kind of field.
+@derive(Copy, Eq, Hash, Show)
+priv struct Typing { page: Page, points: u64 }
+@derive(Copy, Eq, Show)
+priv enum Turn { Width(u64), Touch, Code }
+@derive(Copy)
+priv struct Fields {}
+priv fn typing(p: Page) -> Typing { Typing { page: p, points: if p.touch || p.width < 721 { 16 } else if p.code { 12 } else { 14 } } }
+priv fn wide_page() -> Page { Page { width: 1366, touch: false, code: false } }
+impl verify.Named<Turn> for Fields { fn action_name(_m: Self, a: Turn) -> str { "$a" } }
+impl verify.Model<Typing, Turn> for Fields {
+    fn init(_m: Self, mut out: Vec<Typing>) { out.push(typing(wide_page())) }
+    fn actions(_m: Self, _s: Typing, mut out: Vec<Turn>) { for a in [Turn.Width(390), .Width(720), .Width(721), .Width(1366), .Touch, .Code] { out.push(a) } }
+    fn step(_m: Self, s: Typing, a: Turn) -> Option<Typing> { .Some(typing(turned(s.page, a))) }
+}
+priv fn turned(p: Page, a: Turn) -> Page {
+    match a { .Width(width) => Page { width, ..p }, .Touch => Page { touch: !p.touch, ..p }, .Code => Page { code: !p.code, ..p } }
+}
+priv struct Typed { slip: Slip, page: Page, seen: Seen }
+priv fn typed(slip: Slip) -> Typed { Typed { slip, page: wide_page(), seen: seen(Bench { label: "Ada", press: Press {}, kind: .Field(wide_page()), slip }) } }
+impl verify.Sut<Typing, Turn> for Typed {
+    fn reset(mut r: Self) { r.page = wide_page(); r.seen = typed(r.slip).seen }
+    fn apply(mut r: Self, a: Turn) fails { verify.Refused } {
+        r.page = turned(r.page, a)
+        r.seen.bench.kind = .Field(r.page)
+        r.seen.give(0, 0, 0, 0)
+    }
+    /// The size that the style gives the text. On the page an input of its own draws it, with a size from its CSS.
+    fn observe(r: Self) -> Typing {
+        let runs = r.seen.page.shell.core.fb.runs
+        Typing { page: r.page, points: if runs.len() == 1 { runs[0].size_milli.to_u64() / 16 } else { 0 } }
+    }
+}
+
+test "every field on a phone has text of 16 points" {
+    let spec = verify.spec<Fields, Typing, Turn>(Fields {})
+    let space = spec.explore(.{ name: "fields", deadlock: false })
+    let fine = typed(.None)
+    spec.try_conform(space, mut fine, .{ name: "field_on" }).assert_proved()
+    for (what, slip) in [("a field for code stays small", Slip.SmallCode), ("a wide touch screen is forgotten", .NarrowOnly)] {
+        let wrong = typed(slip)
+        verify.breaks(what, spec.try_conform(space, mut wrong, .{ name: "field_on" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
 }
