@@ -6,8 +6,18 @@
 # With the client.conf of a private Tor network on this computer, the page can also create and join Tor communities.
 # Only the word `public` lets a page have a file for the public Tor network. web/network.blood decides, and refuses it
 # in checks, releases and CI. No such file is in the repository.
+#   web/bundle updates URL KEY.pem [any of the above]
+# A page built like this asks URL for later releases of the conversation view, signed with the private half of KEY.pem.
+# Every other page asks nobody. docs/updates.md says how to publish.
 set -eu
 cd "$(dirname "$0")/.."
+site=
+if [ "${1:-}" = updates ]; then
+  [ $# -ge 3 ] || { echo "bundle: name the address and the public key" >&2; exit 2; }
+  site=$2
+  key=$3
+  shift 3
+fi
 broker=
 if [ "${1:-}" = online ]; then
   broker=wss://broker.emqx.io:8084/mqtt
@@ -33,11 +43,21 @@ if [ -n "$network" ]; then
   connect=$(build/embed network "$network" $word)
   if [ -n "$broker" ]; then connect="$connect $broker"; fi
 fi
+also=
+if [ -n "$site" ]; then
+  known=$(build/embed site "$site" "$key")
+  site=${known% *}
+  key=${known#* }
+  if [ "$connect" = "'none'" ]; then connect=$site; else connect="$connect $site"; fi
+  # A release draws part of the page, so what it draws may not load anything either.
+  also="default-src 'none'; img-src data: blob:; media-src blob:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; "
+fi
 # Refused configurations need only the policy decision, never the Wasm modules.
 # The provider has its own Blood store and writes only under build/pq.
 web/pq/build &
 provider_pid=$!
 "$blood" build arterial.wasm --target wasm32-unknown-unknown --emit cdylib -o build/web/app.wasm
+"$blood" build arterial.view.first --target wasm32-unknown-unknown --emit cdylib -o build/web/view.wasm
 if [ -n "$network" ]; then
   "$blood" build tor.wasm --target wasm32-unknown-unknown --emit cdylib -o build/tor.wasm
   # The clock.
@@ -48,19 +68,22 @@ wait "$provider_pid"
 {
   echo
   printf 'const introductionBroker = "%s";\n' "$broker"
+  if [ -n "$site" ]; then printf 'const releaseSite = {url:"%s",key:"%s"};\n' "$site" "$key"; else echo 'const releaseSite = null;'; fi
   if [ -n "$broker" ]; then web/broker; fi
   web/qr
-  cat web/host/host.js web/static/embedded.js web/static/crypto.js web/static/rooms.js \
+  cat web/host/host.js web/static/embedded.js web/static/updates.js web/static/crypto.js web/static/rooms.js \
     web/static/passkey.js web/static/clock.js web/static/carrier.js web/static/tor.js web/static/peers.js web/static/introduction.js web/static/link.js web/static/files.js web/static/invites.js web/static/device.js web/static/friend.js web/static/portal.js
 } >build/web/page.js
 script=$(build/embed script build/web/page.js)
 {
   sed '/^<body>/,$d' web/host/index.html
-  printf '<meta http-equiv="Content-Security-Policy" content="script-src %s; connect-src %s; worker-src %s; base-uri %s">\n<style>\n' \
-    "'$script' 'wasm-unsafe-eval'" "$connect" "$worker" "'none'"
+  printf '<meta http-equiv="Content-Security-Policy" content="%sscript-src %s; connect-src %s; worker-src %s; base-uri %s">\n<style>\n' \
+    "$also" "'$script' 'wasm-unsafe-eval'" "$connect" "$worker" "'none'"
   web/font-css
   cat web/host/style.css
   printf '</style>\n'
+  # Otherwise the browser asks the website for one, and the policy stops it.
+  if [ -n "$site" ]; then printf '<link rel="icon" href="data:,">\n'; fi
   sed -n '/^<body>/,$p' web/host/index.html
   cat web/static/gate.html
   printf '<!-- PQ Code Package, mlkem-native and mldsa-native v2.1.0\n'
@@ -76,6 +99,9 @@ script=$(build/embed script build/web/page.js)
     base64 <"$network" | tr -d '\n'
     printf '</script>\n'
   fi
+  printf '<script type="application/octet-stream" id="view">'
+  build/embed build/web/view.wasm
+  printf '</script>\n'
   printf '<script type="application/octet-stream" id="binary">'
   build/embed build/web/app.wasm
   printf '</script>\n<script type="module">'

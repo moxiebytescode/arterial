@@ -1,0 +1,48 @@
+#!/bin/sh
+# Writes what the update checks need into build/updates: a page that asks 127.0.0.1:17913 for updates, releases of
+# the conversation view, and signed lists of them. The keys are made here and thrown away here.
+set -eu
+cd "$(dirname "$0")/.."
+out=build/updates
+rm -rf "$out"
+mkdir -p "$out"
+keys=$(mktemp -d)
+trap 'rm -rf "$keys"' EXIT
+for name in good other; do openssl genpkey -algorithm ed25519 -out "$keys/$name.pem" 2>/dev/null; done
+openssl pkey -in "$keys/good.pem" -pubout -out "$keys/public.pem"
+web/bundle updates http://127.0.0.1:17913/updates/ "$keys/public.pem" "" "$out/page.html"
+
+# Two lists as a publisher makes them.
+web/release "$out" "$keys/good.pem" 1 1 2 "Show only files or polls."
+cp "$out/releases.txt" "$out/two.txt"
+web/release "$out" "$keys/good.pem" 2 1 3 "Show only links, too." 2 "Show only files or polls."
+mv "$out/releases.txt" "$out/three.txt"
+
+# The rest is written by hand, because web/release refuses most of it.
+sum() { openssl dgst -sha256 -r "$1" | cut -d' ' -f1; }
+.toolchain/blood-0.0.24/blood build arterial.view.fourth --target wasm32-unknown-unknown --emit cdylib -o build/view/fourth.wasm
+fourth=$(sum build/view/fourth.wasm)
+cp build/view/fourth.wasm "$out/view-$fourth.wasm"
+size=$(($(wc -c <build/view/fourth.wasm)))
+third=$(sed -n 's/^release 3 //p' "$out/three.txt")
+# The right length, but not the bytes that were signed.
+{ head -c "$((size - 1))" build/view/fourth.wasm; printf 'x'; } >"$keys/meant"
+damaged=$(sum "$keys/meant")
+cp build/view/fourth.wasm "$out/view-$damaged.wasm"
+
+# list NAME KEY REVISION FLOOR LINE...
+list() {
+  name=$1 key=$2
+  { echo "arterial view releases ${format:-1}"; echo "revision $3"; echo "floor $4"; shift 4; printf '%s\n' "$@"; } >"$keys/text"
+  openssl pkeyutl -sign -rawin -inkey "$keys/$key.pem" -in "$keys/text" -out "$keys/signature"
+  { printf 'signature '; openssl base64 -A -in "$keys/signature"; echo; cat "$keys/text"; } >"$out/$name.txt"
+}
+four="size $size sha256 $fourth"
+list damaged good 3 1 "release 4 interface 1 reads 3 writes 3 size $size sha256 $damaged Not what was signed." "release 3 $third"
+list wrong good 4 1 "release 5 interface 1 reads 3 writes 3 $four It says another number." "release 3 $third"
+list interface good 5 6 "release 6 interface 2 reads 3 writes 3 $four It needs another page."
+list steps good 6 7 "release 7 interface 1 reads 4 writes 4 $four The steps from older state are gone."
+list four good 7 4 "release 4 interface 1 reads 3 writes 3 $four It says Show only." "release 3 $third"
+list bridge good 8 2 "release 4 interface 1 reads 3 writes 3 $four It says Show only." "release 3 $third"
+list forged other 9 1 "release 4 interface 1 reads 3 writes 3 $four Signed by someone else." "release 3 $third"
+format=2 list format good 9 1 "release 4 interface 1 reads 3 writes 3 $four Another format." "release 3 $third"

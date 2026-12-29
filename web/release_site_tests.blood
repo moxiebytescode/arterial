@@ -1,0 +1,77 @@
+/// Which address and key a page may be built with for updates. The model knows only what each part is meant to be.
+namespace arterial.web
+
+@derive(Copy, Eq, Hash, Show)
+priv enum SiteStart { Secure, Loopback, Open, Nothing }
+@derive(Copy, Eq, Hash, Show)
+priv enum SiteFolder { Folder, File, Rule, Up }
+@derive(Copy, Eq, Hash, Show)
+priv enum SiteKey { Ed25519, Private, Other, Two }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct SiteCase { start: SiteStart, folder: SiteFolder, key: SiteKey }
+@derive(Copy, Eq, Hash, Show)
+priv struct SiteSeen { asked: Option<SiteCase>, built: bool }
+
+@derive(Copy)
+priv struct Sites {}
+impl verify.Named<SiteCase> for Sites { fn action_name(_m: Self, a: SiteCase) -> str { "$a" } }
+impl verify.Model<SiteSeen, SiteCase> for Sites {
+    fn init(_m: Self, mut out: Vec<SiteSeen>) { out.push(SiteSeen { asked: .None, built: false }) }
+    fn actions(_m: Self, s: SiteSeen, mut out: Vec<SiteCase>) {
+        if s.asked.is_some() { return }
+        for start in [SiteStart.Secure, .Loopback, .Open, .Nothing] { for folder in [SiteFolder.Folder, .File, .Rule, .Up] {
+            for key in [SiteKey.Ed25519, .Private, .Other, .Two] { out.push(SiteCase { start, folder, key }) }
+        } }
+    }
+    fn step(_m: Self, s: SiteSeen, a: SiteCase) -> Option<SiteSeen> {
+        if s.asked.is_some() { return .None }
+        .Some(SiteSeen { asked: .Some(a), built: (a.start is .Secure || a.start is .Loopback) && a.folder is .Folder && a.key is .Ed25519 })
+    }
+}
+
+@derive(Copy, Eq)
+priv enum SiteSlip { Nothing, Upgrades, OnlyFolder, AnyKey }
+priv struct SiteDesk { slip: SiteSlip, seen: SiteSeen }
+
+/// The point (0, 1), a valid key that nobody uses.
+priv const SITE_KEY: str = "MCowBQYDK2VwAyEAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+impl verify.Sut<SiteSeen, SiteCase> for SiteDesk {
+    fn reset(mut d: Self) { d.seen = SiteSeen { asked: .None, built: false } }
+    fn apply(mut d: Self, a: SiteCase) fails { verify.Refused } {
+        if d.seen.asked.is_some() { fail verify.Refused {} }
+        let start = match a.start {
+            .Secure => "https://example.org/", .Loopback => "http://127.0.0.1:17913/", .Nothing => "example.org/"
+            .Open => if d.slip is .Upgrades { "https://example.org/" } else { "http://example.org/" }
+        }
+        let folder = if d.slip is .OnlyFolder { "updates/" } else {
+            match a.folder { .Folder => "updates/", .File => "updates", .Rule => "u/; script-src */", .Up => "updates/../" }
+        }
+        let key = if d.slip is .AnyKey { SiteKey.Ed25519 } else { a.key }
+        let good = "-----BEGIN PUBLIC KEY-----\n$SITE_KEY\n-----END PUBLIC KEY-----\n"
+        let pem = match key {
+            .Ed25519 => good.clone()
+            .Private => good.replace("PUBLIC", "PRIVATE")
+            // The same length, as an X25519 key has.
+            .Other => good.replace("MCowBQYDK2Vw", "MCowBQYDK2Vu")
+            .Two => "$good$good"
+        }
+        let made = try ReleaseSite.for_build("$start$folder", pem)
+        if made is .Ok(site) { assert site.url == "$start$folder" && site.key == SITE_KEY }
+        d.seen = SiteSeen { asked: .Some(a), built: made.is_ok() }
+    }
+    fn observe(d: Self) -> SiteSeen { d.seen }
+}
+
+test "a page asks only a folder at a safe address, with one Ed25519 public key" {
+    let spec = verify.spec<Sites, SiteSeen, SiteCase>(Sites {})
+    let space = spec.explore(.{ name: "sites", deadlock: false })
+    assert space.states_len() == 1 + 64
+    let d = SiteDesk { slip: .Nothing, seen: SiteSeen { asked: .None, built: false } }
+    spec.try_conform(space, mut d, .{ name: "sites" }).assert_proved()
+    for (slip, why) in [(SiteSlip.Upgrades, "an open address"), (.OnlyFolder, "text that adds to the page's policy"), (.AnyKey, "a private key in the page")] {
+        d.slip = slip
+        verify.breaks(why, spec.try_conform(space, mut d, .{ name: "sites" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

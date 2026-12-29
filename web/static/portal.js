@@ -396,7 +396,8 @@ function manageCommunities() {
 
 // Opens every community of the profile. The first one is on screen.
 function openProfile(ats, action) {
-  switcher = call("app_switcher");
+  switcher = call("app_switcher",firstView,!!releaseSite);
+  if (!switcher) return stop("Conversations unavailable","The part of this page that shows conversations could not start. Reopen a verified copy.");
   const opened = ats.map(connect), [first] = opened;
   $("pass").value = "";
   if (!first.tor) loading();
@@ -532,6 +533,8 @@ function chooseProfile(matches) {
 
 // null: no invite yet.
 let inviteTor = null;
+// The slot of the release of the conversation view that is in this page.
+let firstView = 0;
 function loading(title, detail) {
   if (!$("loading")) return;
   $("loading").hidden = !title;
@@ -893,6 +896,7 @@ async function boot() {
   loading("Opening Arterial", "Starting the workspace…");
   wasm = (await WebAssembly.instantiate(await embeddedModule("binary"), {env})).exports;
   wasm.__wasm_call_ctors?.();
+  firstView = await startView(await embeddedModule("view"));
   loading("Opening Arterial", "Checking saved profiles…");
   await openDatabase().catch(() => {});
   const [passwords, keys, available] = await Promise.all([

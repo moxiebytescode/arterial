@@ -1,5 +1,5 @@
 #!/bin/sh
-# Shows which builds may have a public Tor network. It builds one page, without a network, and contacts nothing.
+# Shows which builds may have a public Tor network, and which may ask a website for updates. It builds one page, without a network, and contacts nothing.
 # The addresses are the ones reserved for documents.
 set -eu
 cd "$(dirname "$0")/.."
@@ -29,6 +29,30 @@ page=${1:-$dir/plain.html}
 web/bundle "" "$page"
 grep -q "connect-src 'none'" "$page" || fail "a page without a network may connect somewhere"
 if grep -q "id=\"network\"" "$page"; then fail "a page without a network has one built in"; fi
+grep -q '^const releaseSite = null;$' "$page" || fail "an ordinary page knows a website for updates"
+
+# These keys sign nothing that anyone uses.
+openssl genpkey -algorithm ed25519 -out "$dir/key.pem" 2>/dev/null
+openssl pkey -in "$dir/key.pem" -pubout -out "$dir/public.pem"
+site=https://example.org/updates/
+[ "$(build/embed site "$site" "$dir/public.pem")" = "$site $(sed -n 2p "$dir/public.pem")" ] || fail "a good website was refused"
+refused "must start with https" web/bundle updates http://example.org/updates/ "$dir/public.pem" "" "$dir/out.html" || fail "a page would ask an open address"
+refused "something other than a host and a folder" web/bundle updates "https://example.org/; script-src */" "$dir/public.pem" "" "$dir/out.html" || fail "an address changed the policy"
+refused "this is a private key" web/bundle updates "$site" "$dir/key.pem" "" "$dir/out.html" || fail "a private key went into a page"
+sed 's/^  known=.*/  exit 0/' web/bundle >build/bundle-broken
+chmod +x build/bundle-broken
+if refused "this is a private key" build/bundle-broken updates "$site" "$dir/key.pem" "" "$dir/out.html"; then fail "the broken copy with any key was not caught"; fi
+
+# A publisher's list needs a higher revision than the last one, and a release that exists.
+web/release "$dir/site" "$dir/key.pem" 2 1 2 "Files or polls" >/dev/null
+tail -n +2 "$dir/site/releases.txt" >"$dir/text"
+sed -n '1s/^signature //p' "$dir/site/releases.txt" | openssl base64 -d -A >"$dir/signature"
+openssl pkeyutl -verify -rawin -pubin -inkey "$dir/public.pem" -in "$dir/text" -sigfile "$dir/signature" >/dev/null || fail "the list has no good signature"
+cp "$dir/site/releases.txt" "$dir/first"
+refused "use a higher one" web/release "$dir/site" "$dir/key.pem" 2 1 3 "Links" || fail "a list took the revision of an earlier one"
+refused "there is no release 9" web/release "$dir/site" "$dir/key.pem" 3 1 9 "Nothing" || fail "a list names a release that does not exist"
+refused "no page would accept" web/release "$dir/site" "$dir/key.pem" 3 4 3 "Links" || fail "a list ended the support of everything in it"
+cmp -s "$dir/first" "$dir/site/releases.txt" || fail "a refused list changed the website"
 
 [ "$(build/embed network "$dir/private")" = "http://127.0.0.1:9002/client" ] || fail "a private network was refused"
 ordinary="Only a build with the word public"
@@ -57,4 +81,4 @@ if refused "$ordinary" env -u CI -u GITHUB_ACTIONS -u ARTERIAL_MOUNT build/bundl
   fail "the broken copy was not caught"
 fi
 grep -q "https://broker.example.org/client" "$dir/log" || fail "the broken copy failed for another reason"
-echo "check-build: PASS. Only the word public takes a public network, and never in checks, releases or CI."
+echo "check-build: PASS. Only the word public takes a public network, and never in checks, releases or CI. Only a page built for it asks a website."

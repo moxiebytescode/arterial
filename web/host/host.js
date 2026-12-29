@@ -40,22 +40,28 @@ function crash(error) {
 const view = (ptr, len) => new Uint8Array(wasm.memory.buffer, ptr >>> 0, len);
 const string = (ptr, len) => text.decode(view(ptr, len));
 
-/** Calls a Wasm export, lending it each byte array as a pointer and a length. */
+/** Calls an export of a Blood module, lending it each byte array as a pointer and a length. */
+function lend(exports, name, args) {
+  const lent = [];
+  const flat = args.flatMap((arg) => {
+    if (!(arg instanceof Uint8Array)) return [arg];
+    if (arg.length === 0) return [0, 0];
+    const ptr = exports.blood_alloc(arg.length, 16) >>> 0;
+    if (ptr === 0) throw new Error("out of memory");
+    lent.push([ptr, arg.length]);
+    new Uint8Array(exports.memory.buffer, ptr, arg.length).set(arg);
+    return [ptr, arg.length];
+  });
+  const result = exports[name](...flat);
+  for (const [ptr, len] of lent) exports.blood_free(ptr, len);
+  return result;
+}
+
+/** Calls the core, then saves and sends what it asked for. */
 function call(name, ...args) {
   if (stopped) return false;
-  const lent = [];
   try {
-    const flat = args.flatMap((arg) => {
-      if (!(arg instanceof Uint8Array)) return [arg];
-      if (arg.length === 0) return [0, 0];
-      const ptr = wasm.blood_alloc(arg.length, 16) >>> 0;
-      if (ptr === 0) throw new Error("out of memory");
-      lent.push([ptr, arg.length]);
-      view(ptr, arg.length).set(arg);
-      return [ptr, arg.length];
-    });
-    const result = wasm[name](...flat);
-    for (const [ptr, len] of lent) wasm.blood_free(ptr, len);
+    const result = lend(wasm, name, args);
     commit();
     return result;
   } catch (error) {
