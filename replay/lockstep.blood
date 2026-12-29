@@ -21,6 +21,10 @@ pub struct Real {
     /// Who was told no and has not been told yes since. This comes from the answers, not from what the client says or saves.
     out: [bool; 2] = [false, false]
     pressed: bool = false
+    /// The sender was told that the recipient is gone. This too comes from the node's answers.
+    turned_away: bool = false
+    late: bool = false
+    resent: bool = false
 }
 
 pub fn Real.start(s: State, fault: Fault) -> Real {
@@ -90,6 +94,7 @@ priv fn Real.answer(mut r: Real, who: u64) {
     let .Some(at) = r.find(who) else { return }
     let packet = r.world.people[who].flying.remove(at) ?? return
     let .Some(answer) = packet.answer else { return }
+    let kept = r.world.people[who].disk.clone()
     r.world.run(who, .Reply { tag: packet.tag, answer: answer.clone() })
     match (try arterial.unpack<arterial.Answer>(answer)).ok() {
         .Some(.Refused(.Denied)) => {
@@ -99,6 +104,14 @@ priv fn Real.answer(mut r: Real, who: u64) {
             let before = later.people[who].flying.len()
             for _ in 0..80u64 { later.pass(who, 500); later.run(who, .Tick) }
             if later.people[who].flying.len() != before { r.pressed = true }
+        }
+        .Some(.Refused(.NoRecipient)) => {
+            r.turned_away = true
+            if r.world.fault is .ResendsRefused {
+                for key in kept.files.keys().filter({ k => k.starts_with("upload/") || k.starts_with("sealed/") }) {
+                    if kept.files.lookup(key) is .Some(value) { r.world.people[who].disk.files.insert(key.clone(), value) }
+                }
+            }
         }
         .Some(.Joined { .. }) => r.out[who] = false
         _ => {}
@@ -117,6 +130,12 @@ pub fn Real.act(mut r: Real, a: Act) {
     let before: Vec<Vec<u64>> = []
     for d in r.world.people { before.push(d.flying.map({ p => p.tag })) }
     r.carry_out(a)
+    if r.turned_away && a is .AnswerSender | .RestartSender | .TorChanges {
+        // However long it waits, the letter does not leave again.
+        let later = r.clone()
+        later.wait_for_request(SENDER)
+        if later.find(SENDER).is_some() { r.resent = true }
+    }
     for who in 0..2u64 {
         if !out[who] || !r.out[who] { continue }
         for p in r.world.people[who].flying { if !before[who].contains(p.tag) && !(p.call().op is .Join) { r.pressed = true } }
@@ -138,7 +157,10 @@ priv fn Real.carry_out(mut r: Real, a: Act) {
         }
         .DeliverStray => {
             let stray = std.mem.replace(mut r.stray, .None)
-            if stray is .Some(p) { let _ = r.offer(p.frame) }
+            let .Some(p) = stray else { return }
+            let before = r.world.node.count("mail/")
+            let _ = r.offer(p.frame)
+            if (r.turned_away || r.observe().out is .NoRecipient) && !(r.revoked is .Recipient) && r.world.node.count("mail/") > before { r.late = true }
         }
         .AnswerSender => r.answer(SENDER)
         .RestartSender => {
@@ -175,7 +197,7 @@ priv fn is_cut(w: World, i: u64) -> bool { w.people[i].app is .Some(app) && app.
 
 /// What the real code's screens, disks and packets add up to, in the model's words.
 pub fn Real.observe(r: Real) -> State {
-    let s = State { path: r.path, file: r.file, revoked: r.revoked, intruded: r.intruded, leaked: r.world.leaked, pressed: r.pressed }
+    let s = State { path: r.path, file: r.file, revoked: r.revoked, intruded: r.intruded, leaked: r.world.leaked, pressed: r.pressed, late: r.late, resent: r.resent }
     let sent = r.world.items(SENDER)
     if sent.len() > 0 {
         s.mine = match sent[0].state {
