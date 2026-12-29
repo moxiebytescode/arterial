@@ -1,0 +1,46 @@
+#!/bin/sh
+# Mutate real Blood declarations without touching the developer's checkout.
+set -eu
+cd "$(dirname "$0")/../.."
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+# The publisher must reject even valid Wasm carrying a copied build stamp.
+node - "${1:-build/native/app.wasm}" "$dir" <<'JS'
+const {readFileSync,writeFileSync} = require("node:fs");
+const {gzipSync} = require("node:zlib");
+const image = readFileSync(process.argv[2]);
+require("./web/native/handoff-schema.cjs")(image);
+const empty = image.subarray(0,8);
+const stamp = image.subarray(image.lastIndexOf("arterial.handoff") - 3);
+for (const [name,bytes] of [["missing",empty],["copied",Buffer.concat([empty,stamp])]]) {
+  writeFileSync(process.argv[3] + "/" + name,
+    '<script type="module"></script><script type="application/octet-stream" id="binary">' +
+    gzipSync(bytes).toString("base64") + '</script>');
+}
+JS
+for name in missing copied; do
+  if web/release-desktop "$dir/$name" key 2 "$dir/public" >"$dir/result" 2>&1; then exit 1; fi
+  grep -q 'does not match the checked handoff schema' "$dir/result" || { cat "$dir/result" >&2; exit 1; }
+done
+cp -R workspace.blood core mailbox view web "$dir/"
+cd "$dir"
+check_schema() { node web/native/handoff-schema.cjs; }
+reject_drift() {
+  if "$@" >result 2>&1; then echo "accepted drift in $*" >&2; exit 1; fi
+  grep -q 'handoff schema changed at version' result || { cat result >&2; exit 1; }
+}
+check_schema
+sed -i '/^pub struct Desktop {/a\    pub summary_version: u64 = 2' web/native/desktop_plan.blood
+check_schema
+sed -i 's/pub ticket: u64, pub session: u64/pub session: u64, pub ticket: u64/' web/native/errands.blood
+# Both entry points must refuse before compiling or reading a signing key.
+reject_drift web/bundle native
+reject_drift web/release-desktop page key 2 public
+sed -i 's/pub session: u64, pub ticket: u64/pub ticket: u64, pub session: u64/' web/native/errands.blood
+check_schema
+sed -i 's/pack(x.seat, mut out)/pack(x.seat + 1, mut out)/' web/native/desktop_plan.blood
+reject_drift check_schema
+sed -i 's/pack(x.seat + 1, mut out)/pack(x.seat, mut out)/' web/native/desktop_plan.blood
+check_schema
+sed -i 's/1 => save_root<Switcher>/1 => save_root<Tab>/' web/wasm/generation.blood
+reject_drift check_schema

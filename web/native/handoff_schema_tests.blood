@@ -1,0 +1,56 @@
+namespace arterial.native
+
+/// The published order is independent of today's Errand declaration.
+@derive(bind.Pack)
+priv struct ReplyV1 { ticket: u64, session: u64, area: Area }
+
+test "handoff schema preserves the owner of a version one reply" {
+    let frozen = arterial.pack(ReplyV1 { ticket: 42, session: 7, area: .Chat })
+    let .Ok(reply) = try arterial.unpack<Errand>(frozen) else { assert false; return }
+    // A byte round trip alone still passes when ticket and session trade places.
+    assert arterial.pack(reply) == frozen
+    assert reply.ticket == 42 && reply.session == 7 && reply.area == .Chat
+}
+
+/// One pending reply and two distinguishable ids. A candidate can be fixed
+/// after refusal. A drawing change preserves the meaning of both positions.
+@derive(Copy, Eq, Hash, Show)
+priv struct ReplyRelease { swapped: bool = false, published: bool = false }
+@derive(Copy, Eq, Show)
+priv enum ReplyChange { Redraw, Reorder, Publish }
+@derive(Copy)
+priv struct ReplyRules { bytes_only: bool }
+
+impl verify.Named<ReplyChange> for ReplyRules {
+    fn action_name(_m: Self, a: ReplyChange) -> str { "$a" }
+}
+impl verify.Model<ReplyRelease, ReplyChange> for ReplyRules {
+    fn init(_m: Self, mut out: Vec<ReplyRelease>) { out.push(ReplyRelease {}) }
+    fn actions(_m: Self, _s: ReplyRelease, mut out: Vec<ReplyChange>) {
+        out.push(.Redraw); out.push(.Reorder); out.push(.Publish)
+    }
+    fn step(m: Self, before: ReplyRelease, a: ReplyChange) -> Option<ReplyRelease> {
+        let s = before
+        match a {
+            .Redraw => s = ReplyRelease {}
+            .Reorder => s = ReplyRelease { swapped: true }
+            .Publish => s.published = m.bytes_only || !s.swapped
+        }
+        .Some(s)
+    }
+    fn check(_m: Self, s: ReplyRelease, mut broken: Vec<verify.FailureId>) {
+        let owner: u64 = if s.swapped { 42 } else { 7 }
+        if s.published && owner != 7 {
+            broken.push(verify.FailureId.invariant("reply", .Custom("wrong session")))
+        }
+    }
+}
+
+priv fn reply_proof(bytes_only: bool) -> verify.Proof<ReplyChange> {
+    verify.spec<ReplyRules, ReplyRelease, ReplyChange>(ReplyRules { bytes_only }).try_explore(.{ name: "reply", deadlock: false }).verdict
+}
+
+test "handoff schema rejects a byte preserving swap before publication" {
+    reply_proof(false).assert_proved()
+    verify.breaks("byte round trip", reply_proof(true), .{ op: .Some("reply"), kind: .Some(.Custom("wrong session")) }).assert_caught()
+}

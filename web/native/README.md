@@ -15,14 +15,26 @@ function bodies, the linker checks and both directions of the `std.hot` layout p
 the new code can attach to the running memory. Rename the generation type for a runtime change or a
 change in the meaning of an existing layout.
 
-For a different image the host runs constructors in fresh memory. At activation, Blood encodes each
+For a different image the host verifies numeric parameter and result types on both sides of the Wasm
+boundary. Every imported function must be supported and every existing export must keep its signature.
+The host runs constructors in fresh memory. At activation, Blood encodes each
 live root using the version in [generation.blood](wasm/generation.blood). Add new held types to the
 layout probe and both handoff dispatchers. Register new roots with `Host.root` and retire their page ids
 when the underlying boxes are consumed. The version covers field order, enum tags and meaning. Keep
 the old encoding when adding derived drawing fields, or bump `HANDOFF_VERSION` for incompatible changes.
+The native bundle and desktop publisher check the checkout against the [frozen schema](handoff-schema.cjs).
+Build and sign from the same sources. The builder appends a Wasm custom section with the schema digest
+and a hash of the compiler output. The publisher rejects a missing, changed or mismatched stamp before
+using the signing key. This assumes a trusted builder. The guard covers packed declarations, manual codecs, root dispatch
+and the Blood version. It deliberately includes packed types outside the active roots. Review any change
+before recording the reported digest. For incompatible changes, add the digest under a new version.
+Changes in meaning alone still require human review. Run `web/native/check-handoff-schema` to exercise
+the guard against a same-version reply field swap and a drawing-only change.
+
 The new image must read and reproduce the entire encoding. An active file writer blocks migration.
 
-The host tries the initial frame and a dial, then draws a disposable copy of the migrated desktop.
+The host tries the initial frame and a dial, then forces a refresh on a disposable copy of the migrated
+desktop. Scene cache misses go to a private instance of the built-in conversation view.
 A failed trial or a synchronous refusal from another participant leaves the original session running.
 Browser calls resume only after the decision. A trusted release can still fail on a later event.
 
