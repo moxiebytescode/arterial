@@ -1,7 +1,7 @@
 # Blood apps
 
-**Apps** in the dock is a small editor that runs what you write in it. An app is one Blood function. It works offline,
-and it can do nothing but draw in its own window.
+**Apps** in the dock is a small editor that runs what you write in it. An app is a Blood function named `app`, with any other
+functions and types that it needs beside it. It works offline, and it can do nothing but draw in its own window.
 
 ## Write one
 
@@ -23,8 +23,7 @@ fn app(state: u64, event: u64) -> u64 {
 ```
 
 `state` is what the app remembers, and starts at 0. `event` is 0 when the app starts, and after that the number of the
-button that was pressed. The function draws the whole screen each time and returns the next state. Other functions may
-stand beside it.
+button that was pressed. The function draws the whole screen each time and returns the next state.
 
 | Call | Draws |
 | --- | --- |
@@ -43,10 +42,11 @@ The evaluator takes a small part of the language. These runs were tried on it on
 
 | Runs | Does not run yet |
 | --- | --- |
-| Functions beside `app`, which may call themselves and each other, with or without type parameters | A function that calls itself with ever other types, and a stored closure that uses something around it |
+| Functions beside `app`, which may call themselves and each other, also from a closure, with or without type parameters | A function that calls itself with ever other types, and a stored closure that uses something around it |
 | `if`, `match`, `for`, `while`, `loop`, `let ... else` and comprehensions | Traits of your own |
 | Your own `struct`, `enum` and `const`, with `@derive(Copy)` | Other derives. Write the `impl` of `Eq`, `Ord`, `Show` or `Default` yourself |
-| `Vec` and `Option`, and closures for `map`, `filter`, `sort_by` and the like | `Map` and `Set`, and types that contain each other |
+| `Vec`, `Option` and `Result`, and closures for `map`, `filter`, `sort_by` and the like | `Map` and `Set`, and types that contain each other |
+| Closures that fail, in `sort_by`, `retain` and your own functions, with `?` after the call | Closures that fail in `map`, `fold`, `filter` or `for_each` |
 | Values in text, such as `"$count"`, and `std.text`: split, trim, find, replace, join and more | A fraction as text |
 | Numbers from text, such as `std.text.parse_u64(text)`, and between their types, such as `n.to_u32()` | Files, network, time and everything else outside the app |
 

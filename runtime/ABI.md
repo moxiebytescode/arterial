@@ -30,11 +30,11 @@ The entry is `app`. Other definitions may stand beside it, in any order. The res
 | Runs | Notes |
 | --- | --- |
 | Numbers, `bool`, `str`, tuples, arrays, `if`, `match`, `for`, `while`, `loop` | |
-| Functions, also with type parameters, and closures | They may call themselves and each other. A stored closure takes nothing from around it. |
+| Functions, also with type parameters, and closures | They may call themselves and each other, also from a closure. A stored closure takes nothing from around it. |
 | `struct`, `enum`, `const` | A type can contain itself in a `Vec`. Two types can't contain each other. |
 | `impl` of `Eq`, `Ord`, `Show` or `Default` for a type of the app | Of the derives only `@derive(Copy)` runs. |
 | `"$n of ${v.len()}"` | For everything with an impl of `Show`. |
-| `Option`, `Vec`, and functions of `std` for numbers and text | `evaluator/library.blood` and `evaluator/plain.blood` hold all of them. |
+| `Option`, `Result`, `Vec`, and functions of `std` for numbers and text | `evaluator/library.blood` and `evaluator/plain.blood` hold all of them. |
 
 The library is a part of Blood's own source, word for word, or in `plain.blood` with the same signatures and simpler bodies.
 Its private functions, and everything else in `std`, are refused. So are tests, traits and services of the app, namespaces,
@@ -42,6 +42,11 @@ intrinsics, `extern`, and the names `std`, `ui`, `blood` and `compiler` for a de
 do not run yet. Where Blood itself has a limit, it holds here too: a closure stored in a struct is taken out with `let`
 before it is called, a function can't call itself with ever other types, and arrays nested more than 64 deep are refused with a message
 about linear values.
+
+One difference remains. Blood puts the bodies of `retain`, `map`, `fold`, `filter` and `for_each` in place of a call, so a
+closure literal that fails there leaves the function around it by itself. Here they are ordinary calls. `v.retain({ x => keep(x)? })?`
+needs the second `?`, which Blood itself refuses, and the other four take no closure that fails. `sort_by` and functions of the app
+work as they do in Blood. `sort_by` gives the same order as Blood's, but can compare other pairs on the way.
 
 | Call | Kind | Value | Label |
 | --- | --- | --- | --- |

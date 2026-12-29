@@ -5,12 +5,13 @@ namespace blood.check
 /// Checks `d`, bound as `name`, against `env`. `library` tells for each row of `env` whether it comes from the copy of `std`.
 /// Only a definition that itself comes from there is checked as `std`. Every other one is code of an ordinary package.
 /// Its types may take `most_type_rows` rows when they are written out in full.
-pub fn check_guest(d: blood.Draft, env: blood.Sigs, sig: blood.Sig, name: str, from_library: bool, library: Vec<bool>, most_type_rows: u64) -> blood.Checked fails { blood.Rejected, blood.Unsupported } {
+/// The rows are those that `closing` stands for. The checker can take more of them than the slots of `env` name.
+pub fn check_guest(d: blood.Draft, env: blood.Sigs, sig: blood.Sig, name: str, from_library: bool, library: Vec<bool>, most_type_rows: u64) -> (blood.Checked, Vec<u32>) fails { blood.Rejected, blood.Unsupported } {
     let out = CheckOut {}
     let open = d.open.len() != 0
     let app = blood.PackageId.of_root("app")
     let standard = blood.PackageId.of_root("std")
-    let (checked, sigs) = check_pending_with_sig(move d.clone(), move env.clone(), move CheckOpts {
+    let (first, seen) = check_pending_with_sig(move d.clone(), move env.clone(), move CheckOpts {
         subject: .None, own: sig.clone(), check_const_closed: false, mode: if open { CheckMode.FillAndCheck } else { CheckMode.Full }
         home: name.clone(), path: if from_library { "std/library.blood" } else { "app.blood" }
         trust: .Some(if from_library { .Std } else { .User })
@@ -20,8 +21,9 @@ pub fn check_guest(d: blood.Draft, env: blood.Sigs, sig: blood.Sig, name: str, f
         row_ns: [Option<str>.Some(if l { "std" } else { "" }) for l in library]
         most_type_rows
     }, mut out)?
-    if !open { return checked }
-    seal_checked_owned(d.def, move out.filled ?? d.def.clone(), move checked, move out.lookups, move sigs)?.0
+    let (checked, sigs) = if open { seal_checked_owned(d.def, move out.filled ?? d.def.clone(), move first, move out.lookups, move seen)? } else { (move first, move seen) }
+    let rows = [sigs.slot[old.to_u64()] for old in checked.closing]
+    (move checked, rows)
 }
 
 /// How large `g` is with the closures in it: its operations, and the parts of its largest type when that is written out in full.
@@ -53,4 +55,27 @@ pub fn guest_size(g: blood.cfg.Cfg) -> (u64, u64) {
         most = std.num.max(most, m)
     }
     (ops, most)
+}
+
+/// Writes the calls that the closures in `g` make to the function around them as calls to `slot`, which has to name that
+/// function. A closure becomes a function of its own, where "this function" would be the closure. `g` holds the closures inside closures too.
+/// Answers if there was any.
+pub fn guest_self_calls(mut g: blood.cfg.Cfg, slot: u16) -> bool {
+    let any = false
+    let closures = blood.Column.take_rows(mut g.closures)
+    for c in mut closures {
+        let ops = blood.Column.take_rows(mut c.body.ops)
+        for op in mut ops {
+            if op is .Call { callee, .. } && callee is .SelfRef {
+                let old = std.mem.replace<blood.cfg.Op>(mut op, blood.cfg.Op.Enter { arena: blood.Ordinal.of(0) })
+                if move old is .Call { dst, args, type_args, evidence, conventions, .. } {
+                    op = blood.cfg.Op.Call { dst, callee: blood.Callee.Slot { slot }, args, type_args, evidence, conventions }
+                    any = true
+                }
+            }
+        }
+        c.body.ops = blood.Column.from_rows(move ops)
+    }
+    g.closures = blood.Column.from_rows(move closures)
+    any
 }

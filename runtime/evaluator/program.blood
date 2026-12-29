@@ -38,6 +38,13 @@ struct Body { env: blood.Sigs, cfg: blood.cfg.Cfg, ops: Vec<blood.cfg.Cfg> }
 
 fn Body.graphs(b: Body) -> Vec<blood.cfg.Cfg> { if b.ops.len() > 0 { b.ops.clone() } else { [b.cfg.clone()] } }
 
+/// A closure that calls the function around it, in `row`, calls it by a slot, as any other function does.
+fn Body.name_self(mut b: Body, row: u32) {
+    let at = for s in 0..b.env.slot.len() { if b.env.slot[s] == row { break s } } else { b.env.slot.len() }
+    let any = blood.check.guest_self_calls(mut b.cfg, at.to_u16())
+    if any && at == b.env.slot.len() { b.env.slot.push(row) }
+}
+
 /// Everything compiled so far. All of the library is bound by name, but goes no further than an app takes it. The id of `items[i]` is `i + 1`, and row `r` of `all` is item `rows[r]`.
 struct Built {
     most: Limits = Limits {}
@@ -298,12 +305,13 @@ fn Built.impls(mut b: Built) fails { Fault } {
 /// Checks the body of item `i`.
 fn Built.check(mut b: Built, i: u64) fails { Fault } {
     if b.check_with(i, false)? { return }
-    // An operator such as == on a type of the app, which names no trait in the text.
-    for t in ["Eq", "Ord"] { if b.names.bindings.get_cloned("std.$t") is .Some(h) && b.item_at(h) is .Some(at) { b.sign(at)? } }
+    // An operator such as == on a type of the app names no trait in the text, and a closure that can fail no Option.
+    for t in ["Eq", "Ord", "Option"] { if b.names.bindings.get_cloned("std.$t") is .Some(h) && b.item_at(h) is .Some(at) { b.sign(at)? } }
     let _ = b.check_with(i, true)?
 }
 
-/// Answers false if item `i` needs a trait that it does not name. `operators` adds all traits to those that it sees.
+/// Answers false if item `i` needs a definition of the library that it does not name. `operators` adds all traits to
+/// those that it sees. `std.Option` the checker finds by itself once it is signed.
 fn Built.check_with(mut b: Built, i: u64, operators: bool) -> bool fails { Fault } {
     b.sign(i)?
     let item = b.items[i].clone()
@@ -313,9 +321,10 @@ fn Built.check_with(mut b: Built, i: u64, operators: bool) -> bool fails { Fault
     for o in draft.open {
         if o is .DotCall { member, .. } && b.traits.get_cloned(member) is .Some(t) { draft.dots.push(blood.resolve.dot_trait_fallback(member, t)) }
     }
+    // The private methods of the library are none for an app.
+    if !item.library { draft.dots = [dot.clone() for dot in draft.dots if !(b.item_at(dot.target) is .Some(t) && b.items[t].hidden)] }
     let more: Vec<blood.Hash> = []
     for dot in draft.dots {
-        if b.item_at(dot.target) is .Some(t) && b.items[t].hidden && !item.library { continue }
         more.push(dot.target)
         if dot.owner is .Nominal { hash } { more.push(hash) }
     }
@@ -329,9 +338,9 @@ fn Built.check_with(mut b: Built, i: u64, operators: bool) -> bool fails { Fault
     }
     try {
         let sig = b.all.sig_view(item.row.to_u64()).to_owned()
-        let checked = blood.check.check_guest(draft, before, sig, item.name, item.library, [b.items[j].library for j in b.rows], b.most.type_rows)?
+        let (checked, closing) = blood.check.check_guest(draft, before, sig, item.name, item.library, [b.items[j].library for j in b.rows], b.most.type_rows)?
         let env = slots(b.all, checked.def)
-        for old in checked.closing { env.slot.push(if old.to_u64() < before.slot.len() { before.slot[old.to_u64()] } else { std.u32.MAX }) }
+        env.slot.append_copy(closing)
         let _ = item.place.sized(if checked.ops.len() > 0 { checked.ops.clone() } else { [checked.cfg.clone()] }, b.most.parts)?
         // What an impl does shows only in the signatures of its trait, so nobody has to wait for its proof.
         if checked.ops.len() > 0 {
@@ -339,17 +348,24 @@ fn Built.check_with(mut b: Built, i: u64, operators: bool) -> bool fails { Fault
             facts.hash = blood.own.sig_hash(facts)
             b.items[i].facts = .Some(facts)
         }
-        b.items[i].body = .Some(Body { env, cfg: checked.cfg.clone(), ops: checked.ops.clone() })
+        let body = Body { env, cfg: checked.cfg.clone(), ops: checked.ops.clone() }
+        body.name_self(item.row)
+        b.items[i].body = .Some(body)
         true
     } catch {
         Fault { status, messages } => fail Fault { status, messages }
-        blood.Rejected { diags } => fail item.place.rejected(diags)
+        blood.Rejected { diags } => if !operators && wants_option(diags) { false } else { fail item.place.rejected(diags) }
         blood.Unsupported { feature: .Construct { what: .FixedPoint }, site, .. } => {
             let (line, column) = item.place.at(site)
             fail Fault { status: .Limit, messages: [Message { line, column, text: "The types of this function are too large." }] }
         }
         blood.Unsupported { feature, site, rule } => if feature is .TraitCall && !operators { false } else { fail item.place.unsupported(blood.Unsupported { feature, site, rule }) }
     }
+}
+
+/// If the checker looked for `std.Option` in vain. It has no code of its own for that.
+fn wants_option(diags: Vec<blood.Diag>) -> bool {
+    diags.any({ d => d.args.any({ a => a is .Word { text } && text.starts_with("std.Option has not joined") }) })
 }
 
 /// Checks and proves every item in `queue` and all that they call.
@@ -394,7 +410,7 @@ fn Built.member(b: Built, cfg: blood.cfg.Cfg, env: blood.Sigs, row: Option<u32>)
     let known: Vec<Option<blood.FactsSig>> = Vec.filled(env.slot.len(), Option<blood.FactsSig>.None)
     for s in 0..env.slot.len() {
         let r = env.slot[s].to_u64()
-        if calls[s] && r < b.rows.len() && row != .Some(env.slot[s]) { known[s] = b.items[b.rows[r]].facts.clone() }
+        if calls[s] && r < b.rows.len() { known[s] = b.items[b.rows[r]].facts.clone() }
     }
     blood.own.SccMemberInput { cfg: cfg.clone(), env: env.clone(), base_callees: known, slot_to_member: [], self_row: row }
 }
@@ -444,12 +460,10 @@ fn Built.solve_ring(mut b: Built, ring: Vec<u64>) fails { Fault } {
     for i in ring {
         let body = b.items[i].body ?? continue
         let m = b.member(body.cfg, body.env, .Some(b.items[i].row))
-        if ring.len() > 1 {
-            let calls = called(body.cfg, body.env)
-            for s in 0..calls.len() {
-                let r = body.env.slot[s].to_u64()
-                m.slot_to_member.push(if calls[s] && r < b.rows.len() && ring.contains(b.rows[r]) { .Some((for k in 0..ring.len() { if ring[k] == b.rows[r] { break k } } else { 0u64 }).to_u32()) } else { Option<u32>.None })
-            }
+        let calls = called(body.cfg, body.env)
+        for s in 0..calls.len() {
+            let r = body.env.slot[s].to_u64()
+            m.slot_to_member.push(if calls[s] && r < b.rows.len() && ring.contains(b.rows[r]) { .Some((for k in 0..ring.len() { if ring[k] == b.rows[r] { break k } } else { 0u64 }).to_u32()) } else { Option<u32>.None })
         }
         members.push(m)
     }
@@ -558,7 +572,10 @@ fn Built.solved(b: Built, want: Wanted, i: u64) -> (blood.cfg.Cfg, blood.Sigs, b
         }
         .Code(c) if c.id != item.id => {
             let graph = match c.key.op { .Some(op) => body.ops[op.to_u64()].clone(), .None => body.cfg.clone() }
-            let input = blood.link.instance_concrete(c.key, move graph, move body.env.clone())?
+            // The types it is used with may have come after its own check.
+            let env = b.all.clone()
+            env.slot = body.env.slot.clone()
+            let input = blood.link.instance_concrete(c.key, move graph, move env)?
             let one = b.prove([b.member(input.cfg, input.env, .Some(item.row))], [item.place.clone()])?
             (one[0].cfg.clone(), input.env.clone(), one[0].clone(), input.args.clone())
         }
