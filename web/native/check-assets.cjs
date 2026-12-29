@@ -83,12 +83,16 @@ async function exercise({next,wrongType}) {
   const worker = guests.get(1).worker;
   // A real Tor first flight on each carrier. Simulate directory readiness
   // at the host boundary without contacting a volunteer or any relay.
-  let closed = 0, flight, event, active, firstLink;
+  let closed = 0, snapshots = 0, flight, event, active, firstLink;
   let peer, delivery;
   const instantiate = WebAssembly.instantiate;
   WebAssembly.instantiate = async (module,imports) => {
-    if (imports.env?.host_event && imports.env.host_event.length === 4) {
-      event = imports.env.host_event;
+    if (imports.env?.host_event) {
+      const report = imports.env.host_event;
+      event = imports.env.host_event = (kind,...args) => {
+        if (kind === 9) snapshots++;
+        return report(kind,...args);
+      };
       active = module;
     }
     return instantiate(module,imports);
@@ -143,7 +147,7 @@ async function exercise({next,wrongType}) {
     await ready(await embeddedModule("tor"));
     firstLink.lost();
     if (circuits) {
-      check(Array.isArray(torLine.client.circuits()),"active diagnostic");
+      check(Array.isArray(torLine.client.circuits()) && snapshots === 1,"active diagnostic reply");
       check((await stage({tor:$("tor").textContent,adapter:{version:1,features:[]}})).status === "restart-required","removed diagnostic");
     }
     check(routes.join() === "true,false,true","reconnect on the same route");
