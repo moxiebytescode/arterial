@@ -1,0 +1,58 @@
+/// The numbers and JSON that web/native/js/gate.js uses. guest_talk_tests.blood holds the model of a talk.
+namespace arterial.native
+
+priv const HOST_PHONE: str = "art-pair-1.s.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+
+priv fn GateHost.hears(mut h: GateHost, what: u32, id: u64, data: str) -> str { h.hears_at(10, what, id, std.bytes.of_str(data)) }
+priv fn GateHost.hears_at(mut h: GateHost, ms: u64, what: u32, id: u64, data: [u8]) -> str {
+    provide { DeskKeys() } { h.step(what, id, data, talk_clock(ms), [], Vec.filled<u8>(12, 1)) }
+}
+priv fn GateHost.told(mut h: GateHost, order: str) -> Option<str> { provide { DeskKeys() } { h.answer(std.bytes.of_str(order), [], Vec.filled<u8>(32, 4)) } }
+priv fn GateHost.meets(mut h: GateHost, link: str) -> Option<GuestRoad> { h.meet(link, "Ada", false, talk_clock(0), Vec.filled<u8>(16, 3)) }
+
+test "a phone gets the desktop's profile through the numbers of the browser, and Forget takes it back" {
+    let profile = desk_profile()
+    let sealed = std.bytes.Bytes.new()
+    assert (try std.crypto.aes_gcm_seal(talk_raw(), Vec.filled<u8>(12, 1), [], profile, mut sealed)).is_ok()
+    let line = "AQID.AQEBAQEBAQEBAQEB.${std.enc.base64_str(sealed.into_vec(), .Standard)}\n"
+    let h = GateHost {}
+    let .Some(road) = h.meets(HOST_PHONE) else { assert false; return }
+    assert road.kind == "arterial-link" && !road.onion && road.factor.len() == 32 && road.seed.is_empty() && road.orders == "[\"MakeKey\"]"
+    assert h.left(talk_clock(1000)) == 299_000 && GateHost {}.left(talk_clock(0)) == 0
+    assert h.hears(5, 0, "cHVibGlj") == "[\"Introduce\"]"
+    assert h.hears(6, 0, "") == "[{\"Say\":{\"0\":\"cHVibGlj\\n\"}},{\"Tell\":{\"0\":{\"Compare\":{\"0\":[\"EFA1\",\"F375\",\"D761\"]}}}}]"
+    assert h.cover(false, "offer", "v=0", Vec.filled<u8>(12, 6)).is_none()
+    assert h.hears(7, 0, "AQID\n") == "[{\"Unwrap\":{\"sealed\":[1,2,3],\"label\":\"\"}}]"
+    assert h.hears_at(10, 8, 0, talk_raw()) == "[]"
+    let .Some(covered) = h.cover(false, "offer", "v=0", Vec.filled<u8>(12, 6)) else { assert false; return }
+    assert h.cover(true, "offer", covered, []) == .Some("v=0") && h.cover(true, "answer", covered, []).is_none()
+    let _ = h.hears(7, 0, line)
+    assert h.device().is_empty()
+    let last = h.hears_at(10, 8, 0, talk_raw())
+    assert last.starts_with("[{\"Say\":{\"0\":\"received\\n\"}},{\"Tell\":{\"0\":{\"Invited\":") && h.device() == profile
+    // The talk ends, and what it brought stays until somebody leaves.
+    assert h.hears_at(2000, 0, 0, []) == "[\"End\"]" && h.device() == profile && h.hears(0, 0, "") == "[]"
+    assert h.told("\"Forget\"").is_none() && h.device().is_empty()
+}
+
+test "a call over Tor has a number, and only that one counts" {
+    let link = "#friend=t${std.enc.base64_str([(i / 32 + 1).to_u8() for i in 0..96u64], .UrlNoPad)}"
+    let h = GateHost {}
+    let .Some(road) = h.meets(link) else { assert false; return }
+    assert road.kind == "arterial-friend" && road.onion && road.remote == Vec.filled<u8>(32, 1) && road.seed == Vec.filled<u8>(32, 2) && road.factor == Vec.filled<u8>(32, 3)
+    let _ = h.hears(5, 0, "cHVibGlj")
+    assert h.hears(10, 1, "").contains("\"Dial\"") && h.hears(11, 7, "") == "[]" && h.hears(1, 6, "") == "[]"
+    assert h.hears(1, 7, "") == "[{\"Say\":{\"0\":\"[\\\"Ada\\\",\\\"cHVibGlj\\\"]\\n\"}}]" && h.hears(2, 6, "\"AQID\"\n") == "[]"
+    assert h.hears(2, 7, "\"AQID\"\n").starts_with("[{\"Unwrap\":") && h.hears(9, 0, "").ends_with("\"End\"]") && h.hears(2, 7, "x") == "[]"
+}
+
+test "leaving, forgetting and another link end a talk, and a broken link starts none" {
+    let h = GateHost {}
+    assert h.meets(HOST_PHONE).is_some() && h.hears(13, 0, "") == "[\"End\"]" && h.hears(5, 0, "cHVibGlj") == "[]"
+    assert h.meets(HOST_PHONE).is_some() && h.told("\"Forget\"").is_none() && h.hears(5, 0, "cHVibGlj") == "[]"
+    assert h.meets(HOST_PHONE).is_some() && h.meets("art-pair-1.s.AA").is_none() && h.hears(5, 0, "cHVibGlj") == "[]"
+    assert h.meets(HOST_PHONE).is_some() && h.hears(12, 0, "").contains("Couldn’t connect")
+    // What the browser does itself gets no answer here, and neither does nonsense.
+    for order in ["\"Scan\"", "\"Start\"", "{}", ""] { assert h.told(order).is_none() }
+    assert h.told("{\"Inspect\":{\"0\":\"arterial-tor-1.\"}}") is .Some(news) && news.starts_with("{\"Uninvited\":{\"0\":")
+}

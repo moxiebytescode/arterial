@@ -1,0 +1,72 @@
+/// What the page keeps for its gate, in one place, so that web/native/js/gate.js only carries out orders.
+/// web/native/wasm/guest.blood exports it.
+namespace arterial.native
+
+/// At most one talk. Another link, or leaving, ends the one before.
+pub struct GateHost { priv desk: GateDesk = GateDesk {}, priv talk: Option<GuestTalk> = .None }
+
+pub fn GateHost.new() -> GateHost { GateHost {} }
+
+/// The answer to an order as JSON, or nothing if the browser has to give it. `random` is 32 fresh bytes.
+pub fn GateHost.answer(mut h: GateHost, order: [u8], network: [u8], random: [u8]) -> Option<str> needs { arterial.mailbox.Quantum } {
+    let o = (try std.json.decode<GateOrder>(std.text.from_utf8_lossy(order))).ok()?
+    // A profile that came over a link is forgotten with it.
+    if o is .Forget { h.talk = .None }
+    let news = h.desk.answer(o, network, random)?
+    .Some(std.json.encode(news))
+}
+
+/// The profile that another device sent, or nothing.
+pub fn GateHost.device(h: GateHost) -> Vec<u8> { h.desk.device() }
+pub fn GateHost.forget(mut h: GateHost) { h.talk = .None; h.desk.forget() }
+
+/// What the browser needs of a link. The keys are empty without Tor.
+pub struct GuestRoad { pub kind: str, pub onion: bool, pub remote: Vec<u8>, pub seed: Vec<u8>, pub factor: Vec<u8>, pub orders: str }
+
+/// Nothing if the link cannot be read. `random` is 16 bytes.
+pub fn GateHost.meet(mut h: GateHost, link: str, name: str, by_tor: bool, at: GuestClock, random: [u8]) -> Option<GuestRoad> {
+    h.talk = .None
+    let read = GuestLink.read(link)?
+    let kind = match read.kind { .Live => "live-invite", .Phone => "arterial-link", .Friend | .Again => "arterial-friend" }
+    let (onion, remote, seed, factor) = (read.onion, read.remote.clone(), read.seed.clone(), read.factor.clone())
+    let talk = GuestTalk.open(read, name, at, random)
+    let orders = std.json.encode(talk.start(by_tor))
+    h.talk = .Some(talk)
+    .Some(GuestRoad { kind, onion, remote, seed, factor, orders })
+}
+
+/// `what` is 0 for a tick, 1 to 4 for an event of the call `id`, 5 for the public key, 6 once text gets through, 7 for
+/// text, 8 for what the key opened, 9 if it did not, 10 for Tor (`id` is 1 while it is up), 11 for the number of a new
+/// call, 12 when the connection is gone and 13 when the person left. `nonce` is 12 fresh bytes.
+pub fn GateHost.step(mut h: GateHost, what: u32, id: u64, data: [u8], at: GuestClock, network: [u8], nonce: [u8]) -> str needs { arterial.mailbox.Quantum } {
+    let text = if what == 8 { "" } else { std.text.from_utf8_lossy(data) }
+    let input: GuestInput = match what {
+        1 | 2 | 3 | 4 => .Line { what, line: id, text }
+        5 => .Key(text)
+        6 => .Open
+        7 => .Heard(text)
+        8 => .Unwrapped(.Some(std.slice.to_vec(data)))
+        9 => .Unwrapped(.None)
+        10 => .Up(id == 1)
+        11 => .Placed(id)
+        12 => .Lost
+        13 => .Stop
+        _ => .Tick
+    }
+    let .Some(t) = std.mem.replace(mut h.talk, .None) else { return "[]" }
+    let desk = std.mem.replace(mut h.desk, GateDesk {})
+    let orders = t.step(input, at, nonce, { goods => desk.read(goods, network) })
+    h.desk = desk
+    if !t.is_over() { h.talk = .Some(t) }
+    std.json.encode(orders)
+}
+
+/// Milliseconds that the talk still has.
+pub fn GateHost.left(h: GateHost, at: GuestClock) -> u32 { if h.talk is .Some(t) { t.left(at).to_u32() } else { 0 } }
+
+/// Seals or opens a description of the direct connection. Nothing before the words or codes have a key, and then the
+/// browser sends or reads none.
+pub fn GateHost.cover(h: GateHost, open: bool, kind: str, words: str, nonce: [u8]) -> Option<str> {
+    let .Some(t) = h.talk else { return .None }
+    if open { t.uncover(kind, words) } else { t.cover(kind, words, nonce) }
+}
