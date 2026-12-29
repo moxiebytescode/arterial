@@ -54,6 +54,22 @@ fn step(mut b: arterial.e2e.Browser, name: str, url: str) needs { std.sys.Clock,
             must(mut b, "a hidden password", "document.querySelector('#surface [aria-label=\"Choose a password\"]').type === 'password'")?
             loose(mut b, PASS, password)?
         }
+        // Only a page with Tor asks how members connect. Its answers are the browser's radio buttons, and neither is chosen.
+        "route" => {
+            let routes = "[...document.querySelectorAll('#access input[type=radio]')]"
+            let state = "$routes.map(e => e.ariaLabel.split(/[. ]/)[0] + (e.checked ? '*' : '') + (document.activeElement === e ? '!' : '')).join()"
+            load(mut b, url)?
+            must(mut b, "one question", "(() => { const q = document.querySelector('#access [role=radiogroup]'); return q?.ariaLabel === 'How members connect' && q.getAttribute('aria-owns') === $routes.map(e => e.id).join(' ') })()")?
+            must(mut b, "two answers", "$state === 'Standard,Tor'")?
+            must(mut b, "answers that paint nothing over the canvas", "$routes.every(e => { const s = getComputedStyle(e); return s.appearance === 'none' && s.backgroundColor === 'rgba(0, 0, 0, 0)' && s.borderTopWidth === '0px' && s.boxShadow === 'none' })")?
+            let _ = b.eval("($routes[0].focus(), true)")?
+            arterial.e2e.native.press(mut b, " ")?
+            must(mut b, "Standard", "$state === 'Standard*!,Tor'")?
+            arterial.e2e.native.press(mut b, "ArrowDown")?
+            must(mut b, "the other answer", "$state === 'Standard,Tor*!'")?
+            arterial.e2e.native.press(mut b, "ArrowUp")?
+            must(mut b, "Standard again", "$state === 'Standard*!,Tor'")?
+        }
         // Follows "mask". The canvas draws the buttons, so the ones over it paint nothing: they would cover the words.
         "clear" => {
             let painted = b.text("[...document.querySelectorAll('#access button, #access-overlay button')].filter(e => { const s = getComputedStyle(e); return s.backgroundColor !== 'rgba(0, 0, 0, 0)' || s.backgroundImage !== 'none' || s.borderTopWidth !== '0px' || s.boxShadow !== 'none' }).map(e => e.ariaLabel).join()")?
@@ -97,15 +113,16 @@ fn step(mut b: arterial.e2e.Browser, name: str, url: str) needs { std.sys.Clock,
             arterial.e2e.native.press(mut b, "Enter")?
             arterial.e2e.native.wait_text(mut b, REFUSED, 30_000)?
             for n in 0..4u32 { b.idle(500)?; arterial.e2e.native.resize(mut b, 1100 + 60 * n, 760)? }
-            arterial.e2e.native.press(mut b, "End")?
-            arterial.e2e.native.keys(mut b, "x")?
-            b.idle(500)?
+            must(mut b, "the keyboard in the field again", "document.activeElement.ariaLabel === 'Your password'")?
             let heard = arterial.e2e.native.said(mut b)?.filter({ s => s.contains(REFUSED) }).len()
             if heard != 1 { fail arterial.e2e.Problem { what: "one notice was announced $heard times" } }
             let drawn = arterial.e2e.native.drawn(mut b)?.filter({ w => w.text.contains(REFUSED) }).len()
             if drawn != 1 { fail arterial.e2e.Problem { what: "one notice is drawn $drawn times" } }
             must(mut b, "an empty live region", "[...document.querySelectorAll('#surface [aria-live]')].every(e => e.textContent === '')")?
             must(mut b, "one element with the words", "[...document.querySelectorAll('#surface p, #surface [aria-live]')].filter(e => e.textContent.includes('$REFUSED')).length === 1")?
+            // Whoever types again has read it.
+            arterial.e2e.native.keys(mut b, "x")?
+            must(mut b, "no old notice beside a new password", "document.activeElement.value === 'x' && ![...document.querySelectorAll('#surface p')].some(e => e.textContent.includes('$REFUSED'))")?
         }
         "invite" => {
             load(mut b, url)?
@@ -134,6 +151,15 @@ fn loose_invite(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { art
 const STEPS: [str; 7] = ["mask", "clear", "enter", "member", "lock", "notice", "invite"]
 /// `also` takes out what would hide the fault by chance.
 struct Fault { name: str, steps: Vec<str>, old: str, new: str, caught: str, also: Option<(str, str)> = .None }
+/// The gate of a page with Tor also asks how members connect. That is all that is checked there.
+fn has_tor(source: str) -> bool { source.contains("id=\"network\"") }
+fn faults_of(source: str) -> Vec<Fault> {
+    if !has_tor(source) { return faults() }
+    [
+        Fault { name: "an answer that never looks chosen", steps: ["route"], old: "put(b, 'checked', !!(c.flags & A11Y_FLAG.checked))", new: "put(b, 'checked', false)", caught: "Standard" }
+        Fault { name: "answers that are buttons", steps: ["route"], old: "c.role === RADIO ? 'radio'", new: "c.role === RADIO ? 'button'", caught: "one question" }
+    ]
+}
 fn faults() -> Vec<Fault> {
     [
         Fault { name: "buttons with the look of the page", steps: ["mask", "clear"], old: "button { margin: 0; padding: 0; min-height: 0; border: 0;", new: "i { margin: 0; padding: 0; min-height: 0; border: 0;", caught: "paint over the canvas" }
@@ -151,12 +177,13 @@ fn run(mut b: arterial.e2e.Browser, page: str, dir: str, part: str) needs { std.
     let source = std.text.from_utf8_lossy(std.sys.Fs.read(page)?)
     if part == "steps" {
         std.sys.Fs.write("$dir/page.html", std.bytes.of_str(source))?
-        for s in STEPS { step(mut b, s, "file://$dir/page.html")?; std.sys.Stdio.eprintln("ok   ${b.name}: $s") }
+        let steps: Vec<str> = if has_tor(source) { ["route"] } else { [s.clone() for s in STEPS] }
+        for s in steps { step(mut b, s, "file://$dir/page.html")?; std.sys.Stdio.eprintln("ok   ${b.name}: $s") }
         if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "the page reported ${b.errors[0]}" } }
         return
     }
     let open = arterial.e2e.rules.any_script(source)?
-    for f in faults() {
+    for f in faults_of(source) {
         // Each copy has a name of its own, and so a storage of its own where files do.
         let broken = arterial.e2e.rules.swap(open, f.old, f.new)?
         if f.also is .Some((old, new)) { broken = arterial.e2e.rules.swap(broken, old, new)? }
