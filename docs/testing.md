@@ -78,6 +78,24 @@ blood=.toolchain/blood-0.0.24/blood
   or the text itself follows. The page takes them all. One broken copy lets the browser take the window's pointer, and
   one stops every drag of text.
 
+  `e2e/compact.blood` is about small and low windows. It has five models of what must be in view and take a press, and one
+  tour through each step of each in the page. Style sheets with one rule broken must fail at the step and with the
+  words that the check names.
+  - *Small windows*: the list or the conversation in Chat, and the list or the details in Files, at 320 by 240, 320 by 520 and
+    960 by 560 pixels. 6 states for each app, and 8 broken copies. The width where one column ends is checked to the pixel.
+  - *Short screen*: a file offer and a room at 1280 by 800, 780 by 420 and 780 by 380, maximized or not, in 12 states and 54
+    transitions. Nothing is scrolled by the check. `alerts` runs it with two communities and 3 broken copies, and again
+    with one community, a longer file name and 1 broken copy.
+  - *Writing*: a message, one with a file picked, and a poll, at 320 by 240, 700 by 240 and 960 by 560, in 9 states and 30
+    transitions, with 3 broken copies. Chrome repeats the four steps on a phone held sideways, 844 by 390.
+  - *Filters*: the buttons of release 3 in a shared and in a private room, in 12 states and 60 transitions each, with 3
+    broken copies. All four must be in view after every repaint, and at least 60 pixels must stay for messages.
+  - Settings must be a column in the middle when maximized, also at 780 by 380, and scroll to every heading and control when not.
+
+  The tours alone: `blood test arterial.e2e -k "every step of"`. In a browser they are part of `windows`, `alerts` and
+  `updates`. Not covered: a file name so long that its card alone fills a low conversation, larger text, Directory and Pulse in
+  a low window, and a real phone. At 320 by 240 fewer than 60 pixels are left for messages while a poll is written.
+
   A move is written to the encrypted profile in the background. The check waits for the end of that write before it
   reloads, and a copy with a slow disk must pass too. Leaving the page before the write has ended can lose the last move,
   and leaving with an arrow key down can lose the whole run of repeats. The profile then opens with the place before it,

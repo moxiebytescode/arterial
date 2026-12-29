@@ -166,7 +166,7 @@ With two or more communities, a list of them takes a 184px column on the left. A
 
 These are the sizes a window opens at. It opens in the middle, a step lower and to the right for each window already there. Moved and resized windows stay whole inside the row between the bar and the dock, and no smaller than 320 by 240px. A phone, up to 720px wide or a touch screen up to 500px high, shows only the app in front, over the whole row.
 
-At 950px wide and below, hide the clock and extra brand label. At 720px and below, keep the system bar on one row and give the app the available height. At 420px and below, the community name takes the place of the mark and may use two small lines, so that every button keeps its place and size. Show the conversation list or thread with a back control. At 420px and below, stack the creation fields. Short screens compact the shelf at 790px high and again at 530px.
+At 950px wide and below, hide the clock and extra brand label. At 720px and below, keep the system bar on one row and give the app the available height. At 420px and below, the community name takes the place of the mark and may use two small lines, so that every button keeps its place and size. Show the conversation list or thread with a back control. A Chat window up to 506px wide does the same on any screen, and so does one up to 695px wide that is no more than 408px high. At 420px and below, stack the creation fields. Short screens compact the shelf at 790px high and again at 530px.
 
 Community directories keep the signed listing separate from the import field. Place Copy and Show together below each community name and align Forget at the far end of the same row. Keep keys hidden until requested or manual copying is needed.
 
