@@ -1,12 +1,13 @@
 // The browser's half of web/native/input. A canvas has no keyboard for touch screens, no input methods, no clipboard
 // and nothing a screen reader could read, so this gives real elements to fields and text. Blood decides everything
 // else: what is shown, which part of it, and whether a key was used. js/adapter.json says where the adapter calls this.
-import { EDIT_OP, ROLE } from './abi.js'
+import { A11Y_FLAG, EDIT_OP, ROLE } from './abi.js'
 import { FACES } from './render.js'
 
-const STATE = 200, DRESS = 201, PIECE = 202
+const STATE = 200, DRESS = 201, PIECE = 202, CLOSE = 203
 const AREA = 1, SECRET = 2, SHOWN = 4, LONG_LINES = 8, ASLEEP = 16
 const RADIO = 12, IMAGE = 13
+const GROUPS = { [ROLE.list]: 'list', [ROLE.listItem]: 'listitem', [ROLE.group]: 'radiogroup' }
 const EV_SCROLL = 6, EV_KEY = 7, EV_CANCEL = 12, EV_KEY_UP = 18
 const PRECISE = 0x400000, REPEAT = 16
 const BULLET = '•'
@@ -21,12 +22,13 @@ const kindOf = c =>
     : c.role === ROLE.textField ? 'line'
     : c.role === ROLE.heading ? 'heading'
     : c.role === ROLE.label ? 'text'
-    : c.role === IMAGE ? 'image' : 'button'
-const TAGS = { secret: 'input', area: 'textarea', line: 'input', heading: 'h2', text: 'p', image: 'img', button: 'button' }
+    : c.role === IMAGE ? 'image' : c.role === RADIO ? 'radio' : GROUPS[c.role] ?? 'button'
+const TAGS = { list: 'div', listitem: 'div', radiogroup: 'div', radio: 'input', secret: 'input', area: 'textarea', line: 'input', heading: 'h2', text: 'p', image: 'img', button: 'button' }
 
 // Takes what is no control out of the list again, and hands it to the control that it follows.
 export function prepare(frame) {
   const controls = []
+  const open = []
   let last = null
   frame.used = false
   for (const c of frame.controls) {
@@ -37,14 +39,18 @@ export function prepare(frame) {
       last.asleep = !!(v & ASLEEP)
       continue
     }
+    if (c.role === CLOSE) { open.pop(); continue }
     if (c.role === PIECE) { (last.pieces ??= []).push(c.rect); continue }
     if (c.role === ROLE.textField) {
       const at = c.name.indexOf('\n')
       c.hint = at < 0 ? '' : c.name.slice(at + 1)
       if (at >= 0) c.name = c.name.slice(0, at)
-    } else if (c.role === RADIO) c.role = ROLE.switch
+    }
     last = c
     controls.push(c)
+    c.group = open.at(-1)
+    c.group?.inside.push(c)
+    if (GROUPS[c.role]) { c.inside = []; open.push(c) }
   }
   frame.controls = controls
   return frame
@@ -56,7 +62,13 @@ export function element(c) {
   const kind = kindOf(c)
   const b = document.createElement(TAGS[kind])
   b.dataset.kind = kind
-  if (kind === 'heading' || kind === 'text' || kind === 'image') {
+  if (kind === 'radio') {
+    // The browser's own radio buttons: one stop for Tab, arrows between them, and "1 of 2". The canvas shows them.
+    b.type = 'radio'
+    Object.assign(b.style, { position: 'absolute', top: '0', left: '0', margin: '0', padding: '0', border: '0', appearance: 'none', background: 'none', boxShadow: 'none', pointerEvents: 'none' })
+  }
+  if (c.inside) b.setAttribute('role', kind)
+  if (c.inside || kind === 'heading' || kind === 'text' || kind === 'image') {
     // Only for screen readers. The canvas shows it.
     Object.assign(b.style, { position: 'absolute', top: '0', left: '0', margin: '0', opacity: '0', overflow: 'hidden', pointerEvents: 'none', userSelect: 'none' })
   }
@@ -67,13 +79,18 @@ export function element(c) {
 const put = (at, key, value) => { if (at[key] !== value) at[key] = value }
 
 export function named(b, c) {
+  c.element = b
+  put(b, 'id', `blood-${c.id.toString(16)}`)
   if (c.asleep) return
   const kind = b.dataset.kind
   if (kind === 'heading' || kind === 'text') put(b, 'textContent', c.name)
   else if (kind === 'image') put(b, 'alt', c.name)
   else {
     put(b, 'ariaLabel', c.name)
-    if (kind !== 'button') put(b, 'placeholder', c.hint ?? '')
+    if (kind === 'radio') {
+      put(b, 'name', `blood-${c.group?.id.toString(16)}`)
+      put(b, 'checked', !!(c.flags & A11Y_FLAG.checked))
+    } else if (isField(b)) put(b, 'placeholder', c.hint ?? '')
   }
 }
 
@@ -166,8 +183,47 @@ export const binder = (c, upstream) => (b, id, commit, settled) => {
   return sync
 }
 
-// Gives an open dialog the name of its first heading.
+const attribute = (b, name, value) => { if (b.getAttribute(name) !== value) b.setAttribute(name, value) }
+
+// The adapter needs all elements side by side. So a list says which of them are its rows, and a row what is in it.
+function group(controls) {
+  for (const c of controls) {
+    if (!c.inside) continue
+    attribute(c.element, 'aria-owns', c.inside.map(x => x.element.id).join(' '))
+    if (c.role !== ROLE.listItem) continue
+    attribute(c.element, 'aria-posinset', String(c.posInSet))
+    attribute(c.element, 'aria-setsize', String(c.setSize))
+  }
+}
+
+// A long list draws only the rows near what is in view. A row that is scrolled away takes the focus with it, and Tab
+// would begin again at the top of the page. `here` is the row with the focus, `gone` says that it was taken away, and
+// `rows` are what there is now.
+let here = null, gone = false, rows = []
+function follow(frame) {
+  const on = frame.controls.find(c => c.id === frame.focus)
+  if (on) {
+    let c = on
+    while (c && c.role !== ROLE.listItem) c = c.group
+    here = c ? { list: c.group.id, at: c.posInSet } : null
+    gone = false
+  }
+  rows = frame.controls.find(c => here && c.id === here.list)?.inside.filter(c => c.role === ROLE.listItem) ?? []
+  if (frame.focus) return
+  if (!rows.length || (!gone && rows.some(c => c.posInSet === here.at))) here = null
+  gone = !!here
+}
+// The first or the last control of the row that is nearest to the one that had the focus.
+function nearest(back) {
+  const all = c => c.inside ? c.inside.flatMap(all) : c.element.tabIndex >= 0 && !c.element.disabled ? [c.element] : []
+  const near = rows.filter(c => all(c).length).sort((a, b) => Math.abs(a.posInSet - here.at) - Math.abs(b.posInSet - here.at))[0]
+  return near && all(near).at(back ? -1 : 0)
+}
+
+// After every drawing. Also gives an open dialog the name of its first heading.
 export function settle(frame, accessOverlay) {
+  group(frame.controls)
+  follow(frame)
   if (!frame.modal || !accessOverlay) return
   const title = frame.controls.find(c => c.overlay && c.role === ROLE.heading)?.name ?? 'Dialog'
   if (accessOverlay.getAttribute('aria-label') !== title) accessOverlay.setAttribute('aria-label', title)
@@ -192,7 +248,9 @@ const KEYS = {
 }
 for (let n = 1; n <= 12; n++) KEYS[`F${n}`] = 63235 + n
 
-const isField = node => node?.tagName === 'INPUT' || node?.tagName === 'TEXTAREA'
+const isRadio = node => node?.tagName === 'INPUT' && node.type === 'radio'
+export const isField = node => (node?.tagName === 'INPUT' && !isRadio(node)) || node?.tagName === 'TEXTAREA'
+export const typed = b => { if (!isRadio(b)) b.type = 'button' }
 const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform)
 
 // Blood calls the key for shortcuts Cmd: that is Command on a Mac and Ctrl elsewhere.
@@ -243,6 +301,14 @@ function keys(surface, send, listen) {
     if (was.used) e.preventDefault()
     send(EV_KEY_UP, modsOf(e), was.code)
   }, { capture: true })
+  // After the adapter, which has to hear that somebody uses the keyboard.
+  listen(window, 'keydown', e => {
+    if (e.key !== 'Tab' || e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey || !gone || document.activeElement !== surface) return
+    const to = nearest(e.shiftKey)
+    if (!to) return
+    e.preventDefault()
+    to.focus({ preventScroll: true })
+  })
   // The adapter tells Blood when the page loses the focus, and that ends whatever a key had begun.
   listen(window, 'blur', () => down.clear())
 }

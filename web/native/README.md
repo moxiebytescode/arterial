@@ -229,6 +229,13 @@ A status never contains a password, a key or an invite. The words would go into 
 them. As a second guard, the loop passes the secrets that are being typed, and the `Herald` keeps a text silent that
 contains one of 8 or more characters. A pane that holds such a field has to give them to the loop.
 
+What belongs together is marked on the box around it, first thing in that box: `input.list` with an `input.item` in each
+row, and `input.radios` around buttons with `Press.radio`. A pane that draws only some rows tells `input.list` how many come
+before them and how many there are. Then a screen reader says "3 of 40", and Tab goes on at the nearest row if the one with
+the keyboard was scrolled away. Answers are the browser's own radio buttons: one stop for Tab, and arrows between them.
+`lists_tests.blood` compares the panes with the shell, `input/groups_tests.blood` has the model of what is read, and
+`e2e/input_rows.blood` that of the lost row. `web/native/input/check` runs all of it in browsers. Each has broken copies.
+
 ## Places that the browser fills
 
 The numbers are in `message.blood`: composer 1, source editor 2, picture 3, camera 4. Declare them with `v.surface`.

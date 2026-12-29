@@ -1,0 +1,133 @@
+/// What a screen reader hears of the lists and the question of the desktop, beside what the shell itself knows of them.
+namespace arterial.native
+
+/// A list or a question: its name, and each row or answer with its place, how many there are, and the first words in it.
+priv struct Told { name: str, rows: Vec<(u32, u32, str)> }
+
+/// Broken copies of what the panes say.
+@derive(Copy, Eq, Show)
+priv enum ListSlip { None, NoRows, CountsDrawn, Shifted }
+
+priv fn told_in<M>(mut s: ui.web.Surface<M>, mut h: ui.web.FrameHeader, slip: ListSlip) -> Vec<Told> {
+    arterial.native.input.semantics(mut s, mut h)
+    let names = s.win.a11y.curr.name_bytes()
+    let out: Vec<Told> = []
+    let open: Vec<u8> = []
+    let row: Option<(u32, u32)> = .None
+    for c in s.controls {
+        let from = c.label_at.to_u64()
+        let name = if c.label_len == 0 || from + c.label_len.to_u64() > names.len() { "" } else { std.text.from_utf8_lossy(names[from..from + c.label_len.to_u64()]) }
+        if c.role == arterial.native.input.CLOSE { let _ = open.pop() ?? 0; continue }
+        if c.role == ui.engine.Role.List.raw() || c.role == ui.engine.Role.Group.raw() { open.push(c.role); out.push(Told { name, rows: [] }); continue }
+        if c.role == ui.engine.Role.ListItem.raw() { open.push(c.role); if !(slip is .NoRows) { row = .Some((c.pos_in_set, c.set_size)) }; continue }
+        if open.is_empty() || out.is_empty() { continue }
+        let last = out.len() - 1
+        if c.role == ui.engine.Role.RadioButton.raw() { out[last].rows.push((0, 0, "$name${if c.flags & ui.CHECKED != 0 { "*" } else { "" }}")) }
+        if row is .Some(r) && !name.is_empty() {
+            let at = out[last].rows.len().to_u32() + 1
+            out[last].rows.push((if slip is .CountsDrawn { at } else if slip is .Shifted { r.0 + 1 } else { r.0 }, if slip is .CountsDrawn { at } else { r.1 }, name))
+            row = .None
+        }
+    }
+    assert open.is_empty()
+    out
+}
+
+/// Whether the rows of `name` are exactly those in `want`, of which the first is number `first` of `all`.
+priv fn right(told: Vec<Told>, name: str, first: u64, all: u64, want: [str]) -> bool {
+    let found = told.filter({ t => t.name == name })
+    if found.len() != 1 || found[0].rows.len() != want.len() { return false }
+    for i in 0..want.len() {
+        let (at, of, words) = found[0].rows[i]
+        if at.to_u64() != first + i || of.to_u64() != all || !words.contains(want[i]) { return false }
+    }
+    true
+}
+
+const LIST_SLIPS: [ListSlip; 3] = [.NoRows, .CountsDrawn, .Shifted]
+
+priv fn files_told(grid: bool, scrolled: f32, slip: ListSlip) -> Vec<Told> {
+    let .Some(g) = many(grid) else { return [] }
+    g.scrolled = scrolled
+    let s = ui.web.Surface.open<Msg>(1000.0, 700.0, true)
+    let h = s.step_with(mut g, 20_000_000, 0, 0, 0, 0, files_glass_draw, files_glass_on)
+    told_in(mut s, mut h, slip)
+}
+
+test "a file says which of how many it is, also when those before it are not drawn" {
+    for grid in [false, true] {
+        for scrolled in [0.0f32, 3000.0] {
+            let told = files_told(grid, scrolled, .None)
+            let list = told.find({ t => t.name == "Files" })
+            assert list is .Some(l) && !l.rows.is_empty() && l.rows.len() < MANY
+            // The names of the files are numbered, and that number is known here.
+            let first = if list is .Some(l) { l.rows[0].0.to_u64() } else { 0 }
+            let count = if list is .Some(l) { l.rows.len() } else { 0 }
+            assert (first == 1) == (scrolled == 0.0)
+            let names = Vec.from_fn<str>(count, { i => "n${1000 + first - 1 + i}" })
+            assert right(told, "Files", first, MANY, names)
+            for slip in LIST_SLIPS { assert !right(files_told(grid, scrolled, slip), "Files", first, MANY, names) }
+        }
+    }
+}
+
+priv fn people_told(slip: ListSlip) -> Vec<Told> {
+    let .Some(g) = FilesGlass.open("Ada", ["Ada", "Grace", "Lin"], .Directory, 1000.0, 1200.0) else { return [] }
+    let s = ui.web.Surface.open<Msg>(1000.0, 1200.0, true)
+    let h = s.step_with(mut g, 20_000_000, 0, 0, 0, 0, files_glass_draw, files_glass_on)
+    told_in(mut s, mut h, slip)
+}
+
+test "the directory is a list of people" {
+    let told = people_told(.None)
+    let .Some(g) = FilesGlass.open("Ada", ["Ada", "Grace", "Lin"], .Directory, 1000.0, 1200.0) else { assert false; return }
+    let .Some(d) = g.shell.directory_view() else { assert false; return }
+    let names = [p.name.clone() for p in d.people]
+    assert !names.is_empty() && right(told, "People", 1, names.len(), names)
+    for slip in [ListSlip.NoRows, .Shifted] { assert !right(people_told(slip), "People", 1, names.len(), names) }
+}
+
+test "the drawer is a list of what is new" {
+    let p = alerts_page(720.0, 700.0)?
+    let .Some(c) = p.on.s.client else { assert false; return }
+    let titles = [a.title.clone() for a in p.on.s.alerts(c)]
+    assert titles.len() == 3
+    let h = p.last
+    assert right(told_in(mut p.ui, mut h, .None), "Notifications", 1, 3, titles)
+}
+
+test "rooms, contacts and messages are lists" {
+    let page = ChatPage.open()?
+    for n in 1u64..4 { page.arrive("Grace", place("general"), .Received, "Message $n", .None) }
+    let g = Glass.open(page, 1000.0, 700.0)
+    assert g.press("Room general, 3 new")
+    g.look()
+    let d = g.drawn()
+    g.now += 20_000_000
+    g.ui.win.invalidate()
+    let h = g.ui.step_with(mut d, g.now, 0, 0, 0, 0, draw_chat, hear)
+    let told = told_in(mut g.ui, mut h, .None)
+    assert right(told, "Rooms", 1, 2, ["general", "lab"])
+    let people = [p.card.name.clone() for p in g.p.s.contacts()]
+    assert !people.is_empty() && right(told, "Direct messages", 1, people.len(), people)
+    assert right(told, "Messages", 1, 3, ["", "", ""])
+}
+
+priv fn route_told(route: str) -> Vec<Told> {
+    let t = Stand.ready(500.0, everything())
+    if !route.is_empty() { assert t.press(route) }
+    let s = ui.web.Surface.open<GateMsg>(500.0, 2000.0, true)
+    let h = s.step_with(mut t.gate, 20_000_000, 0, 0, 0, 0, draw_gate, hear_gate)
+    told_in(mut s, mut h, .None)
+}
+
+test "how members connect is one question with two answers" {
+    let standard = "Standard. Devices connect directly. Tor can introduce them."
+    let tor = "Tor (experimental). Any device that can open this page."
+    for chosen in ["", standard.clone(), tor.clone()] {
+        let told = route_told(chosen).filter({ t => t.name == "How members connect" })
+        assert told.len() == 1 && told[0].rows.len() == 2
+        assert told[0].rows[0].2 == (if chosen == standard { "$standard*" } else { standard.clone() })
+        assert told[0].rows[1].2 == (if chosen == tor { "$tor*" } else { tor.clone() })
+    }
+}

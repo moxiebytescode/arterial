@@ -158,11 +158,13 @@
     return out;
   }
 
-  const kindOf = el => el.getAttribute("role") ?? (el.matches("input, textarea") ? "field" : "button");
+  const kindOf = el => el.getAttribute("role") ?? (el.type === "radio" ? "radio" : el.matches("input, textarea") ? "field" : "button");
+  // These say what belongs together, and nobody can press them.
+  const groups = new Set(["list", "listitem", "radiogroup"]);
   const nameOf = el => el.getAttribute("aria-label") ?? "";
   /** The controls of the accessibility mirror: what the keyboard and a screen reader get. */
   function controls() {
-    return mirrors().flatMap(m => [...m.querySelectorAll("button, input, textarea, [role]")]).filter(el => el.dataset.offscreen !== "1").map(el => {
+    return mirrors().flatMap(m => [...m.querySelectorAll("button, input, textarea, [role]")]).filter(el => el.dataset.offscreen !== "1" && !groups.has(kindOf(el))).map(el => {
       const r = el.getBoundingClientRect(), [x, y, w, h] = round(r.left, r.top, r.width, r.height);
       const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
       const on = cx >= 0 && cy >= 0 && cx < innerWidth && cy < innerHeight;
@@ -170,7 +172,7 @@
       return {
         kind:kindOf(el), name:nameOf(el), value:el.value ?? "", about:el.getAttribute("aria-description") ?? "", x, y, w, h,
         enabled:!el.disabled && el.getAttribute("aria-disabled") !== "true" && !el.closest("[inert]"), inside:on && r.width > 0 && r.height > 0, free:!!top && !!surface()?.contains(top),
-        pressed:el.getAttribute("aria-pressed") ?? el.getAttribute("aria-checked") ?? "", expanded:el.getAttribute("aria-expanded") ?? "",
+        pressed:el.getAttribute("aria-pressed") ?? el.getAttribute("aria-checked") ?? (el.type === "radio" ? String(el.checked) : ""), expanded:el.getAttribute("aria-expanded") ?? "",
         secret:el.type === "password", readonly:!!el.readOnly,
       };
     });
@@ -312,6 +314,6 @@
     /** Whether that text was copied. Either way, the page hears its keys again. */
     laid() { const done = laid === null; laid = null; return done; },
     /** What a screen reader does to press a control. The browser ignores it for one that is disabled. */
-    press(kind, name) { controls(); const el = mirrors().flatMap(m => [...m.querySelectorAll("button, [role]")]).find(e => kindOf(e) === kind && nameOf(e) === name); el?.click(); return !!el; },
+    press(kind, name) { controls(); const el = mirrors().flatMap(m => [...m.querySelectorAll("button, input[type=radio], [role]")]).find(e => kindOf(e) === kind && nameOf(e) === name); el?.click(); return !!el; },
   };
 })();

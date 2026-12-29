@@ -12,6 +12,8 @@ pub const STATE: u8 = 200
 pub const DRESS: u8 = 201
 /// A visible part of the field, if it is not visible as a whole. No two overlap. One without a size: nothing is.
 pub const PIECE: u8 = 202
+/// Ends the list, row or question that began last. Those have the roles of `ui`: `List`, `ListItem` and `Group`.
+pub const CLOSE: u8 = 203
 
 /// Added to the kind of a field that lies behind a dialog. The page keeps what it had for it.
 const ASLEEP: u32 = 16
@@ -138,6 +140,53 @@ fn painted(s: ui.Style) -> bool {
     (if s.bg is .Some(c) { c.a > 0.0 } else { false }) || s.gradient is .Some(_) || s.frost > 0.0 || !(s.glass is .Flat)
 }
 
+/// A list, row or question whose end is still to come. `at` is where it stands in `out`, and `kind` one of the flags in
+/// groups.blood.
+struct Open { end: u64, at: u64, kind: u8, first: u64, count: u64, rows: Vec<u64> }
+
+/// Begins what `sem` marks, if that is a box with one of the flags of groups.blood.
+fn begin<Msg>(s: ui.web.Surface<Msg>, sem: ui.engine.Sem, at: ui.Rect, end: u64, open: Vec<Open>, mut out: Vec<ui.engine.A11yNode>) -> Option<Open> {
+    if !(sem.role is .Group | .Grid | .ScrollView) { return .None }
+    let kind = sem.flags & (LIST | ITEM | RADIOS)
+    // A row outside any list would be one of nothing.
+    if kind == 0 || kind == ITEM && !(open.len() > 0 && open[open.len() - 1].kind == LIST) { return .None }
+    let role: ui.engine.Role = if kind == LIST { .List } else if kind == ITEM { .ListItem } else { .Group }
+    let node = mark(role.raw(), sem.id, at, 0, 0, false)
+    let o = Open { end, at: out.len(), kind, first: 0, count: 0, rows: [] }
+    let from = sem.value_at
+    if kind == LIST {
+        let said = std.text.from_utf8_lossy(s.win.a11y.curr.name_bytes()[from.to_u64()..(from + sem.value_len).to_u64()])
+        let parts = said.split(" ")
+        if parts.len() > 2 {
+            o.first = std.num.parse_u64(parts[0]) ?? 0
+            o.count = std.num.parse_u64(parts[1]) ?? 0
+            from += (parts[0].len() + parts[1].len() + 2).to_u32()
+        }
+    }
+    node.label_at = from
+    node.label_len = sem.value_at + sem.value_len - from
+    out.push(node)
+    .Some(o)
+}
+
+/// Ends what ends before node `i`. What has nothing in it to read or press is taken out again.
+fn finish(mut open: Vec<Open>, mut out: Vec<ui.engine.A11yNode>, i: u64) {
+    while open.len() > 0 && open[open.len() - 1].end <= i {
+        let last = open.len() - 1
+        let (at, kind, first, rows) = (open[last].at, open[last].kind, open[last].first, open[last].rows.clone())
+        let all = std.num.max<u64>(open[last].count, first + rows.len())
+        open.truncate(last)
+        if out.len() == at + 1 { out.truncate(at); continue }
+        // A list without rows may still have words that say so.
+        if kind == LIST && rows.is_empty() { let _ = out.try_remove(at); continue }
+        let over = out[at + 1].flags & ui.web.CTRL_OVERLAY
+        out[at].flags = over
+        for n in 0..rows.len() { out[rows[n]].pos_in_set = (first + n + 1).to_u32(); out[rows[n]].set_size = all.to_u32() }
+        if kind == ITEM { open[last - 1].rows.push(at) }
+        out.push(mark(CLOSE, ui.Id { bits: out[at].id }, ui.Rect.zero(), 0, 0, over != 0))
+    }
+}
+
 /// Call after every step, before `write_header`.
 pub fn semantics<Msg>(mut s: ui.web.Surface<Msg>, mut h: ui.web.FrameHeader) {
     if h.quit { return }
@@ -151,7 +200,9 @@ pub fn semantics<Msg>(mut s: ui.web.Surface<Msg>, mut h: ui.web.FrameHeader) {
     // Whatever may lie in front of a field: a window, the menu, a notice, a tip. Nodes are in the order of drawing.
     let grounds: Vec<u64> = []
     if s.win.slab.v.fields.len() > 0 { for i in 0..count { if shown.alpha[i] > 0.0 && painted(shown.style[i]) { grounds.push(i) } } }
+    let open: Vec<Open> = []
     for i in 0..count {
+        finish(mut open, mut out, i)
         let id = d.id[i]
         let is_control = next < had.len() && had[next].id == id.bits
         while f < s.win.slab.v.fields.len() && s.win.slab.v.fields[f].node.to_u64() < i { f += 1 }
@@ -159,6 +210,10 @@ pub fn semantics<Msg>(mut s: ui.web.Surface<Msg>, mut h: ui.web.FrameHeader) {
         if !is_field {
             if is_control { out.push(had[next]); next += 1; continue }
             let .Some(sem) = s.win.a11y.node(id) else { continue }
+            if shown.alpha[i] > 0.0 {
+                let at = if out_of(d, shown.clip, shown.presented, i) is .Some(edge) { beside(edge, shown.presented[i]) } else { ui.engine.clip_to(shown.clip[i], shown.presented[i]) }
+                if begin(s, sem, at, d.end[i].to_u64(), open, mut out) is .Some(o) { open.push(o); continue }
+            }
             let words = sem.role is .Heading | .Label | .Image
             if words && (sem.label_len == 0 || spoken(s, sem)) { continue }
             if !words && !(sem.role is .Button | .Switch | .RadioButton) { continue }
@@ -227,6 +282,7 @@ pub fn semantics<Msg>(mut s: ui.web.Surface<Msg>, mut h: ui.web.FrameHeader) {
         if pieces.is_empty() { pieces.push(ui.Rect.zero()) }
         for r in pieces { out.push(mark(PIECE, id, r, 0, 0, over)) }
     }
+    finish(mut open, mut out, d.len())
     while next < had.len() { out.push(had[next]); next += 1 }
     h.controls = out.len().to_u32()
     s.controls = move out
