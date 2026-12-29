@@ -34,6 +34,7 @@ function selectFormat(format) {
   for (const b of $("formats").children) b.setAttribute("aria-pressed", String(b.dataset.format === format));
   $("manual").open = false;
   $("copyState").textContent = "";
+  $("liveShare").hidden = !introductionBroker || format !== "link";
   $("guestKey").hidden = format !== "code";
   $("guestLink").hidden = format !== "link";
   $("qrShare").hidden = format !== "qr";
@@ -55,6 +56,10 @@ async function inviteDigest(code) {
 
 let animation;
 function stopFrames() {
+  stopTransfer();
+  $("shortValue").value = $("shortState").textContent = "";
+  $("shortResult").hidden = true;
+  $("shortLink").disabled = false;
   clearInterval(animation?.timer);
   animation = null;
   $("pauseQR").onclick = $("nextQR").onclick = null;
@@ -172,3 +177,84 @@ $("scanInvite").onclick = async () => {
   } catch { if (camera === state) stopScan("Camera unavailable. Allow camera access or paste the code."); }
 };
 addEventListener("pagehide", () => { stopFrames(); stopScan(); });
+
+// A short link carries a random capability. The sender must still have this
+// invitation open and the receiver explicitly requests it from the broker.
+let liveTransfer;
+function stopTransfer() {
+  liveTransfer?.abort();
+  liveTransfer = null;
+}
+function liveWindow(expire) {
+  stopTransfer();
+  const control = liveTransfer = new AbortController();
+  const timer = setTimeout(() => { stopTransfer(); expire(); },120000);
+  control.signal.addEventListener("abort",() => clearTimeout(timer),{once:true});
+  return control.signal;
+}
+$("shortLink").onclick = async () => {
+  if (!introductionBroker || front.tor || !$("guestLink").value) return;
+  const code = $("guestKey").value, start = performance.now();
+  const capability = crypto.getRandomValues(new Uint8Array(32));
+  function done() {
+    stopTransfer();
+    $("shortResult").hidden = true;
+    $("shortValue").value = "";
+    $("shortState").textContent = "Live link ended. Make another or copy the full link.";
+    $("shortLink").disabled = false;
+  }
+  const signal = liveWindow(done);
+  $("shortLink").disabled = true;
+  $("shortState").textContent = "Starting…";
+  try {
+    let last = -Infinity;
+    const send = await signalBox(capability,"live-invite",1,signal,async request => {
+      const now = performance.now();
+      if (signal.aborted || now-last < 1500) return;
+      if (!call("app_live_invite",Number($("invitations").open && code === $("guestKey").value),
+        Number(/^[a-f0-9]{32}$/.test(request?.challenge)),Math.floor(now-start),code.length)) return;
+      last = now;
+      await send({challenge:request.challenge,code});
+    },done);
+    if (signal.aborted) return;
+    $("shortValue").value = location.origin + location.pathname + "#live=" + capability.toHex();
+    $("shortState").textContent = "Keep this invite open. Link works for two minutes.";
+    $("shortResult").hidden = false;
+  } catch { if (!signal.aborted) done(); }
+};
+$("copyShort").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($("shortValue").value);
+    if (liveTransfer) $("shortState").textContent = "Copied. Keep this invite open until they receive it.";
+  } catch { $("shortValue").select(); }
+};
+function offerLive(hash) {
+  const match = /^#live=([0-9a-f]{64})$/.exec(hash);
+  $("retrieve").hidden = !match || !introductionBroker;
+  if (!match || !introductionBroker) return;
+  $("retrieveLink").onclick = async () => {
+    const challenge = crypto.getRandomValues(new Uint8Array(16)).toHex();
+    const start = performance.now();
+    function failed() {
+      stopTransfer();
+      $("ticketStatus").textContent = "Invite unavailable. Ask for a new link or the full code.";
+    }
+    const signal = liveWindow(failed);
+    $("ticketStatus").textContent = "Waiting for the sender…";
+    try {
+      const send = await signalBox(Uint8Array.fromHex(match[1]),"live-invite",2,signal,response => {
+        if (signal.aborted || typeof response?.code !== "string" || !response.code.startsWith("arterial-rooms-1.")) return;
+        if (!call("app_live_invite",Number(!$("join").hidden),Number(response.challenge === challenge),Math.floor(performance.now()-start),response.code.length)) return;
+        stopTransfer();
+        $("ticket").value = response.code;
+        inspectInvite();
+      },failed);
+      if (signal.aborted) return;
+      const ask = () => send({challenge}).catch(() => { if (!signal.aborted) failed(); });
+      const timer = setInterval(ask,3000);
+      signal.addEventListener("abort",() => clearInterval(timer),{once:true});
+      ask();
+    } catch { if (!signal.aborted) failed(); }
+  };
+}
+addEventListener("pagehide",stopTransfer);
