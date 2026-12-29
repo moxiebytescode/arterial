@@ -56,20 +56,28 @@ fn DeskPage.send(mut p: DeskPage, event: arterial.web.Event) {
 fn DeskPage.step(mut p: DeskPage, kind: u32, mods: u32, a: i32, b: i32) {
     p.d.fit(mut p.s, p.window, p.size, p.facts)
     let page = DeskDrawn { s: p.s.clone(), d: p.d.clone(), window: p.window.clone(), facts: p.facts.clone(), heard: [] }
+    if p.slip == "the picture is old" && page.s.client is .Some(c) { let old = c.clone(); old.link = .Connecting; page.s.client = .Some(old) }
     p.now += 100_000_000
     // A step without an event draws nothing new by itself.
     p.ui.win.invalidate()
     let _ = p.ui.step_with(mut page, p.now, kind, mods, a, b, draw_desk, hear_desk)
     for m in page.heard { if m is .Act { name, arg } { p.obey(name, arg) } else { assert false } }
+    let next = p.d.follow(p.s, p.ui.win, ui.Id.root().child("layers"))
+    if next.front is .Some(.Act { name, arg }) && p.slip != "the keyboard goes in behind" { p.obey(name, arg) }
+    if next.focus is .Some(id) && p.slip != "the keyboard gets lost" { p.focus(id) }
 }
+/// The keyboard goes to a control, as the browser says it.
+fn DeskPage.focus(mut p: DeskPage, id: ui.Id) { p.step(ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_FOCUS, (id.bits & 0xffffffff).to_u32().to_i32(), (id.bits >> 32).to_u32().to_i32()) }
 fn DeskPage.obey(mut p: DeskPage, name: str, arg: str) {
     p.asked.push("$name $arg")
     if p.slip == "back windows stay" && name == "desk-front" { return }
+    if p.slip == "the menu stays" && name == "desk-over" { return }
+    if p.slip == "the list stands still" && (name == "desk-along" || name == "desk-finger") { return }
     if p.d.takes(name) {
         let how = if p.slip == "cancel keeps" && name == "desk-drop" { "keep" } else { arg }
         if p.d.act(mut p.s, name, how) is .Some(.Act { name: next, arg: what }) {
             if next == "desk-save" { provide { arterial.port.Store.DeskBox(p.store) } { assert (try p.s.save_windows()).is_ok() } }
-            else if !(p.slip == "drags stay behind" && next == "window") { p.send(.Act { name: next, arg: what }) }
+            else if !(p.slip == "drags stay behind" && next == "window") { if next == "community" { p.asked.push("$next $what") }; p.send(.Act { name: next, arg: what }) }
         }
     } else { p.send(.Act { name: name.clone(), arg: arg.clone() }) }
 }
@@ -98,6 +106,25 @@ fn DeskPage.press(mut p: DeskPage, name: str) -> bool {
     p.hand(ui.engine.EV_UP, c.at.x + c.at.w / 2.0, c.at.y + c.at.h / 2.0)
     true
 }
+
+/// Tab in a browser: first it says that a key was used, and then where the focus went.
+fn DeskPage.tab(mut p: DeskPage, name: str) -> bool {
+    let .Some(c) = p.find(name) else { return false }
+    p.step(ui.engine.EV_KEY, 0, 0, 0)
+    p.focus(ui.Id { bits: c.id })
+    p.look()
+    p.look()
+    true
+}
+/// Enter on a control.
+fn DeskPage.enter(mut p: DeskPage, name: str) -> bool {
+    if !p.tab(name) { return false }
+    p.key(ui.engine.HOST_KEY_ENTER)
+    p.look()
+    true
+}
+/// The control with the keyboard, or nothing.
+fn DeskPage.at(p: DeskPage) -> str { let id = p.ui.win.focused().bits; if p.controls().find({ c => c.id == id }) is .Some(c) { c.name } else { "" } }
 
 /// Two windows and a hand. Window 0 is Directory and window 1 is Settings, both 500 by 400, and moving takes either
 /// 40 to the right and 30 down. `over` lists what is open, the topmost last. `was` is where the held one came from.
@@ -213,7 +240,7 @@ fn HandCheck.room(t: HandCheck) -> HandRoom {
         // The buttons of a window behind the others say whose they are, so the bare name belongs to the one in front.
         if c.name == "Minimize" { room.front = .Some(room.over[room.over.len() - 1]) }
     }
-    if t.page.d.held { room.hand = room.front }
+    if t.page.d.held.is_some() { room.hand = room.front }
     room
 }
 
@@ -241,7 +268,7 @@ impl verify.Sut<HandRoom, str> for HandCheck {
                 t.at = HAND_SPOTS[i]
                 t.from = t.at
                 t.down = true
-                t.was = if t.page.d.held && t.room().front is .Some(n) { before.moved[n] } else { false }
+                t.was = if t.page.d.held.is_some() && t.room().front is .Some(n) { before.moved[n] } else { false }
             }
             "pull" => { let way: i64 = if t.was { -1 } else { 1 }; t.at = (t.from.0 + 40 * way, t.from.1 + 30 * way); let (x, y) = on_screen(t.at); t.page.hand(ui.engine.EV_MOVE, x, y) }
             "up" => { let (x, y) = on_screen(t.at); t.page.hand(ui.engine.EV_UP, x, y); t.down = false; t.was = false }
@@ -361,9 +388,9 @@ test "a second community brings the list of communities, and a press asks for on
         assert in_reach(p.controls(), p.size)
         assert chosen_of(p.controls(), ["Rowing club as Ada", "Chess as A. L., 120 unread"]) == .Some("Rowing club as Ada")
         assert p.press("Chess as A. L., 120 unread")
-        assert p.asked == ["community 2"]
+        assert [a.clone() for a in p.asked if !a.starts_with("desk-finger")] == ["community 2"]
         assert p.press("Add a community")
-        assert p.asked == ["community 2", "dialog-add "]
+        assert p.asked[p.asked.len() - 1] == "dialog-add "
     }
 }
 
@@ -442,7 +469,7 @@ test "one thing at a time lies over the windows, and goes away with a choice, Es
                 p.hand(ui.engine.EV_DOWN, 160.0, 128.0)
                 p.hand(ui.engine.EV_UP, 160.0, 128.0)
             }
-            assert p.d.over is .Nothing && !p.d.held && p.s.front.program() == .Some(.Settings)
+            assert p.d.over is .Nothing && p.d.held.is_none() && p.s.front.program() == .Some(.Settings)
             assert !p.controls().any({ c => c.name.starts_with("In ") })
         }
     }

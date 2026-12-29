@@ -56,25 +56,37 @@ Areas: `Gate`, `Chat`, `Files`, `Dialog`, `Shell`.
 
 ## The desktop around the panes
 
-`desktop.blood` draws the wallpaper, bar, communities, windows and dock. `desktop_plan.blood` holds the `Desktop` of the
-tab: where the parts lie, the window under the hand, and what lies over the windows (`Over`: the member's menu, the alerts
-or Help, one at a time). Each step:
+`desktop.blood` draws the wallpaper, bar, communities, windows and dock, and before joining a panel that says why nothing
+opens yet. `desktop_plan.blood` holds the `Desktop` of the tab: where the parts lie, the window under the hand, how far a
+phone's list of communities is pushed along, and what lies over the windows (`Over`: the member's menu, the alerts or
+Help, one at a time). `desktop_focus.blood` says where the keyboard goes. Each step:
 
 1. `d.fit(mut s, window, vp, facts)`, before drawing. Without a profile, `d.fit_alone(vp, facts)`.
 2. All layers are children of one `v.stack` that fills the scene, in this order: `desktop`, which draws each pane;
    `desktop_over`, which draws the contents of `Over`; dialogs; `desktop_notice`.
 3. If `d.takes(name)`, a message goes to `d.act` first. What that returns is routed past the desktop and never to `takes`
-   again, which would claim `alert-open` forever. `desk-save` asks for `Shell.save_windows`. `Msg.Edit` never goes there.
+   again, which would claim `alert-open` forever. It can be `community`, from a finger on a phone's list. `desk-save` asks
+   for `Shell.save_windows`. `Msg.Edit` never goes there.
 4. Before a message from inside a pane, `d.front_first(s, app)` brings its window forward.
-5. If anything changed, `invalidate` the scene. A step without an event draws nothing new by itself.
+5. When the messages have run, `d.follow(s, scene, under)`, where `under` is the box of step 2. Its `front` is routed like
+   what `act` returns. Its `focus` goes into the surface as `EV_A11Y_ACTION` with `A11Y_ACT_FOCUS`, which draws no ring
+   after a press. If a pane or a dialog has a place of its own for the keyboard, that comes after it and wins.
+6. If anything changed, `invalidate` the scene. A step without an event draws nothing new by itself.
+
+Before another community comes on screen, `d.leave(mut s)` gets the one that leaves. A window under the hand stays where it
+is, and a `desk-save` that comes back is for that community.
 
 `desktop_over` closes with Escape or a press beside it, and the menu with any choice.
 
-`desktop_tests.blood` replays a model of two overlapping windows and a hand, in 132 states, through the pinned `ui.web`,
-and reads places and order from the controls that the browser gets. Broken copies keep a canceled drag, or leave a window
-behind after a press or a drag. Other tests cover the layout, names and reach at six sizes, keys, edges, the menu,
-communities, a phone, which window is painted on top and the outline of the wallpaper.
-`web/window_places_tests.blood` holds the places to the models of `web/windows_tests.blood`.
+A window that comes forward moves to the end of the Tab order, because that is the order of drawing. Tab goes from the
+last window to the dock, but Shift+Tab goes from one window to the next one and back, and leaves them only with Tab.
+
+`desktop_tests.blood` replays a model of two overlapping windows and a hand through the pinned `ui.web`, and reads places
+and order from the controls that the browser gets. `desktop_rooms_tests.blood` does the same with four more models: a drag
+while the community or the size of the screen changes, the keyboard on a wide screen and on a phone, a phone's list of
+six communities, and what is said before joining. Each model has at least one broken copy that it catches. Other tests
+cover the layout, names and reach at six sizes, keys, edges, notices, which window is painted on top and the outline of the
+wallpaper. `web/window_places_tests.blood` holds the places to the models of `web/windows_tests.blood`.
 
 ## Chat
 

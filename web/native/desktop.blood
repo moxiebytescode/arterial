@@ -43,11 +43,12 @@ pub fn desktop(
         desk_at(mut v, "stage", plan.stage, ui.StyleId.none()) { mut v =>
             let places = s.screen.placed(s.front.program())
             for p in places { desk_frame(d, s, p, mut v, inside) }
+            desk_waiting(d, s, mut v)
         }
         desk_dock(d, s, mut v)
         desk_seats(d, window, mut v)
         desk_bar(d, s, facts, mut v)
-        if d.held { v.key(.Escape, ui.Mods {}, desk_act("desk-drop", "back")) }
+        if d.held.is_some() { v.key(.Escape, ui.Mods {}, desk_act("desk-drop", "back")) }
     }
 }
 
@@ -350,42 +351,108 @@ pub fn desktop_notice(d: Desktop, mut v: ui.View<Msg>, inside: |mut ui.View<Msg>
     }
 }
 
+// Before joining
+
+/// What stands where the windows would be: a title, what to do, and whether to offer pairing and help.
+fn desk_waiting_words(c: arterial.Client) -> Option<(str, str, bool, bool)> {
+    if c.joined { return .None }
+    let onion = c.invite.policy is .TorOnly
+    .Some(match c.link {
+        .Removed => ("You no longer have access", "This community no longer accepts your profile. Messages you already have stay on this device.", false, false)
+        .NoRoute => ("This community needs Tor", "It only allows Tor connections, and this tab can’t make one. Nothing was sent.", false, false)
+        .Offline => ("Waiting for a connection", if onion { "Your profile is saved. Keep this tab open while it retries." } else { "Your profile is saved. Keep another member online. On separate devices, both people need to pair." }, !onion, true)
+        .Connecting | .Online => ("Connecting to your community", "Waiting for another member’s tab.", false, false)
+    })
+}
+
+priv fn desk_waiting(d: Desktop, s: arterial.web.Shell, mut v: ui.View<Msg>) {
+    let .Some(c) = s.client else { return }
+    let .Some((title, words, pair, help)) = desk_waiting_words(c) else { return }
+    let (room, edge) = (d.plan.stage, if d.phone { 20.0f32 } else { 36.0f32 })
+    let wide = if d.phone { room.w } else { std.num.min<f32>(480.0, room.w - 24.0) }
+    let line = wide - 2.0 * edge
+    let box = ui.Box { w: .Fixed { pt: wide }, h: if d.phone { .Fill } else { .Hug }, max_h: if d.phone { room.h } else { std.num.max<f32>(0.0, room.h - 20.0) }, gap: 8.0, pad: ui.Insets.all(edge) }
+    box.style = v.style(if d.phone { ui.Style { corners: .Sharp, bg: .Some(arterial.native.look.Paint.Panel.color()) } } else { ui.Style { bg: .Some(arterial.native.look.Paint.Panel.color()), ..arterial.native.look.raised() } })
+    v.col("waiting", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.scroll("panel", box) { mut v =>
+            arterial.native.look.para(mut v, "title", title, .Heading, .Ink, line)
+            v.describe_heading()
+            arterial.native.look.para(mut v, "words", words, .Body, .Soft, line)
+            if pair || help {
+                v.col("ways", ui.Box { w: .Fixed { pt: line }, h: .Hug, align: .Center, gap: arterial.native.look.TOOLS, pad: ui.Insets { left: 0.0, top: 16.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    if pair { arterial.native.look.button(mut v, "pair", "Pair devices", arterial.native.look.Press {}, desk_act("dialog-devices", "")) }
+                    if help { arterial.native.look.button(mut v, "how", "How to connect", arterial.native.look.Press {}, desk_act("help", "Connection")) }
+                }
+            }
+        }
+    }
+}
+
 // Communities
 
 priv fn desk_seats(d: Desktop, window: arterial.web.Window, mut v: ui.View<Msg>) {
     let r = d.plan.seats
     let style = v.style(ui.Style { corners: .Sharp, bg: .Some(arterial.native.look.Paint.Side.color()) })
-    let phone = d.phone
+    let clip = v.style(ui.Style { corners: .Sharp, clip_children: true })
     desk_at(mut v, "communities", r, style) { mut v =>
-        if phone { v.row("list", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v => desk_seat_list(window, phone, r.w, mut v) } }
-        else { v.scroll("list", ui.Box { w: .Fill, h: .Fill }) { mut v => desk_seat_list(window, phone, r.w, mut v) } }
-    }
-}
-
-priv fn desk_seat_list(window: arterial.web.Window, phone: bool, w: f32, mut v: ui.View<Msg>) {
-    for c in window.seats {
-        let front = c.id == window.front
-        let as_me = "as ${c.me}${window.mark(c.id)}"
-        let unread = if c.unread == 0 { "" } else { ", ${c.unread} unread" }
-        let room: f32 = (if phone { 200.0 } else { w }) - 24.0 - (if c.unread == 0 { 0.0 } else { 34.0 })
-        let name = arterial.native.look.fitted(c.name, .Strong, room)
-        let below = arterial.native.look.fitted(as_me, .Tiny, room)
-        let wide: f32 = if phone { std.num.max<f32>(arterial.native.look.Type.Strong.width(name), arterial.native.look.Type.Tiny.width(below)) + 24.0 + (if c.unread == 0 { 0.0 } else { 34.0 }) } else { w }
-        desk_tap(mut v, "community-${c.id}", "${c.name} $as_me$unread", desk_choice(front), if front { .Some(.Hover) } else { .None }, .Hover, .Fixed { pt: wide }, if phone { 44.0 } else { 52.0 }, desk_act("community", "${c.id}")) { mut v, _over =>
-            v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-                v.col("who", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
-                    arterial.native.look.words(mut v, "name", name, .Strong, .Ink)
-                    arterial.native.look.words(mut v, "me", below, .Tiny, .Soft)
+        if d.phone {
+            // The surface scrolls up and down only. A row that is too narrow for what it holds, and holds it at its
+            // end, reaches over its beginning by what is missing.
+            let all: f32 = if d.spans.is_empty() { 0.0 } else { let l = d.spans[d.spans.len() - 1]; l.x + l.w }
+            v.row("whole", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.stack("view", ui.Box { w: .Fixed { pt: std.num.max<f32>(0.0, r.w - LIST_ADD) }, h: .Fill, style: clip }) { mut v =>
+                    v.row("list", ui.Box { w: .Fixed { pt: std.num.max<f32>(0.0, all - d.along) }, h: .Fill, justify: .End }) { mut v =>
+                        v.spacer("edge", .Fixed { pt: LIST_EDGE }, .Fixed { pt: 1.0 })
+                        for i in 0..std.num.min<u64>(window.seats.len(), d.spans.len()) { desk_seat(window, window.seats[i], true, d.spans[i].w, mut v) }
+                    }
                 }
-                if c.unread > 0 { arterial.native.look.badge(mut v, "badge", desk_counted(c.unread)) }
+                v.col("end", ui.Box { w: .Fixed { pt: LIST_ADD }, h: .Fill, align: .Center, justify: .Center }) { mut v => desk_add(true, mut v) }
             }
-            if front {
-                let red = v.style(ui.Style { bg: .Some(arterial.native.look.Paint.Stamp.color()) })
-                v.col("rule", ui.Box { w: .Fill, h: .Fill, justify: if phone { .End } else { .Start } }) { mut v =>
-                    v.rect("ink", ui.Box { w: if phone { .Fill } else { .Fixed { pt: 3.0 } }, h: if phone { .Fixed { pt: 3.0 } } else { .Fill }, style: red })
-                }
+        } else {
+            v.scroll("list", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                for c in window.seats { desk_seat(window, c, false, r.w, mut v) }
+                desk_add(false, mut v)
             }
         }
     }
+}
+
+priv fn desk_add(phone: bool, mut v: ui.View<Msg>) {
     arterial.native.look.button(mut v, "add", "+ Add", arterial.native.look.Press { role: .Link, spoken: "Add a community", small: phone }, desk_act("dialog-add", ""))
+}
+
+/// What a finger on a community of a phone's list says.
+priv fn desk_finger(id: u64, e: ui.DragEvent) -> Option<Msg> {
+    .Some(desk_act("desk-finger", match e.kind { .Start => "down", .Move => "move ${(e.x - e.start_x).to_i64()}", .End => "up $id", .Cancel => "gone" }))
+}
+
+priv fn desk_seat(window: arterial.web.Window, c: arterial.web.Seat, phone: bool, wide: f32, mut v: ui.View<Msg>) {
+    let front = c.id == window.front
+    let mark = window.mark(c.id)
+    let unread = if c.unread == 0 { "" } else { ", ${c.unread} unread" }
+    let (name, below) = desk_seat_words(c, mark, (if phone { 176.0 } else { wide - 24.0 }) - desk_seat_badge(c))
+    v.stack("community-${c.id}", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: if phone { 44.0 } else { 52.0 } } }) { mut v =>
+        let style = v.style(ui.Style { font: ui.Font.sized(0.0, 0), corners: .Sharp, hover_bg: .Some(arterial.native.look.Paint.Hover.color()), bg: .Some(if front { arterial.native.look.Paint.Hover.color() } else { ui.Color.clear() }) })
+        v.button_box("action", "${c.name} as ${c.me}$mark$unread", .Fill, .Fill, style, desk_act("community", "${c.id}"))
+        if phone {
+            v.on_drag({ e => desk_finger(c.id, e) })
+            v.on_input { move e => match e.kind { .Wheel { dx, dy, precise: _ } => .Send(desk_act("desk-along", "${(if dx != 0.0 { dx } else { dy }).to_i64()}")), _ => .Pass } }
+        }
+        v.describe(desk_choice(front), "")
+        v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            v.decorative()
+            v.col("who", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                arterial.native.look.words(mut v, "name", name, .Strong, .Ink)
+                arterial.native.look.words(mut v, "me", below, .Tiny, .Soft)
+            }
+            if c.unread > 0 { arterial.native.look.badge(mut v, "badge", desk_counted(c.unread)) }
+        }
+        if front {
+            let red = v.style(ui.Style { bg: .Some(arterial.native.look.Paint.Stamp.color()) })
+            v.col("rule", ui.Box { w: .Fill, h: .Fill, justify: if phone { .End } else { .Start } }) { mut v =>
+                v.decorative()
+                v.rect("ink", ui.Box { w: if phone { .Fill } else { .Fixed { pt: 3.0 } }, h: if phone { .Fixed { pt: 3.0 } } else { .Fill }, style: red })
+            }
+        }
+    }
 }
