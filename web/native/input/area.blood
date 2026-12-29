@@ -1,0 +1,167 @@
+/// Text of any number of lines, or a password, that a member edits in the browser's own field.
+///
+/// Both are declared as single-line fields of the platform, because `ui` answers edits for no other kind. What they
+/// really are goes along in `FieldBinding.top_inset`, which `ui` reads only of fields with many lines. `semantics`
+/// takes it from there to the page.
+namespace arterial.native.input
+
+const AREA: u32 = 1
+const SECRET: u32 = 2
+const SHOWN: u32 = 4
+const LONG_LINES: u32 = 8
+
+/// Typing with shorter pauses is undone in one go.
+const PAUSE_NS: u64 = 750000000
+const STEPS: u64 = 200
+const STEP_BYTES: u64 = 1048576
+
+/// How a field looks. Its font, colour and padding are those of the style in `spec`.
+pub struct How {
+    pub spec: ui.FieldSpec = ui.FieldSpec {}
+    /// Shown in place of an empty value.
+    pub hint: str = ""
+    /// Without this, long lines go on to the right.
+    pub wraps: bool = true
+    pub locked: bool = false
+}
+
+/// One change of the text, with the selection before it.
+struct Step { at: u64, gone: str, came: str, before: ui.FieldSelection }
+
+pub struct Area {
+    text: str
+    rev: u64
+    selection: ui.FieldSelection
+    past: Vec<Step>
+    next: Vec<Step>
+    /// When the last letter was typed, while more would join it.
+    typed: Option<u64>
+}
+
+/// The browser has one line break and Blood keeps the same, or the two would never agree on a value.
+fn breaks(text: str) -> str {
+    if !text.contains("\r") { return text.clone() }
+    text.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+fn caret(at: u64) -> ui.FieldSelection { ui.FieldSelection { anchor: at, caret: at } }
+
+fn spliced(text: str, lo: u64, hi: u64, put: str) -> str {
+    let out = std.text.with_capacity(text.len - (hi - lo) + put.len)
+    out.push(text[0..lo])
+    out.push(put)
+    out.push(text[hi..text.len])
+    out
+}
+
+pub fn Area.new(text: str) -> Area {
+    let kept = breaks(text)
+    let end = kept.len
+    Area { text: move kept, rev: 0, selection: caret(end), past: [], next: [], typed: .None }
+}
+
+pub fn Area.value(a: Area) -> str { a.text.clone() }
+pub fn Area.rev(a: Area) -> u64 { a.rev }
+pub fn Area.selection(a: Area) -> ui.FieldSelection { a.selection }
+
+/// Another document. Undo does not lead back to the one before.
+pub fn Area.set(mut a: Area, text: str) {
+    let rev = a.rev + 1
+    a = Area.new(text)
+    a.rev = rev
+}
+
+fn Area.put(mut a: Area, lo: u64, hi: u64, text: str, typed: Option<u64>) -> bool {
+    if a.text[lo..hi] == text { a.selection = caret(hi); a.typed = .None; return false }
+    let joins = false
+    if typed is .Some(now) && a.typed is .Some(then) && lo == hi && a.past.len() > 0 {
+        let last = a.past[a.past.len() - 1]
+        joins = now >= then && now - then <= PAUSE_NS && last.at + last.came.len == lo
+    }
+    if joins {
+        let last = a.past.len() - 1
+        a.past[last].came.push(text)
+    } else {
+        a.past.push(Step { at: lo, gone: a.text[lo..hi].clone(), came: text.clone(), before: a.selection })
+        let held: u64 = 0
+        for s in a.past { held += s.gone.len + s.came.len }
+        while a.past.len() > STEPS || (held > STEP_BYTES && a.past.len() > 1) {
+            held -= a.past[0].gone.len + a.past[0].came.len
+            let _ = try a.past.remove(0)
+        }
+    }
+    a.next = []
+    a.text = spliced(a.text, lo, hi, text)
+    a.rev += 1
+    a.selection = caret(lo + text.len)
+    a.typed = typed
+    true
+}
+
+fn Area.back(mut a: Area) -> bool {
+    let .Some(s) = (try a.past.pop()).ok() else { return false }
+    a.text = spliced(a.text, s.at, s.at + s.came.len, s.gone)
+    a.selection = s.before
+    a.next.push(move s)
+    a.rev += 1
+    true
+}
+
+fn Area.forth(mut a: Area) -> bool {
+    let .Some(s) = (try a.next.pop()).ok() else { return false }
+    a.text = spliced(a.text, s.at, s.at + s.gone.len, s.came)
+    a.selection = caret(s.at + s.came.len)
+    a.past.push(move s)
+    a.rev += 1
+    true
+}
+
+/// Takes a change that `view` sent. True if the text is another one now.
+/// The offsets of a change belong to one revision of the text. With any other it is refused.
+pub fn Area.apply(mut a: Area, change: ui.FieldChange) -> bool {
+    if change.basis is .Some(rev) && rev != a.rev { return false }
+    let all = std.bytes.of_str(a.text)
+    let from = ui.edit_snap(all.view_of(), 0, a.text.len, change.selection.anchor)
+    let to = ui.edit_snap(all.view_of(), 0, a.text.len, change.selection.caret)
+    if from != a.selection.anchor || to != a.selection.caret { a.typed = .None }
+    a.selection = ui.FieldSelection { anchor: from, caret: to }
+    let (lo, hi) = (a.selection.start(), a.selection.end())
+    match change.operation {
+        .Select => false
+        .Type => a.put(lo, hi, breaks(change.text), .Some(change.time_ns))
+        // An empty clipboard deletes nothing.
+        .Commit | .Paste => if change.text.len == 0 { false } else { a.put(lo, hi, breaks(change.text), .None) }
+        .Cut => a.put(lo, hi, "", .None)
+        .Backspace => a.put(if lo < hi { lo } else { ui.edit_step(all.view_of(), 0, a.text.len, lo, false, .Grapheme) }, hi, "", .None)
+        .ForwardDelete => a.put(lo, if lo < hi { hi } else { ui.edit_step(all.view_of(), 0, a.text.len, hi, true, .Grapheme) }, "", .None)
+        .Undo => { a.typed = .None; a.back() }
+        .Redo => { a.typed = .None; a.forth() }
+    }
+}
+
+/// Declares the field and hands back an edit that is meant for it.
+fn declare<Msg>(mut v: ui.View<Msg>, key: str, label: str, text: str, selection: ui.FieldSelection, rev: u64, kind: u32, how: How) -> Option<ui.FieldChange> {
+    // The page splits the name again. A field has no place of its own for a hint.
+    v.platform_field(key, if how.hint == "" { label.clone() } else { "$label\n${how.hint}" }, text, selection, rev, false, how.spec)
+    let last = v.fields.len() - 1
+    v.fields[last].top_inset = kind.to_f32()
+    if how.locked { v.fields[last].read_only = true; v.describe(ui.READ_ONLY, "") }
+    let mine = false
+    if v.request is .Some(r) { mine = r.route.target.owner.key == v.last_id().bits }
+    if !mine { return .None }
+    v.probe_target_seen = true
+    if how.locked { return .None }
+    let taken = std.mem.replace(mut v.request, .None)
+    if taken is .Some(r) { .Some(r.change.clone()) } else { .None }
+}
+
+fn declare_area<Msg>(a: Area, mut v: ui.View<Msg>, key: str, label: str, how: How) -> Option<ui.FieldChange> {
+    declare(mut v, key, label, a.text, a.selection, a.rev, AREA | (if how.wraps { 0 } else { LONG_LINES }), how)
+}
+
+/// `send` wraps a change in a message. Whoever gets that message passes the change to `apply`.
+@inline
+pub fn Area.view<Msg>(a: Area, mut v: ui.View<Msg>, key: str, label: str, how: How, send: |move ui.FieldChange| -> Msg) {
+    let change = declare_area(a, mut v, key, label, how)
+    if change is .Some(c) { v.reply = .Some(send(move c)) }
+}
