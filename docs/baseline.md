@@ -527,7 +527,7 @@ During launcher testing, an interrupt left a decrypted mount accessible. Explici
 
 ## Experimental automatic pairing
 
-Build with `web/bundle online` to allow a temporary WebSocket to [EMQX's public test broker](https://www.emqx.com/en/mqtt/public-mqtt5-broker). Use synthetic data only. The ordinary offline bundle and Tor builds exclude the broker. Neither the operator nor the network promises availability. The broker can correlate IP addresses, timing and repeated pair topics. Cloudflare STUN sees each address, and each peer learns the other's address.
+Build with `web/bundle online` to allow a temporary WebSocket to [EMQX's public test broker](https://www.emqx.com/en/mqtt/public-mqtt5-broker). Use synthetic data only. The ordinary offline bundle and standalone Tor builds exclude the broker. For the combined Pages build, use `web/bundle online public CLIENT_CONF index.html`. Only Standard can use introductions. Selecting Tor cancels an outstanding live invite retrieval. The site itself is served over HTTPS by GitHub. Neither the operator nor the network promises availability. The broker can correlate IP addresses, timing and repeated pair topics. Cloudflare STUN sees each address, and each peer learns the other's address.
 
 The creator chooses **Connect to guest** and keeps the tab open. Within two minutes the guest checks **Join and connect to the creator** before joining. Already joined or invited by an admin? Both people open **Pair trusted devices**, check both permissions, select each other, then choose **Connect automatically**. The waiting screen links to this panel. Disconnect clears permission and cancels pending introductions.
 

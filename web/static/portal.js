@@ -495,7 +495,7 @@ function networkStart() {
   const creating = !$("new").hidden;
   const choice = creating ? ($("useTor").checked ? 2 : $("useStandard").checked ? 1 : 0) : $("join").hidden ? 1 : inviteTor === null ? 0 : inviteTor ? 2 : 1;
   const tor = !!torNetwork && choice === 2;
-  if (tor) torOpen(networkStart);
+  if (tor) { stopTransfer(); torOpen(networkStart); }
   else torEnd();
   const answer = call("app_network",torKind(),choice,Number(!!torLine?.up && !torLine.paused));
   $("snowNote").textContent = decoded(15);
