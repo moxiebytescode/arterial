@@ -1,10 +1,10 @@
 # Arterial experimental baseline
 
-Use synthetic data only. There is one browser build. It can include the [private Tor test network](#tor-communities). Standard communities exchange mail without an Arterial-operated server, and their members can see each other’s network addresses. Tor communities test IP separation between members through the Blood Tor client.
+Use synthetic data only. The default build is the [native Blood desktop](../web/native/README.md). It can include the [private Tor test network](#tor-communities). Standard communities exchange mail without an Arterial-operated server, and their members can see each other’s network addresses. Tor communities test IP separation between members through the Blood Tor client.
 
 ## One HTML file and browser mailboxes
 
-Run `./web/bundle` from the project root. Open `build/arterial.html` in recent desktop Chrome or Firefox. The printed SHA-256 describes that file. Verify it through a separately trusted channel before sharing. A new disposable signing key makes each build different. The embedded verifier cannot protect against a replaced HTML file.
+Run `./web/bundle` from the project root. Open `build/arterial.html` in recent desktop Chrome or Firefox. The printed SHA-256 describes that file. Verify it through a separately trusted channel before sharing. The default build includes no update source or Tor configuration. For compatibility tests, `./web/bundle legacy` writes the earlier HTML interface to `build/legacy.html`.
 
 1. Select **Create**. Enter a community name such as The Lab and your display name, for example Ada. Choose a password of at least 12 characters or select **Generate password**. Save the generated value before continuing. Each click uses 32 fresh random bytes. The clipboard may retain copied text. On a compatible HTTPS hostname or localhost you can also choose **Use a passkey or security key**. See [local storage](#local-storage) for requirements.
 2. Select **Create community**. You can start alone. Every member’s tab keeps a [mailbox](#every-tab-helps) in its encrypted profile. Locking or closing the tab stops it from helping. The question mark in the system bar opens the desktop guide. Each app’s question mark opens its own guide. Close Help with Escape.
@@ -245,8 +245,8 @@ file. It is most of the file, as measured on 29 December 2026 at commit `c8a06f4
 
 | Part | Bytes |
 | --- | --- |
-| `arterial.html` before the evaluator | 1,927,918 |
-| `arterial.html` | 8,528,301 |
+| Legacy `arterial.html` before the evaluator | 1,927,918 |
+| Legacy `arterial.html` | 8,528,301 |
 | The evaluator in it, as gzip and base64 | 6,541,628 |
 | The evaluator, unpacked | 14,279,850 |
 | A page that asks a website for updates | 8,528,581 |

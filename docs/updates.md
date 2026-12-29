@@ -103,13 +103,13 @@ The address must start with `https://` and end with `/`. It becomes part of the 
 **Sign a list** from a clean checkout of a reviewed commit on main. Start from the published folder, so that older releases stay and the script can compare revisions:
 
 ```sh
-web/release FOLDER/updates /secure/release-key.pem REVISION FLOOR 3 "Show only files, polls or links."
+web/release scenes FOLDER/updates /secure/release-key.pem REVISION FLOOR 10 "What is new."
 ```
 
-For pages that draw scenes, put the word `scenes` first. The revision and floor are those of `scenes.txt`, and `releases.txt` stays as it is:
+The default desktop reads `scenes.txt`. For the HTML compatibility fixture (`web/bundle legacy updates …`), sign `releases.txt` separately with its own revision and floor.
 
 ```sh
-web/release scenes FOLDER/updates /secure/release-key.pem REVISION FLOOR 10 "What is new."
+web/release FOLDER/updates /secure/release-key.pem REVISION FLOOR 3 "Show only files, polls or links."
 ```
 
 It builds the releases, signs the list, and writes `releases.txt` or `scenes.txt` and one `view-SHA256.wasm` for each release. Name several releases, newest first, if some pages need one in between. Two clean builds of one commit on Linux x86-64 were the same byte for byte. Before publishing, build again on a second machine and compare the hashes in the list.

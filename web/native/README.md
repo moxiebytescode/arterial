@@ -3,8 +3,9 @@
 Blood draws the whole desktop on a canvas with its own `ui`, through the `ui.web` adapter at the commit in
 `package.lock`. The browser supplies the canvas, keyboard, clipboard, files, storage and network.
 
-**Status:** `web/native/bundle` builds a page of its own. The gate, Chat, Files, Directory, Pulse, Settings, Apps, what
-lies over the windows and the dialogs are drawn in it. The page that people use is still the other one.
+Run `web/bundle` and open `build/arterial.html`. This is the offline desktop shipped in releases. It offers Standard
+communities and includes no Tor network, introduction broker or update source. The [parity inventory](../../docs/native-ui-parity.md)
+tracks browser coverage. The earlier HTML interface is a compatibility fixture built with `web/bundle legacy`.
 
 ## Changing the running code
 
@@ -276,7 +277,7 @@ The numbers are in `message.blood`: composer 1, source editor 2, picture 3, came
 - `web/native/js/bridge.js` runs the page: it starts Blood and the canvas, carries orders out, and tells Blood what only the
   page knows. After a fault the canvas starts again without losing what is on it.
 - Browser parts of a pane are `web/native/js/<area>.js`.
-- `web/native/bundle [OUT.html]` writes `build/native.html`, and never `build/arterial.html`. `web/native/check-build
+- `web/bundle native` and `web/native/bundle` write the same desktop to `build/native.html`. Pass `OUT.html` to `web/native/bundle` to choose another path. `web/native/check-build
   [PAGE [CONNECT [CONF]]]` checks it. CONF is the file of the network, and `CONNECT` is what `build/embed network CONF
   [public]` prints. The policy has to be word for word the expected one. The script, each module, the evaluator, the Tor
   client and the network have to be what was built or given, and a page without CONF may have neither of the last two. It
@@ -284,9 +285,9 @@ The numbers are in `message.blood`: composer 1, source editor 2, picture 3, came
 - `CHROME=... web/native/js/surface-check [PAGE]` puts a button, an input and a textarea over the canvas under every style of
   the page, and fails if one of them would hide what is drawn. The styles of the old page are stronger than those of
   `ui.web`, so `surface.css` has to clear them.
-- **Build a page to hand out with `web/native/preview CONF OUT.html`.** CONF is the client file of the public Tor
+- **Build a Tor preview with `web/native/preview CONF OUT.html`.** CONF is the client file of the public Tor
   network, which is not in the repository. Create then offers Standard and Tor and selects neither, and the page asks no
-  online broker. `build/native.html` has no network, so it offers only Standard: it is for checks, not for people.
+  online broker. The offline build still offers only Standard.
   `preview` replaces no file. `web/native/check-handoff PAGE CONF public` checks a page that is already there.
   For GitHub updates, use `web/native/preview updates github VIEW.pub.pem desktop DESKTOP.pub.pem CONF OUT.html`.
   Give it two distinct Ed25519 public keys. Check that page with

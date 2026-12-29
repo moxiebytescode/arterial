@@ -2,7 +2,7 @@
 
 What the desktop that Blood draws on a canvas ([`web/native`](../web/native/README.md)) must keep from the HTML page, and how each part is checked.
 
-**Drawn, but only partly checked in a browser.** On 29 December 2026 the page that `web/native/bundle` makes draws the gate, the desktop, the apps and the dialogs on its canvas, as [its README](../web/native/README.md) says. Nobody has compared it with the lists below row by row. Which of the older checks have a native one is in [From the older checks to native ones](#from-the-older-checks-to-native-ones). The page that people use is still the HTML one. It and [its checks](desktop-parity.md#the-gate) stay until that table has no open entry.
+**Drawn, but only partly checked in a browser.** On 29 December 2026 the page that `web/native/bundle` makes draws the gate, the desktop, the apps and the dialogs on its canvas, as [its README](../web/native/README.md) says. Nobody has compared it with the lists below row by row. Which of the older checks have a native one is in [From the older checks to native ones](#from-the-older-checks-to-native-ones). `web/bundle` now builds the native desktop by default. The older HTML interface remains available through `web/bundle legacy` for [compatibility checks](desktop-parity.md#the-gate).
 
 The inventory comes from reading `web/`, `view/`, `polls/` and `e2e/` at `c805f98`, and the changes for Tor introductions that were not committed then.
 

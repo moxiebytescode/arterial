@@ -248,7 +248,7 @@ blood=.toolchain/blood-0.0.24/blood
   in `web/keys_tests.blood` covers the shared availability rule and rejects a key taken from another profile.
   The simulated Tor case also checks reopening and message delivery. Offline coverage checks that no QR appears, pastes the encrypted code and rejects a wrong key.
   Run the scenario alone with
-  `build/baseline "$browser" "$PWD/build/arterial.html" "$dir" linktest` after building the browser fixtures.
+  `build/baseline "$browser" "$PWD/build/legacy.html" "$dir" linktest` after building the browser fixtures.
 
 - **Files** in `web/files_tests.blood`. The one-part model tracks consent, the return address, the hash list, a failed write, retry and reload. A separate check tries all 16 combinations of owner and reader access at publication and at download. It drives the real file request, authorization, sealing, storage and decoding code. Broken copies send without a request, send to a helper as well, keep a damaged part or count a failed write. The three-member browser check observes the third tab’s incoming traffic, profile writes and part store. It also forces a storage failure and retries. The preparation model in `web/web_tests.blood` changes conversations, folders, windows, communities and access before finishing. It catches copies that use the current view, change the selection, lose progress or expose a fingerprint. The browser holds the second part while the sender opens another chat and community, then checks the original offer and the new draft.
 - **A failed attachment** in `web/web_tests.blood`. The model follows two conversations and a second community while a file is saved,
@@ -749,9 +749,14 @@ gate compares SHA-256 digests of sorted executed test names with the complete
 inventory. It requires zero cached verdicts, skips and refusals in each optimized
 job. The interpreter runs the tape tests separately.
 
-The build job runs the policy checks and packages the plain page and the native one with
-the four browser drivers. Each browser job verifies the archive digest before extracting
-it and runs its scenarios in a separate encrypted mount. Each line of
+The build job runs `web/check-build build/arterial.html` on the offline Blood desktop.
+It checks the native modules, script, drawing policy and evaluator, including copies with the HTML view
+selected or a module missing. The independent models in `web/native/drawing_tests.blood` and
+`web/network_tests.blood` catch a stale second layer and a public network allowed in CI.
+The archive contains this desktop, the `web/bundle legacy` fixture, update fixtures and four drivers.
+Each browser job verifies the archive digest and the extracted desktop digest, then runs in a separate
+encrypted mount. Baseline scenarios use `build/legacy.html`, including on localhost.
+The ordinary canvas page scenarios use the exact `build/arterial.html` whose digest goes to the draft job. Each line of
 `.github/browser-plan` starts a job. Jobs that need the localhost origin start one
 loopback server for their scenarios. The words that begin with `canvas` are the
 groups of `e2e/native/parts`, which `e2e/native-run` runs on the native page. `canvasupdates`
@@ -791,7 +796,7 @@ Use an isolated test network with a local MQTT WebSocket broker on 127.0.0.1:910
 
 ```sh
 sed 's|wss://broker.emqx.io:8084/mqtt|ws://127.0.0.1:9100/mqtt|' web/bundle >web/local-bundle
-sh web/local-bundle online build/index.html
+sh web/local-bundle legacy online build/index.html
 rm web/local-bundle
 .toolchain/blood-0.0.24/blood build arterial.e2e.baseline.main -o build/baseline
 # Serve build/index.html at http://127.0.0.1:8791/ in the lab.
@@ -799,4 +804,4 @@ build/baseline "$CHROME" "$PWD/build/index.html" "$(mktemp -d)" introductions
 ```
 Run the same scenario with `short` instead of `introductions` to verify live delivery, size and exact recovery before pairing.
 
-Use the browser driver scenario `build/baseline "$CHROME" "$PWD/build/arterial.html" "$(mktemp -d)" relay` to test two unpaired endpoints and a third volunteer browser. The test checks opt-in, delivery, forwarding counters and stopping. It does not emulate NAT.
+Use the browser driver scenario `build/baseline "$CHROME" "$PWD/build/legacy.html" "$(mktemp -d)" relay` to test two unpaired endpoints and a third volunteer browser. The test checks opt-in, delivery, forwarding counters and stopping. It does not emulate NAT.
