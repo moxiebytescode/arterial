@@ -175,14 +175,13 @@ In a Standard community an address leaves only after both people approved what b
 
 `host_consent_tests.blood` replays a model of both people through the real dialogs and a real `Introduction` on each
 side. Its broken copies agree alone, agree before the words are on screen, never say that they are, or say it too soon,
-leave a cancelled talk running and lose the reason. For the browser part run
-`QR=qrcode.js:jsQR.js node --test web/native/js/dialogs_test.js`, with the two unpacked QR libraries, and then
-`web/native/js/dialogs_broken.sh`, whose faulty copies the tests must all catch.
+leave a cancelled talk running and lose the reason. `dialogs_test.js` and `dialogs_broken.sh` check the browser part.
 
 `js/dialog_page.js` gives `dialogOrders` the rest of the page. `nativeDialogPage(home)` is its `page`, and
 `nativeDialogPlace(home)` reads the facts for `Dialogs.show`. It comes after `portal.js` and `dialogs.js`, before any
 profile opens, because it replaces the panel's `devices`. `dialog_page_test.js` and `dialog_page_broken.sh` check it.
-`web/check` runs none of these yet.
+
+`web/native/js/test` runs every `*_test.js` and every `*_broken.sh`, also in `./check` and in CI. It needs no browser.
 
 ## Files and Directory
 
@@ -262,7 +261,9 @@ The numbers are in `message.blood`: composer 1, source editor 2, picture 3, came
   `preview` replaces no file. `web/native/check-handoff PAGE CONF public` checks a page that is already there.
   `web/native/check-preview OUT.html` does all this with a made-up network on this computer, also in CI, which can never build
   for the public one.
-- The page always draws with Canvas 2D. For WebGPU, `ui.web` copies its canvas into that of the words several times in one
-  picture. Safari then shows the first copy each time, and it covers all words. `CHROME=... web/native/js/paint-check [PAGE]`
-  counts the pixels of words in a picture of the page, also in a Chrome that is made to do the same, and catches a copy of
-  the page that draws with WebGPU.
+- The page always draws with Canvas 2D, in every browser. With WebGPU a person lost all words in Safari as soon as a window
+  opened, and with Canvas 2D they saw everything there. The likely cause: for WebGPU, `ui.web` copies its canvas into that
+  of the words several times in one picture, and Safari gives the first copy each time. `web/native/check-drawing PAGE`
+  refuses a page that may ask for WebGPU. `check-build` and `check-handoff` call it, so neither a build nor a page to hand
+  out gets past it. `CHROME=... web/native/js/paint-check [PAGE]` counts the pixels of words in a picture of the page, also
+  in a Chrome that is made to do what Safari does, and catches a copy of the page that draws with WebGPU.
