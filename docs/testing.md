@@ -354,7 +354,9 @@ community in Chrome and Firefox. [Verification](baseline.md#verification) lists 
 The admins part of both runs checks appointments in Directory, an invite and a private room while the creator
 is away, the creator’s return, competing invites from two admins, an invite lost during a save and a change that missed removal. A second
 profile then makes live links after the first admin, for a saved invite and a new one. The broker is a channel between its tabs.
-Each link works in its last minute, with the clock moved on as sleep does, and sends nothing at 15 minutes. With
+Each link works in its last minute, with the clock moved on as sleep does, and sends nothing at 15 minutes.
+When only the receiver sleeps, the test also requires a broken page that counts awake time alone to accept
+the exact expired invite. With
 `EARLIER` set to a bundle from before admins it checks an old invite, a queued message through reload and the earlier
 page refusing the new record and invite. The old live page has no warning for unknown updates.
 
