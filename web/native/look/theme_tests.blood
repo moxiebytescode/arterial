@@ -18,7 +18,35 @@ test "every pair of text and ground can be read" {
     assert unreadable([(.Line, .Panel)]) == ["Paint.Line on Paint.Panel"]
 }
 
+/// The colors at the top of `DESIGN.md`, by their names in `Paint`.
+priv fn listed(doc: str) -> Vec<(str, u32)> fails { std.Malformed, std.Overflow } {
+    let out: Vec<(str, u32)> = []
+    for l in doc.split("typography:")[0].split("\n") {
+        let parts = l.split(": \"#")
+        if parts.len() == 2 { out.push((parts[0].trim().replace("-", "").lower(), std.num.parse_u64_radix(parts[1].replace("\"", ""), 16)?.to_u32())) }
+    }
+    out
+}
+/// The colors that differ, or that only one of the two has.
+priv fn strayed(doc: str) -> Vec<str> fails { std.Malformed, std.Overflow } {
+    let out: Vec<str> = []
+    let ours: Vec<Paint> = [Paint.Page, .Panel, .Side, .Hover, .Line, .Ink, .Soft, .Accent, .Bright, .Stamp, .OnAccent, .Mine, .Theirs, .Bad, .Good]
+    let theirs = listed(doc)?
+    for p in ours {
+        let name = "$p".replace("Paint.", "").lower()
+        if !theirs.any({ t => t.0 == name && ui.Color.from_rgb(t.1, 1.0) == p.color() }) { out.push(name) }
+    }
+    for t in theirs { if !ours.any({ p => "$p".replace("Paint.", "").lower() == t.0 }) { out.push(t.0.clone()) } }
+    out
+}
+
 test "the palette is the one in DESIGN.md" {
+    provide { std.sys.SystemFs } {
+        let doc = std.sys.Fs.read_text("DESIGN.md")?
+        assert listed(doc)?.len() == 15 && strayed(doc)?.is_empty()
+        assert strayed(doc.replace("#ff5068", "#ff5069"))? == ["bright"] && strayed(doc.replace("  mine:", "  yours:"))? == ["mine", "yours"]
+    }
+
     let t = theme()
     assert t.bg == ui.Color.from_rgb(0x0a0a0a, 1.0) && t.surface == ui.Color.from_rgb(0x131211, 1.0) && t.accent == ui.Color.from_rgb(0xf23652, 1.0)
 }
@@ -164,4 +192,51 @@ test "every kind of button can be read at rest and under the pointer" {
     }
     // Links in the plain accent, as they were.
     assert unreadable_on(Dress { ground: .None, over: .Hover, edge: .None, ink: .Accent }) == ["Paint.Accent on Paint.Hover"]
+}
+
+// A tab goes to the next stop, wherever the text before it ends. Wide characters take two columns on the way.
+@derive(Copy, Eq, Hash, Show)
+priv struct Carriage { line: u64, at: u64 }
+@derive(Copy, Eq, Show)
+priv enum Stroke { Letter, Wide, Tab, Return }
+@derive(Copy)
+priv struct Stops {}
+impl verify.Named<Stroke> for Stops { fn action_name(_m: Self, a: Stroke) -> str { "$a" } }
+impl verify.Model<Carriage, Stroke> for Stops {
+    fn init(_m: Self, mut out: Vec<Carriage>) { out.push(Carriage { line: 1, at: 0 }) }
+    fn actions(_m: Self, s: Carriage, mut out: Vec<Stroke>) { if s.at < 18 && s.line < 3 { for a in [Stroke.Letter, .Wide, .Tab, .Return] { out.push(a) } } }
+    fn step(_m: Self, s: Carriage, a: Stroke) -> Option<Carriage> {
+        .Some(match a {
+            .Letter => Carriage { at: s.at + 1, ..s }
+            .Wide => Carriage { at: s.at + 2, ..s }
+            .Tab => { let to = s.at + 1; while to % 8 != 0 { to += 1 }; Carriage { at: to, ..s } }
+            .Return => Carriage { line: s.line + 1, at: 0 }
+        })
+    }
+}
+@derive(Copy, Eq)
+priv enum TabSlip { Nothing, EightAlways, OneColumn }
+priv struct Typist { text: str, slip: TabSlip }
+impl verify.Sut<Carriage, Stroke> for Typist {
+    fn reset(mut t: Self) { t.text = "" }
+    fn apply(mut t: Self, a: Stroke) fails { verify.Refused } { t.text.push(match a { .Letter => "m", .Wide => "語", .Tab => "\t", .Return => "\n" }) }
+    fn observe(t: Self) -> Carriage {
+        let lines = broken(match t.slip { .Nothing => t.text.clone(), .EightAlways => t.text.replace("\t", "        "), .OneColumn => t.text.replace("\t", " ") }, 80)
+        Carriage { line: lines.len(), at: std.text.str_width(lines[lines.len() - 1]) }
+    }
+}
+
+test "tabs reach the next stop, and lines with them stay inside" {
+    let spec = verify.spec<Stops, Carriage, Stroke>(Stops {})
+    let space = spec.explore(.{ name: "tab stops", deadlock: false })
+    let fine = Typist { text: "", slip: .Nothing }
+    spec.try_conform(space, mut fine, .{ name: "untabbed" }).assert_proved()
+    for (what, slip) in [("a tab is always eight columns", TabSlip.EightAlways), ("a tab is drawn as one space", .OneColumn)] {
+        let wrong = Typist { text: "", slip }
+        verify.breaks(what, spec.try_conform(space, mut wrong, .{ name: "untabbed" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+    let code = "if x {\n\tif y {\n\t\treturn\t1\n\t}\n}"
+    assert columns("a\tb") == 9 && broken(code, 40)[2] == "                return  1"
+    for fit in 1..30 { for l in broken(code, fit) { assert !l.contains("\t") && std.text.str_width(l) <= fit } }
+    assert fitted("a\tbcdef", .Body, 10.0 * 8.4) == "a       b…"
 }

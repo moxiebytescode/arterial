@@ -73,8 +73,9 @@ communities, a phone, which window is painted on top and the outline of the wall
 
 ## What screen readers hear
 
-`ui.web` makes elements of buttons, checkboxes and fields, with their state. Everything else is silent, also a text
-that a pane marks as live. So a pane shows what just happened with `look.status`, and the loop has it said:
+`ui.web` makes elements of buttons, checkboxes and fields, with their state. A button that opens something sets
+`Press.expandable`, so that it also says when that is closed. Everything else is silent, also a text that a pane marks
+as live. So a pane shows what just happened with `look.status`, and the loop has it said:
 
 1. After the last drawing of a turn, the loop gives `look.news(decl)` to its `Herald`, with the session on screen.
 2. The `Herald` returns what is new: a text that appeared or changed. It is said once, not with every drawing, and not

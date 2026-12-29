@@ -3,6 +3,7 @@ name: Arterial
 description: A near-black browser desktop in one red ink, after the Blood language's site.
 colors:
   accent: "#f23652"
+  bright: "#ff5068"
   stamp: "#dc1f3a"
   on-accent: "#0a0a0a"
   page: "#0a0a0a"
@@ -119,7 +120,7 @@ Each app opens in its own opaque window. Several can stand open, and the last on
 
 ## Colors
 
-**Red** marks main actions, links, focus, unread counts and the current place. **Paper** is for text. **Mist** is for supporting copy. **Soot** holds window content, **Coal** its sidebars and title bar, and **Black** the fields. **Seam** divides sections. Outgoing messages and poll bars use **Dried red**. Incoming messages use a warm gray.
+**Red** marks main actions, focus, unread counts and the current place. **Bright red** is for links, which stay readable on every ground, and for a main action under the pointer. **Paper** is for text. **Mist** is for supporting copy. **Soot** holds window content, **Coal** its sidebars and title bar, and **Black** the fields. **Seam** divides sections. Outgoing messages and poll bars use **Dried red**. Incoming messages use a warm gray.
 
 | App | Icon | Dock hint |
 | --- | --- | --- |

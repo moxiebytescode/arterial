@@ -92,6 +92,77 @@ test "every filled shape covers its inside and nothing else" {
     assert wrong(traces(d)[0].points, 64.0, true) > 10
 }
 
+/// The value of an attribute in `tag`, or else in the one around it.
+priv fn attr(tag: str, around: str, name: str) -> str {
+    for t in [tag.clone(), around.clone()] {
+        let parts = " $t".split(" $name=\"")
+        if parts.len() > 1 { return parts[1].split("\"")[0].clone() }
+    }
+    ""
+}
+/// A path for the shapes that have a tag of their own, in the form that `icons.blood` writes them.
+priv fn outline(tag: str) -> str fails { std.Malformed, std.Overflow } {
+    if attr(tag, "", "d") != "" { return attr(tag, "", "d") }
+    if tag.starts_with("circle") {
+        let (x, y, r) = (std.num.parse_u64(attr(tag, "", "cx"))?, std.num.parse_u64(attr(tag, "", "cy"))?, std.num.parse_u64(attr(tag, "", "r"))?)
+        return "M${x - r} ${y}a$r $r 0 1 1 ${2 * r} 0a$r $r 0 1 1 -${2 * r} 0Z"
+    }
+    let (x, y, w, r) = (std.num.parse_u64(attr(tag, "", "x"))?, std.num.parse_u64(attr(tag, "", "y"))?, std.num.parse_u64(attr(tag, "", "width"))?, std.num.parse_u64(attr(tag, "", "rx"))?)
+    let side = w - 2 * r
+    "M${x + r} ${y}h${side}a$r $r 0 0 1 $r ${r}v${side}a$r $r 0 0 1 -$r ${r}h-${side}a$r $r 0 0 1 -$r -${r}v-${side}a$r $r 0 0 1 $r -${r}Z"
+}
+priv fn tint(ink: str) -> Tint { match ink { "#e0213f" => .Red, "#f1eee8" => .Paper, "#0e0c0e" => .Black, "#8b8687" => .Gray, _ => .Ink } }
+
+/// What a symbol of the page is made of.
+priv fn page_marks(symbol: str) -> Vec<Mark> fails { std.Malformed, std.Overflow } {
+    let out: Vec<Mark> = []
+    let tags = symbol.split("<")
+    for tag in tags {
+        if !(tag.starts_with("path") || tag.starts_with("circle") || tag.starts_with("rect")) { continue }
+        let d = outline(tag)?
+        match attr(tag, tags[0], "fill") {
+            "none" => {}
+            "url(#tone)" => out.push(.Tone(d.clone()))
+            "url(#hatch)" => out.push(.Hatch(d.clone()))
+            ink => out.push(.Fill(d.clone(), tint(ink)))
+        }
+        let ink = attr(tag, tags[0], "stroke")
+        if ink == "" { continue }
+        let width = std.num.parse_f32(attr(tag, tags[0], "stroke-width"))?
+        out.push(if attr(tag, "", "stroke-dasharray") == "" { .Line(d, tint(ink), width) } else { .Zip(d, tint(ink), width) })
+    }
+    out
+}
+
+/// The icons that are not drawn as `page` draws them.
+priv fn redrawn(page: str) -> Vec<Icon> fails { std.Malformed, std.Overflow } {
+    let out: Vec<Icon> = []
+    let symbols = page.split("<symbol ")
+    for name in Icon.all() {
+        // The page has these four as characters.
+        if name is .Play | .Pause | .Inward | .Outward { continue }
+        let id = "$name".replace("Icon.", "").lower()
+        let same = false
+        for s in symbols {
+            if attr(s, "", "id").replace("icon-", "").replace("-", "").lower() == id { same = page_marks(s.split("</symbol>")[0])? == name.marks() }
+        }
+        if !same { out.push(name) }
+    }
+    out
+}
+
+test "every icon is drawn as the page draws it" {
+    provide { std.sys.SystemFs } {
+        let page = std.sys.Fs.read_text("web/host/index.html")?
+        assert redrawn(page)?.is_empty()
+        // A smaller cross, another ink, another width and a shape that is gone.
+        assert redrawn(page.replace("m14 14 36 36m0-36L14 50", "m14 14 9 9m0-9L14 23"))? == [Icon.Close]
+        assert redrawn(page.replace("stroke=\"#e0213f\" stroke-width=\"7\"", "stroke=\"#8b8687\" stroke-width=\"7\""))? == [Icon.TorOff]
+        assert redrawn(page.replace("stroke-width=\"10\"", "stroke-width=\"9\""))? == [Icon.More]
+        assert redrawn(page.replace("<circle cx=\"27\" cy=\"27\" r=\"19\"/>", ""))? == [Icon.Search]
+    }
+}
+
 test "every drawing fits into one canvas at every size in use" {
     for name in Icon.all() {
         for size in [16.0f32, 24.0, 40.0, 88.0] {
