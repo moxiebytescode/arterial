@@ -430,12 +430,14 @@ give the focus back to the bell. Six broken copies must each fail for their own 
 list that does not scroll, a page that moves behind the drawer, small targets and a forgotten focus. Chrome also checks reduced motion.
 
 The window and community access models in `web/web_tests.blood` and the approval model in
-`web/device_link_tests.blood` still govern the mobile views. Chrome’s `switching` scenario in
-`e2e/communities.blood` checks a focused composer at 320, 360 and 393 pixels wide and in 844 × 390
-landscape. It checks the newest message, dock and Send. At 360 pixels the Add a community drawer
-must meet the right edge and span the visible height. A simulated keyboard changes the viewport
-height and top offset. Close must stay reachable after scrolling and the drawer must grow back
-when the keyboard closes. A forced bottom sheet must fail the placement check. Forcing the page
+`web/device_link_tests.blood` cover the underlying actions. For placement, the three-state Blood model
+in `e2e/panels.blood` covers raising and lowering the keyboard and turning the phone to landscape and
+back. Chrome’s `switching` scenario exercises these four transitions on Help, Add a community, Connections
+and the profile menu. It checks the right edge, visible height, access to the system bar or Close,
+and a forced bottom sheet. The `onion` scenario samples the Tor panel in portrait and landscape.
+
+The same `switching` scenario in `e2e/communities.blood` checks a focused composer at 320, 360 and
+393 pixels wide and in 844 × 390 landscape. It checks the newest message, dock and Send. Forcing the page
 back to full height must put Send outside the visible area. The linking scenario checks full-page
 profile setup at 375 × 667.
 These checks use browser emulation. Test Safari focus zoom and the keyboard on a physical iPhone separately.

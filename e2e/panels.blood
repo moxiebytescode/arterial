@@ -1,0 +1,84 @@
+/// The visible rectangle changes independently of which panel is open.
+/// Each of the four moves is replayed in a real browser on every panel below.
+namespace arterial.e2e.communities
+
+@derive(Copy, Eq, Hash, Show)
+enum Viewport { Portrait, Keyboard, Landscape }
+@derive(Copy, Eq, Show)
+enum Resize { Raise, Lower, Turn, Upright }
+
+const RESIZES: [Resize; 4] = [.Raise, .Lower, .Turn, .Upright]
+
+@derive(Copy)
+struct PanelLayout {}
+impl verify.Named<Resize> for PanelLayout { fn action_name(_m: Self, a: Resize) -> str { "$a" } }
+impl verify.Model<Viewport, Resize> for PanelLayout {
+    fn init(_m: Self, mut out: Vec<Viewport>) { out.push(.Portrait) }
+    fn actions(_m: Self, s: Viewport, mut out: Vec<Resize>) {
+        for a in RESIZES { if resized(s, a).is_some() { out.push(a) } }
+    }
+    fn step(_m: Self, s: Viewport, a: Resize) -> Option<Viewport> { resized(s, a) }
+}
+
+fn resized(s: Viewport, a: Resize) -> Option<Viewport> {
+    match (s, a) {
+        (.Portrait, .Raise) => .Some(.Keyboard)
+        (.Keyboard, .Lower) => .Some(.Portrait)
+        (.Portrait, .Turn) => .Some(.Landscape)
+        (.Landscape, .Upright) => .Some(.Portrait)
+        _ => .None
+    }
+}
+
+test "a phone panel can return from both the keyboard and landscape" {
+    let space = verify.spec<PanelLayout, Viewport, Resize>(PanelLayout {}).explore(.{ name: "panel size", deadlock: true })
+    assert space.states_len() == 3 && space.generated_edges() == 4
+    let s = Viewport.Portrait
+    for a in RESIZES {
+        let next = resized(s, a)
+        assert next.is_some()
+        s = next ?? s
+    }
+    assert s == .Portrait
+}
+
+/// A dialog has its own Close control. A system panel must leave the bar that opens and closes it in reach.
+fn panel_fits(selector: str, s: Viewport, bar: bool) -> str {
+    let (width, top, bottom) = match s {
+        .Portrait => (360u32, 0u32, 640u32)
+        .Keyboard => (360u32, 35u32, 325u32)
+        .Landscape => (640u32, 0u32, 330u32)
+    }
+    r#"((d,underBar,width,top,bottom) => {
+        const r=d.getBoundingClientRect();
+        const head=d.querySelector(':scope > header button')?.getBoundingClientRect();
+        const bar=document.querySelector('#bar').getBoundingClientRect();
+        const start=underBar ? bar.bottom>=top+44 && r.top>=bar.bottom-1 && r.top<bar.bottom+10 :
+            Math.abs(r.top-top)<1 && head && head.height>=44 && head.top>=r.top && head.bottom<=r.bottom;
+        return start && r.left>0 && r.width>=280 && Math.abs(r.right-width)<1 && Math.abs(r.bottom-bottom)<1 && d.scrollWidth<=d.clientWidth;
+    })(ARGS)"#.replace("ARGS", "document.querySelector('$selector'), $bar, $width, $top, $bottom")
+}
+
+fn sizes(mut b: arterial.e2e.Browser, selector: str, bar: bool) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let s = Viewport.Portrait
+    b.wait_for("$selector on the right", panel_fits(selector, s, bar), 3000)?
+    for a in RESIZES {
+        s = resized(s, a) ?? fail arterial.e2e.Problem { what: "unexpected resize" }
+        match a {
+            .Raise => {
+                let _ = b.eval(r#"(() => {
+                    Object.defineProperties(visualViewport,{height:{value:290,configurable:true},offsetTop:{value:35,configurable:true}});
+                    visualViewport.dispatchEvent(new Event('resize'));
+                    const d=document.querySelector('PANEL'); d.scrollTop=d.scrollHeight;
+                })()"#.replace("PANEL", selector))?
+                if !bar { truth(mut b, "$selector scrolled", "document.querySelector('$selector').scrollTop>0")? }
+            }
+            .Lower => { let _ = b.eval("delete visualViewport.height; delete visualViewport.offsetTop; visualViewport.dispatchEvent(new Event('resize')); 0")? }
+            .Turn | .Upright => {
+                let (w,h) = if s is .Landscape { (640u32,330u32) } else { (360u32,640u32) }
+                let _ = b.call("Emulation.setDeviceMetricsOverride", "{\"width\":$w,\"height\":$h,\"deviceScaleFactor\":1,\"mobile\":true}")?
+            }
+        }
+        b.wait_for("$selector after $a", panel_fits(selector, s, bar), 3000)?
+    }
+}
