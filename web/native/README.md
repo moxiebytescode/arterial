@@ -31,14 +31,25 @@ Apps, the desktop's frames and the gate have messages of their own.
 
 ## What the browser must do
 
-1. A state that wants something from the browser returns it from `take_order`, as a value that `std.json.encode` takes.
-2. The loop drains the orders of every area right after a step, and passes them to `nativeOrders.<area>(order)`. That
-   runs in the call stack of the press that caused it, without a frame, timer or `await` in between, so file choosers,
-   the clipboard and passkeys still have the user's gesture.
-3. The answer goes back with `nativeTell("<area>", news)`, at any later time. The loop hands it to the state's `tell`
-   and draws again.
+An answer can come late: after another community came on screen, after a dialog was closed, after the one that asked was
+closed or opened again, or twice. `errands.blood` decides who still hears it, and no pane has to.
 
-An order never calls into Blood while Blood is running. Areas: `gate`, `chat`, `files`, `dialog`, `shell`.
+1. Each opening of a community is a session, and so is the gate. A session's number is never used again.
+2. A state that wants something from the browser returns it from `take_order`, as `Ask.Also(order)`, or as
+   `Ask.Instead(order)` if it replaces what this pane still waits for. `Ask.Drop` cancels all of that. The order is a
+   value that `std.json.encode` takes.
+3. The loop drains the orders of the community that was pressed, and calls `nativeOrders.<area>(order, answer)`. That
+   runs in the call stack of the press, without a frame, timer or `await` in between, so file choosers, the clipboard and
+   passkeys still have the user's gesture.
+4. The browser part calls `answer(news)` once, whenever it is done, or `answer.more(news)` first for each step on the
+   way. `answer` belongs to that one errand. There is no way to name a community or a pane in it.
+5. The loop hands the news to the `tell` of the state that asked, also if its community is not on screen, and draws
+   again. News of an errand that is over goes nowhere: answered, replaced, cancelled, or its session ended.
+
+`answer.over()` says whether anybody still listens. A browser part asks it after each `await`, and then stops the camera
+or drops the bytes. An order never calls into Blood while Blood is running.
+
+Areas: `Gate`, `Chat`, `Files`, `Dialog`, `Shell`.
 
 ## Places that the browser fills
 

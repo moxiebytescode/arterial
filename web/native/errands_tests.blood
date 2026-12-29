@@ -1,0 +1,178 @@
+/// Two communities, two panes and three errands, in every order. The rules are stated here without the ledger: an answer
+/// is heard by the pane that asked, in the opening of the community that asked, until its last answer, a cancel, an
+/// errand in its place or the end of that opening.
+namespace arterial.native
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Fate { Unasked, Waiting, Over }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Heard { Nobody, By { home: u8, opening: u8, area: Area } }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Asked { fate: Fate = .Unasked, home: u8 = 0, opening: u8 = 0, area: Area = .Chat }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Page {
+    open: [bool; 2] = [true, true]
+    opening: [u8; 2] = [0, 0]
+    asks: [Asked; 3] = [Asked {}; 3]
+    /// Who heard the last thing that happened.
+    heard: Heard = .Nobody
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Did { Ask { home: u8, area: Area, instead: bool }, Cancel { home: u8, area: Area }, Answer { ask: u8, last: bool }, Close(u8), Reopen(u8) }
+
+@derive(Copy)
+priv struct PageModel {}
+
+impl verify.Named<Did> for PageModel { fn action_name(_m: Self, a: Did) -> str { "$a" } }
+
+priv fn over(mut p: Page, home: u8, area: Option<Area>) {
+    for i in 0..3u64 {
+        let a = p.asks[i]
+        if a.fate == .Waiting && a.home == home && (area is .None || area == .Some(a.area)) { p.asks[i].fate = .Over }
+    }
+}
+
+impl verify.Model<Page, Did> for PageModel {
+    fn init(_m: Self, mut out: Vec<Page>) { out.push(Page {}) }
+    fn actions(_m: Self, _p: Page, mut out: Vec<Did>) {
+        for home in 0..2u8 {
+            for area in [Area.Chat, Area.Files] {
+                out.push(.Ask { home, area, instead: false })
+                out.push(.Ask { home, area, instead: true })
+                out.push(.Cancel { home, area })
+            }
+            out.push(.Close(home))
+            out.push(.Reopen(home))
+        }
+        for ask in 0..3u8 {
+            out.push(.Answer { ask, last: false })
+            out.push(.Answer { ask, last: true })
+        }
+    }
+    fn step(_m: Self, before: Page, did: Did) -> Option<Page> {
+        let p = before
+        p.heard = .Nobody
+        match did {
+            .Ask { home, area, instead } => {
+                if !p.open[home.to_u64()] { return .None }
+                let i = 0u64
+                while i < 3 && p.asks[i].fate != .Unasked { i += 1 }
+                if i == 3 { return .None }
+                if instead { over(mut p, home, .Some(area)) }
+                p.asks[i] = Asked { fate: .Waiting, home, opening: p.opening[home.to_u64()], area }
+            }
+            .Cancel { home, area } => { if !p.open[home.to_u64()] { return .None }; over(mut p, home, .Some(area)) }
+            // Also when it is over, or was never asked: a browser answers late and twice.
+            .Answer { ask, last } => {
+                let a = p.asks[ask.to_u64()]
+                if a.fate == .Waiting {
+                    p.heard = .By { home: a.home, opening: a.opening, area: a.area }
+                    if last { p.asks[ask.to_u64()].fate = .Over }
+                }
+            }
+            .Close(home) => { if !p.open[home.to_u64()] { return .None }; p.open[home.to_u64()] = false; over(mut p, home, .None) }
+            .Reopen(home) => {
+                if p.open[home.to_u64()] || p.opening[home.to_u64()] == 1 { return .None }
+                p.open[home.to_u64()] = true
+                p.opening[home.to_u64()] = 1
+            }
+        }
+        .Some(p)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Mistake { None, KeepsAnswered, KeepsClosed, KeepsReplaced, KeepsCancelled, TellsFront }
+
+/// The real ledger, and the page around it: which session is which opening of which community.
+priv struct Ledger { real: Errands, tickets: Vec<u64>, asked: [Asked; 3], sessions: [u64; 2], page: Page, mistake: Mistake }
+
+priv fn Ledger.new(mistake: Mistake) -> Ledger {
+    let real = Errands {}
+    let sessions = [real.begin(), real.begin()]
+    Ledger { real, tickets: [], asked: [Asked {}; 3], sessions, page: Page {}, mistake }
+}
+
+/// Whoever has no window open can press nothing in it. A refused step must leave everything as it was.
+priv fn Ledger.may(l: Ledger, did: Did) fails { verify.Refused } {
+    let ok = match did {
+        .Ask { .. } => l.tickets.len() < 3
+        .Cancel { home, .. } => l.page.open[home.to_u64()]
+        .Close(home) => l.page.open[home.to_u64()]
+        .Reopen(home) => !l.page.open[home.to_u64()] && l.page.opening[home.to_u64()] == 0
+        .Answer { .. } => true
+    }
+    if !ok { fail verify.Refused {} }
+}
+
+impl verify.Sut<Page, Did> for Ledger {
+    fn reset(mut l: Self) { l = Ledger.new(l.mistake) }
+    fn apply(mut l: Self, did: Did) fails { verify.Refused } {
+        l.may(did)?
+        let earlier = l.page.heard
+        l.page.heard = .Nobody
+        match did {
+            .Ask { home, area, instead } => {
+                let ticket = l.real.send(l.sessions[home.to_u64()], area, instead && l.mistake != .KeepsReplaced)
+                if ticket == 0 { l.page.heard = earlier; fail verify.Refused {} }
+                l.asked[l.tickets.len()] = Asked { fate: .Waiting, home, opening: l.page.opening[home.to_u64()], area }
+                l.tickets.push(ticket)
+            }
+            .Cancel { home, area } => { if l.mistake != .KeepsCancelled { l.real.drop_all(l.sessions[home.to_u64()], area) } }
+            .Answer { ask, last } => {
+                let ticket = if ask.to_u64() < l.tickets.len() { l.tickets[ask.to_u64()] } else { 99 }
+                if l.real.answer(ticket, last && l.mistake != .KeepsAnswered) is .Some(found) {
+                    let home: u8 = if l.mistake == .TellsFront || found.session == l.sessions[0] { 0 } else { 1 }
+                    let known = l.sessions[home.to_u64()] == found.session
+                    l.page.heard = .By { home, opening: if known { l.page.opening[home.to_u64()] } else { 9 }, area: found.area }
+                }
+            }
+            .Close(home) => { if l.mistake != .KeepsClosed { l.real.end(l.sessions[home.to_u64()]) }; l.page.open[home.to_u64()] = false }
+            .Reopen(home) => {
+                l.sessions[home.to_u64()] = l.real.begin()
+                l.page.open[home.to_u64()] = true
+                l.page.opening[home.to_u64()] = 1
+            }
+        }
+    }
+    fn observe(l: Self) -> Page {
+        let p = l.page
+        for i in 0..l.tickets.len() {
+            p.asks[i] = l.asked[i]
+            if !l.real.waits(l.tickets[i]) { p.asks[i].fate = .Over }
+        }
+        p
+    }
+}
+
+test "an answer reaches only the pane and the opening that asked, once" {
+    let spec = verify.spec<PageModel, Page, Did>(PageModel {})
+    let space = spec.explore(.{ name: "errands", deadlock: false })
+    let real = Ledger.new(.None)
+    spec.try_conform(space, mut real, .{ name: "errands" }).assert_proved()
+    for (name, mistake) in [
+        ("hear a second answer", Mistake.KeepsAnswered), ("tell a community that was closed", .KeepsClosed)
+        ("hear an errand that was replaced", .KeepsReplaced), ("hear an errand that was cancelled", .KeepsCancelled)
+        ("tell the community on screen", .TellsFront)
+    ] {
+        let broken = Ledger.new(mistake)
+        verify.breaks(name, spec.try_conform(space, mut broken, .{ name: "errands" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "a session that is over asks for nothing, and no number comes back" {
+    let e = Errands {}
+    let first = e.begin()
+    let ticket = e.send(first, .Dialog, false)
+    e.end(first)
+    assert e.send(first, .Dialog, false) == 0
+    let second = e.begin()
+    let later = e.send(second, .Dialog, false)
+    assert second != first && later != ticket && later != 0
+    assert e.answer(ticket, true) is .None
+    assert e.answer(0, true) is .None
+}
