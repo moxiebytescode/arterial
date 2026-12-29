@@ -4,8 +4,8 @@ const torNetwork = $("network") ? text.decode(asBytes($("network").textContent))
 const torKind = () => torNetwork ? call("app_tor",utf8.encode(torNetwork)) : 0;
 const PORT = 80;
 
-// The tab has one Tor client. The first page starts it before a profile exists, and every community of the profile
-// then uses it. `changed` runs whenever Tor becomes ready or is lost. web/static/peers.js sets `heard(what, line,
+// The tab has one Tor client. Opening a saved Tor profile starts it for all its communities.
+// `changed` runs whenever Tor becomes ready or is lost. web/static/peers.js sets `heard(what, line,
 // bytes)`, which gets the events 1 to 5 and 7 of tor/wasm/exports.blood, and 0 once a second.
 let torLine = null;
 function torOpen(changed) {
@@ -18,7 +18,6 @@ function torOpen(changed) {
     },(...event) => line.heard(...event), paused => {
       line.paused = paused;
       line.onPause?.();
-      if ($("gate")) networkStart();
     });
   }
   torLine.changed.add(changed);

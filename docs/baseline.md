@@ -285,10 +285,15 @@ Return to the same browser profile, address and port, and use **Unlock with your
 ## Tor communities
 
 The page never picks a network. The creator chooses Standard or Tor, and the
-question mark beside each explains its privacy risks. Tor connects as soon as
-someone chooses it or pastes a Tor invite. **Create** and **Join** wait until it
-is connected. `web/web_tests.blood` models this and catches a preselected
-network and a community created before Tor connects.
+question mark beside each explains its privacy risks. Selecting Tor or previewing a Tor invite
+does not start a connection. **Create** saves the community locally. **Join**
+saves the invite and profile locally. The page then shows **Connecting to Tor**
+with elapsed time. **Continue while connecting** opens the workspace while Tor
+keeps trying. Reopen the saved profile with **Unlock** if you close the tab.
+Reaching other members still requires Tor. There is no Standard fallback.
+
+`web/web_tests.blood` models both actions and catches a preselected network
+and a gate that blocks local setup until Tor connects.
 
 A desktop built with `web/bundle CLIENT_CONF` offers **Tor (experimental)** when creating a community. `CLIENT_CONF` comes from a private network on the same host. Any other needs the word `public` first, which checks, releases and CI refuse. Without it, the page says Tor is not included, and refuses Tor invites.
 
