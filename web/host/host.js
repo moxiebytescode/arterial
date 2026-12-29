@@ -441,9 +441,28 @@ $("alerts").addEventListener("toggle", event => {
   if (event.newState === "open") { $("alerts").scrollTop = 0; land("#alertsTitle"); }
   else if (document.activeElement === document.body) land("#openAlerts");
 });
+// Nothing may cover the place that a row or a notification leads to.
+function closePanels() {
+  closeMenu();
+  $("links").open = false;
+  $("torPanel").hidePopover();
+}
+// Puts open dialogs away as their own Hide or Escape does. False if one has to stay: it is saving, or a pairing would end.
+function clearDialogs() {
+  for (const open of document.querySelectorAll("dialog[open]")) {
+    const hide = open.querySelector("#hideDevice, #friendHide");
+    if (hide?.checkVisibility()) hide.click();
+    else if (!hide && open.dispatchEvent(new Event("cancel",{cancelable:true}))) open.close();
+    if (open.open) return false;
+  }
+  return true;
+}
 function reach(spot) {
   $("alerts").hidePopover();
+  closePanels();
   land(spot,"#thread","#titlebar");
+  // A message row leads to the newest one, also in a conversation left open further up.
+  if (spot === "#text") toNewest();
   if (!spot.startsWith("#item-") || !document.querySelector(spot)) return;
   document.querySelector(spot).scrollIntoView({block:"center"});
   atNewest = nearEnd($("thread"));
@@ -478,7 +497,8 @@ function banner(at, id, words) {
     event.preventDefault();
     if (!current()) return;
     const home = homes.get(at);
-    for (const open of document.querySelectorAll("dialog[open]")) open.close();
+    // Otherwise the bell still has the row.
+    if (!clearDialogs()) return window.focus();
     showHome(home);
     // While the page is still away, so that the row is there to open.
     const spot = $("open-" + id)?.dataset.spot;
@@ -486,7 +506,7 @@ function banner(at, id, words) {
     window.focus();
     presence(home.tab);
     if (spot) reach(spot);
-    else $("alerts").showPopover();
+    else { closePanels(); $("alerts").showPopover(); }
   };
 }
 function clearBanners() {

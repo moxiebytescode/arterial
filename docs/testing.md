@@ -112,15 +112,19 @@ blood=.toolchain/blood-0.0.24/blood
 - Run `web/check files` separately to transfer 256 MiB between Chrome profiles, reject one byte more, lock and reload partway through, send chat and compare the saved plaintext byte for byte. It reports elapsed times, renderer peak resident memory and the browser’s storage estimate.
   In one run with other checks active, import took 131.1 seconds and the transfer including reload took 131.8 seconds. A chat message arrived in 207 ms. The highest renderer readings before export were 230,884 KiB for the owner and 233,276 KiB for the reader. These are process high-water marks sampled before reload and at completion, excluding browser services and the export. The plaintext matched the input. During the separate 4 MiB Tor check, chat arrived in 291 ms in Chrome and 168 ms in Firefox. These are single observations, not latency bounds.
 
-- **Notification drawer** in `web/alerts_tests.blood`. The model follows messages, file offers and polls from one direct
-  conversation and one room while the person reads, dismisses, opens, answers, locks and reopens. After each step it compares the drawn rows, their
-  state and the bell’s count with the real desktop. Broken copies accept an offer when its row is opened, bring Chat forward
-  by themselves, forget a dismissed question after a lock, open the wrong conversation, or count a conversation behind a
-  window as read. A second model tells of each ended download once, and catches one that is silent and one that repeats. Examples check
-  hostile names, a repeated letter, a removed room or member and a row that is out of date.
+- **Notification drawer** in `web/alerts_tests.blood`. The model follows messages and a question, a file offer in a direct
+  conversation or a poll in a room, while the person reads, dismisses, opens, answers, switches community and reloads. After each step it
+  compares the drawn rows, their state and the bell’s count with the real `Shell`. Broken copies accept an offer when its row is opened,
+  ring for the conversation in front, forget a dismissed question after a reload, open the wrong conversation, or count a message as read
+  while another community is on screen.
+  A second model follows a download from one person and from a private room, through its end, a switch of community and the loss of the
+  room. Broken copies tell nothing, tell twice, take the community for the one on screen, or keep the row after the room is gone.
+  Examples, not models, check hostile names, a repeated letter, a removed member and a row that is out of date.
 - **Browser notifications** in `web/outside_tests.blood`. The model covers the choice, the browser’s permission, the tab in
-  front or behind, arrivals, reading, a click and a lock. Broken copies show one without permission, show one for each arrival,
-  show one for a conversation in front, leave one behind after reading, or do nothing when chosen.
+  front or behind, arrivals, reading, a click, a lock and an unlock. The page’s own part, such as closing one at a lock, is a stand-in here.
+  Broken copies show one without the choice, one for each arrival or one while the tab is in front, leave one behind when
+  permission ends or after a lock, or do nothing when chosen.
+  In both files each broken copy must fail at the named step and show the fault it was given.
 - **Delivery after recovery** in `replay/progress_tests.blood`. Before recovery,
   losses, restarts and route changes may repeat. Recovery eventually happens,
   the route stays up, the reader stays open, grants remain valid, and each
@@ -410,8 +414,13 @@ hide the message.
 `e2e/alerts.blood` drives the drawer in both browsers with two communities. It opens an offer without accepting it, opens a
 finished download, dismisses a poll, returns the focus on Escape, and checks the drawer at five sizes. A stand-in for the
 browser’s `Notification` then records every permission request and notification. It checks the default, a refusal, a browser without
-them, the fixed words, a click, an old notification and a lock. One edited copy ignores a click on a notification and leaves it
-on screen after a lock. Both must be caught. The operating system’s own notifications are not covered.
+them, the fixed words, a click, an old notification and a lock. A click must also close Connections and an open dialog, and show the newest
+message of a conversation left further up. One edited copy leaves the drawer and Connections in front, stays at the old messages
+and leaves a notification behind after a lock. Each fault must show by itself after the right conversation has opened. These are
+examples in a real page. The models above cover the decisions behind them.
+The bar of a Tor community is measured from 320 to 600 pixels: no two controls overlap, each can be pressed, and the name has room. The sizes from
+before the bell must fail. The linking scenario chooses a notification while a device is being paired. The pairing must hide and resume, and a request
+for approval must stay in front. A dialog that is only closed must fail. The operating system’s own notifications are not covered.
 
 The same scenario checks the drawer on a phone, in `e2e/side.blood`. A model with three states (closed, first rows in view, last rows in
 view) gives the expected result of each press, key, scroll and repaint. Both browsers take every transition at 320 × 740 with

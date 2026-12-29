@@ -10,10 +10,11 @@ struct Post {
     came: u64 = 0, row: RowLook = .Absent
     /// One is showing. The last step rang.
     up: bool = false, rang: bool = false
+    locked: bool = false
 }
 
 @derive(Copy, Eq, Show)
-enum PostAct { Allow, Refuse, Revoke, Off, Leave, Return, Message, Press, Shut, Chat, Home, Drop }
+enum PostAct { Allow, Refuse, Revoke, Off, Leave, Return, Message, Press, Shut, Chat, Home, Drop, Lock, Unlock }
 
 @derive(Copy)
 struct Postman {}
@@ -21,12 +22,13 @@ impl verify.Named<PostAct> for Postman { fn action_name(_m: Self, a: PostAct) ->
 impl verify.Model<Post, PostAct> for Postman {
     fn init(_m: Self, mut out: Vec<Post>) { out.push(Post {}) }
     fn actions(_m: Self, s: Post, mut out: Vec<PostAct>) {
+        if s.locked { out.push(.Unlock); return }
         if s.came < 3 { out.push(.Message) }
         if s.may is .Granted { out.push(.Revoke) }
         if s.up { out.push(.Press); out.push(.Shut) }
-        if s.away { out.push(.Return); return }
+        if s.away { out.push(.Return); out.push(.Lock); return }
         out.push(.Leave)
-        for a in [PostAct.Chat, .Home, .Drop] { out.push(a) }
+        for a in [PostAct.Chat, .Home, .Drop, .Lock] { out.push(a) }
         // The button in Settings. The browser asks only once.
         if s.on { out.push(.Off) } else if s.may is .Granted | .Unasked { out.push(.Allow) }
         if s.may is .Unasked { out.push(.Refuse) }
@@ -50,6 +52,9 @@ impl verify.Model<Post, PostAct> for Postman {
             .Chat => n.chat = true
             .Home => n.chat = false
             .Drop => n.row = .Absent
+            // Whatever the page was about to say ends here. The choice is kept, and a message counts as seen, as in Chat.
+            .Lock => { n.locked = true; n.row = .Absent; n.chat = false; n.away = false }
+            .Unlock => n.locked = false
         }
         // Without this choice, an open conversation counts as read whether or not the tab is in front.
         if n.chat && !(n.on && n.away) { n.row = .Absent }
@@ -58,18 +63,24 @@ impl verify.Model<Post, PostAct> for Postman {
     }
 }
 
-struct PostCheck { bench: Bench, shell: Shell, letters: Vec<arterial.Letter>, came: u64 = 0, up: str = "", rings: u64 = 0, heard: u64 = 0, slip: str }
+struct PostCheck { bench: Bench, shell: Shell, letters: Vec<arterial.Letter>, came: u64 = 0, up: str = "", rings: u64 = 0, heard: u64 = 0, locked: bool = false, slip: str }
 
 fn PostCheck.press(mut t: PostCheck, name: str, arg: str) { assert (try t.bench.send(mut t.shell, act(name, arg))).is_ok() }
 
 /// What the page does after each event.
 fn PostCheck.browser(mut t: PostCheck) {
-    if t.slip == "asks nobody" && t.shell.outside.may is .Granted { t.shell.outside.on = true }
+    if t.locked {
+        // `clearBanners` in host.js, which e2e/alerts.blood checks in the page.
+        if t.slip != "outlives the lock" { t.up = "" }
+        return
+    }
     if t.slip == "rings for each" { t.shell.outside.up = "" }
-    let away = t.shell.outside.away
+    let (away, on) = (t.shell.outside.away, t.shell.outside.on)
     if t.slip == "rings in front" { t.shell.outside.away = true }
+    if t.slip == "asks nobody" { t.shell.outside.on = true }
     let order = t.shell.ring()
     t.shell.outside.away = away
+    t.shell.outside.on = on
     match order {
         .Same => {}
         .Clear => if t.slip != "stays" { t.up = "" }
@@ -84,6 +95,7 @@ impl verify.Sut<Post, PostAct> for PostCheck {
         t.up = ""
         t.rings = 0
         t.heard = 0
+        t.locked = false
         let .Some(s) = (try t.bench.desktop()).ok() else { assert false; return }
         t.shell = s
         t.shell.presence(false, "default")
@@ -108,11 +120,23 @@ impl verify.Sut<Post, PostAct> for PostCheck {
             .Chat => t.press("talk", card("Grace").id.hex())
             .Home => t.press("home", "")
             .Drop => t.press("alert-dismiss", "talk-${card("Grace").id.hex()}")
+            .Lock => t.locked = true
+            .Unlock => {
+                let may = t.shell.outside.may.word()
+                let .Some(s) = (try t.bench.start("")).ok() else { assert false; return }
+                t.shell = s
+                t.bench.enter(mut t.shell, "alone")
+                t.press("home", "")
+                t.shell.presence(false, may)
+                t.locked = false
+            }
         }
         t.browser()
     }
     fn observe(t: Self) -> Post {
         let o = t.shell.outside
+        // The page has no shell to ask while it is locked. Nothing may be left on show.
+        if t.locked { return Post { may: o.may, on: o.is_on(), came: t.came, up: !t.up.is_empty(), rang: t.rings > t.heard, locked: true } }
         Post {
             may: o.may, on: o.is_on(), away: o.away, came: t.came, up: !t.up.is_empty(), rang: t.rings > t.heard
             chat: t.shell.front is .Chat && t.shell.peer == .Some(card("Grace").id), row: drawn(t.shell, "talk-${card("Grace").id.hex()}")
@@ -127,9 +151,19 @@ test "a browser notification rings once, only by choice and only while the membe
     let spec = verify.spec<Postman, Post, PostAct>(Postman {})
     let space = spec.explore(.{ name: "outside", deadlock: true })
     spec.try_conform(space, mut t, .{ name: "outside" }).assert_proved()
-    for slip in ["asks nobody", "rings for each", "rings in front", "stays", "opens nothing"] {
+    for slip in ["asks nobody", "rings for each", "rings in front", "stays", "opens nothing", "outlives the lock"] {
         t.slip = slip.clone()
-        verify.breaks(slip, spec.try_conform(space, mut t, .{ name: "outside" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+        let proof = spec.try_conform(space, mut t, .{ name: "outside" })
+        let s = t.observe()
+        let (step, seen) = match slip {
+            "asks nobody" => ("PostAct.Message", s.up && !s.on)
+            "rings for each" => ("PostAct.Message", s.up && s.rang && s.came == 2)
+            "rings in front" => ("PostAct.Message", s.up && !s.away)
+            "stays" => ("PostAct.Revoke", s.up && s.may is .Denied)
+            "opens nothing" => ("PostAct.Press", !s.chat)
+            _ => ("PostAct.Lock", s.locked && s.up)
+        }
+        caught(slip, proof, step, seen)
     }
 }
 

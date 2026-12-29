@@ -73,9 +73,7 @@ fn Bench.desktop(b: Bench) -> Shell fails { arterial.port.Unavailable, std.Malfo
 fn drawn(s: Shell, id: str) -> RowLook {
     let html = s.render(.Alerts)
     let found = html.split("data-alert='$id'").len() - 1
-    // One thing never takes two rows.
-    assert found < 2
-    if found == 0 { .Absent } else if html.contains("data-alert='$id' data-new='true'") { .New } else { .Read }
+    if found == 0 { .Absent } else if found > 1 { .Twice } else if html.contains("data-alert='$id' data-new='true'") { .New } else { .Read }
 }
 
 /// The number on the bell is the number of new rows.
@@ -86,8 +84,15 @@ fn rung(s: Shell) -> bool {
     else { bell.contains("aria-label='Notifications, $fresh new'") && bell.contains("<b aria-hidden='true'>$fresh</b>") }
 }
 
+/// A broken copy must fail at the step where its fault lies. `seen` tells whether it left just that wrong thing on screen.
+fn caught<A>(name: str, proof: verify.Proof<A>, step: str, seen: bool) needs { std.test.Asserts } {
+    verify.breaks(name, proof, .{ kind: .Some(.ConformDrift) }).assert_caught()
+    if proof is .Violated { detail, .. } { if !detail.contains("disagree on $step:") { assert "$name, $detail" == step } }
+    assert "$name: $seen" == "$name: true"
+}
+
 @derive(Copy, Eq, Hash, Show)
-enum RowLook { Absent, New, Read }
+enum RowLook { Absent, New, Read, Twice }
 
 /// A question that Grace asked: a file offer in a direct conversation or a poll in a room.
 @derive(Copy, Eq, Hash, Show)
@@ -154,7 +159,9 @@ fn DrawerCheck.reply(mut t: DrawerCheck) {
 }
 fn DrawerCheck.get(mut t: DrawerCheck, i: u64) {
     let shown = t.shell.shown
+    // The shell is wrong about being on screen only while it takes the letter.
     if t.slip is .Interrupts { t.shell.shown = false }
+    if t.slip is .SeenBehind { t.shell.shown = true }
     t.bench.arrives(mut t.shell, t.post[i])
     t.shell.shown = shown
 }
@@ -187,7 +194,7 @@ impl verify.Sut<Drawer, Bell> for DrawerCheck {
             .Answer => t.reply()
             .Home => t.press("home", "")
             .There => t.press("talk", t.peer().hex())
-            .Away => t.shell.shown = t.slip is .SeenBehind
+            .Away => t.shell.shown = false
             .Back => { t.shell.shown = true; t.shell.mark_seen() }
             .Reload => {
                 if t.slip is .Forgets { provide { arterial.port.Store.InMemory(t.bench.store) } { assert (try arterial.port.Store.remove("alerts")).is_ok() } }
@@ -225,32 +232,46 @@ test "the drawer tells once, leads to the right place and answers nothing by its
         assert post.len() == 3
         let t = DrawerCheck { bench, shell: bench.desktop()?, room, post, slip: .Nothing }
         spec.try_conform(space, mut t, .{ name: "notifications" }).assert_proved()
-        for (name, slip) in [("opening a question answers it", Lapse.Approves), ("a message in the open conversation still rings", .Interrupts),
-            ("a dismissed question returns after a reload", .Forgets), ("a row opens another conversation", .Misleads), ("a community behind counts as seen", .SeenBehind)] {
+        for slip in [Lapse.Approves, .Interrupts, .Forgets, .Misleads, .SeenBehind] {
             t.slip = slip
-            verify.breaks(name, spec.try_conform(space, mut t, .{ name: "notifications" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+            let proof = spec.try_conform(space, mut t, .{ name: "notifications" })
+            let s = t.observe()
+            let (step, seen) = match slip {
+                .Approves => ("Bell.OpenAsk", s.answered)
+                .Interrupts => ("Bell.Message", s.there && s.shown && s.talk is .New)
+                .Forgets => ("Bell.Reload", s.ask is .Read)
+                .Misleads => ("Bell.OpenTalk", !s.there)
+                .SeenBehind => ("Bell.Message", s.there && !s.shown && s.talk is .Absent)
+                .Nothing => ("", false)
+            }
+            caught("$slip", proof, step, seen)
         }
     }
 }
 
-/// A download that Ada accepted.
+/// A download that Ada accepted, from Grace alone or from a private room that Ada may lose.
 @derive(Copy, Eq, Hash, Show)
 enum Landed { Offered, Coming, Whole, Stopped }
 @derive(Copy, Eq, Hash, Show)
 enum Before { Desktop, Chat, File }
 @derive(Copy, Eq, Hash, Show)
-struct Fetch { phase: Landed = .Offered, row: RowLook = .Absent, at: Before = .Chat }
+struct Fetch { phase: Landed = .Offered, row: RowLook = .Absent, at: Before = .Chat, member: bool = true, shown: bool = true }
 @derive(Copy, Eq, Show)
-enum FetchAct { Take, Finish, Fail, Home, Chat, Open, Drop, ReadAll }
+enum FetchAct { Take, Finish, Fail, Home, Chat, Open, Drop, ReadAll, Leave, Away, Back }
 
 @derive(Copy)
-struct Downloads {}
+struct Downloads { room: bool }
 impl verify.Named<FetchAct> for Downloads { fn action_name(_m: Self, a: FetchAct) -> str { "$a" } }
 impl verify.Model<Fetch, FetchAct> for Downloads {
     fn init(_m: Self, mut out: Vec<Fetch>) { out.push(Fetch {}) }
-    fn actions(_m: Self, s: Fetch, mut out: Vec<FetchAct>) {
-        for a in [FetchAct.Home, .Chat, .Open, .Drop, .ReadAll] { out.push(a) }
+    fn actions(m: Self, s: Fetch, mut out: Vec<FetchAct>) {
         if s.phase is .Coming { out.push(.Finish); out.push(.Fail) }
+        // Chat and Files lose the item with the room. These steps start from the desktop.
+        if m.room && s.member && s.at is .Desktop { out.push(.Leave) }
+        if !s.shown { out.push(.Back); return }
+        for a in [FetchAct.Away, .Home, .Open, .Drop, .ReadAll] { out.push(a) }
+        if !s.member { return }
+        out.push(.Chat)
         // Taking it again after it stopped is done where the file is, never in the drawer.
         if s.phase is .Offered && s.at is .Chat || s.phase is .Stopped && !(s.at is .Desktop) { out.push(.Take) }
     }
@@ -258,27 +279,34 @@ impl verify.Model<Fetch, FetchAct> for Downloads {
         let n = s
         match a {
             .Take => { n.phase = .Coming; n.row = .Absent }
-            .Finish | .Fail => { n.phase = if a is .Finish { .Whole } else { .Stopped }; if s.at is .Desktop { n.row = .New } }
+            .Finish | .Fail => { n.phase = if a is .Finish { .Whole } else { .Stopped }; if s.member { n.row = .New } }
             .Home => n.at = .Desktop
-            .Chat => { n.at = .Chat; n.row = .Absent }
-            .Open => if !(s.row is .Absent) { n.at = .File; n.row = .Absent }
+            .Chat => n.at = .Chat
+            .Open => if !(s.row is .Absent) { n.at = .File }
             .Drop => n.row = .Absent
             .ReadAll => if s.row is .New { n.row = .Read }
+            .Leave => { n.member = false; n.row = .Absent }
+            .Away => n.shown = false
+            .Back => n.shown = true
         }
+        // Whoever has the file in view needs no word of it.
+        if n.shown && !(n.at is .Desktop) { n.row = .Absent }
         .Some(n)
     }
 }
 
-struct FetchCheck { bench: Bench, shell: Shell, offer: arterial.Letter, slip: str }
+struct FetchCheck { bench: Bench, shell: Shell, offer: arterial.Letter, room: bool, member: bool = true, slip: str }
 fn FetchCheck.id(t: FetchCheck) -> str { arterial.ItemKey { from_id: card("Grace").id, id: t.offer.id }.path() }
+fn FetchCheck.peer(t: FetchCheck) -> str { if t.room { secret("lab").to_id().hex() } else { card("Grace").id.hex() } }
 fn FetchCheck.press(mut t: FetchCheck, name: str, arg: str) { assert (try t.bench.send(mut t.shell, act(name, arg))).is_ok() }
 
 impl verify.Sut<Fetch, FetchAct> for FetchCheck {
     fn reset(mut t: Self) {
         t.bench = Bench.new()
+        t.member = true
         let .Some(s) = (try t.bench.desktop()).ok() else { assert false; return }
         t.shell = s
-        t.press("talk", card("Grace").id.hex())
+        t.press("talk", t.peer())
         t.bench.arrives(mut t.shell, t.offer)
     }
     fn apply(mut t: Self, a: FetchAct) fails { verify.Refused } {
@@ -290,21 +318,40 @@ impl verify.Sut<Fetch, FetchAct> for FetchCheck {
                 t.shell.explorer.copies[0].hashes = grace_file("plan.pdf").hashes
             }
             .Finish | .Fail => {
+                let was = t.shell.fetching.clone()
+                let shown = t.shell.shown
                 t.shell.explorer.copies[0].written(a is .Finish)
                 if t.slip == "silent" { t.shell.fetching = [] }
+                // What an old answer about the community on screen would do.
+                if t.slip == "behind" { t.shell.shown = true }
                 t.shell.mark_seen()
-                if t.slip == "twice" { t.shell.landed.push(Landing { key: t.shell.items_key(), order: 99 }) }
+                t.shell.shown = shown
+                // A download that has its row is noticed again at the next look.
+                if t.slip == "twice" && !t.shell.landed.is_empty() { t.shell.fetching = was }
             }
             .Home => t.press("home", "")
-            .Chat => t.press("talk", card("Grace").id.hex())
+            .Chat => t.press("talk", t.peer())
             .Open => t.press("alert-open", id)
             .Drop => t.press("alert-dismiss", id)
             .ReadAll => t.press("alerts-read", "")
+            .Leave => {
+                t.member = false
+                // A drawer that does not ask whether the room is still there looks like one that never heard of it.
+                if t.slip != "keeps" && std.mem.replace(mut t.shell.client, .None) is .Some(c) {
+                    let board = community()
+                    board.rooms.retain({ r => r.name != "lab" })
+                    c.board = .Some(board)
+                    t.shell.client = .Some(c)
+                }
+            }
+            .Away => t.shell.shown = false
+            .Back => { t.shell.shown = true; t.shell.mark_seen() }
         }
     }
     fn observe(t: Self) -> Fetch {
-        let seen = Fetch { row: drawn(t.shell, "file-${t.id()}") }
+        let seen = Fetch { row: drawn(t.shell, "file-${t.id()}"), member: t.member, shown: t.shell.shown }
         assert rung(t.shell)
+        if !(seen.row is .Absent) { assert t.shell.render(.Alerts).contains(if t.room { "<bdi>Grace in # lab</bdi>" } else { "<bdi>Grace</bdi>" }) }
         if !t.shell.explorer.copies.is_empty() {
             let f = t.shell.explorer.copies[0]
             seen.phase = if f.whole() { Landed.Whole } else if f.paused { .Stopped } else { .Coming }
@@ -318,22 +365,28 @@ impl verify.Sut<Fetch, FetchAct> for FetchCheck {
     }
 }
 
-fn Shell.items_key(s: Shell) -> arterial.ItemKey {
-    let .Some(c) = s.client else { return arterial.ItemKey { from_id: card("Ada").id, id: card("Ada").id } }
-    c.items[0].key
-}
-
-test "a download that ends out of sight says so once and opens in Files" {
-    let there = act("talk", card("Ada").id.hex())
-    let offer = letters([there, .Prepared { target: .Chat { peer: card("Ada").id, words: "" }, copy: grace_file("plan.pdf"), reveal: false }])?[0].clone()
-    let bench = Bench.new()
-    let t = FetchCheck { bench, shell: bench.desktop()?, offer, slip: "" }
-    let spec = verify.spec<Downloads, Fetch, FetchAct>(Downloads {})
-    let space = spec.explore(.{ name: "downloads", deadlock: true })
-    spec.try_conform(space, mut t, .{ name: "downloads" }).assert_proved()
-    for slip in ["silent", "twice"] {
-        t.slip = slip.clone()
-        verify.breaks("a download told the wrong number of times: $slip", spec.try_conform(space, mut t, .{ name: "downloads" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+test "a download that ends out of sight says so once, opens in Files and goes with its room" {
+    for room in [false, true] {
+        let peer = if room { secret("lab").to_id() } else { card("Ada").id }
+        let offer = letters([act("talk", peer.hex()), .Prepared { target: .Chat { peer, words: "" }, copy: grace_file("plan.pdf"), reveal: false }])?[0].clone()
+        let bench = Bench.new()
+        let t = FetchCheck { bench, shell: bench.desktop()?, offer, room, slip: "" }
+        let spec = verify.spec<Downloads, Fetch, FetchAct>(Downloads { room })
+        let space = spec.explore(.{ name: "downloads", deadlock: true })
+        spec.try_conform(space, mut t, .{ name: "downloads" }).assert_proved()
+        for slip in ["silent", "twice", "behind", "keeps"] {
+            if slip == "keeps" && !room { continue }
+            t.slip = slip.clone()
+            let proof = spec.try_conform(space, mut t, .{ name: "downloads" })
+            let s = t.observe()
+            let (step, seen) = match slip {
+                "silent" => ("FetchAct.Finish", (s.at is .Desktop || !s.shown) && s.row is .Absent)
+                "twice" => ("FetchAct.Home", s.row is .Twice)
+                "behind" => ("FetchAct.Finish", !s.shown && !(s.at is .Desktop) && s.row is .Absent)
+                _ => ("FetchAct.Leave", !s.member && s.row is .New)
+            }
+            caught(slip, proof, step, seen)
+        }
     }
 }
 
