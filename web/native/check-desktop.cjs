@@ -220,13 +220,14 @@ async function check() {
   home.tor = true;
   site.onion = "a".repeat(56) + ".onion";
   const calls = [];
-  let parts = {}, disconnect = false, optOut = false, aborted = false;
+  let interrupt, parts = {}, disconnect = false, optOut = false, aborted = false;
   const ready = up => { line.up = up; for (const changed of line.changed) changed(up); };
   line.client = {async readRelease(address,name,most,signal) {
     assert.equal(address,site.onion);
     assert.equal(most,name === "desktop.txt" ? 2048 : 64 << 20);
     assert(!signal.aborted);
     calls.push(name);
+    if (interrupt?.(name)) throw new DOMException("stream ended","NetworkError");
     if (disconnect) { ready(false); ready(true); }
     if (optOut) { run.cancel(); aborted = signal.aborted; }
     return new Uint8Array(parts[name] ?? publicFiles.get(name));
@@ -254,7 +255,7 @@ async function check() {
   assert(aborted);
   optOut = false;
   parts = signed(body,scene.privateKey);
-  await onion("automatic","failed",list);
+  await onion("automatic","invalid",list);
   parts = {};
   await onion("discover","available",list);
   ready(false); ready(true);
@@ -266,7 +267,7 @@ async function check() {
   parts = newer;
   await onion("manual","available",list);
   parts["desktop.assets"] = Buffer.from("different generation");
-  await onion("manual","failed",all);
+  await onion("manual","invalid",all);
   assert.equal(active.size,0);
   delete parts["desktop.assets"];
   await onion("discover","available",list);
@@ -275,6 +276,28 @@ async function check() {
   run = page();
   await onion("automatic","updated",all);
   assert.equal(line.changed.size,0);
+  for (const part of all) {
+    run = page();
+    const twice = all.slice();
+    twice.splice(all.indexOf(part),0,part);
+    interrupt = name => name === part && calls.filter(n => n === part).length === 1;
+    await onion("automatic","updated",twice);
+    run = page();
+    interrupt = name => name === part;
+    await onion("automatic","interrupted",twice.slice(0,all.indexOf(part)+2));
+  }
+  interrupt = name => name !== "desktop.txt";
+  await onion("automatic","interrupted",[...list,"desktop.wasm","desktop.wasm"]);
+  onWait = () => run.cancel();
+  await onion("automatic","cancelled",[...list,"desktop.wasm"]);
+  onWait = () => history.set([...history.keys()][0],body.replace("release 2","release 4"));
+  await onion("automatic","cancelled",[...list,"desktop.wasm"]);
+  history.clear();
+  onWait = () => {};
+  interrupt = null;
+  reject = "throw";
+  await onion("automatic","activation",all);
+  reject = false;
   delete site.onion;
   home.tor = false;
   if (process.argv[2]) await automatic(process.argv[2],site);

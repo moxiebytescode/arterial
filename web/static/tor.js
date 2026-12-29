@@ -95,14 +95,15 @@ function torReleaseReader(ask) {
           !/^[a-z2-7]{56}\.onion$/.test(address) || !["desktop.txt","desktop.wasm","desktop.assets"].includes(name) ||
           !Number.isSafeInteger(most) || most <= 0 || most > limit) throw Error("Invalid Tor release request");
       const id = ask("tor_connect",utf8.encode(address),PORT,BigInt(Date.now()));
-      if (!id) throw Error("Tor unavailable");
+      if (!id) throw new DOMException("Tor unavailable","NetworkError");
       const header = new Uint8Array(128);
       let used = 0, body, offset = 0, sent = false;
-      const timeout = setTimeout(cancel,180000);
+      const timeout = setTimeout(interrupt,180000);
       active = {id,receive,cancel};
       signal?.addEventListener("abort",cancel,{once:true});
-      function cancel() { finish(false); }
-      function finish(ok) {
+      function cancel() { finish("AbortError"); }
+      function interrupt() { finish("NetworkError"); }
+      function finish(error) {
         if (active?.id !== id) return;
         active = null;
         clearTimeout(timeout);
@@ -110,8 +111,8 @@ function torReleaseReader(ask) {
         closing.add(id);
         ask("tor_close",id);
         queueMicrotask(() => closing.delete(id));
-        if (ok) resolve(body);
-        else reject(Error("Tor release interrupted"));
+        if (error) reject(new DOMException("Tor release read failed",error));
+        else resolve(body);
       }
       function receive(kind,data) {
         if (stopped || signal?.aborted) return cancel();
@@ -119,23 +120,24 @@ function torReleaseReader(ask) {
         if (kind === 1 && !sent) {
           sent = true;
           const request = "GET /"+name+" HTTP/1.0\r\nHost: "+address+"\r\nConnection: close\r\n\r\n";
-          if (!ask("tor_send",id,utf8.encode(request))) cancel();
+          if (!ask("tor_send",id,utf8.encode(request))) interrupt();
           return;
         }
-        if (kind === 3) return finish(body && offset === body.length);
-        if (kind !== 2 || !sent) return cancel();
+        if (kind === 3) return body && offset === body.length ? finish() : interrupt();
+        if (kind === 4) return interrupt();
+        if (kind !== 2 || !sent) return finish("DataError");
         let i = 0;
         while (!body && i < data.length) {
           header[used++] = data[i++];
           if (used >= 4 && header[used-4] === 13 && header[used-3] === 10 &&
               header[used-2] === 13 && header[used-1] === 10) {
             const size = call("app_native_onion_size",header.subarray(0,used),most);
-            if (!size || size > most) return cancel();
+            if (!size || size > most) return finish("DataError");
             body = new Uint8Array(size);
-          } else if (used === header.length) return cancel();
+          } else if (used === header.length) return finish("DataError");
         }
         if (!body) return;
-        if (data.length - i > body.length - offset) return cancel();
+        if (data.length - i > body.length - offset) return finish("DataError");
         body.set(data.subarray(i),offset);
         offset += data.length - i;
       }

@@ -219,3 +219,55 @@ test "desktop release transfers leave other tabs free to activate and respect th
             .{ op: .Some("shared desktop"), kind: .Some(.Custom(why.clone())) }).assert_caught()
     }
 }
+
+/// An authenticated release can lose a stream before either payload arrives.
+/// Another window may claim the same release or supersede it during the wait.
+@derive(Copy, Eq, Hash, Show)
+priv struct DesktopTransfer {
+    part: u64 = 0, retries: u64 = 0, waiting: bool = false, done: bool = false
+    approved: bool = true, invalid: bool = false, unsafe: bool = false
+}
+@derive(Copy)
+priv struct RetryRule { fault: u64 = 0 }
+impl verify.Named<str> for RetryRule { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<DesktopTransfer, str> for RetryRule {
+    fn init(_m: Self, mut out: Vec<DesktopTransfer>) { out.push(DesktopTransfer {}) }
+    fn actions(_m: Self, _s: DesktopTransfer, mut out: Vec<str>) {
+        for a in ["verified", "bad", "lost", "withdraw", "newer", "same", "resume"] { out.push(a.clone()) }
+    }
+    fn step(m: Self, s: DesktopTransfer, a: str) -> Option<DesktopTransfer> {
+        if s.done { return .None }
+        let n = s
+        if a == "withdraw" || a == "newer" { n.approved = false }
+        else if a == "same" { return .Some(s) }
+        else if s.waiting {
+            if a != "resume" { return .None }
+            if s.approved || m.fault == 1 {
+                n.unsafe = !s.approved
+                n.retries += 1
+                n.waiting = false
+            } else { n.done = true }
+        } else if !s.approved { n.done = true }
+        else if a == "verified" { n.part += 1; n.done = n.part == 2 }
+        else if a == "lost" || a == "bad" {
+            n.invalid = a == "bad"
+            n.waiting = (!n.invalid || m.fault == 2) && (s.retries == 0 || m.fault == 3)
+            n.done = !n.waiting
+        } else { return .None }
+        .Some(n)
+    }
+    fn check(_m: Self, s: DesktopTransfer, mut broken: Vec<verify.FailureId>) {
+        if s.unsafe || (s.invalid && s.waiting) || s.retries > 1 {
+            broken.push(verify.FailureId.invariant("desktop transfer", .Custom("unsafe retry")))
+        }
+    }
+}
+test "desktop release retries one interrupted stream only with the same authorization" {
+    let good = verify.spec<RetryRule, DesktopTransfer, str>(RetryRule {})
+    good.try_explore(.{ name: "retry", deadlock: false }).verdict.assert_proved()
+    for fault in [1u64, 2u64, 3u64] {
+        let bad = verify.spec<RetryRule, DesktopTransfer, str>(RetryRule { fault })
+        verify.breaks("wrong retry", bad.try_explore(.{ name: "retry", deadlock: false }).verdict,
+            .{ op: .Some("desktop transfer"), kind: .Some(.Custom("unsafe retry")) }).assert_caught()
+    }
+}

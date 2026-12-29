@@ -76,15 +76,20 @@ async function check() {
       return [held,pending].map(list => list.filter(lock => lock.name === lockKey).length);
     };
     globalThis.hasWriter = busy;
-    globalThis.stallMirror = envelope => {
-      globalThis.cancelStall = () => env.host_desktop_fetch(8);
+    globalThis.stallMirror = async envelope => {
+      const files = await desktopCache(lockKey);
+      files["desktop.assets"][0] ^= 1; // Undo fixture damage in this reader only.
       releaseSite.onion = "a".repeat(56) + ".onion";
       torLine.up = true;
       torLine.paused = false;
       torLine.client.readRelease = async (_address,name,_most,signal) => {
         mirrorReads.push(name);
         if (name === "desktop.txt") return Uint8Array.fromBase64(envelope);
-        return new Promise((_,reject) => signal.addEventListener("abort",() => reject(signal.reason)));
+        if (mirrorReads.length !== 2) return files[name];
+        return new Promise((_,reject) => {
+          globalThis.interrupt = () => reject(new DOMException("stream ended","NetworkError"));
+          signal.addEventListener("abort",() => reject(signal.reason));
+        });
       };
       advance();
     };
@@ -229,9 +234,11 @@ async function check() {
     assert.equal(await b.ask("results.length"),1);
     assert.equal(await b.ask("hasWriter()"),false);
     assert.deepEqual(await b.ask("requests"),[]);
-    await b.ask("cancelStall()");
+    await b.ask("interrupt()");
     for (let i = 0; i < 100 && await b.ask("results.length") < 2; i++) await pause(100);
-    assert.equal(await b.ask("results[1][2]"),"cancelled");
+    assert.deepEqual(await b.ask("results[1]"),[true,"automatic","updated",6]);
+    assert.deepEqual(await b.ask("mirrorReads"),["desktop.txt","desktop.wasm","desktop.wasm","desktop.assets"]);
+    assert.deepEqual(await b.ask("requests"),[]);
     await b.firstTab();
     // The second caller must finish before the first releases the lock.
     await b.ask("holdDesktop()");

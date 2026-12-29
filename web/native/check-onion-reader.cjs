@@ -51,7 +51,8 @@ async function test() {
     send(3);
     send(7);
     if (cut === "valid") assert.deepEqual(await bytes,utf8.encode("ab"));
-    else await assert.rejects(bytes);
+    else await assert.rejects(bytes,{name:["extra","redirect","long"].includes(cut) ? "DataError" :
+      ["lost","abort"].includes(cut) ? "AbortError" : "NetworkError"},cut);
     assert.equal(timeout,null);
     assert.equal(BigInt(closed),next);
   }
