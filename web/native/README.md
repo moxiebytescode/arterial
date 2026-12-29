@@ -85,8 +85,8 @@ last window to the dock, but Shift+Tab goes from one window to the next one and 
 and order from the controls that the browser gets. `desktop_rooms_tests.blood` does the same with four more models: a drag
 while the community or the size of the screen changes, the keyboard on a wide screen and on a phone, a phone's list of
 six communities, and what is said before joining. Each model has at least one broken copy that it catches. Other tests
-cover the layout, names and reach at six sizes, keys, edges, notices, which window is painted on top and the outline of the
-wallpaper. `web/window_places_tests.blood` holds the places to the models of `web/windows_tests.blood`.
+cover the layout, names and reach at six sizes, keys, edges, notices, which window is painted on top, and the outline of the
+wallpaper and its colors, which are opaque so that Canvas 2D and WebGPU show the same. `web/window_places_tests.blood` holds the places to the models of `web/windows_tests.blood`.
 
 ## Chat
 
