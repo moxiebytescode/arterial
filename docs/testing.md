@@ -48,7 +48,9 @@ blood=.toolchain/blood-0.0.24/blood
   through three releases is compared with every possible one. The migration model runs the real steps, and
   five broken ones are caught. `e2e/updates.blood` (`updates`, in Chrome and Firefox) replaces releases 1 to 4
   in an open page on a local website while another member writes. The page, draft, filter and connection must
-  stay. Seven of its lists are forged, old, damaged, wrong or without a way on. It lets a release fail in its
+  stay. With Files selected, both browsers follow all six transitions between desktop, portrait and landscape
+  in `e2e/filter_sizes.blood`. Files and All must stay within reach. Hiding the row must fail because All is
+  unreachable. Seven of its lists are forged, old, damaged, wrong or without a way on. It lets a release fail in its
   migration and while drawing, and opens the profile again. A Tor profile and an ordinary page must not ask.
   Copies of the page that reload, take any list or die with a release are caught. The keys are made for each
   run. `web/reveal_tests.blood` opens notifications about a message and a poll that an earlier filter hides,

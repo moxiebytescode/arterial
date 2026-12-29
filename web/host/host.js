@@ -246,7 +246,13 @@ setInterval(showTime, 15000);
 const mobileView = matchMedia("(max-width: 720px), (pointer: coarse) and (max-height: 500px)");
 function fitPhone() {
   const view = window.visualViewport, root = document.documentElement;
-  if (!view || !mobileView.matches || Math.abs(view.scale - 1) > .01) return;
+  if (!mobileView.matches) {
+    root.removeAttribute("data-short");
+    root.style.removeProperty("--visible-height");
+    root.style.removeProperty("--visible-top");
+    return;
+  }
+  if (!view || Math.abs(view.scale - 1) > .01) return;
   root.style.setProperty("--visible-height",view.height+"px");
   root.style.setProperty("--visible-top",Math.max(0,view.offsetTop)+"px");
   root.toggleAttribute("data-short",view.height < 520);
