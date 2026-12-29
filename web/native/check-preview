@@ -26,6 +26,26 @@ refused() {
   grep -q "$why" "$dir/log" && [ -z "$(ls "$dir" | grep '^new')" ]
 }
 
+# Exercise the opt-in preview first. Restore the ordinary build inputs below for the generation checks.
+# Only the public halves survive these pipes.
+for role in view desktop; do
+  openssl genpkey -algorithm ed25519 | openssl pkey -pubout >"$dir/$role.pub.pem"
+done
+view=$dir/view.pub.pem desktop=$dir/desktop.pub.pem
+set -- updates github "$view" desktop "$desktop"
+web/native/preview test "$@" "$dir/test.conf" "$dir/updates.html"
+refused "unexpected update" web/native/check-handoff "$dir/updates.html" "$dir/test.conf" ||
+  fail "an update preview passed as a page that never asks for updates"
+refused "unexpected update" web/native/check-handoff "$dir/updates.html" "$dir/test.conf" updates github "$desktop" desktop "$view" ||
+  fail "the preview trusted the other key for each role"
+refused "separate desktop" web/native/preview test updates github "$view" desktop "$view" "$dir/test.conf" "$dir/new.html" ||
+  fail "one key was enough for both roles"
+for edit in 's|/refs/tags/|/|' 's|img-src data:|img-src https: data:|' 's|/releases/|/other/|'; do
+  sed "$edit" "$dir/updates.html" >"$dir/broken.html"
+  refused "connect somewhere else" web/native/check-handoff "$dir/broken.html" "$dir/test.conf" "$@" ||
+    fail "a changed update policy passed"
+done
+
 web/native/bundle >/dev/null
 web/native/check-build
 before=$(cksum <build/native.html)
@@ -33,6 +53,8 @@ if grep -q 'id="network"' build/native.html; then fail "the page without a netwo
 web/native/preview test "$dir/test.conf" "$out"
 [ "$(cksum <build/native.html)" = "$before" ] || fail "a preview changed the page without a network"
 
+refused "unexpected update" web/native/check-handoff "$out" "$dir/test.conf" "$@" ||
+  fail "a page without updates passed as an update preview"
 check() { web/native/check-handoff "$1" "$dir/${2:-test.conf}"; }
 refused "no Tor client" check build/native.html || fail "a page without a network passed for a preview"
 broken() { # NAME WHY SED: a copy of the preview that must be refused
@@ -44,6 +66,7 @@ broken broker "knows an online broker" 's/^const introductionBroker = "";/const 
 broken "no network" "has no network" '/id="network"/d'
 broken "no client" "no Tor client" '/id="tor"/d'
 broken policy "connect somewhere else" 's/; connect-src /&wss:\/\/broker.example.org /'
+broken script "run another script" '/^const drawsScenes = true;$/G'
 broken drawing "may draw with WebGPU" '/^      if (!nativeLayers(/d'
 broken old "not the native page" 's/^const drawsScenes = true;/const drawsScenes = false;/'
 sed 's/9003/9004/' "$dir/test.conf" >"$dir/other.conf"
