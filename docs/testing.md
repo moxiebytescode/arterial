@@ -744,9 +744,9 @@ so there is no comparable full-suite baseline. Public Tor was outside this run.
 
 ### GitHub
 
-The job “Native preview” builds the native page with a made-up network, and runs its tests in Node
-and `web/native/check-pieces`, the pieces that have browser checks of their own.
-[native-ui-parity.md](native-ui-parity.md) says what the native page is checked for, and what not.
+**Native preview** builds a desktop with a synthetic network. It checks signed updates, GitHub responses, Wasm migration and browser rendering. The [workflow](../.github/workflows/checks.yml) runs these checks separately from the [native browser scenarios](native-ui-parity.md).
+
+The [generation check](../web/native/check-generation) builds two edited copies in a temporary directory. One changes visible behavior. The other renames a field in the live state. The build clears `BLOOD_DB` in that directory so the compiler reads the edited sources. Identical outputs fail the check before activation. See [the update tests](updates.md#run-the-proof) for the signing and recovery cases.
 
 Every run checks secrets, scripts, types, lint, both Blood test modes and both
 browsers. Blood verdict reuse is off. Main saves compiled artifacts, pull requests

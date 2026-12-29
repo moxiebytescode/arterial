@@ -267,7 +267,7 @@ These parts open the page that `web/native/bundle` made, as in `PAGE=build/nativ
 | `page-chat` | What is chosen in Chat and Files, and that a refused room is said once |
 | `page-text` | The title of Chat, a room and a message, after redraws and at several sizes with one and two pixels to one. Fault: the canvas of the words is hidden or cut away while the controls are still there |
 | `page-desk` | The bar, every launcher and the titles, while five windows open, move, hide, lie on each other and close. No WebGPU copies on the desktop before a successful trial. Fault: the canvas of the words is cut away |
-| `page-size` | The bar and the dock follow the window without another touch |
+| `page-size` | The gate scrolls to the password controls at the initial browser size. After creation, the bar and dock follow the window without another touch |
 | `page-side` | The member’s menu, Notifications, Help, Pulse and Settings open, are laid out and go away |
 
 | `page-directory` | Two people in two tabs list themselves and take themselves off, the creator makes an admin and undoes it, thinks again at the question, and both come back after a reload. The walk takes every step of a model from every state. Faults: a canvas that does not hear of the other tab, and names that say the opposite |
