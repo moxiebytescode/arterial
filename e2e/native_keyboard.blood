@@ -1,0 +1,325 @@
+/// Apps on the canvas for somebody without a mouse, in a wide window and in one of 320 × 240, and the direction in which
+/// an app's words are written. The real evaluator runs a program that moves its own buttons, takes one away and fails.
+namespace arterial.e2e.native_keyboard
+
+/// Where Tab stops, in this order. `End` is the button called Stop.
+@derive(Copy, Eq, Hash, Show)
+enum Spot { Score, Source, Run, End, Reset, Move, Vanish, Fail }
+@derive(Copy, Eq, Show)
+enum Key { Tab, Back, Enter }
+const KEYS: [Key; 3] = [.Tab, .Back, .Enter]
+
+/// `at` has the keyboard. `shape` is what the program draws, if it runs: at 1 a long text pushes its buttons to another
+/// line and Vanish is there. `failed`: the last press ended in an overflow, and what was drawn before is still there.
+@derive(Copy, Eq, Hash, Show)
+struct Desk { at: Spot, ran: bool, shape: Option<u64>, failed: bool }
+const START: Desk = Desk { at: .Source, ran: false, shape: .None, failed: false }
+
+fn stops(s: Desk) -> Vec<Spot> {
+    let out: Vec<Spot> = [.Score, .Source, .Run]
+    if s.shape.is_some() { out.push(.End) }
+    if s.ran { out.push(.Reset) }
+    if s.shape is .Some(n) { out.push(.Move); if n == 1 { out.push(.Vanish) }; out.push(.Fail) }
+    out
+}
+
+/// `low`: the output has no room for a failure above the app, so the failure takes the place of the button.
+fn after(s: Desk, k: Key, low: bool) -> Option<Desk> {
+    let all = stops(s)
+    let i: u64 = 0
+    while all[i] != s.at { i += 1 }
+    match k {
+        // Tab leaves the editor as it leaves everything else, and writes nothing there.
+        .Tab => if i + 1 < all.len() { .Some(Desk { at: all[i + 1], ..s }) } else { .None }
+        .Back => if i > 0 { .Some(Desk { at: all[i - 1], ..s }) } else { .None }
+        .Enter => match s.at {
+            .Score | .Source => .None
+            .Run | .Reset => .Some(Desk { ran: true, shape: .Some(0), failed: false, ..s })
+            // A button that is off or gone hands the keyboard to Run.
+            .End => .Some(Desk { at: .Run, shape: .None, failed: false, ..s })
+            .Move => .Some(Desk { shape: .Some(if s.shape == .Some(0) { 1 } else { 0 }), failed: false, ..s })
+            .Vanish => .Some(Desk { at: .Run, shape: .Some(2), failed: false, ..s })
+            .Fail => .Some(Desk { at: if low { .Run } else { .Fail }, failed: true, ..s })
+        }
+    }
+}
+
+@derive(Copy)
+struct Typing { low: bool }
+impl verify.Named<Key> for Typing { fn action_name(_m: Self, k: Key) -> str { "$k" } }
+impl verify.Model<Desk, Key> for Typing {
+    fn init(_m: Self, mut out: Vec<Desk>) { out.push(START) }
+    fn actions(m: Self, s: Desk, mut out: Vec<Key>) { for k in KEYS { if after(s, k, m.low).is_some() { out.push(k) } } }
+    fn step(m: Self, s: Desk, k: Key) -> Option<Desk> { after(s, k, m.low) }
+}
+
+/// A failure changes no order, so there Tab is only the way to the next button.
+fn told_apart(s: Desk, k: Key) -> bool { k is .Enter || !s.failed }
+
+/// Every key that tells something in every state, each by the shortest way to one not pressed yet.
+fn tour(low: bool) -> Vec<Key> {
+    let out: Vec<Key> = []
+    let taken: Vec<(Desk, Key)> = []
+    let s = START
+    loop {
+        let known: Vec<(Desk, Vec<Key>)> = [(s, [])]
+        let i = 0u64
+        let found: Option<Vec<Key>> = .None
+        while found.is_none() && i < known.len() {
+            let (at, way) = known[i].clone()
+            for k in KEYS {
+                let .Some(next) = after(at, k, low) else { continue }
+                let more = way.clone()
+                more.push(k)
+                if told_apart(at, k) && !taken.contains((at, k)) { found = .Some(move more); break }
+                if !known.any({ x => x.0 == next }) { known.push((next, move more)) }
+            }
+            i += 1
+        }
+        let .Some(way) = found else { return out }
+        for k in way {
+            if !taken.contains((s, k)) { taken.push((s, k)) }
+            out.push(k)
+            s = after(s, k, low) ?? s
+        }
+    }
+}
+
+test "the tour covers Enter everywhere and both Tab directions before failures, and the keyboard is never on something that is off or gone" {
+    for low in [false, true] {
+        let m = Typing { low }
+        let space = verify.spec<Typing, Desk, Key>(m).explore(.{ name: "keys in Apps", deadlock: true })
+        let taken: Vec<(Desk, Key)> = []
+        let s = START
+        for k in tour(low) {
+            if !taken.contains((s, k)) { taken.push((s, k)) }
+            s = after(s, k, low) ?? s
+            assert stops(s).contains(s.at)
+        }
+        // Counted apart from the tour: the edges of the space without those that Tab and Back make after a failure.
+        let left: u64 = 0
+        let known: Vec<Desk> = [START]
+        let i: u64 = 0
+        while i < known.len() {
+            let from = known[i]
+            for k in KEYS { if after(from, k, low) is .Some(to) {
+                if from.failed && !(k is .Enter) { left += 1 }
+                if !known.contains(to) { known.push(to) }
+            } }
+            i += 1
+        }
+        assert taken.filter({ t => told_apart(t.0, t.1) }).len() + left == space.generated_edges()
+    }
+}
+
+/// `mark` is a number that only this run knows. The source has real tabs, which the editor must keep.
+fn program(mark: u64) -> str {
+    r#"fn app(state: u64, event: u64) -> u64 {
+~let next = state
+~if event == 1u64 { next = if state == 0u64 { 1u64 } else { 0u64 } }
+~if event == 2u64 { next = 2u64 }
+~if event == 3u64 { next = state - 1000u64 }
+~ui.heading("Tides MARK")
+~ui.row()
+~if next == 1u64 { ui.text("So many words that no button has any room left beside them in this window, however wide it is, and a few more") }
+~ui.button("Move", 1u64)
+~if next == 1u64 { ui.button("Vanish", 2u64) }
+~ui.button("Fail", 3u64)
+~ui.end()
+~ui.text("Shape")
+~ui.number(next + MARKu64)
+~next
+}
+"#.replace("~", "\t").replace("MARK", "$mark")
+}
+
+const FIELD: str = "Blood source, My app"
+fn named(s: Spot) -> str {
+    match s { .Score => "Score", .Source => FIELD, .Run => "Run", .End => "Stop", .Reset => "Reset", .Move => "Move", .Vanish => "Vanish", .Fail => "Fail" }
+}
+
+fn problem(b: arterial.e2e.Browser, what: str) -> arterial.e2e.Problem { arterial.e2e.Problem { what: "${b.name}: $what" } }
+
+/// Opens Apps from the desktop and puts a program in the place of the one that is there.
+fn begin(mut b: arterial.e2e.Browser, text: str, low: bool = false) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let app = arterial.e2e.native.controls(mut b)?.find({ c => c.kind == "button" && (c.name == "Apps" || c.name.starts_with("Apps,")) }) ?? fail problem(b, "nothing opens Apps")
+    arterial.e2e.native.click(mut b, app.name)?
+    let _ = arterial.e2e.native.usable(mut b, "button", "My app")?
+    // Only the upper lines of the editor are there at first, so the wheel brings the rest.
+    if low { arterial.e2e.native.wheel(mut b, (300, 104), 40)?; b.idle(200)? }
+    arterial.e2e.native.click(mut b, FIELD, "", "field")?
+    arterial.e2e.native.press(mut b, "a", false, true)?
+    arterial.e2e.native.paste(mut b, text)?
+    arterial.e2e.native.holds(mut b, FIELD, text)?
+}
+
+fn has(words: Vec<arterial.e2e.native.Words>, text: str) -> bool { words.any({ w => w.text.contains(text) }) }
+
+/// Whether somebody sees all that a state promises: the reason of a failure, and otherwise what the program draws. A low
+/// window has one line of room below its buttons. After a start that is the heading, and later whatever is there.
+priv fn read_right(words: Vec<arterial.e2e.native.Words>, mark: u64, s: Desk, low: bool, began: bool) -> bool {
+    if has(words, "Your app stopped by itself.") != s.failed { return false }
+    match s.shape {
+        .Some(n) => low && (s.failed || !began) || low && has(words, "Tides $mark") || !low && has(words, "Tides $mark") && has(words, "${mark + n}")
+        .None => !has(words, "Tides $mark")
+    }
+}
+
+/// What is wrong with the keyboard or the window, or nothing. An answer of the evaluator takes a moment.
+priv fn settles(mut b: arterial.e2e.Browser, mark: u64, s: Desk, low: bool, look: bool, began: bool) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let until = std.sys.Clock.now() + 20_000_000_000
+    let good: u64 = 0
+    loop {
+        let wrong = ""
+        let on = arterial.e2e.native.focus(mut b)?
+        let name = if on is .Some(f) { f.name.clone() } else { "nothing" }
+        if name != named(s.at) { wrong = "the keyboard is on $name and not on ${named(s.at)}" }
+        else if s.at is .Source && on is .Some(f) && f.value != program(mark) { wrong = "the source is another one" }
+        else {
+            let c = arterial.e2e.native.control(mut b, if s.at is .Source { "field" } else { "button" }, name)?
+            if !(c is .Some(x) && x.inside && x.free) { wrong = "$name has the keyboard and is out of view" }
+            else if look && !read_right(arterial.e2e.native.read(mut b)?, mark, s, low, began) { wrong = "the window does not show it" }
+        }
+        good = if wrong == "" { good + 1 } else { 0 }
+        // Twice, so that nothing takes the keyboard away right after.
+        if good == 2 || wrong != "" && std.sys.Clock.now() > until { return wrong }
+        b.idle(40)?
+    }
+}
+
+/// Goes the whole tour with real keys. Where the page first differs from the model, or nothing.
+fn walk(mut b: arterial.e2e.Browser, low: bool) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let mark = 1000 + std.sys.Clock.now() / 1000 % 8900
+    if low { arterial.e2e.native.resize(mut b, 320, 240)? }
+    let opened = try begin(mut b, program(mark), low)
+    if opened.err() is .Some(arterial.e2e.Problem { what }) { return "Apps does not open: $what" }
+    let s = START
+    let framed: Vec<Spot> = []
+    for k in tour(low) {
+        let from = named(s.at)
+        let begins = s.at is .Run | .Reset
+        s = after(s, k, low) ?? s
+        // The first time that Tab comes to a control, its frame has to appear as well.
+        if k is .Tab && !framed.contains(s.at) {
+            framed.push(s.at)
+            if !arterial.e2e.native.tab(mut b)? && settles(mut b, mark, s, low, false, false)? == "" { return "Tab on $from: no frame around ${named(s.at)}" }
+        } else { arterial.e2e.native.press(mut b, if k is .Enter { "Enter" } else { "Tab" }, k is .Back)? }
+        let wrong = settles(mut b, mark, s, low, k is .Enter, begins)?
+        if wrong != "" { return "${if k is .Back { "Shift+Tab" } else { "$k".replace("Key.", "") }} on $from: $wrong" }
+    }
+    ""
+}
+
+/// Letters that reach high, and after them dots, which stay low. Dots have no direction of their own, so they stand on
+/// the side where the text ends: that shows in the picture which way it was written.
+const DOTS: str = ".........."
+const WRITTEN: [(str, str); 6] = [("heading", "\u{5d1}\u{5d3}\u{5d4}"), ("text", "1 \u{5d1}\u{5d3}\u{5d4}"), ("text", "\u{627}\u{644}\u{627}\u{644}"), ("text", "Bed \u{5d1}\u{5d3}\u{5d4}"), ("text", "\u{5d1}\u{5d3}\u{5d4} Bed"), ("button", "\u{5d3}\u{5d4}\u{5d1}")]
+/// So long that they break in any window here.
+const LONG_RIGHT: str = "\u{5d1}\u{5d3}\u{5d4}\u{5d1}"
+const LONG_LEFT: str = "Beds"
+const TIMES: u64 = 60
+
+/// The rule of `dir=auto`, letter by letter: the first one that has a direction decides.
+fn from_right(text: str) -> bool {
+    for c in text.chars() {
+        let n = c
+        if n >= 0x590 && n <= 0x8ff { return true }
+        if (n | 32) >= 97 && (n | 32) <= 122 { return false }
+    }
+    false
+}
+
+fn writing() -> str {
+    let out = "fn app(state: u64, event: u64) -> u64 {\n"
+    for (kind, text) in WRITTEN { out.push("    ui.$kind(\"$text$DOTS\"${if kind == "button" { ", 1u64" } else { "" }})\n") }
+    for word in [LONG_RIGHT, LONG_LEFT] { out.push("    ui.text(\"${std.text.join([word.clone() for _ in 0..TIMES], " ")}\")\n") }
+    out.push("    state\n}\n")
+    out
+}
+
+/// What a line looks like: whether something reaches high at its left end and at its right end.
+@derive(Copy, Eq, Show)
+struct Ends { left: bool, right: bool }
+fn want(text: str) -> Ends { let r = from_right(text); Ends { left: !r, right: r } }
+
+fn bare(text: str) -> str { text.replace("\u{2067}", "").replace("\u{2069}", "") }
+
+fn side(w: arterial.e2e.native.Words, right: bool) -> f64 { if right { w.x + w.w } else { w.x } }
+/// The lines of a text of one word again and again. All of them have to begin at the same side.
+fn aligned(lines: Vec<arterial.e2e.native.Words>, right: bool) -> bool {
+    if lines.len() < 2 { return false }
+    lines.all({ w => (side(w, right) - side(lines[0], right)).abs() < 3.0 })
+}
+
+priv fn line(x: f64, w: f64) -> arterial.e2e.native.Words { arterial.e2e.native.Words { text: "", x, y: 0.0, w, h: 10.0, ink: "", cut: 0.0 } }
+test "the first letter decides, and lines that begin at the other side are found" {
+    assert WRITTEN.to_vec().map({ x => from_right(x.1) }) == [true, true, true, false, true, true].to_vec()
+    let left = [line(10.0, 90.0), line(10.0, 60.0)].to_vec()
+    let right = [line(10.0, 90.0), line(40.0, 60.0)].to_vec()
+    assert aligned(left, false) && aligned(right, true) && !aligned(left, true) && !aligned(right, false)
+}
+
+/// Some fonts leave space at either end of a measured line. Start at the first ink in
+/// the picture on each side, then look for letters above the dots in the outer quarter.
+fn high(mut b: arterial.e2e.Browser, w: arterial.e2e.native.Words, right: bool) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.eval("(() => {
+        const y = ${w.y}, h = ${w.h}, drawn = (x, w, height) => nativeProbe.drawnIn({x, y, w, h:height})
+        let left = ${w.x}, end = left + ${w.w}
+        while (left < end && !drawn(left, 2, h)) left++
+        while (end > left && !drawn(end - 2, 2, h)) end--
+        const width = (end - left) / 4
+        return width > 0 && drawn($right ? end - width : left, width, h * 0.45)
+    })()")?.as_bool() ?? false
+}
+
+/// Compares the picture of every text with the rule. The first that is written the other way, or nothing.
+fn compare(mut b: arterial.e2e.Browser) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    begin(mut b, writing())?
+    arterial.e2e.native.click(mut b, "Run")?
+    arterial.e2e.native.usable(mut b, "button", "${WRITTEN[5].1}$DOTS")?
+    b.idle(300)?
+    let words = arterial.e2e.native.read(mut b)?
+    for (kind, text) in WRITTEN {
+        let .Some(w) = words.find({ w => bare(w.text) == "$text$DOTS" }) else { return "nobody can read the $kind $text" }
+        let got = Ends { left: high(mut b, w, false)?, right: high(mut b, w, true)? }
+        if got != want(text) { return "the $kind $text is written the wrong way" }
+    }
+    for word in [LONG_RIGHT, LONG_LEFT] {
+        if !aligned(words.filter({ w => bare(w.text).split(" ").len() > 3 && bare(w.text).split(" ").all({ x => x == word }) }), from_right(word)) { return "the lines of $word begin at the wrong side" }
+    }
+    ""
+}
+
+/// Mistakes in the page: Tab that stays in the editor, a page that never moves the keyboard by itself, and text that
+/// is always written from the left, and a page that does not know how low its window is. Each names the part it is for and where that has to notice.
+pub const FAULTS: [(str, str, str, str, str); 4] = [
+    ("page-keyboard", "trapped", "if (e.key === 'Tab' || e.isComposing", "if (e.key === 'Tab' && isField(e.target)) { e.preventDefault(); return 0 }\n  if (e.key === 'Tab' || e.isComposing", "Tab on $FIELD: the keyboard is on $FIELD and not on Run")
+    ("page-keyboard", "lost", "          el.focus({ preventScroll: true })\n", "", "the keyboard is on nothing")
+    ("page-keyboard-low", "tall", "const nextH = fixedHeight || posFinite(surface.clientHeight)\n", "const nextH = Math.max(480, posFinite(surface.clientHeight))\n", "the button Apps is Finding.Outside")
+    ("page-direction", "flat", "const { text, face, size, scaleY = 1, align, ink: fill, x, y, w, h, bounds, radii } = r", "const { text: marked, face, size, scaleY = 1, align, ink: fill, x, y, w, h, bounds, radii } = r\n  const text = marked.replace(/[\\u2066-\\u2069]/g, '')", "is written the wrong way")
+]
+pub const PARTS: [str; 3] = ["page-keyboard", "page-keyboard-low", "page-direction"]
+
+/// Whether a part is one of these or a broken copy.
+pub fn is_part(part: str) -> bool { PARTS.to_vec().contains(part) || FAULTS.to_vec().any({ f => "${f.0}-${f.1}" == part }) }
+
+/// Puts the copy that a part is about in the place of the page, before it is opened.
+pub fn prepare(page: str, part: str) needs { std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let source = arterial.e2e.rules.any_script(std.text.from_utf8_lossy(std.sys.Fs.read(page)?))?
+    for (of, name, old, new, _) in FAULTS { if "$of-$name" == part { source = arterial.e2e.rules.swap(source, old, new)? } }
+    std.sys.Fs.write(page, std.bytes.of_str(source))?
+}
+
+pub fn judge(mut b: arterial.e2e.Browser, part: str) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let got = if part.starts_with("page-direction") { compare(mut b)? } else { walk(mut b, part.starts_with("page-keyboard-low"))? }
+    for (of, name, _, _, end) in FAULTS { if "$of-$name" == part {
+        if !got.contains(end) { fail problem(b, "the $name copy: expected “$end” and got “$got”") }
+        return "the $name copy is caught: $got"
+    } }
+    if got != "" { fail problem(b, got) }
+    match part {
+        "page-direction" => "an app's words are written in their own direction"
+        "page-keyboard" => "every key of the model does what it says in Apps, and Tab leaves the source alone"
+        _ => "the same is true in a window of 320 × 240"
+    }
+}

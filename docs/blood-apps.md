@@ -117,6 +117,13 @@ goes if its button is gone, off or moved. It needs no warning before a change, b
 at any time. A window with less than 300 for the output scrolls a failure and the output as one, and there the focus goes
 to **Run** after a failed press.
 
+A page of 320 × 240 leaves less than 90 for the inside of the window. Below 240 the editor and the output are one page
+that scrolls, with room for a few lines in the editor. `Pane.reveal` is called after every drawing too, before
+`follow`. There a start or a failure leads to the buttons with the output right below them, and a window that opens
+begins at the editor. If it returns true, the page is drawn again. Every size has the same groups, because `ui` drops
+the focus when a group becomes one of another kind. In a low window no group but the scrolling ones cuts anything off,
+or Tab could not go there.
+
 #### The window by itself
 
 These tests run no program. The answers of the evaluator are written by hand, by the rules of its format.
@@ -128,7 +135,7 @@ The tests press and scroll a real `ui.web.Surface` without a browser, and replay
 | `Placing` | Where every text, heading, number and button stands and how large it is, for all sequences of up to 5 groups and texts, and of up to 3 with every kind | Rows drawn as columns, lines that never break, parts of a row that stand a point off, and a heading, a number or a button drawn as text |
 | `Playing` | What the window shows and asks for after every button, example, edit and answer, and which reason it gives for each way a call can end | A Stop that nothing hears, a Run of the example instead of the draft, drafts that mix, an example too far, a window that is not drawn again, a late answer that counts, one reason for all |
 | `Scrolling` | That each failure begins at its reason, a start at the top, and that the app is where it was after a failure, in a tall and a low window | Failures that share a place, a press that loses the place, a start that is taken for a press |
-| `Focusing` | Which button has the focus after every press, answer, failure, stop and change of size, in a wide, a narrow and a low window, and that nobody takes it back from the editor or from a press beside everything | A focus nobody moves, the wrong one of two buttons with the same number, no way on from a button that is gone, a button that a failure pushed out of view, a focus that is taken back |
+| `Focusing` | Which button has the focus after every press, answer, failure, stop and change of size, in a wide, a narrow and a low window and in one too low for both, and that nobody takes it back from the editor or from a press beside everything | A focus nobody moves, the wrong one of two buttons with the same number, no way on from a button that is gone, a button that a failure pushed out of view, a focus that is taken back, a low window that leads nowhere |
 
 They do not show that a browser moves its focus, reads the window aloud or scrolls it by touch, or that any program runs.
 
@@ -165,4 +172,28 @@ that mistake:
 Only a pass on a page as built, without other changes, counts. On 29 December 2026 `page-evaluator` passed that way in
 Chrome and Firefox, on the canvas page built from `ba286d9`, whose SHA-256 starts with `31c1f3c8`. All five broken
 copies of that page were caught in both browsers. An earlier build, `974d28f`, stopped the check before Apps opened,
-because the buttons of the gate could not be seen. `web/check` does not start this check yet.
+because the buttons of the gate could not be seen.
+
+#### The keyboard, a low window and the direction of text
+
+[`e2e/native_keyboard.blood`](../e2e/native_keyboard.blood) uses the mouse to open the editor and then drives it by keyboard. Its program pushes its own
+buttons to another line, takes one away and fails on purpose. The model `Typing` says which control has the keyboard
+after Tab, Shift+Tab and Enter. The walk covers Enter in every applicable state and both directions of Tab before
+a failure. After each key the expected control must be in view and keep the keyboard. Tab leaves the editor like any other control and writes nothing, and the tabs in the source stay.
+The texts of a second program are compared with the picture: their first letter decides on which side they begin, as
+with `dir=auto`.
+
+| Part | The page, or the copy |
+| --- | --- |
+| `page-keyboard` | as it is, in a wide window |
+| `page-keyboard-low` | as it is, 320 × 240 |
+| `page-direction` | as it is, with Hebrew, Arabic, Latin and mixed texts |
+| `page-keyboard-trapped` | keeps Tab in the editor |
+| `page-keyboard-lost` | never moves the keyboard by itself |
+| `page-keyboard-low-tall` | does not know how low its window is |
+| `page-direction-flat` | writes everything from the left |
+
+On 29 December 2026 the wide walk and the trapped and lost copies passed in Chrome and Firefox on `b77fb7b` with
+the first scrolling change (SHA-256 beginning `e1bbbe70`). On the same base with unclipped groups (`014bc0b3`),
+Chrome passed the low walk and direction check. Both browsers caught the tall and flat copies. Firefox lost focus
+when a button disappeared below the fold, and its measurement of mixed text disagreed with the picture.

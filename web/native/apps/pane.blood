@@ -12,6 +12,10 @@ pub struct Pane {
     held: Option<(Spot, ui.Id)> = .None
     /// The node of `view`, as last found.
     root: Option<ui.Id> = .None
+    /// The output that `reveal` last led to, or nothing while the window is not drawn.
+    led: str = ""
+    /// Whether the window was one page then.
+    close: bool = false
 }
 
 pub fn Pane.new() -> Pane { Pane { drafts: [arterial.native.input.Area.new(source) for (_, _, source) in arterial.web.SAMPLES] } }
@@ -40,14 +44,19 @@ pub fn Pane.hear(mut p: Pane, w: arterial.web.Workshop, move m: Msg) -> Option<(
 
 /// Where the parts go in a window of this size. Below `BESIDE` the source is above the output.
 @derive(Copy)
-priv struct Bench { beside: bool, source: ui.Size, stage: ui.Size }
+priv struct Bench { beside: bool, close: bool = false, source: ui.Size, stage: ui.Size }
 priv const BESIDE: f32 = 640.0
 priv const EDGE: f32 = arterial.native.look.GROUP
 priv const ROUND_OUTPUT: f32 = arterial.native.look.THREAD
 /// Lower than this, the source has no room for words around the editor.
 priv const ROOMY: f32 = 260.0
+/// Lower than this, the editor and the output have no room below each other. The whole inside scrolls as one, as on a
+/// phone on its side, and the editor keeps `LINES` for itself.
+priv const CLOSE: f32 = 240.0
+priv const LINES: f32 = 120.0
 
 priv fn bench(size: ui.Size) -> Bench {
+    if size.h < CLOSE { return Bench { beside: false, close: true, source: ui.Size { w: size.w, h: LINES }, stage: size } }
     if size.w > BESIDE {
         let half = std.f32.floor(size.w / 2.0)
         return Bench { beside: true, source: ui.Size { w: half, h: size.h }, stage: ui.Size { w: size.w - half, h: size.h } }
@@ -60,13 +69,19 @@ priv fn bench(size: ui.Size) -> Bench {
 pub fn view(p: Pane, w: arterial.web.Workshop, mut v: ui.View<Msg>, size: ui.Size, phone: bool) {
     let at = bench(size)
     let box = ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }
-    let g = if at.beside { v.open_row("apps", box) } else { v.open_col("apps", box) }
-    source(p, w, mut v, at, phone)
-    stage(p, w, mut v, at.stage)
-    v.end(move g)
+    // The same groups in every size. `ui` takes what is in another kind of group for something new, and the focus with it.
+    v.scroll("apps", box) { mut v =>
+        let inner = ui.Box { w: .Fixed(size.w), h: if at.close { .Hug } else { .Fixed(size.h) } }
+        let g = if at.beside { v.open_row("both", inner) } else { v.open_col("both", inner) }
+        source(p, w, mut v, at, phone)
+        stage(p, w, mut v, at)
+        v.end(move g)
+    }
 }
 
-priv fn ground<Msg>(mut v: ui.View<Msg>, paint: arterial.native.look.Paint) -> ui.StyleId { v.style(ui.Style { bg: .Some(paint.color()), clip_children: true }) }
+/// With `whole` nothing in it is cut off. What is scrolled away can then still be reached with Tab: `input` offers what a
+/// scroll area hides, and not what another group cuts off.
+priv fn ground<Msg>(mut v: ui.View<Msg>, paint: arterial.native.look.Paint, whole: bool = false) -> ui.StyleId { v.style(ui.Style { bg: .Some(paint.color()), clip_children: !whole }) }
 priv fn line<Msg>(mut v: ui.View<Msg>, key: str, w: ui.Sizing, h: ui.Sizing) {
     let style = ground(mut v, .Line)
     v.row(key, ui.Box { w, h, style }) { mut _v => }
@@ -92,12 +107,12 @@ priv fn wrapped(mut v: ui.View<Msg>, key: str, widths: Vec<f32>, gap: f32, width
 priv fn source(p: Pane, w: arterial.web.Workshop, mut v: ui.View<Msg>, at: Bench, phone: bool) {
     let size = at.source
     let roomy = size.h >= ROOMY
-    let side = ground(mut v, .Side)
+    let side = ground(mut v, .Side, at.close)
     let inside = size.w - 2.0 * EDGE
     let chosen = w.chosen()
-    let pane = ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style: side }
+    let pane = ui.Box { w: .Fixed(size.w), h: if at.close { .Hug } else { .Fixed(size.h) }, style: side }
     let g = if at.beside { v.open_row("source", pane) } else { v.open_col("source", pane) }
-    v.col("parts", ui.Box { h: .Fill, gap: 6.0, pad: ui.Insets.xy(EDGE, if roomy { arterial.native.look.TOOLS } else { arterial.native.look.TIGHT }) }) { mut v =>
+    v.col("parts", ui.Box { h: if at.close { .Hug } else { .Fill }, gap: 6.0, pad: ui.Insets.xy(EDGE, if roomy { arterial.native.look.TOOLS } else { arterial.native.look.TIGHT }) }) { mut v =>
         let names = [name.clone() for (_, name, _) in arterial.web.SAMPLES]
         wrapped(mut v, "samples", [button_width(n, tab(false)) for n in names], 2.0, inside) { mut v, i =>
             arterial.native.look.button(mut v, "sample-$i", names[i], tab(i == chosen), .Choose(i))
@@ -105,7 +120,7 @@ priv fn source(p: Pane, w: arterial.web.Workshop, mut v: ui.View<Msg>, at: Bench
         if roomy { arterial.native.look.words(mut v, "label", "Blood source", .Small, .Soft) }
         let style = v.style(arterial.native.look.field_on(.Code, phone))
         // Another key for each draft, so that each keeps its place.
-        p.drafts[chosen].view(mut v, "app-source-$chosen", "Blood source, ${names[chosen]}", arterial.native.input.How { spec: ui.FieldSpec { w: .Fill, h: .Fill, style }, wraps: false }, { move change => Msg.Edit { draft: chosen, change: move change } })
+        p.drafts[chosen].view(mut v, "app-source-$chosen", "Blood source, ${names[chosen]}", arterial.native.input.How { spec: ui.FieldSpec { w: .Fill, h: if at.close { .Fixed(LINES) } else { .Fill }, style }, wraps: false }, { move change => Msg.Edit { draft: chosen, change: move change } })
         if roomy { arterial.native.look.para(mut v, "kept", "Not saved. Copy what you want to keep.", .Small, .Soft, inside) }
     }
     line(mut v, "edge", if at.beside { .Fixed(1.0) } else { .Fill }, if at.beside { .Fill } else { .Fixed(1.0) })
@@ -141,9 +156,11 @@ priv fn words_below(w: arterial.web.Workshop, size: ui.Size) -> bool {
 
 /// The head stays in view, so that a failed press is seen wherever the output is scrolled to. In a low window the
 /// output begins with the failure instead, and at the top.
-priv fn stage(p: Pane, w: arterial.web.Workshop, mut v: ui.View<Msg>, size: ui.Size) {
-    let style = ground(mut v, .Panel)
-    v.col("stage", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h), style }) { mut v =>
+priv fn stage(p: Pane, w: arterial.web.Workshop, mut v: ui.View<Msg>, at: Bench) {
+    let (size, close) = (at.stage, at.close)
+    let style = ground(mut v, .Panel, close)
+    // In one page with the editor it is at least as high as the window, so that it can begin at the top.
+    v.col("stage", ui.Box { w: .Fixed(size.w), h: if close { .Hug } else { .Fixed(size.h) }, min_h: if close { size.h } else { 0.0 }, style }) { mut v =>
         head(w, mut v, size)
         if size.h >= LOW { if w.failure() is .Some((trouble, remarks)) {
             // At most two fifths of the height, and the rest by scrolling. Each failure begins at its reason.
@@ -151,7 +168,7 @@ priv fn stage(p: Pane, w: arterial.web.Workshop, mut v: ui.View<Msg>, size: ui.S
                 failure(mut v, trouble, remarks, size.w - 2.0 * arterial.native.look.TOOLS)
             }
         } }
-        output(p, w, mut v, size)
+        output(p, w, mut v, at)
     }
 }
 
@@ -197,18 +214,23 @@ priv fn output_key(p: Pane, w: arterial.web.Workshop, size: ui.Size) -> str {
     if size.h < LOW && w.failure().is_some() { "output-${p.runs}-failed-${p.presses}" } else { "output-${p.runs}" }
 }
 
-priv fn output(p: Pane, w: arterial.web.Workshop, mut v: ui.View<Msg>, size: ui.Size) {
+priv fn output(p: Pane, w: arterial.web.Workshop, mut v: ui.View<Msg>, at: Bench) {
+    let size = at.stage
     let low = size.h < LOW
     let pad = if low { ui.Insets.xy(ROUND_OUTPUT, arterial.native.look.RELATED) } else { ui.Insets.all(ROUND_OUTPUT) }
-    v.scroll(output_key(p, w, size), ui.Box { h: .Fill, gap: GAP, pad }) { mut v =>
-        let inside = output_width(size)
-        if words_below(w, size) { words(w, mut v) }
-        if low { if w.failure() is .Some((trouble, remarks)) { failure(mut v, trouble, remarks, inside) } }
-        match w.drawn() {
-            .Some(nodes) => draw(nodes, inside, mut v, { event => Msg.Press(event) })
-            .None => if w.stage is .Idle | .Stopped { arterial.native.look.para(mut v, "empty", "Press Run to see your app here.", .Body, .Soft, inside) }
-        }
+    let key = output_key(p, w, size)
+    let g = v.open_scroll(key, ui.Box { h: if at.close { .Hug } else { .Fill }, gap: GAP, pad })
+    let inside = output_width(size)
+    let below = words_below(w, size)
+    // With one line of room below the buttons, that line is the reason.
+    if below && !(at.close && w.failure().is_some()) { words(w, mut v); below = false }
+    if low { if w.failure() is .Some((trouble, remarks)) { failure(mut v, trouble, remarks, inside) } }
+    if below { words(w, mut v) }
+    match w.drawn() {
+        .Some(nodes) => draw(nodes, inside, mut v, { event => Msg.Press(event) })
+        .None => if w.stage is .Idle | .Stopped { arterial.native.look.para(mut v, "empty", "Press Run to see your app here.", .Body, .Soft, inside) }
     }
+    v.end(move g)
 }
 
 /// A button that can have the focus. A native identity follows from all the groups around a node, so it changes when a
@@ -219,7 +241,7 @@ pub enum Spot { Tool(u64), Drawn { event: u64, twin: u64 } }
 /// Every button that can be pressed now, with its identity. `root` is the outermost node of `view`.
 priv fn spots(p: Pane, w: arterial.web.Workshop, size: ui.Size, root: ui.Id) -> Vec<(Spot, ui.Id)> {
     let out: Vec<(Spot, ui.Id)> = []
-    let stage = root.child("stage")
+    let stage = root.child("both").child("stage")
     let width = bench(size).stage.w
     let lines = lines_of(head_widths(w), arterial.native.look.RELATED, width - 2.0 * EDGE)
     for n in 0..lines.len() {
@@ -255,7 +277,47 @@ priv fn landing(p: Pane, w: arterial.web.Workshop, size: ui.Size, root: ui.Id, h
 }
 
 /// Whether this is the outermost node of `view`. What it is in need not be a node: `v.scope` makes none.
-priv fn is_root(tree: ui.engine.Decl, id: ui.Id) -> bool { tree.find(id.child("stage")) is .Some(_) && tree.find(id.child("source").child("parts").child("samples")) is .Some(_) }
+priv fn is_root(tree: ui.engine.Decl, id: ui.Id) -> bool { tree.find(id.child("both").child("stage")) is .Some(_) && tree.find(id.child("both").child("source").child("parts").child("samples")) is .Some(_) }
+
+priv fn find_root(p: Pane, tree: ui.engine.Decl) -> Option<ui.Id> {
+    if p.root is .Some(id) && is_root(tree, id) { return .Some(id) }
+    for id in tree.id { if is_root(tree, id) { return .Some(id) } }
+    .None
+}
+
+/// Call it after every drawing, before `follow`. In a window where the editor and the output are one page, a start and a
+/// failure lead to the buttons with the output below them, and a window that opens begins at the editor. One that just
+/// became so low shows the button that has the focus. After that it is scrolled by hand. If it returns
+/// true, draw again before `follow` and before the picture goes out.
+pub fn Pane.reveal<M>(mut p: Pane, w: arterial.web.Workshop, mut scene: ui.Scene<M>) -> bool {
+    p.root = find_root(p, scene.slab.v.decl)
+    let .Some(root) = p.root else { p.led = ""; return false }
+    let .Some(at) = scene.rect_of(root) else { return false }
+    let size = ui.Size { w: at.w, h: at.h }
+    let key = output_key(p, w, bench(size).stage)
+    let was = std.mem.replace(mut p.led, key.clone())
+    let close = bench(size).close
+    let fell = !std.mem.replace(mut p.close, close) && close && was != ""
+    if !close { return false }
+    // A disappearing button can leave Run far above the viewport. Bring it back before
+    // the browser loses the old button, while the desktop still owns the focus.
+    let gone = false
+    if p.held is .Some((spot, id)) && scene.slab.v.decl.find(id).is_none() && (scene.focused().is_none() || scene.focused() == id) {
+        gone = !spots(p, w, size, root).any({ x => x.0 == spot })
+    }
+    if was == key && !fell && !gone { return false }
+    let now = scene.eph.scroll_at(root, scene.now_ns).x
+    let tools = scene.rect_of(root.child("both").child("stage").child("head").child("tools"))
+    // What works again after a failure stays where it is.
+    let to: Option<ui.Rect> = if was == "" { if w.stage is .Idle { .Some(at) } else { .None } }
+        else if fell { if p.held is .Some((_, id)) { .Some(scene.rect_of(id) ?? tools ?? at) } else { .None } }
+        else if gone || w.failure().is_some() || !was.starts_with(key) { tools } else { .None }
+    let up = (to ?? return false).y - at.y + if was == "" { -now } else { 0.0 }
+    if up.abs() < 0.5 { return false }
+    let _ = scene.eph.scroll_by(root, up, now + std.num.max(up, 0.0), scene.now_ns)
+    scene.invalidate()
+    true
+}
 
 /// Call it after every drawing, whatever changed the window: a press, an answer or its size. What it returns is to get
 /// the focus, because the button that had it is gone, off, or somewhere else. Nothing if the focus is in order, if
@@ -263,10 +325,7 @@ priv fn is_root(tree: ui.engine.Decl, id: ui.Id) -> bool { tree.find(id.child("s
 pub fn Pane.follow<M>(mut p: Pane, w: arterial.web.Workshop, scene: ui.Scene<M>) -> Option<ui.Id> {
     let tree = scene.slab.v.decl
     let was = std.mem.replace(mut p.held, .None)
-    if !(p.root is .Some(id) && is_root(tree, id)) {
-        p.root = .None
-        for id in tree.id { if is_root(tree, id) { p.root = .Some(id); break } }
-    }
+    p.root = find_root(p, tree)
     let root = p.root?
     let at = scene.rect_of(root)?
     let size = ui.Size { w: at.w, h: at.h }
