@@ -755,7 +755,7 @@ let generated = false;
 function desktop() {
   $("status").textContent = "";
   $("people").append($("gate"));
-  for (const name of ["Chat","Directory","Files","Settings"]) {
+  for (const name of ["Chat","Directory","Files","Apps","Settings"]) {
     const el = document.createElement("button");
     el.disabled = true;
     el.title = "Open a community to use " + name;
