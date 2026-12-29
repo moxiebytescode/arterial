@@ -290,6 +290,8 @@ $("desktop").addEventListener("pointerdown", event => {
   holding = {tab,id:event.pointerId};
   header.setPointerCapture(event.pointerId);
 });
+// The title and the edges can lie in selected text. The browser would drag that, and take the pointer from the window.
+$("desktop").addEventListener("dragstart", event => { if (holding) event.preventDefault(); });
 document.addEventListener("pointermove", event => {
   if (event.pointerId === holding?.id) call("app_drag",holding.tab,...whole(event.clientX,event.clientY));
 });
@@ -306,8 +308,8 @@ $("desktop").addEventListener("dblclick", event => {
   const app = appOf(event.target.closest("[data-window] > header"));
   if (app && (pressed ?? "move") === "move" && !event.target.closest("button")) act("window","resize " + app);
 });
-// A held arrow key moves a window many times. Its place is saved once, when the key is up or the title loses the
-// focus, as it also does when the browser window does. A page that is left meanwhile has no time to write.
+// A held arrow key moves a window many times. Its place is saved once, when the key is up or may not be heard any
+// more. A page that is being left tries as well, but the browser may not let it finish.
 let nudged = 0n;
 function settle() {
   if (!nudged) return;
@@ -317,6 +319,8 @@ function settle() {
 }
 document.addEventListener("keyup", event => { if (event.key.startsWith("Arrow")) settle(); });
 document.addEventListener("focusout", () => queueMicrotask(settle));
+document.addEventListener("visibilitychange", settle);
+for (const name of ["blur","pagehide"]) window.addEventListener(name,settle);
 // A press anywhere in a window brings it forward before the press does anything. Buttons of a title bar act on their
 // own window and leave the order alone. The keyboard brings a window forward by going into it.
 $("desktop").addEventListener("click", event => {

@@ -59,13 +59,23 @@ blood=.toolchain/blood-0.0.24/blood
     the key coming up. Broken copies save at every repeat, never, or not when the focus is lost.
 
   `e2e/windows.blood` (`windows`, in Chrome and Firefox) uses a real pointer and keys, and checks that Close empties every
-  app and Minimize keeps its contents. Fourteen broken copies of the page must each fail at their own step. Among them: two
+  app and Minimize keeps its contents. Nineteen broken copies of the page must each fail at their own step. Among them: two
   steps in one place, a window measured while it opens at 97% of its size, a double press on an edge that maximizes,
   and a save at every key repeat. The model in `e2e/window_keys.blood` gives the way of Tab and Shift+Tab through a title
   bar and into the window behind, and the page takes all 12 transitions. Copies whose title cannot be reached, or whose window
   does not come forward, are caught. A held arrow key must also be saved when Tab takes the focus
   away before it comes up, and a copy that does not listen for that is caught. All this needs a browser window with
   the focus. Headless Firefox never has it, and prints which steps and copies it skipped. They have only run in Chrome.
+
+  The page also saves a held key at `blur`, `visibilitychange` and `pagehide`. Both browsers send it these events by hand, one
+  at a time and before the key comes up. Each must start one write, and further events or the key coming up no other. Three
+  copies that miss one of the events are caught. Such an event shows that the page listens. It does not show that the write
+  ends when a browser really hides or closes the page.
+
+  The title and the edges can lie in selected text, which a browser would drag instead of the window. The model in
+  `e2e/window_text.blood` has 8 states and 28 transitions: the whole page is selected or not, and a pull of the title, an edge
+  or the text itself follows. The page takes them all. One broken copy lets the browser take the window's pointer, and
+  one stops every drag of text.
 
   A move is written to the encrypted profile in the background. The check waits for the end of that write before it
   reloads, and a copy with a slow disk must pass too. Leaving the page before the write has ended can lose the last move,

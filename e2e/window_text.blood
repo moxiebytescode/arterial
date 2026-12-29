@@ -1,0 +1,96 @@
+/// A browser lets the hand drag selected text, and then takes the pointer away from the page. The title and the edges of
+/// a window lie in a selection too. The model says what a pull moves, and the page takes each of its steps.
+namespace arterial.e2e.windows
+
+/// `marked` says that the whole page is selected. `out` and `down` say where the edge and the title were pulled last.
+@derive(Copy, Eq, Hash, Show)
+struct Marked { marked: bool, out: bool, down: bool }
+
+@derive(Copy, Eq, Show)
+enum Pull { Mark, Edge, Title, Text }
+
+const PULLS: [Pull; 4] = [.Mark, .Edge, .Title, .Text]
+
+@derive(Copy)
+struct TextDrag {}
+impl verify.Named<Pull> for TextDrag { fn action_name(_m: Self, a: Pull) -> str { "$a" } }
+impl verify.Model<Marked, Pull> for TextDrag {
+    fn init(_m: Self, mut out: Vec<Marked>) { out.push(Marked { marked: false, out: false, down: false }) }
+    fn actions(_m: Self, s: Marked, mut out: Vec<Pull>) { for a in PULLS { if pulled(s, a).is_some() { out.push(a) } } }
+    fn step(_m: Self, s: Marked, a: Pull) -> Option<Marked> { pulled(s, a) }
+}
+
+fn pulled(s: Marked, a: Pull) -> Option<Marked> {
+    match a {
+        .Mark => .Some(Marked { marked: !s.marked, ..s })
+        // Selected or not, the window follows the hand and the selection stays.
+        .Edge => .Some(Marked { out: !s.out, ..s })
+        .Title => .Some(Marked { down: !s.down, ..s })
+        // Selected text can still be dragged, and that moves no window.
+        .Text => if s.marked { .Some(s) } else { .None }
+    }
+}
+
+const TEXT_EDGES: u64 = 28
+
+/// Steps that take each edge at least once: one not taken yet wherever there is one, and else the next in turn.
+fn text_tour() -> Vec<Pull> {
+    let steps: Vec<Pull> = []
+    let taken: Vec<(Marked, Pull)> = []
+    let s = Marked { marked: false, out: false, down: false }
+    while taken.len() < TEXT_EDGES && steps.len() < 100 {
+        let next = PULLS[steps.len() % 3]
+        for a in PULLS { if pulled(s, a).is_some() && !taken.contains((s, a)) { next = a } }
+        if !taken.contains((s, next)) { taken.push((s, next)) }
+        steps.push(next)
+        s = pulled(s, next) ?? s
+    }
+    steps
+}
+
+test "the tour of selected text takes every step of its model" {
+    let space = verify.spec<TextDrag, Marked, Pull>(TextDrag {}).explore(.{ name: "text drag", deadlock: true })
+    assert space.states_len() == 8 && space.generated_edges() == TEXT_EDGES
+    let taken: Vec<(Marked, Pull)> = []
+    let s = Marked { marked: false, out: false, down: false }
+    for a in text_tour() {
+        assert pulled(s, a).is_some()
+        if !taken.contains((s, a)) { taken.push((s, a)) }
+        s = pulled(s, a) ?? s
+    }
+    assert taken.len() == TEXT_EDGES
+}
+
+/// Settings is in front. The first step that went wrong, or nothing.
+fn over_text(mut b: arterial.e2e.Browser) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    if !holds(mut b, "!win('Settings').getAnimations().length")? { return "Settings stands still" }
+    // A drag of text is let through to here, noted, and ended: nothing in the test would drop it.
+    let _ = b.eval(r#"window.dragged=''; window.watch=false; addEventListener('dragstart',event => { if (!watch) return; dragged=String(event.defaultPrevented); event.preventDefault(); });
+        getSelection().removeAllRanges(); window.was=shape('Settings'); 0"#)?
+    let s = Marked { marked: false, out: false, down: false }
+    for a in text_tour() {
+        let before = s
+        s = pulled(s, a) ?? fail arterial.e2e.Problem { what: "the tour of selected text leaves its model" }
+        match a {
+            .Mark => { let _ = b.eval(if s.marked { "getSelection().selectAllChildren(document.body); 0" } else { "getSelection().removeAllRanges(); 0" })? }
+            .Edge => {
+                let edge = "(r => [Math.round(r.right-3),Math.round(r.top+r.height/2)])(win('Settings').getBoundingClientRect())"
+                pull(mut b, edge, "[$edge[0]${if s.out { "+" } else { "-" }}40,$edge[1]]")?
+            }
+            .Title => pull(mut b, "mid('Settings')", "[mid('Settings')[0]${if s.down { "-" } else { "+" }}40,mid('Settings')[1]]")?
+            .Text => {
+                let _ = b.eval("dragged=''; watch=true; 0")?
+                let words = "(r => [Math.round(r.left+20),Math.round(r.top+r.height/2)])(document.querySelector('#app-Settings > h2').getBoundingClientRect())"
+                pull(mut b, words, "$words.map(n => n+40)")?
+                let free = holds(mut b, "dragged==='false'")?
+                // Ending the drag may end the selection with it.
+                let _ = b.eval("watch=false; getSelection().selectAllChildren(document.body); 0")?
+                if !free { return "selected text can be dragged" }
+            }
+        }
+        let place = "shape('Settings').join()===[was[0]${if s.down { "-40" } else { "" }},was[1],was[2]${if s.out { "+40" } else { "" }},was[3]].join()"
+        if !holds(mut b, "$place && getSelection().isCollapsed===${!s.marked}")? { return "$a ${if before.marked { "over selected text" } else { "without a selection" }}" }
+    }
+    let _ = b.eval("getSelection().removeAllRanges(); 0")?
+    ""
+}

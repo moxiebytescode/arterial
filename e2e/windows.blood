@@ -8,6 +8,8 @@ pub fn run(browser: str, page: str, dir: str) needs { std.sys.Clock, std.sys.Std
     let queue = "let durable = Promise.resolve();"
     let source = arterial.e2e.rules.any_script(std.text.from_utf8_lossy(std.sys.Fs.read(page)?))?
     source = arterial.e2e.rules.swap(source, queue, "$queue window.disk = () => ({saved,durable});")?
+    // A browser reports an error object without its words.
+    source = arterial.e2e.rules.swap(source, "console.error(error);\n  stop(", "console.error(String(error),error?.stack);\n  stop(")?
     let b = arterial.e2e.Browser.start(browser, "$dir/profile", "Windows")?
     defer b.quit()
     let lost = walk(mut b, source, dir, "whole")?
@@ -29,6 +31,11 @@ pub fn run(browser: str, page: str, dir: str) needs { std.sys.Clock, std.sys.Std
         ("hasty", "{ nudged = tab; event.preventDefault(); }", "{ nudged = tab; settle(); event.preventDefault(); }", "a held arrow key saves nothing yet")
         ("forgetful", "call(\"app_settle\",at);", "", "the place is saved once the key is up")
         ("deaf", "document.addEventListener(\"focusout\", () => queueMicrotask(settle));", "", "a held key ends when the title loses the focus")
+        ("blurred", "for (const name of [\"blur\",\"pagehide\"])", "for (const name of [\"pagehide\"])", "a held key is saved at blur")
+        ("hidden", "document.addEventListener(\"visibilitychange\", settle);", "", "a held key is saved at visibilitychange")
+        ("left", "for (const name of [\"blur\",\"pagehide\"])", "for (const name of [\"blur\"])", "a held key is saved at pagehide")
+        ("torn", "if (holding) event.preventDefault(); });", "});", "Pull.Title over selected text")
+        ("greedy", "if (holding) event.preventDefault(); });", "event.preventDefault(); });", "selected text can be dragged")
         ("endless", "BigInt(yard.clientWidth)", "99999n", "the right and bottom edges stop it")
         ("wide-phone", "Number(mobileView.matches));\n}", "0);\n}", "a phone shows one app over the whole screen")
         ("flat", "if (!event.target.closest(\".title button\")) choose(appOf(event.target));", "", "a press inside brings it forward")
@@ -177,6 +184,9 @@ fn walk(mut b: arterial.e2e.Browser, source: str, dir: str, name: str) -> str
     if !holds(mut b, "kept()===before")? { return "a held arrow key saves nothing yet" }
     key(mut b, RIGHT, false)?
     if !holds(mut b, "kept()!==before")? { return "the place is saved once the key is up" }
+    let missed = unheard(mut b)?
+    if missed != "" { return missed }
+    pull(mut b, "mid('Files')", "[mid('Files')[0]-144,mid('Files')[1]]")?
     b.resize(740, 500)?
     if !holds(mut b, "box('Files').slice(0,4).every(n => n>=0)")? { return "it fits a smaller desktop" }
     b.resize(1280, 800)?
@@ -208,7 +218,36 @@ fn walk(mut b: arterial.e2e.Browser, source: str, dir: str, name: str) -> str
         // Whichever it was, it is saved as it is drawn.
         if !holds(mut b, "document.querySelector('#windows').textContent.includes('left:'+box('Files')[0]+'px')")? { return "a saved place is where the window is" }
     }
+    b.click("#nav-Settings")?
+    let torn = over_text(mut b)?
+    if torn != "" { return torn }
+    b.click("#titlebar [data-arg=close]")?
+    b.click("#nav-Files")?
     if name == "whole" { compact_windows(mut b)? }
+    ""
+}
+
+/// Three events that say the key may not be heard any more. They are made by hand here, one at a time and with the key
+/// still down, so this shows that the page listens and saves once. It does not show that a browser which really hides or
+/// leaves the page still ends the write: `walk` leaves for real, and there either place is right.
+fn unheard(mut b: arterial.e2e.Browser) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    // Whether `events` start a write. Every write gives `durable` a new promise, and nothing else runs in between.
+    let _ = b.eval(r#"window.writes = async (...events) => {
+        const before = disk().durable;
+        for (const name of events) (name==='visibilitychange' ? document : window).dispatchEvent(new Event(name));
+        await null; await null;
+        return before !== disk().durable;
+    }; 0"#)?
+    for name in ["blur", "visibilitychange", "pagehide"] {
+        let _ = b.eval("window.before=kept(); window.from=box('Files')[0]; 0")?
+        for _ in 0..2 { key(mut b, RIGHT, true)? }
+        if !holds(mut b, "box('Files')[0]===from+48 && kept()===before && focused('#titlebar')")? { return "a held key before $name" }
+        let once = b.eval("writes('$name')")?.as_bool() ?? false
+        if !once || !holds(mut b, "kept()!==before")? { key(mut b, RIGHT, false)?; return "a held key is saved at $name" }
+        if b.eval("window.before=kept(); writes('$name','blur','visibilitychange','pagehide')")?.as_bool() ?? true { return "$name saves once" }
+        key(mut b, RIGHT, false)?
+        if !holds(mut b, "kept()===before && box('Files')[0]===from+48")? { return "the key coming up changes nothing after $name" }
+    }
     ""
 }
 
