@@ -57,8 +57,8 @@ Areas: `gate`, `chat`, `files`, `dialog`, `side`, `shell`. `answer.home` is the 
 
 ## The desktop around the panes
 
-`desktop.blood` draws the wallpaper, bar, communities, windows and dock, and before joining a panel that says why nothing
-opens yet. `desktop_plan.blood` holds the `Desktop` of the tab: where the parts lie, the window under the hand, how far a
+`desktop.blood` draws the wallpaper, bar, communities, windows and dock, and before joining a panel under the windows that
+says what the community waits for. `desktop_plan.blood` holds the `Desktop` of the tab: where the parts lie, the window under the hand, how far a
 phone's list of communities is pushed along, and what lies over the windows (`Over`: the member's menu, the alerts or
 Help, one at a time). `desktop_focus.blood` says where the keyboard goes. Each step:
 
@@ -76,6 +76,13 @@ Help, one at a time). `desktop_focus.blood` says where the keyboard goes. Each s
 
 Before another community comes on screen, `d.leave(mut s)` gets the one that leaves. A window under the hand stays where it
 is, and a `desk-save` that comes back is for that community.
+
+While nobody of the community has answered, the dock stays and every app opens. `Shell.opens` says which has its contents:
+Settings and Apps, which are about this browser alone, and Chat for somebody who was let in before, with the messages
+saved here and nothing to press that would reach the community. The window of any other app says why it is empty.
+`Shell.may_do` names what can be done until then, and refuses the rest. `Client.joined` is an answer in this session, and
+`Client.kept` that there was one before and no refusal since. Somebody who is refused before they came in has no dock, and
+reads nothing after the next unlock either. Models: `waiting_tests.blood` and `desktop_rooms_tests.blood`.
 
 `desktop_over` closes with Escape or a press beside it, and the menu with any choice.
 

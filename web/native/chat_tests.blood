@@ -325,3 +325,60 @@ test "a wide page that is worked with fingers has the larger text in its fields"
     t.touch = true
     assert t.big_fields(p.s) && composer_height("Hello", 600.0, 800.0, t.big_fields(p.s)) > small
 }
+
+/// The page after its profile was closed and unlocked, with nobody there.
+fn ChatPage.unlocked(p: ChatPage) -> ChatPage fails { arterial.port.Unavailable, std.Malformed } {
+    let out = p.again()
+    out.s = provide { arterial.port.Store.InMemory(out.store) } { arterial.web.Shell.start("")? }
+    out.s.await_connection()
+    let .Some(c) = std.mem.replace(mut out.s.client, .None) else { assert false; return out }
+    provide { arterial.port.Store.InMemory(out.store) } { assert (try c.install_board(community())).is_ok() }
+    out.s.client = .Some(c)
+    out
+}
+
+test "somebody who comes back reads what is saved, and can press only what stays on this device" {
+    let first = ChatPage.open()?
+    first.press("talk", place("general").hex())
+    let _ = first.send(.Compose("see you at noon"))
+    first.press("chat-poll")
+    first.press("chat-question", "Friday?")
+    first.press("chat-ask")
+    for (w, h) in [(900.0f32, 700.0f32), (380.0, 640.0), (300.0, 480.0)] {
+        let g = Glass.open(first.unlocked()?, w, h)
+        assert !g.has("Invite someone") && !g.has("Create room") && g.has("Private room lab")
+        assert g.press("Room general") && g.says("see you at noon") && g.says("Friday?") && g.says("These are the messages") && g.overflowing().is_empty()
+        for gone in ["Send", "Poll", "Attach a file", "Message to # general"] { assert !g.has(gone) }
+        // An answer of a poll is there, and does nothing.
+        let held = g.p.s.conversation(1)
+        for c in g.controls() { if c.0.starts_with("\u{2068}Yes") { assert (c.2 & ui.DISABLED) != 0; let _ = g.press(c.0) } }
+        g.p.press("chat-room-new")
+        g.p.press("chat-appoint", "${card("Grace").id.hex()}/true")
+        g.p.press("chat-send")
+        assert g.p.s.conversation(1) == held && g.p.t.editor is .Closed
+        // The people and the rooms are a press away.
+        if w < 507.0 { assert g.press("All conversations") && g.says("CONVERSATIONS") }
+        // Another member is back.
+        let _ = g.p.send(.Tick)
+        let _ = g.p.send(.Reply { tag: 1, bytes: arterial.pack(arterial.Answer.Joined { listed: false }) })
+        g.p.press("talk", place("general").hex())
+        g.look()
+        assert g.has("Send") && g.has("Poll") && !g.says("These are the messages")
+    }
+}
+
+test "somebody who was refused, or never let in, reads nothing after an unlock" {
+    let refused = ChatPage.open()?
+    refused.press("talk", place("general").hex())
+    let _ = refused.send(.Compose("see you at noon"))
+    let never = refused.again()
+    // The first question after joining, for the people.
+    let _ = refused.send(.Reply { tag: 2, bytes: arterial.pack(arterial.Answer.Refused(.Denied)) })
+    provide { arterial.port.Store.InMemory(never.store) } { arterial.port.Store.remove("joined")? }
+    for p in [refused, never] {
+        let g = Glass.open(p.unlocked()?, 900.0, 640.0)
+        g.p.press("talk", place("general").hex())
+        g.look()
+        assert g.painted().is_empty() && g.controls().is_empty() && g.p.s.peer.is_none() && g.p.s.conversation(1).messages.is_empty()
+    }
+}
