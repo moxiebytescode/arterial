@@ -14,8 +14,9 @@ enum Core { Idle, Busy, Cut }
 /// `flag` is all the page knows of `core`. `due`: a task will report the failure. `told`: the page has stopped and says so.
 /// The rest are the mistakes: Blood was entered while it was not idle, an event was turned away though nothing was
 /// wrong, or a page on its way out reported what the browser did to it. `back`: the page was left and kept once.
+/// `orders`: what Blood last ordered still lies where the page reads it. `again`: a caller that was turned away followed that.
 @derive(Copy, Eq, Hash, Show)
-struct Cutting { place: Where, core: Core, flag: bool, due: bool, told: bool, broke: bool, dropped: bool, noise: bool, back: bool }
+struct Cutting { place: Where, core: Core, flag: bool, due: bool, told: bool, broke: bool, dropped: bool, noise: bool, back: bool, orders: bool, again: bool }
 
 /// `Nested` is an event in the middle of a call. `Kill` is the browser ending the script.
 @derive(Copy, Eq, Show)
@@ -24,11 +25,12 @@ enum Blow { Event, Return, Trap, Nested, Kill, Task, Leave, Stay, Go }
 const BLOWS: [Blow; 9] = [.Event, .Return, .Trap, .Nested, .Kill, .Task, .Leave, .Stay, .Go]
 
 /// `Kept` is the page's rule. The others are mistakes: no flag, a flag that nobody hears of, a report at once, a flag that
-/// stays up after a call that returned, and one that comes down although the call did not.
+/// stays up after a call that returned, and one that comes down although the call did not. The last two are the caller's:
+/// it takes a refusal for the answer 0, or the answer 0 for a refusal.
 @derive(Copy, Eq, Show)
-enum Guard { Kept, Missing, Mute, Hasty, Stuck, Swept }
+enum Guard { Kept, Missing, Mute, Hasty, Stuck, Swept, Replay, Zero }
 
-const WHOLE: Cutting = Cutting { place: .Here, core: .Idle, flag: false, due: false, told: false, broke: false, dropped: false, noise: false, back: false }
+const WHOLE: Cutting = Cutting { place: .Here, core: .Idle, flag: false, due: false, told: false, broke: false, dropped: false, noise: false, back: false, orders: false, again: false }
 
 fn struck(guard: Guard, s: Cutting, a: Blow) -> Option<Cutting> {
     let n = s
@@ -50,6 +52,9 @@ fn struck(guard: Guard, s: Cutting, a: Blow) -> Option<Cutting> {
             if !(s.core is .Busy) { return .None }
             n.core = .Idle
             n.flag = guard is .Stuck
+            n.orders = true
+            // The caller follows the orders now. Any answer may be 0.
+            if guard is .Zero { n.dropped = true }
         }
         .Trap => { if !hears || !(s.core is .Busy) { return .None }; n.core = .Cut; n.told = true }
         .Kill => { if !(s.core is .Busy) { return .None }; n.core = .Cut }
@@ -64,6 +69,7 @@ fn struck(guard: Guard, s: Cutting, a: Blow) -> Option<Cutting> {
 
 fn Cutting.refuse(mut s: Cutting, guard: Guard) {
     if s.core is .Idle && !s.due { s.dropped = true }
+    if guard is .Replay && s.orders { s.again = true }
     match guard {
         .Mute => {}
         .Hasty => { s.told = true; if s.place is .Leaving { s.noise = true } }
@@ -82,6 +88,7 @@ impl verify.Model<Cutting, Blow> for CutOff {
     fn check(_m: Self, s: Cutting, mut broken: Vec<verify.FailureId>) {
         if s.broke { broken.push(verify.FailureId.invariant("Blood is entered in the middle of a call", .Custom("broken"))) }
         if s.dropped { broken.push(verify.FailureId.invariant("a sound page turns an event away", .Custom("broken"))) }
+        if s.again { broken.push(verify.FailureId.invariant("old orders are followed again", .Custom("broken"))) }
         if s.noise { broken.push(verify.FailureId.invariant("a page that goes away reports a failure", .Custom("broken"))) }
     }
 }
@@ -106,6 +113,7 @@ test "a page whose call was cut off says so, unless it is gone" {
         (Guard.Kept, ""), (.Mute, "")
         (.Missing, "Blood is entered in the middle of a call"), (.Swept, "Blood is entered in the middle of a call")
         (.Hasty, "a page that goes away reports a failure"), (.Stuck, "a sound page turns an event away")
+        (.Replay, "old orders are followed again"), (.Zero, "a sound page turns an event away")
     ] {
         let spec = verify.spec<CutOff, Cutting, Blow>(CutOff { guard })
         let found = spec.try_explore(.{ name: "cut off", deadlock: false })
@@ -120,7 +128,112 @@ test "a page whose call was cut off says so, unless it is gone" {
 const HOOK: str = "    const value = view(v, vn).slice();"
 /// Works for four seconds, and says when that begins and whether it ever ended. Firefox shuts the process of a page that
 /// was left down after about two and a half.
-const LONG: str = "(() => { console.error('LONG BEGINS'); for (const end=performance.now()+4000; performance.now()<end;); console.error('LONG ENDS'); })"
+const LONG_MS: u64 = 4000
+const LONG: str = "(() => { console.error('LONG BEGINS'); for (const end=performance.now()+$LONG_MS; performance.now()<end;); console.error('LONG ENDS'); })"
+/// How much later than its beginning the end of a call may be heard. Whatever is heard after that still takes the cut back.
+const LATE_MS: u64 = 3000
+
+/// Whether to go on listening after a leave. `begun` is the time since the beginning was heard.
+fn listening(begun: Option<u64>, ended: bool, left: u64) -> bool {
+    match begun { .Some(ms) => !ended && ms < LONG_MS + LATE_MS, .None => left < LATE_MS }
+}
+
+/// How many long calls began and never ended.
+fn cuts(said: [str]) -> u64 {
+    let (begun, ended) = (0u64, 0u64)
+    for e in said { if e.contains("LONG BEGINS") { begun += 1 }; if e.contains("LONG ENDS") { ended += 1 } }
+    begun - std.num.min(begun, ended)
+}
+
+/// Listens from a leave on, hears the beginning after `start` and the end `delay` later than it came, and counts.
+/// `since_leave` is the mistake: a fixed wait from the leave.
+priv fn heard_cuts(start: u64, delay: u64, finishes: bool, since_leave: bool) -> u64 {
+    let end = start + LONG_MS + delay
+    let ms: u64 = 0
+    let said: Vec<str> = []
+    loop {
+        if ms == start { said.push("LONG BEGINS") }
+        if finishes && ms == end { said.push("LONG ENDS") }
+        let begun: Option<u64> = if ms >= start { .Some(ms - start) } else { .None }
+        if if since_leave { ms >= 4300 } else { !listening(begun, finishes && ms >= end, ms) } { return cuts(said) }
+        ms += 100
+    }
+}
+
+test "only a call that never ended counts as cut off" {
+    let fooled = false
+    for start in 0..30u64 { for delay in 0..30u64 {
+        assert heard_cuts(start * 100, delay * 100, true, false) == 0
+        assert heard_cuts(start * 100, delay * 100, false, false) == 1
+        fooled = fooled || heard_cuts(start * 100, delay * 100, true, true) != 0
+    } }
+    assert fooled
+    // One that is heard even later takes the cut back.
+    assert cuts(["LONG BEGINS", "LONG BEGINS", "LONG ENDS"]) == 1
+    assert cuts(["LONG ENDS"]) == 0
+}
+
+/// In the page: what each caller of Blood that follows orders does with an answer, and with a refusal while old orders
+/// still lie there. `wasm` stands in for Blood here, so the answers are known. The page is loaded again afterwards.
+const ASK: str = r#"
+window.asked = refuse => {
+  const real = wasm, later = window.setTimeout, did = [], none = () => {}, emit = (at,words) => { outputs[at] = utf8.encode(words); };
+  const names = {room:"asked",workspace:"asked",at:0n}, seen = [];
+  let orders = "", wait = 0, last;
+  const gives = answer => () => { emit(30,orders); return answer(); };
+  const answers = {
+    app_link_open: () => { emit(30,"standard"); return 1n; },
+    app_link: gives(() => wait), app_dialer_open: () => 1n, app_dialer: gives(() => wait),
+    app_snow_open: () => { emit(24,"stun"); return 1n; }, app_snow: gives(() => 0),
+    app_peers_open: () => 1n, app_peers_join: () => 1, app_peers_leave: none, app_peers_close: none, app_peers: none, app_peers_admit: none, app_peers_forget: none,
+    app_introduction: () => { outputs[31] = new Uint8Array(32); return 1; }, app_reconnect: () => 7
+  };
+  wasm = {...real,...answers};
+  window.setTimeout = (f,ms) => { if (ms !== undefined) last = f; did.push(ms === undefined ? "stop" : "timer " + ms); return 0; };
+  // Asks once. Refused, it finds the orders of an earlier call.
+  function turn(name, words, ask, after = none) {
+    did.length = 0;
+    orders = words;
+    inside = refuse; refused = false;
+    if (refuse) emit(30,words);
+    try { ask(); } catch (error) { did.push("threw " + error); }
+    inside = false;
+    const now = [...did];
+    orders = ""; wait = -1;
+    if (after()) now.push("forgot");
+    wait = 0;
+    seen.push(name + ": " + now.join(", "));
+  }
+  let link, client, snow;
+  const packet = {id:"x",bytes:new Uint8Array(1),get rev() { did.push("send"); return 0; }};
+  link = communityLink({record:new Uint8Array(1),names,at:0n},none,state => did.push(state));
+  turn("link","send 1\nshow connected",() => { link.send(0,packet); },() => link.close());
+  const carrier = () => { did.push("dial"); return {tick:none,send:none,close() { did.push("close"); }}; };
+  turn("dialer","dial 1",() => { client = torClient("",carrier,none,none,none); },() => client.end());
+  wait = -1; client = torClient("",carrier,none,none,none); wait = 0;
+  turn("dialer later","dial 1",() => client.end());
+  class Peer { constructor() { did.push("dial"); throw Error(); } }
+  snow = snowflake("",Peer)({opened:none,bytes:none,lost:none,pause:none,resume:none});
+  turn("carrier","dial 1",() => snow.tick(),() => snow.close());
+  const way = torPeers(5n,none,none,() => did.push("route"));
+  turn("tabs","",() => { peerOrders.push({kind:11,at:5n}); way.admit(); },() => { peerOrders.length = 0; way.close(); });
+  const record = "standard-reconnect/v1/asked", pair = devices("asked",none,true,0n);
+  const remember = () => { saved.set(record,Uint8Array.of(2,...new Uint8Array(32))); };
+  const forgotten = () => !saved.delete(record);
+  remember();
+  turn("remembered","",() => pair.show(true),forgotten);
+  remember(); pair.show(true);
+  turn("remembered later","",last,forgotten);
+  pair.show(false);
+  window.setTimeout = later;
+  wasm = real;
+  refused = false;
+  return seen.join("; ");
+};
+"#
+
+const ANSWERED: str = "link: timer 0, send, connected; dialer: timer 0, dial; dialer later: timer 0, dial; carrier: dial; tabs: route; remembered: timer 7; remembered later: timer 120000"
+const REFUSED: str = "link: stop; dialer: stop; dialer later: stop; carrier: stop; tabs: stop; remembered: stop; remembered later: stop"
 
 /// Ways through the model that a browser can be made to take.
 const IN_ORDER: [Blow; 4] = [.Event, .Return, .Event, .Return]
@@ -140,10 +253,27 @@ fn cut_off(browser: str, source: str, dir: str) needs { std.sys.Clock, std.sys.S
     fails { arterial.e2e.Problem, std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir)?
     let hooked = arterial.e2e.rules.swap(source, HOOK, "$HOOK\n    const once = window.during; window.during = null; once?.();")?
+    hooked = arterial.e2e.rules.swap(hooked, "const introductionBroker = \"\";", "const introductionBroker = \"local\";")?
+    hooked = arterial.e2e.rules.swap(hooked, "boot().catch(crash);", "$ASK\nboot().catch(crash);")?
     let b = arterial.e2e.Browser.start(browser, "$dir/profile", "Cut off")?
     defer b.quit()
-    let wrong = cut_walk(mut b, hooked, dir, "sound")?
+    let wrong = cut_walk(mut b, hooked, dir, "sound", true)?
     if wrong != "" { fail arterial.e2e.Problem { what: "a call that is cut off: $wrong" } }
+    // Callers that go on after a refusal, and callers that take the answer 0 for one. Each fails alone.
+    for (name, old, new, part) in [
+        ("link", "if (wait === false || stopped) return;\n    if (wait >= 0)", "if (stopped) return;\n    if (wait >= 0)", "link: stop, timer false, send, connected; dialer: stop;")
+        ("dialer", "if (wait === false || stopped) return live?.drop();", "if (stopped) return live?.drop();", "dialer: stop, timer false, dial; dialer later: stop, timer false, dial; carrier: stop;")
+        ("carrier", "if (wait === false || stopped) return;\n      const [order,n]", "const [order,n]", "carrier: stop, dial; tabs: stop;")
+        ("tabs", "if (answer !== false) obey();", "obey();", "tabs: stop, route; remembered: stop;")
+        ("remembered", "if (role === false) return;\n    const same", "const same", "tabs: stop; remembered: stop, forgot; remembered later: stop")
+        ("remembered later", "if (role === false) return;\n      if (!role", "if (!role", "remembered: stop; remembered later: stop, forgot")
+        ("link at 0", "if (wait === false || stopped) return;\n    if (wait >= 0)", "if (!wait || stopped) return;\n    if (wait >= 0)", "answers: link: ; dialer: timer 0, dial;")
+        ("dialer at 0", "if (wait === false || stopped) return live?.drop();", "if (!wait || stopped) return live?.drop();", "dialer: ; dialer later: ; carrier: dial;")
+        ("carrier at 0", "if (wait === false || stopped) return;\n      const [order,n]", "if (!wait || stopped) return;\n      const [order,n]", "carrier: ; tabs: route;")
+    ] {
+        let got = cut_walk(mut b, arterial.e2e.rules.swap(hooked, old, new)?, dir, name.replace(" ", "-"), true)?
+        if !got.contains(part) { fail arterial.e2e.Problem { what: "the copy $name should do “$part” and got “$got”" } }
+    }
     // Only Firefox ends a script by itself, so only there does a page that is left show the difference. A flag that stays
     // up needs no copy here: that page does not even open.
     for (name, old, new, step, firefox) in [
@@ -152,14 +282,14 @@ fn cut_off(browser: str, source: str, dir: str) needs { std.sys.Clock, std.sys.S
         ("mute", "if (!refused) setTimeout(() => crash(Error(\"Blood was asked in the middle of a call: \" + name)));", "", if b.firefox { "an event from inside a call" } else { "stay after a call was cut off" }, false)
     ] {
         if firefox && !b.firefox { continue }
-        let got = cut_walk(mut b, arterial.e2e.rules.swap(hooked, old, new)?, dir, name)?
+        let got = cut_walk(mut b, arterial.e2e.rules.swap(hooked, old, new)?, dir, name, false)?
         if got != step { fail arterial.e2e.Problem { what: "the copy $name should fail at “$step” and got “$got”" } }
     }
-    std.sys.Stdio.eprintln("ok   a call that never comes back stops a page that stays, and a page that is left goes quietly")
+    std.sys.Stdio.eprintln("ok   a call that never comes back stops a page that stays, a page that is left goes quietly, and nobody follows old orders")
 }
 
-/// The first path on which the page does not do what the model says, or nothing.
-fn cut_walk(mut b: arterial.e2e.Browser, source: str, dir: str, name: str) -> str
+/// The first path on which the page does not do what the model says, or nothing. `asks`: its callers are asked first.
+fn cut_walk(mut b: arterial.e2e.Browser, source: str, dir: str, name: str, asks: bool) -> str
     needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
     std.sys.Fs.write("$dir/$name.html", std.bytes.of_str(source))?
     let url = "file://$dir/$name.html"
@@ -168,13 +298,22 @@ fn cut_walk(mut b: arterial.e2e.Browser, source: str, dir: str, name: str) -> st
     b.click("#nav-Files")?
     b.click("#nav-Settings")?
     b.idle(1500)?
+    if asks {
+        let found = b.text("asked(false)")?
+        if found != ANSWERED { return "answers: $found" }
+        found = b.text("asked(true)")?
+        if found != REFUSED { return "refusals: $found" }
+        enter(mut b, url, name, false)?
+    }
     if tells(IN_ORDER)? != (b.eval("Boolean($stopped)")?.as_bool() ?? true) { return "calls in order" }
 
     if b.firefox {
         // Not every leave ends a process, and one may end before the long call begins. Two have to end it in the middle.
-        let cut: u64 = 0
+        // Only leaves that were listened to for long enough count, less any end that came after all.
+        let first = b.errors.len()
+        let whole: u64 = 0
         for _ in 0..8 {
-            if cut == 2 { break }
+            if std.num.min(whole, cuts(b.errors[first..])) >= 2 { break }
             let from = b.errors.len()
             b.click("#nav-Files")?
             if !holds(mut b, "focused('#titlebar') && front()==='Files'")? { return "Files opens in front" }
@@ -183,13 +322,23 @@ fn cut_walk(mut b: arterial.e2e.Browser, source: str, dir: str, name: str) -> st
             if !holds(mut b, "shape('Files')[0]===was+24")? { return "a held key moves it" }
             let _ = b.eval("addEventListener('pagehide', () => { window.during = $LONG; }, true); 0")?
             b.visit("about:blank")?
-            b.idle(4300)?
+            let left = std.sys.Clock.now() / 1_000_000
+            let begun: Option<u64> = .None
+            loop {
+                let now = std.sys.Clock.now() / 1_000_000
+                let heard = b.errors[from..]
+                if begun is .None && heard.any({ e => e.contains("LONG BEGINS") }) { begun = .Some(now) }
+                let since: Option<u64> = match begun { .Some(at) => .Some(now - at), .None => .None }
+                if !listening(since, heard.any({ e => e.contains("LONG ENDS") }), now - left) { break }
+                b.idle(50)?
+            }
             let said = b.errors[from..].to_vec()
+            if begun.is_some() && cuts(said) == 1 { whole += 1 }
             if said.any({ e => !e.contains("LONG BEGINS") && !e.contains("LONG ENDS") }) != tells(CUT_LEAVING)? { return "leave in the middle of a call" }
-            if said.any({ e => e.contains("LONG BEGINS") }) && !said.any({ e => e.contains("LONG ENDS") }) { cut += 1 }
             enter(mut b, url, name, false)?
             key(mut b, RIGHT, false)?
         }
+        let cut = std.num.min(whole, cuts(b.errors[first..]))
         if cut < 2 { fail arterial.e2e.Problem { what: "Firefox cut off $cut calls of the 2 that this needs" } }
     } else {
         let from = b.errors.len()

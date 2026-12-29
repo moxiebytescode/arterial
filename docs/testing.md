@@ -109,12 +109,18 @@ blood=.toolchain/blood-0.0.24/blood
   that Blood is never entered in the middle of a call, that a sound page turns nothing away, that a page on its way out
   reports nothing, and that any other page says that it stopped. For the last one it assumes that events keep coming,
   that tasks and leaving are not held up for ever, and that a page is kept after leaving at most once. Five broken rules
-  are caught: no flag, silence, a report at once, a flag that stays up and one that comes down too early.
+  are caught: no flag, silence, a report at once, a flag that stays up and one that comes down too early. So are two broken
+  callers. A call that is turned away leaves the orders of an earlier call where the page reads them. One caller takes the
+  refusal for the answer 0 and follows those again, and the other takes a real 0 for a refusal.
 
   The page takes five ways through the model. Firefox really ends two calls of a page that is left, and Chrome one of a page
   that stays, with `Runtime.terminateExecution`. In both, an event comes from inside a call and a call fails, and the
   profile opens again after each. A silent copy is caught in both, and one without the flag and one that reports at once
-  in Firefox. Not covered: a script that Firefox ends in a page that stays, for which there is no command.
+  in Firefox. A leave counts as a cut only if no end is heard for 3 seconds after the call should have ended, and a later
+  one still takes it back. The callers that follow orders are the community link, the Tor dialer, its carrier, the tabs' connections
+  and the remembered device. Each is asked once with an answer and once with a refusal, with known answers in place of
+  Blood's. Nine copies with one wrong line are caught. Not covered: a script that Firefox ends in a page that stays, for
+  which there is no command.
 - **Live updates** in `web/updates_tests.blood`, `web/releases_tests.blood`, `web/release_site_tests.blood`
   and `view/migration_tests.blood`. A model that knows only numbers follows checks, late and forged answers,
   damaged files, releases that fail to start, to take the state or to draw, Tor profiles and restarts. It is

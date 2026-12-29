@@ -90,7 +90,8 @@ function torClient(config, carrier, changed, heard, paused) {
     clearTimeout(timer);
     const entropy = crypto.getRandomValues(new Uint32Array(1))[0];
     const wait = call("app_dialer",dialer,what,n,BigInt(Math.ceil(performance.now())),entropy);
-    if (stopped) return live?.drop();
+    // Refused, so field 30 still has the order of an earlier call.
+    if (wait === false || stopped) return live?.drop();
     if (wait >= 0) timer = setTimeout(step,wait,0);
     const [order,which] = decoded(30).split(" ");
     if (order) stage = order;

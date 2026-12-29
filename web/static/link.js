@@ -22,7 +22,8 @@ function communityLink({record,names,at}, receive, changed) {
     if (closed || stopped) return;
     clearTimeout(timer);
     const wait = call("app_link",link,what,id,Number(a),Number(b),BigInt(Math.ceil(performance.now())));
-    if (stopped) return;
+    // Refused, so field 30 still has the orders of an earlier call.
+    if (wait === false || stopped) return;
     if (wait >= 0) timer = setTimeout(step,wait,0);
     for (const line of decoded(30).split("\n")) {
       const [order,first,left] = line.split(" ");
@@ -264,12 +265,16 @@ function devices(workspace,receive,standard,at) {
     const other = remembered();
     if (!other || !shown || stopped || !introductionBroker || !standard) return;
     const role = call("app_introduction",at,other,1,1);
+    // No answer is no reason to forget.
+    if (role === false) return;
     const same = role && outputs[31].every((v,i) => v === saved.get(record)[i+1]);
     if (!same) return forget();
     const delay = call("app_reconnect",Number(shown),1,Number(same),Number(active.has(other) || attempts.has(other)),retries);
     if (delay) retryTimer = setTimeout(() => {
       if (!shown || stopped || other !== remembered() || active.has(other)) return;
-      if (!call("app_introduction",at,other,1,1) || !outputs[31].every((v,i) => v === saved.get(record)[i+1])) return forget();
+      const role = call("app_introduction",at,other,1,1);
+      if (role === false) return;
+      if (!role || !outputs[31].every((v,i) => v === saved.get(record)[i+1])) return forget();
       dial(other,true);
     },delay);
   }

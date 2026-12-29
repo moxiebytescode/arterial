@@ -38,6 +38,8 @@ function snowflake(config, Peer) {
       if (done || stopped) return;
       const entropy = event === 2 ? crypto.getRandomValues(new Uint32Array(1))[0] : 0;
       const wait = call("app_snow",state,event,id,BigInt(Math.ceil(performance.now())),event === 5 ? empty : data,entropy);
+      // Refused, so field 30 still has the order of an earlier call.
+      if (wait === false || stopped) return;
       const [order,n] = decoded(30).split(" ");
       if (order === "dial") dial(Number(n),decoded(24).split(" ")).catch(() => step(4,Number(n)));
       if (order === "offer") offer(Number(n),pc);
