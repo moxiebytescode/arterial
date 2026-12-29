@@ -169,7 +169,6 @@ async function exercise({next,wrongType}) {
   endGuests();
 }
 const script = [
-  read("web/native/js/bridge.js").split("// Live generations")[1]?.replace(/^.*\n/,""),
   'const env = {}, $ = id => document.getElementById(id), utf8 = new TextEncoder();',
   'let done; const homes = new Map([[1,{tab:1}],[2,{tab:2}]]), view = () => utf8.encode("fn app(state: u64, event: u64) -> u64 { state + event }");',
   `const stopped = false, vault = null, text = new TextDecoder(), random = n => crypto.getRandomValues(new Uint8Array(n));
@@ -184,6 +183,8 @@ const script = [
      if (name.startsWith("app_peers")) return 1;
      return done(...args);
    }`,
+  // The generation bridge installs host callbacks as soon as it loads.
+  read("web/native/js/bridge.js").split("// Live generations")[1]?.replace(/^.*\n/,""),
   ...["native/js/integration","native/js/assets","static/embedded","static/guest","static/crypto","static/tor","static/peers"].map(name => read("web/"+name+".js")),
   exercise.toString(),
   'window.checkAssets = () => exercise(JSON.parse($("assets").textContent));'
