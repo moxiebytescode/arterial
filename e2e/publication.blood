@@ -1,0 +1,286 @@
+/// A room change is in force on the creator's page at once, but other tabs may learn of it only after the save
+/// that holds it has committed. The model knows nothing of the page. The walks below then drive the real page,
+/// whose saves the test commits or aborts one at a time.
+namespace arterial.e2e.rules
+
+/// Two changes are the fewest that can wait for two saves.
+priv const CHANGES: u64 = 2
+priv const OWED: u64 = 3
+
+/// `Ask` is a request from a tab with the first member list, and `Old` that tab announcing its list.
+@derive(Copy, Eq, Hash, Show)
+priv enum Pub { Change, Ask, Old, Commit, Abort }
+
+/// `owed` counts the packets that wait for the save of each change. `said` and `times` are what this step sent.
+@derive(Copy, Eq, Hash, Show)
+priv struct Told { made: u64 = 0, saved: u64 = 0, told: u64 = 0, owed: [u64; 2] = [0; 2], stopped: bool = false, said: u64 = 0, times: u64 = 0 }
+
+@derive(Copy, Eq, Show)
+priv enum PubSlip { Nothing, EarlyAnnouncement, EarlyAnswer, LatestPacket, NoAnnouncement }
+
+@derive(Copy)
+priv struct Publication { slip: PubSlip = .Nothing }
+
+impl verify.Named<Pub> for Publication { fn action_name(_m: Self, a: Pub) -> str { "$a" } }
+impl verify.Model<Told, Pub> for Publication {
+    fn init(_m: Self, mut out: Vec<Told>) { out.push(Told {}) }
+    fn actions(_m: Self, s: Told, mut out: Vec<Pub>) {
+        if s.stopped || s.made == s.saved || s.owed[s.made - 1] < OWED { out.push(.Ask); out.push(.Old) }
+        if s.stopped { return }
+        if s.made < CHANGES { out.push(.Change) }
+        if s.saved < s.made { out.push(.Commit); out.push(.Abort) }
+    }
+    fn check(_m: Self, s: Told, mut broken: Vec<verify.FailureId>) {
+        if s.told > s.saved { broken.push(verify.FailureId.invariant("told before it was saved", .Custom("broken"))) }
+        if s.told < s.saved { broken.push(verify.FailureId.invariant("a saved change was not told", .Custom("broken"))) }
+    }
+    fn step(m: Self, s: Told, a: Pub) -> Option<Told> { .Some(told_after(m.slip, s, a)) }
+}
+
+priv fn told_after(slip: PubSlip, s: Told, a: Pub) -> Told {
+    let n = Told { said: 0, times: 0, ..s }
+    match a {
+        .Change => {
+            n.made += 1
+            if slip is .EarlyAnnouncement { n.said = n.made; n.times = 1 }
+            else if !(slip is .NoAnnouncement) { n.owed[n.made - 1] = 1 }
+        }
+        .Ask | .Old => {
+            if s.stopped || s.made == 0 { return n }
+            if s.saved == s.made || slip is .EarlyAnswer { n.said = s.made; n.times = 1 } else { n.owed[s.made - 1] += 1 }
+        }
+        .Commit => {
+            n.saved += 1
+            n.times = s.owed[s.saved]
+            n.owed[s.saved] = 0
+            if n.times > 0 { n.said = if slip is .LatestPacket { s.made } else { n.saved } }
+        }
+        .Abort => { n.stopped = true; n.owed = [0; 2] }
+    }
+    if n.said > n.told { n.told = n.said }
+    n
+}
+
+/// Together these take every action at every number of made and saved changes. See the test.
+priv const WALKS: [str; 5] = ["ATCATSATCATSAT", "CCATSSA", "CFAT", "CCFA", "CSCAFA"]
+
+priv fn pub_of(letter: str) -> Pub {
+    match letter { "C" => .Change, "A" => .Ask, "T" => .Old, "S" => .Commit, _ => .Abort }
+}
+
+test "other tabs learn of each change once it is saved, and never of one that was not" {
+    let spec = verify.spec<Publication, Told, Pub>(Publication {})
+    let found = spec.try_explore(.{ name: "publication", deadlock: false })
+    found.verdict.assert_proved()
+    for slip in [PubSlip.EarlyAnnouncement, .EarlyAnswer, .LatestPacket, .NoAnnouncement] {
+        let broken = verify.spec<Publication, Told, Pub>(Publication { slip })
+        verify.breaks("$slip", broken.try_explore(.{ name: "publication with $slip", deadlock: false }).verdict, .{ kind: .Some(.Custom("broken")) }).assert_caught()
+    }
+}
+
+test "the walks on the page take every action at every number of made and saved changes" {
+    let m = Publication {}
+    let taken: Vec<(u64, u64, Pub)> = []
+    for walk in WALKS {
+        let s = Told {}
+        for i in 0..walk.len {
+            let a = pub_of(walk[i..i+1])
+            let open: Vec<Pub> = []
+            m.actions(s, mut open)
+            assert open.contains(a)
+            if !s.stopped { taken.push((s.made, s.saved, a)) }
+            s = told_after(.Nothing, s, a)
+        }
+    }
+    for made in 0..CHANGES + 1 { for saved in 0..made + 1 {
+        let open: Vec<Pub> = []
+        m.actions(Told { made, saved, told: saved }, mut open)
+        for a in open { assert taken.contains((made, saved, a)) }
+    } }
+}
+
+/// Goes inside the page's script, which keeps its state to itself.
+/// Holds each save of the profile until the test commits or aborts it, and takes one step of a walk.
+const PUBLICATION: str = r#"(() => {
+    window.sent = []; window.heard = []; window.gates = []; window.gating = false; window.delayed = null;
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function(...args) {
+        const request = put.apply(this,args);
+        if (gating && this.name === "vaults") {
+            const tx = this.transaction;
+            let open = false;
+            const wait = () => { if (!open) this.count().onsuccess = wait; };
+            wait();
+            gates.push({commit() { open = true; },abort() { open = true; tx.abort(); }});
+        }
+        return request;
+    };
+    const Real = BroadcastChannel;
+    window.BroadcastChannel = class extends Real {
+        constructor(name) {
+            super(name);
+            if (!name.includes("/reply/")) window.bus = this;
+            this.addEventListener("message",({data}) => heard.push(data));
+        }
+        postMessage(packet) {
+            if (delayed && !packet.reply) return delayed.push(() => super.postMessage(packet));
+            sent.push(packet);
+            super.postMessage(packet);
+        }
+    };
+    // A tab in the background gets its timers late, and its messages in time.
+    const {port1,port2} = new MessageChannel();
+    const turn = () => new Promise(next => { port1.onmessage = next; port2.postMessage(0); });
+    const pause = async ms => { const end = performance.now() + ms; do await turn(); while (performance.now() < end); };
+    const until = async ready => { while (!ready()) await pause(5); };
+    window.gate = async () => { await until(() => gates.length); return gates.shift(); };
+    async function commit(save) {
+        let done = stopped;
+        save.then(() => { done = true; },() => {});
+        await pause(0);
+        while (!done) { gates.shift()?.commit(); await pause(5); }
+    }
+    const packets = [], saves = [];
+    let peer, base, saved = 0;
+    // What the page sent in this step: the number of the change in each announcement. An unknown packet is "?".
+    window.act = async letter => {
+        if (!peer) {
+            peer = new Real(bus.name);
+            base = front.auth.rev;
+            packets.push(front.auth.packet.slice());
+            gating = true;
+        }
+        const from = sent.length;
+        if (letter === "C") {
+            front.changeRoom("","room " + packets.length,0,String(front.auth.rev)).catch(() => {});
+            packets.push(front.auth.packet.slice());
+            saves.push(durable);
+        } else if (letter === "S") {
+            await commit(saves[saved++]);
+        } else if (letter === "F") {
+            (await gate()).abort();
+            await until(() => stopped);
+        } else {
+            const id = letter === "T" ? roomPacket : crypto.randomUUID();
+            const count = heard.length;
+            peer.postMessage({id,reply:letter === "T",rev:base,bytes:letter === "T" ? packets[0] : new Uint8Array(9)});
+            await until(() => heard.length > count);
+            // An answer waits for everything saved before it, so other saves of the page count too.
+            if (saves.length > saved) saves[saves.length-1] = durable;
+            else await commit(durable);
+        }
+        await pause(60);
+        return sent.slice(from).filter(p => p.id === roomPacket).map(p => {
+            const n = p.rev - base;
+            return packets[n]?.length === p.bytes.length && packets[n].every((x,i) => x === p.bytes[i]) ? n : "?";
+        }).join("");
+    };
+})();
+"#
+
+/// Takes a walk on the page. Returns "" if every step sent what the model says, and otherwise the first that did not.
+fn walk(mut b: arterial.e2e.Browser, url: str, steps: str) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = start(mut b, url, "0", false)?
+    let s = Told {}
+    let wrong = ""
+    for i in 0..steps.len {
+        s = told_after(.Nothing, s, pub_of(steps[i..i+1]))
+        let want = ""
+        for _ in 0..s.times { want = "$want${s.said}" }
+        let got = b.text("act('${steps[i..i+1]}')")?
+        if got != want { wrong = "${steps[..i+1]} sent '$got' instead of '$want'"; break }
+    }
+    b.visit("about:blank")?
+    b.wait_for("a closed page", "location.href==='about:blank'")?
+    wrong
+}
+
+fn publication(mut b: arterial.e2e.Browser, source: str, dir: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    let watched = swap(source, "boot().catch(crash);", "${PUBLICATION}boot().catch(crash);")?
+    let url = save(watched, dir, "publication")?
+    for steps in WALKS {
+        let wrong = walk(mut b, url, steps)?
+        if wrong != "" { fail arterial.e2e.Problem { what: "publication: $wrong" } }
+    }
+    let request = "if (data.rev !== revision()) return publish(respond);"
+    let old = "if (outcome === 3) return publish(respond);"
+    let announce = "if (auth.rooms) publish(packet => link.send(0,packet));"
+    let release = "return durable.then(() => { if (!stopped) send(packet); }, () => {});"
+    for (name, line, broken, steps, caught) in [
+        ("early-answer", request, "if (data.rev !== revision()) { respond(policy()); return true; }", "CA", "CA sent '1' instead of ''"),
+        ("early-repair", old, "if (outcome === 3) { respond(policy()); return true; }", "CT", "CT sent '1' instead of ''"),
+        ("early-announcement", announce, "if (auth.rooms) link.send(0,policy());", "C", "C sent '1' instead of ''"),
+        ("latest-packet", release, "return durable.then(() => { if (!stopped) send(policy()); }, () => {});", "CCS", "CCS sent '2' instead of '1'")
+    ] {
+        let wrong = walk(mut b, save(swap(watched, line, broken)?, dir, name)?, steps)?
+        if wrong != caught { fail arterial.e2e.Problem { what: "$name: expected \"$caught\", saw \"$wrong\"" } }
+    }
+    guest_sees_saved(mut b, url, false)?
+    guest_sees_saved(mut b, url, true)?
+    // Adding another community uses the same profile save. Once the page stops, its editor is gone.
+    let _ = start(mut b, url, "0", false)?
+    b.click("#me-add")?
+    b.click("[data-add=create]")?
+    b.type_into("#addTitle", "Another")?
+    b.type_into("#addName", "Ada")?
+    let _ = b.eval("gating = true; 0")?
+    b.click("#addSave")?
+    b.wait_for("a pending community save", "gates.length > 0")?
+    let _ = b.eval("gate().then(g => g.abort())")?
+    b.wait_for("a stopped profile with no editor", "document.querySelector('#stopped') && !document.querySelector('#addSave')")?
+    std.sys.Stdio.eprintln("ok   other tabs learn of a room only once it is saved, and four broken copies are caught")
+}
+
+/// A guest's request arrives while the creator's new room is being saved. Both must have the room afterwards, or neither.
+fn guest_sees_saved(mut b: arterial.e2e.Browser, url: str, commits: bool) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let room = "!!document.querySelector('.rooms [data-name=later]')"
+    let pass = "synthetic vault $commits"
+    let ada = start(mut b, url, "0", false, pass)?
+    let invite = invite(mut b)?
+    let grace = join(mut b, url, "0", invite)?
+    // The tabs share one database, so Grace could not save a message during Ada's save. Hers is on the way before it.
+    let _ = b.eval("delayed = []; 0")?
+    say(mut b, "Before the save")?
+    b.wait_for("a request on the way", "delayed.length > 0")?
+    b.switch_tab(ada)
+    let _ = b.eval("gating = true; 0")?
+    b.click("#newRoom")?
+    b.type_into("#roomTitle", "later")?
+    b.click("#roomSave")?
+    b.wait_for("a held save", "gates.length > 0")?
+    let _ = b.eval("heard = []; 0")?
+    b.switch_tab(grace)
+    let _ = b.eval("const late = delayed; delayed = null; late.forEach(send => send()); 0")?
+    b.switch_tab(ada)
+    b.wait_for("Grace's request", "heard.some(p => !p.reply)")?
+    b.switch_tab(grace)
+    b.idle(500)?
+    if b.eval(room)?.as_bool() ?? true { fail arterial.e2e.Problem { what: "a guest saw a room before it was saved" } }
+    b.switch_tab(ada)
+    if commits {
+        let _ = b.eval("gating = false; gates.splice(0).forEach(g => g.commit()); 0")?
+        b.wait_for("the room saved", "!document.querySelector('#roomEditor').open")?
+        b.switch_tab(grace)
+        b.wait_for("the saved room", room)?
+        b.wait_for("the message", "$SENT === 1", 30_000)?
+        b.switch_tab(ada)
+    } else {
+        let _ = b.eval("gate().then(g => g.abort())")?
+        b.wait_for("the stopped page", "document.querySelector('#stopped')")?
+    }
+    b.visit("about:blank")?
+    b.wait_for("a closed page", "location.href==='about:blank'")?
+    b.visit(url)?
+    b.wait_for("the page", "document.body?.dataset.ready==='yes'")?
+    b.click("[data-mode=resume]")?
+    b.type_into("#pass", pass)?
+    b.click("#resume")?
+    online(mut b)?
+    b.wait_for("the rooms", "document.querySelector('.rooms [data-name=general]')")?
+    if (b.eval(room)?.as_bool() ?? !commits) != commits { fail arterial.e2e.Problem { what: "the reopened profile has the wrong rooms" } }
+    b.switch_tab(grace)
+    b.idle(500)?
+    if (b.eval(room)?.as_bool() ?? !commits) != commits { fail arterial.e2e.Problem { what: "a guest and the reopened creator have different rooms" } }
+    close(mut b, ada)?
+}

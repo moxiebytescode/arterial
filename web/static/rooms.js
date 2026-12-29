@@ -58,12 +58,15 @@ function manageRooms() {
       if (document.querySelectorAll(".rooms li").length > rooms) document.querySelector(".rooms li:last-child button").click();
       await saved;
       // The person may have closed this and opened another community while it was saved.
-      if (home !== front) return;
+      if (stopped || home !== front) return;
       dialog.close();
-    } catch (error) { $("roomError").textContent = error.message; }
+    } catch (error) { if (!stopped) $("roomError").textContent = error.message; }
     finally {
-      $("roomSave").disabled = false;
-      if (dialog.open) land("#roomSave");
+      // A failed save has already taken the editor off the page.
+      if (!stopped) {
+        $("roomSave").disabled = false;
+        if (dialog.open) land("#roomSave");
+      }
     }
   };
 }
@@ -91,10 +94,12 @@ function manageAdmins() {
     try {
       await home.appoint(who,on);
       dialog.close();
-    } catch (error) { $("adminError").textContent = error.message; }
+    } catch (error) { if (!stopped) $("adminError").textContent = error.message; }
     finally {
-      $("adminSave").disabled = false;
-      if (dialog.open) land("#adminSave");
+      if (!stopped) {
+        $("adminSave").disabled = false;
+        if (dialog.open) land("#adminSave");
+      }
     }
   };
 }
