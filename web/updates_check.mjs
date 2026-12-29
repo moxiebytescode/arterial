@@ -96,9 +96,11 @@ async function signedChecks() {
     if (url === api+"assets/72") return new Response("abc");
     throw Error("unrecognized URL");
   };
-  const check = async (read,apply) => {
+  let received;
+  const check = async (read,intent) => {
+    received = intent;
     assert(text.decode(await read("desktop.txt",2048)) === "abc","desktop reader");
-    return {status:apply ? "updated" : "available",release:2};
+    return {status:intent === "discover" ? "available" : "updated",release:2};
   };
   const site = {url:"github",key,desktopKey:"separate"};
   const call = (...args) => { reply(args); return args[3] === 2; };
@@ -111,20 +113,20 @@ async function signedChecks() {
   await new Promise(resolve=>setTimeout(resolve,0));
   assert(!requests.length,"scheduled Tor check");
   front.tor = false;
-  for (const apply of [true,false]) {
+  for (const [code,intent] of ["discover","manual","automatic"].entries()) {
     now += 21600000;
     requests = [];
     const heard = await wait(list);
     assert(heard[0] === "app_update_heard" && heard[3] === 2 && text.decode(heard[4]) === body,"authenticated list");
-    const desktop = await wait(()=>env.host_desktop_fetch(apply));
-    assert(desktop[0] === "app_desktop_heard" && text.decode(desktop[2]) === (apply ? "updated" : "available"),"consent");
+    const desktop = await wait(()=>env.host_desktop_fetch(code));
+    assert(desktop[0] === "app_desktop_heard" && text.decode(desktop[2]) === (intent === "discover" ? "available" : "updated") && received === intent,"consent");
     assert(requests.join() === ["latest","assets/71","assets/72"].map(path=>api+path).join(),"one release");
   }
   now += 60000;
   scene = envelope.slice();
   scene[scene.length-1] ^= 1;
   assert((await wait(list))[3] === 1,"tampered list");
-  assert(text.decode((await wait(()=>env.host_desktop_fetch(false)))[2]) === "available","independent desktop check");
+  assert(text.decode((await wait(()=>env.host_desktop_fetch(0)))[2]) === "available","independent desktop check");
 }
 await signedChecks();
 console.log("signed update checks passed");

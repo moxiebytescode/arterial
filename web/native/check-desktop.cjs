@@ -54,14 +54,14 @@ async function check() {
     return checkDesktopUpdate;
   `)({},site,home,{locks:{request:(_,fn) => fn()}},storage,wasm,stage("core"),stage("assets"));
   let run = page(), reads = [];
-  const ask = async (status,changes = {},apply = true,target = 2) => {
+  const ask = async (status,changes = {},intent = "automatic",target = 2) => {
     reads = [];
     const result = await run(async (name,most) => {
       reads.push(name);
       const data = changes[name] ?? publicFiles.get(name);
       if (data.length > most) throw Error("oversize");
       return new Uint8Array(data);
-    },apply);
+    },intent);
     assert.equal(result.status,status);
     if (status === "available") assert.deepEqual([result.release,result.target],[1,target]);
     if (status === "failed" && reads.length < 2) assert.equal(result.target,0);
@@ -75,20 +75,29 @@ async function check() {
   await ask("failed",signed(body.replace("desktop release","scene releases")));
   await ask("failed",{"desktop.txt":Buffer.from(publicFiles.get("desktop.txt").toString().replace("release 2","release 3"))});
   assert.equal(history.size,0);
-  await ask("available",{},false);
+  await ask("available",{},"discover");
   assert.deepEqual(reads,["desktop.txt"]);
   // A mutable folder can serve a different, valid release between check and press.
   const newer = signed(body.replace("release 2","release 3"));
-  await ask("available",newer,true,3);
+  await ask("available",newer,"manual",3);
   assert.deepEqual(reads,["desktop.txt"]);
   assert.equal(stageCount,0);
-  await ask("updated",newer);
+  await ask("updated",newer,"manual");
   assert.deepEqual(reads,["desktop.txt","desktop.wasm","desktop.assets"]);
   history.clear();
   active.clear();
   stageCount = 0;
   run = page();
-  await ask("available",{},false);
+  await ask("available",{},"discover");
+  // A scheduled check after opting back in has its own authorization.
+  await ask("updated",newer,"automatic");
+  assert.deepEqual(reads,["desktop.txt","desktop.wasm","desktop.assets"]);
+  history.clear();
+  active.clear();
+  stageCount = 0;
+  run = page();
+  await ask("available",{},"manual");
+  assert.deepEqual(reads,["desktop.txt"]);
   await ask("failed",signed(body.replace("interface 1","interface 2")));
   for (const name of ["desktop.wasm","desktop.assets"]) {
     const corrupt = Buffer.from(publicFiles.get(name));
@@ -125,21 +134,21 @@ async function automatic(path,site) {
     globalThis.testRelease = () => desktopRunning;
     globalThis.testRequests = [];
     const now = Date.now;
-    let next = false, offline = false, elapsed = 0;
+    let next = 2, offline = false, elapsed = 0;
     Date.now = () => now() + elapsed;
     globalThis.testReconnect = connected => {
       elapsed += 61000;
       offline = !connected;
     };
-    globalThis.testSixHoursLater = () => {
-      next = true;
+    globalThis.testSixHoursLater = release => {
+      next = release;
       elapsed += 21610000;
-      testFiles[0] = Uint8Array.fromBase64(document.getElementById("next.txt").textContent);
+      testFiles[0] = Uint8Array.fromBase64(document.getElementById("offer" + release).textContent);
     };
     globalThis.fetch = async url => {
       testRequests.push(url);
       if (offline) throw new TypeError("Failed to fetch");
-      const start = next ? 30 : 20;
+      const start = next * 10;
       if (url === releasesAPI + "latest") return Response.json({id:start,draft:false,prerelease:false,
         assets:testNames.map((name,i) => ({id:start+i,name,state:"uploaded",size:testFiles[i].length}))});
       const index = testNames.findIndex((_,i) => url === releasesAPI + "assets/" + (start+i));
@@ -152,10 +161,10 @@ async function automatic(path,site) {
   const page = file("auto.html");
   writeFileSync(page,copy);
   execFileSync("web/release-desktop",[page,file("key"),"2",file("auto")]);
-  // Same compatible image, two separately signed offers. An opted-out check only reads the manifest.
-  execFileSync("web/release-desktop",[page,file("key"),"3",file("manual")]);
-  const tags = ["desktop.txt","desktop.wasm","desktop.assets","next.txt"].map(name => {
-    const data = readFileSync(file(name === "next.txt" ? "manual/desktop.txt" : "auto/" + name));
+  // Reuse the same compatible image under independently signed release numbers.
+  for (const version of [3,4,5]) execFileSync("web/release-desktop",[page,file("key"),String(version),file("offer"+version)]);
+  const tags = ["desktop.txt","desktop.wasm","desktop.assets","offer3","offer4","offer5"].map(name => {
+    const data = readFileSync(file(name.startsWith("offer") ? name + "/desktop.txt" : "auto/" + name));
     return '<script type="application/octet-stream" id="' + name + '">' + data.toString("base64") + '</script>';
   }).join("");
   writeFileSync(page,copy.replace('<script type="module">',() => tags + '<script type="module">'));
@@ -187,11 +196,14 @@ async function automatic(path,site) {
     }
     await readNotice(/^New: Desktop release 2 installed/);
     await b.place("Update automatically: on");
-    await b.call("Input.dispatchMouseEvent",{type:"mouseWheel",x:600,y:550,deltaX:0,deltaY:1000});
-    await pause(400);
+    async function scrollToSwitch() {
+      await b.call("Input.dispatchMouseEvent",{type:"mouseWheel",x:600,y:550,deltaX:0,deltaY:1000});
+      await pause(400);
+    }
+    await scrollToSwitch();
     await press("Update automatically: on");
     await b.place("Update automatically: off");
-    await b.ask("testSixHoursLater()");
+    await b.ask("testSixHoursLater(3)");
     await pause(1500);
     assert.equal(await b.ask("testRequests.length"),4);
     await press("Check for updates");
@@ -218,8 +230,17 @@ async function automatic(path,site) {
     await installed(3);
     await readNotice(/^New: Desktop release 3 installed/);
     assert.equal(await b.ask("testRequests.length"),12);
+    // Leave release 4 pending. A scheduled check after opting back in must install 5.
+    await b.ask("testSixHoursLater(4)");
+    await press("Check for updates");
+    await readNotice(/^New: Desktop release 4 available/);
+    assert.equal(await b.ask("testRelease()"),3);
+    await scrollToSwitch();
     await press("Update automatically: off");
     await b.place("Update automatically: on");
+    await b.ask("testSixHoursLater(5)");
+    await installed(5);
+    await readNotice(/^New: Desktop release 5 installed/);
     assert.deepEqual(b.errors,[]);
   },{size:"1200,1400",dense:1});
 }

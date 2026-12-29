@@ -2,11 +2,12 @@
 // other tabs on this origin too. Keep the highest authenticated offer even on failure.
 let desktopRunning, desktopOffered;
 
-async function checkDesktopUpdate(readFile, apply) {
+async function checkDesktopUpdate(readFile, intent) {
   const home = front;
   const allowed = () => home && home === front && home.tor === false && !stopped;
   let target = 0;
   const result = status => ({status,release:desktopRunning,target});
+  if (!["discover","manual","automatic"].includes(intent)) return result("failed");
   if (!allowed() || !releaseSite?.desktopKey || releaseSite.desktopKey === releaseSite.key) return result("failed");
   const key = "arterial.desktop.1." + releaseSite.desktopKey;
   try {
@@ -28,7 +29,7 @@ async function checkDesktopUpdate(readFile, apply) {
       localStorage.setItem(key,manifest);
       if (offer < 0) return result("restart-required");
       if (offer === desktopRunning) return result("current");
-      if (!apply || (accepted !== undefined && accepted !== manifest)) {
+      if (intent === "discover" || (intent === "manual" && accepted !== manifest)) {
         desktopOffered = manifest;
         return result("available");
       }

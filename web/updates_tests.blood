@@ -505,12 +505,12 @@ test "GitHub checks pin one desktop offer until applied, with no requests while 
     assert t.views.press("check", 2).is_some()
     assert t.views.desktop_request().is_none()
     let _ = t.views.heard(1, .Nothing, "")
-    assert t.views.desktop_request() == .Some(false)
+    assert t.views.desktop_request() == .Some(.Discover)
     assert t.views.press("check", CHECK_MS).is_none()
     t.views.desktop_answer("available", 1)
     assert t.views.standing().install
     let _ = t.views.press("desktop", 3)
-    assert t.views.desktop_request() == .Some(true)
+    assert t.views.desktop_request() == .Some(.Manual)
     t.views.desktop_answer("updated", 2)
     assert t.views.standing().desktop.contains("2") && !t.views.standing().install
     assert t.views.press("check", 4).is_none()
@@ -522,7 +522,7 @@ test "GitHub checks pin one desktop offer until applied, with no requests while 
 @derive(Copy, Eq, Hash, Show)
 priv enum CheckStep { Press, Minute, Toggle, NoScenes, Offer, Fail, Install }
 @derive(Copy, Eq, Hash, Show)
-priv enum Checking { Free, List, Read, Apply, Ready }
+priv enum Checking { Free, List, Read, Apply, Ready, Automatic }
 @derive(Copy, Eq, Hash, Show)
 priv struct CheckState { at: Checking = .Free, automatic: bool = true, limited: bool = false, advertised: bool = false }
 @derive(Copy)
@@ -534,7 +534,7 @@ impl verify.Model<CheckState, CheckStep> for Checks {
         for a in [CheckStep.Press, .Toggle, .Minute, .Install] { out.push(a) }
         if s.at is .List { out.push(.NoScenes) }
         if s.at is .Read { out.push(.Offer) }
-        if s.at is .Read | .Apply { out.push(.Fail) }
+        if s.at is .Read | .Apply | .Automatic { out.push(.Fail) }
     }
     fn step(_m: Self, s: CheckState, a: CheckStep) -> Option<CheckState> {
         let n = s
@@ -542,7 +542,7 @@ impl verify.Model<CheckState, CheckStep> for Checks {
             .Press => if !s.limited && (s.at is .Free | .Ready) { n.at = .List; n.limited = true }
             .Toggle => n.automatic = !s.automatic
             .Minute => n.limited = false
-            .NoScenes => n.at = if s.automatic { .Apply } else { .Read }
+            .NoScenes => n.at = if s.automatic { .Automatic } else { .Read }
             .Offer => { n.at = .Ready; n.advertised = true }
             .Fail => { n.at = .Free; n.advertised = false }
             .Install => if s.at is .Ready { n.at = .Apply }
@@ -551,7 +551,7 @@ impl verify.Model<CheckState, CheckStep> for Checks {
     }
 }
 
-priv struct CheckPage { v: Views, now: u64 = 1, at: Checking = .Free, broken: bool = false, stale: bool = false }
+priv struct CheckPage { v: Views, now: u64 = 1, at: Checking = .Free, broken: bool = false, stale: bool = false, conflated: bool = false }
 impl verify.Sut<CheckState, CheckStep> for CheckPage {
     fn reset(mut t: Self) {
         t.v = UpdatePage.new(.Nothing).views
@@ -573,7 +573,13 @@ impl verify.Sut<CheckState, CheckStep> for CheckPage {
             }
             .Install => { let _ = t.v.press("desktop", t.now) }
         }
-        if t.v.desktop_request() is .Some(apply) { t.at = if apply || t.broken { .Apply } else { .Read } }
+        if t.v.desktop_request() is .Some(intent) {
+            t.at = match intent {
+                .Discover => if t.broken { .Apply } else { .Read }
+                .Manual => .Apply
+                .Automatic => if t.conflated && t.v.reports.any({ r => r.result is .Available }) { .Apply } else { .Automatic }
+            }
+        }
     }
     fn observe(t: Self) -> CheckState {
         CheckState { at: t.at, automatic: t.v.standing().automatic, limited: t.now < t.v.retry_ms,
@@ -584,9 +590,12 @@ impl verify.Sut<CheckState, CheckStep> for CheckPage {
 test "only automatic consent or an explicit install can apply a GitHub desktop offer" {
     let spec = verify.spec<Checks, CheckState, CheckStep>(Checks {})
     let space = spec.explore(.{ name: "desktop checks" })
-    assert space.states_len() == 32
+    assert space.states_len() == 36
     let page = CheckPage { v: UpdatePage.new(.Nothing).views }
     spec.try_conform(space, mut page, .{ name: "desktop" }).assert_proved()
+    page.conflated = true
+    verify.breaks("an earlier offer binds a scheduled check", spec.try_conform(space, mut page, .{ name: "desktop" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    page.conflated = false
     page.stale = true
     verify.breaks("offline check leaves an unusable offer in the bell", spec.try_conform(space, mut page, .{ name: "desktop" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
     page.stale = false
@@ -601,13 +610,13 @@ test "the offered desktop is not yet running and a failed check is not a failed 
     for status in ["failed", "current", "available"] {
         let _ = t.views.press("check", 2)
         let _ = t.views.heard(t.views.attempt, .Nothing, "")
-        assert t.views.desktop_request() == .Some(false)
+        assert t.views.desktop_request() == .Some(.Discover)
         t.views.desktop_answer(status, 1, if status == "available" { 2 } else { 0 })
         if status != "available" { assert t.views.standing().reports.is_empty() }
     }
     assert t.views.standing().reports[0].words() == "Desktop release 2 available. Install it in Settings."
     let _ = t.views.press("desktop", 3)
-    assert t.views.desktop_request() == .Some(true)
+    assert t.views.desktop_request() == .Some(.Manual)
     t.views.desktop_answer("updated", 2, 2)
     assert t.views.standing().reports[0].words() == "Desktop release 2 installed."
 }
@@ -618,7 +627,7 @@ test "automatic desktop reports begin only with a signed target and distinguish 
     for status in ["failed", "restart-required", "failed", "updated"] {
         let _ = t.views.press("check", 1)
         let _ = t.views.heard(t.views.attempt, .Nothing, "")
-        assert t.views.desktop_request() == .Some(true)
+        assert t.views.desktop_request() == .Some(.Automatic)
         let to: u32 = if t.views.attempt == 1 { 0 } else { 2 }
         t.views.desktop_answer(status, if status == "updated" { 2 } else { 1 }, to)
         let reports = t.views.standing().reports
@@ -626,4 +635,20 @@ test "automatic desktop reports begin only with a signed target and distinguish 
         assert reports.len() == 1 && reports[0].target == 2
         assert reports[0].result == (if status == "updated" { ReleaseResult.Installed } else if status == "failed" { .Failed } else { .Restart })
     }
+}
+
+test "a scheduled desktop check after opting back in can install the next release" {
+    let t = UpdatePage.new(.Nothing)
+    t.views.sources(true, true)
+    let _ = t.views.press("auto", 1)
+    assert t.views.press("check", 2).is_some()
+    let _ = t.views.heard(1, .Nothing, "")
+    assert t.views.desktop_request() == .Some(.Discover)
+    t.views.desktop_answer("available", 1, 2)
+    let _ = t.views.press("auto", 3)
+    assert t.views.tick(CHECK_MS + 2).is_some()
+    let _ = t.views.heard(2, .Nothing, "")
+    assert t.views.desktop_request() == .Some(.Automatic)
+    t.views.desktop_answer("updated", 3, 3)
+    assert t.views.standing().reports[0].words() == "Desktop release 3 installed."
 }
