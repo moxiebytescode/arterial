@@ -9,7 +9,7 @@ Arterial is a browser desktop for small communities, packaged in one HTML file. 
 
 ## Try it in two tabs
 
-On Linux, install Clang 16 or newer, `wasm-ld` and curl. The first build downloads the pinned [Blood](https://github.com/anomalyco/blood) compiler, its source and dependencies, including ML-KEM and ML-DSA.
+On Linux, install Clang 16 or newer, `wasm-ld` (from LLD), Git with sparse checkout, curl, tar, gzip and GNU coreutils. The first build downloads the pinned [Blood](https://github.com/anomalyco/blood) compiler, its source and dependencies, including ML-KEM and ML-DSA.
 
 ```sh
 ./web/bundle
