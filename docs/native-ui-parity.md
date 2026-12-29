@@ -13,7 +13,7 @@ The inventory comes from reading `web/`, `view/`, `polls/` and `e2e/` at `c805f9
 | 29 December 2026 | Safari | A preview that drew with WebGPU | As soon as a window opened, all words, the bar and many launchers were gone. Chrome showed them |
 | 29 December 2026 | Safari | `b2c659f8…`, the preview that draws with Canvas 2D | Words, bar and launchers are back |
 
-The second line speaks for that fault only, and for no other part of the page. No check here runs in Safari. The suspected cause is that `ui.web` copies its WebGPU canvas into the canvas of the words with `drawImage` when a window lies over earlier words. That is not proved. `page-desk` counts such copies in any browser and allows none.
+The second line speaks for that fault only, and for no other part of the page. No check here runs in Safari. The suspected cause is that `ui.web` copies its WebGPU canvas into the canvas of the words with `drawImage` when a window lies over earlier words. `web/native/js/paint-check` reproduces the loss in Chrome: with a working WebGPU all words are there, and when the first such copy is given again for the rest of the frame, the words, bar and dock are gone as in the person’s picture. That Safari does this is an inference. Pages from `1369476` on never draw with WebGPU, and nobody has seen one of those in Safari yet. `page-desk` counts such copies in any browser and allows none.
 
 ## Seen by the harness
 
@@ -24,6 +24,7 @@ The first pages failed: `974d28f` hid every button label, showed the old wallpap
 | Page | Passed |
 | --- | --- |
 | `fc09884` (SHA-256 `aa9526a6…`) | `canvas`, `canvasdesk`, `canvasframe` and `canvaspeople` of [`e2e/native/parts`](../e2e/native/parts), and `canvaskeys` in Chrome |
+| `a16ca12` (SHA-256 `06f632e6…`), in Chrome only | `canvasdesk`, `canvasframe`, `canvaskeys`, `canvasapps` and `canvasfaults`. `page-directory` failed once and passed three times: Invite did nothing just after the community opened |
 | `dbe57c4`, built to take updates | `page-updates` in Chrome and Firefox. `page-updates-away` and both broken copies in Chrome only |
 
 ## Rules for every surface
