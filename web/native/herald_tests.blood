@@ -14,24 +14,38 @@ priv struct Hearing {
     known: [bool; 2] = [true, false]
     /// Closed after it was on screen. Without this the model could not tell it from one that nobody ever saw.
     closed: [bool; 2] = [false; 2]
-    /// What the last event said, by text.
+    /// What the last event said, in its order.
     said: [u8; 3] = [0; 3]
 }
 
-/// Texts 0 and 1 are in the first community, and 2 in the second.
+/// Texts 0 and 1 are in the first community, and 2 in the second. Only the first shows a password, and the one beside it
+/// only comes and goes. Anything more multiplies the states without a new case.
+priv const HERALD_WORDS: [u8; 3] = [4, 2, 3]
+
 @derive(Copy, Eq, Hash, Show)
-priv enum HeraldEvent { Text { which: u8, text: u8 }, Redraw, Front(u8), Reopen(u8) }
+priv enum HeraldEvent { Text { which: u8, text: u8 }, Both(u8), Swap, Redraw, Front(u8), Reopen(u8) }
 
 @derive(Copy)
 priv struct HeraldModel {}
 
 priv fn herald_home(which: u64) -> u8 { if which == 2 { 1 } else { 0 } }
 
+/// Without the silent ones between.
+priv fn herald_close_up(said: [u8; 3]) -> [u8; 3] {
+    let out: [u8; 3] = [0; 3]
+    let n = 0u64
+    for t in said { if t != 0 { out[n] = t; n += 1 } }
+    out
+}
+
 impl verify.Named<HeraldEvent> for HeraldModel { fn action_name(_m: Self, e: HeraldEvent) -> str { "$e" } }
 impl verify.Model<Hearing, HeraldEvent> for HeraldModel {
     fn init(_m: Self, mut out: Vec<Hearing>) { out.push(Hearing {}) }
     fn actions(_m: Self, _s: Hearing, mut out: Vec<HeraldEvent>) {
-        for which in 0..3u8 { for text in 0..4u8 { out.push(.Text { which, text }) } }
+        for which in 0..3u8 { for text in 0..HERALD_WORDS[which.to_u64()] { out.push(.Text { which, text }) } }
+        // The same notice at two places at once, and two that change places.
+        for text in 0..2u8 { out.push(.Both(text)) }
+        out.push(.Swap)
         out.push(.Redraw)
         for home in 0..2u8 { out.push(.Front(home)); out.push(.Reopen(home)) }
     }
@@ -40,6 +54,8 @@ impl verify.Model<Hearing, HeraldEvent> for HeraldModel {
         s.said = [0; 3]
         match e {
             .Text { which, text } => s.shows[which.to_u64()] = text
+            .Both(text) => { s.shows[0] = text; s.shows[1] = text }
+            .Swap => s.shows = [s.shows[1], s.shows[0], s.shows[2]]
             .Redraw => {}
             .Front(home) => s.front = home
             .Reopen(home) => {
@@ -51,18 +67,25 @@ impl verify.Model<Hearing, HeraldEvent> for HeraldModel {
         for i in 0..3u64 {
             if herald_home(i) != s.front { continue }
             let text = s.shows[i]
-            if !first && text != s.drawn[i] && (text == 1 || text == 2) { s.said[i] = text }
-            s.drawn[i] = text
+            let beside: u8 = if i == 2 { 0 } else { s.shows[1 - i] }
+            let old = s.drawn
+            let before = if i == 2 { (if old[2] == text { 1 } else { 0 }) } else { (if old[0] == text { 1u64 } else { 0 }) + (if old[1] == text { 1 } else { 0 }) }
+            let there: u64 = if beside == text { 2 } else { 1 }
+            // The first of two equal ones speaks for both.
+            let echo = i == 1 && beside == text
+            if !first && (text == 1 || text == 2) && there > before && !echo { s.said[i] = text }
         }
+        for i in 0..3u64 { if herald_home(i) == s.front { s.drawn[i] = s.shows[i] } }
+        s.said = herald_close_up(s.said)
         s.known[s.front.to_u64()] = true
         .Some(s)
     }
 }
 
 @derive(Copy, Eq)
-priv enum HeraldSlip { None, EveryDrawing, OneMemory, SaysOld, TellsSecrets, KeepsClosed }
+priv enum HeraldSlip { None, EveryDrawing, OneMemory, SaysOld, TellsSecrets, KeepsClosed, ByPlace, TwiceAtOnce }
 
-priv struct HeraldStage { surface: ui.web.Surface<Msg>, herald: Herald, sessions: [u64; 2], next: u64, state: Hearing, clock: u64, slip: HeraldSlip }
+priv struct HeraldStage { surface: ui.web.Surface<Msg>, herald: Herald, sessions: [u64; 2], next: u64, state: Hearing, clock: u64, slip: HeraldSlip, last: Vec<(u64, arterial.native.look.News)> = [] }
 
 priv fn HeraldStage.new(slip: HeraldSlip) -> HeraldStage {
     let s = HeraldStage {
@@ -91,16 +114,17 @@ priv fn HeraldStage.show(mut s: HeraldStage) {
     if s.slip == .EveryDrawing { s.herald.end(session); let _ = s.herald.hear(session, [], []) }
     if s.slip == .SaysOld && !s.state.known[s.state.front.to_u64()] { let _ = s.herald.hear(session, [], []) }
     let secrets = if s.slip == .TellsSecrets { "" } else { "hunter2-hunter2" }
-    let words = s.herald.hear(session, arterial.native.look.news(s.surface.win.slab.v.decl), [secrets])
-    s.state.said = [0; 3]
-    // In the order of the page, so each word belongs to the next text that shows it.
-    let i = 0u64
-    for w in words {
-        while i < 3 && !(herald_home(i) == s.state.front && HERALD_TEXTS[s.state.shows[i].to_u64()] == w && s.state.drawn[i] != s.state.shows[i]) { i += 1 }
-        if i == 3 { s.state.said = [9; 3]; break }
-        s.state.said[i] = s.state.shows[i]
-        i += 1
+    let seen = arterial.native.look.news(s.surface.win.slab.v.decl)
+    let words = s.herald.hear(session, seen, [secrets.clone()])
+    // Each place by itself, as the first version did.
+    if s.slip == .ByPlace && s.state.known[s.state.front.to_u64()] {
+        words = [n.text.clone() for n in seen if !n.text.contains(secrets) && !s.last.any({ o => o.0 == session && o.1.id == n.id && o.1.text == n.text })]
     }
+    if s.slip == .TwiceAtOnce && words.len() == 1 && seen.count({ n => n.text == words[0] }) == 2 { words.push(words[0].clone()) }
+    s.last.retain({ o => o.0 != session })
+    for n in seen { s.last.push((session, n.clone())) }
+    s.state.said = [0; 3]
+    for i in 0..words.len() { if i < 3 { for t in 1..4u64 { if words[i] == HERALD_TEXTS[t] { s.state.said[i] = t.to_u8() } } } }
     for k in 0..3u64 { if herald_home(k) == s.state.front { s.state.drawn[k] = s.state.shows[k] } }
     s.state.known[s.state.front.to_u64()] = true
 }
@@ -110,6 +134,8 @@ impl verify.Sut<Hearing, HeraldEvent> for HeraldStage {
     fn apply(mut s: Self, e: HeraldEvent) fails { verify.Refused } {
         match e {
             .Text { which, text } => s.state.shows[which.to_u64()] = text
+            .Both(text) => { s.state.shows[0] = text; s.state.shows[1] = text }
+            .Swap => s.state.shows = [s.state.shows[1], s.state.shows[0], s.state.shows[2]]
             .Redraw => {}
             .Front(home) => s.state.front = home
             .Reopen(home) => {
@@ -140,6 +166,7 @@ test "broken heralds are caught" {
     for (name, slip) in [
         ("say it with every drawing", HeraldSlip.EveryDrawing), ("one memory for all communities", .OneMemory)
         ("say what stood there before", .SaysOld), ("say a password", .TellsSecrets), ("remember a closed community", .KeepsClosed)
+        ("say a notice again because it moved", .ByPlace), ("say what stands at two places twice", .TwiceAtOnce)
     ] {
         let broken = HeraldStage.new(slip)
         verify.breaks(name, spec.try_conform(space, mut broken, .{ name: "herald" }), .{ kind: .Some(.ConformDrift) }).assert_caught()

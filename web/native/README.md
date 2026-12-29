@@ -107,7 +107,8 @@ as live. So a pane shows what just happened with `look.status`, and the loop has
 2. The `Herald` returns what is new: a text that appeared or changed. It is said once, not with every drawing, and not
    again after another community was on screen. What a session shows when it is first drawn is not news. If a text
    changed while another community was on screen, it is said when its own comes back.
-3. A text that goes and comes back is said again, because something happened again.
+3. A text that goes and comes back is said again, because something happened again. One that only moves, as notices do
+   on a phone, or that comes at two places at once, is said once.
 4. `host_native_say` hands each text to `nativeAnnounce` in the page. That belongs to `web/native/input`. It only touches
    the page, because Blood is still running, and nothing else may put these texts in a live region.
 
