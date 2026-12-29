@@ -1,0 +1,208 @@
+/// Notifications of two communities, each with a choice of what its room shows. The model says what a member finds
+/// after choosing one: its community, its room in front of Settings, and the message, whatever was chosen before.
+/// It runs against two real shells, the real list of communities and the real release 3. web/outside_tests.blood
+/// says when a notification may ring at all, and e2e/narrow.blood checks the page.
+namespace arterial.web
+
+@derive(Copy, Eq, Hash, Show)
+enum Hall { Lab, Club }
+
+const HALLS: [Hall; 2] = [.Lab, .Club]
+
+fn Hall.index(t: Hall) -> u64 { match t { .Lab => 0, .Club => 1 } }
+/// The page's number for the community.
+fn Hall.at(t: Hall) -> u64 { t.index() + 1 }
+fn Hall.other(t: Hall) -> Hall { match t { .Lab => .Club, .Club => .Lab } }
+
+/// One community. A message with a link was read before. The one that comes has none.
+@derive(Copy, Eq, Hash, Show)
+struct Side {
+    /// Chat is in front, or else Settings.
+    chat: bool = false
+    /// The room shows only links.
+    links: bool = false
+    came: bool = false, unread: bool = false
+    /// Its notification is on show.
+    up: bool = false
+    /// The room, as drawn, has the message.
+    drawn: bool = false
+}
+
+@derive(Copy, Eq, Hash, Show)
+struct Notices { on: Hall, away: bool = false, sides: [Side; 2] = [Side {}, Side {}] }
+
+@derive(Copy, Eq, Show)
+enum NoticeAct { Message(Hall), Press(Hall), Show(Hall), Leave, Return, Chat, Settings, Links, All }
+
+fn noticed(s: Notices, a: NoticeAct) -> Notices {
+    let n = s
+    let here = s.on.index()
+    match a {
+        .Message(t) => { n.sides[t.index()].came = true; n.sides[t.index()].unread = true; n.sides[t.index()].up = s.away }
+        .Press(t) => {
+            n.on = t
+            n.away = false
+            n.sides[t.index()].chat = true
+            n.sides[t.index()].links = false
+        }
+        .Show(t) => n.on = t
+        .Leave => n.away = true
+        .Return => n.away = false
+        .Chat => n.sides[here].chat = true
+        .Settings => n.sides[here].chat = false
+        .Links => n.sides[here].links = true
+        .All => n.sides[here].links = false
+    }
+    // Whoever is here needs no notification, and reads the conversation in front.
+    if !n.away {
+        for t in HALLS { n.sides[t.index()].up = false }
+        if n.sides[n.on.index()].chat { n.sides[n.on.index()].unread = false }
+    }
+    for t in HALLS { n.sides[t.index()].drawn = n.sides[t.index()].came && !n.sides[t.index()].links }
+    n
+}
+
+@derive(Copy)
+struct NoticeRules {}
+impl verify.Named<NoticeAct> for NoticeRules { fn action_name(_m: Self, a: NoticeAct) -> str { "$a" } }
+impl verify.Model<Notices, NoticeAct> for NoticeRules {
+    fn init(_m: Self, mut out: Vec<Notices>) { out.push(Notices { on: .Lab }) }
+    fn actions(_m: Self, s: Notices, mut out: Vec<NoticeAct>) {
+        for t in HALLS {
+            if !s.sides[t.index()].came { out.push(.Message(t)) }
+            if s.sides[t.index()].up { out.push(.Press(t)) }
+        }
+        if s.away { out.push(.Return); return }
+        out.push(.Leave)
+        out.push(.Show(s.on.other()))
+        let side = s.sides[s.on.index()]
+        out.push(if side.chat { NoticeAct.Settings } else { .Chat })
+        // The choice is in the conversation.
+        if side.chat { out.push(if side.links { NoticeAct.All } else { .Links }) }
+    }
+    fn step(_m: Self, s: Notices, a: NoticeAct) -> Option<Notices> { .Some(noticed(s, a)) }
+}
+
+struct NoticeCheck { benches: Vec<Bench>, shells: Vec<Shell>, window: Window, view: u64, views: Views, letters: Vec<arterial.Letter>, up: [str; 2], slip: str }
+
+fn general() -> str { secret("general").to_id().hex() }
+
+/// As `run` in web/wasm/exports.blood passes on what the shell answers.
+fn NoticeCheck.press(mut t: NoticeCheck, hall: Hall, name: str, arg: str) {
+    let i = hall.index()
+    let outcome = try t.benches[i].send(mut t.shells[i], act(name, arg))
+    assert outcome.is_ok()
+    if t.slip == "keeps the choice" { return }
+    if outcome is .Ok(.Reveal(peer)) {
+        let at = if t.slip == "reveals in the other community" { hall.other().at() } else { hall.at() }
+        provide { Modules.Third(t.view) } { t.views.reveal(at, peer) }
+    }
+}
+
+fn NoticeCheck.presence(mut t: NoticeCheck, away: bool) { for i in 0..2 { t.shells[i].presence(away, "granted") } }
+
+/// As `showHome` in host.js does with `app_show`.
+fn NoticeCheck.show(mut t: NoticeCheck, hall: Hall) {
+    assert t.window.show(hall.at())
+    for other in HALLS { t.shells[other.index()].shown = t.window.front == other.at() }
+    t.shells[hall.index()].mark_seen()
+}
+
+fn NoticeCheck.drawn(t: NoticeCheck, hall: Hall) -> str {
+    provide { Modules.Third(t.view) } {
+        Modules.draw(1, arterial.view.THREAD, std.json.encode(t.shells[hall.index()].conversation(hall.at()))) ?? ""
+    }
+}
+
+impl verify.Sut<Notices, NoticeAct> for NoticeCheck {
+    fn reset(mut t: Self) {
+        t.view = std.hot.box_new<arterial.view.Three>(arterial.view.Release.fresh())
+        t.benches = []
+        t.shells = []
+        t.window = Window {}
+        t.up = ["", ""]
+        provide { Modules.Third(t.view) } {
+            let .Some(views) = Views.start(1, true) else { assert false; return }
+            t.views = views
+            for hall in HALLS {
+                let b = Bench.new()
+                let .Some(s) = (try b.desktop()).ok() else { assert false; return }
+                t.window.open(Seat { id: hall.at(), key: "$hall", name: "$hall", me: "Ada" })
+                t.views.opened(hall.at(), s.opened_at, false)
+                t.benches.push(b)
+                t.shells.push(s)
+            }
+        }
+        t.presence(false)
+        for hall in HALLS {
+            t.press(hall, "talk", general())
+            t.benches[hall.index()].arrives(mut t.shells[hall.index()], t.letters[0])
+            t.press(hall, "dock", "Settings")
+            t.press(hall, "outside-on", "")
+        }
+        t.show(.Lab)
+    }
+    fn apply(mut t: Self, a: NoticeAct) fails { verify.Refused } {
+        let here = if t.window.front == Hall.Lab.at() { Hall.Lab } else { Hall.Club }
+        match a {
+            .Message(hall) => t.benches[hall.index()].arrives(mut t.shells[hall.index()], t.letters[1])
+            // The steps of `onclick` in host.js.
+            .Press(hall) => {
+                if t.slip != "stays in the community on screen" { t.show(hall) }
+                t.press(hall, "alert-open", t.up[hall.index()])
+                if t.slip == "leaves Settings in front" { t.press(hall, "dock", "Settings") }
+                t.presence(false)
+            }
+            .Show(hall) => t.show(hall)
+            .Leave => t.presence(true)
+            .Return => t.presence(false)
+            .Chat => t.press(here, "show", "chat")
+            .Settings => t.press(here, "dock", "Settings")
+            .Links | .All => provide { Modules.Third(t.view) } { t.views.act(here.at(), "${general()}/${if a is .Links { "links" } else { "all" }}") }
+        }
+        for i in 0..2 {
+            t.window.note(HALLS[i].at(), t.shells[i].waiting())
+            match t.shells[i].ring() { .Same => {}, .Clear => t.up[i] = "", .Show(id) => t.up[i] = id }
+        }
+    }
+    fn observe(t: Self) -> Notices {
+        let out = Notices { on: if t.window.front == Hall.Lab.at() { .Lab } else { .Club }, away: t.shells[0].outside.away }
+        for hall in HALLS {
+            let i = hall.index()
+            let s = t.shells[i]
+            let html = t.drawn(hall)
+            out.sides[i] = Side {
+                chat: s.front is .Chat && s.peer == .Some(secret("general").to_id())
+                links: html.contains("data-arg='${general()}/links' aria-pressed='true'")
+                came: if s.client is .Some(c) { c.items.len() == 2 } else { false }
+                unread: t.window.seats[i].unread == 1, up: !t.up[i].is_empty(), drawn: html.contains("Something to read")
+            }
+        }
+        out
+    }
+}
+
+test "a notification leads to its message in its own community, whatever the room showed before" {
+    let post = letters([act("talk", general()), .Compose("https://example.org/"), .Compose("Something to read")])?
+    let view = std.hot.box_new<arterial.view.Three>(arterial.view.Release.fresh())
+    let views = provide { Modules.Third(view) } { Views.start(1, true) }
+    let .Some(first) = views else { assert false; return }
+    let t = NoticeCheck { benches: [], shells: [], window: Window {}, view, views: first, letters: post, up: ["", ""], slip: "" }
+    let spec = verify.spec<NoticeRules, Notices, NoticeAct>(NoticeRules {})
+    let space = spec.explore(.{ name: "notices", deadlock: true })
+    spec.try_conform(space, mut t, .{ name: "notices" }).assert_proved()
+    for slip in ["keeps the choice", "reveals in the other community", "stays in the community on screen", "leaves Settings in front"] {
+        t.slip = slip.clone()
+        let proof = spec.try_conform(space, mut t, .{ name: "notices" })
+        // The press itself must go wrong, and in the way that the slip says.
+        let s = t.observe()
+        let here = s.sides[s.on.index()]
+        let seen = match slip {
+            "keeps the choice" | "reveals in the other community" => here.chat && here.came && here.links && !here.drawn
+            "stays in the community on screen" => s.on is .Lab
+            _ => here.came && here.drawn && !here.chat
+        }
+        let into = if slip == "stays in the community on screen" { Hall.Club } else { Hall.Lab }
+        caught(slip, proof, "NoticeAct.Press { 0: $into }", seen)
+    }
+}
