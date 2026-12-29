@@ -32,7 +32,7 @@ priv fn dialog_panel(name: str) -> ui.Id { ui.key(name).child("place").child("pa
 priv fn DialogRoom.said(r: DialogRoom, id: ui.Id) -> str { r.scene.a11y.speak(id) }
 /// Activates a control the way a screen reader and the web adapter do.
 priv fn DialogRoom.press(mut r: DialogRoom, dialog: str, key: str) {
-    let id = dialog_panel(dialog).child(key).child("action")
+    let id = dialog_panel(dialog).child(if key == "close" { "header" } else { "body" }).child(key).child("action")
     r.scene.input_with(mut r.at, .Activate { id }, sitter_draw, sitter_on)
     r.draw()
 }
@@ -55,7 +55,7 @@ fn dialog_enter(mut d: Dialogs, dialog: str, key: str, heard: bool = true) {
     let scene = ui.Scene.open<Msg>(512, 1000.0, 900.0)
     let window = ui.Window.headless(.Dark)
     let _ = scene.step_with(d, mut window, ui.OutlineText {}, dialogs)
-    let id = dialog_panel(dialog).child(key).child("text")
+    let id = dialog_panel(dialog).child("body").child(key).child("text")
     scene.input_with(mut d, .Focus { id }, dialogs, dialog_heard)
     assert scene.focused() == id
     if heard { scene.input_with(mut d, .Key { key: .Enter }, dialogs, dialog_heard) }
@@ -86,7 +86,7 @@ test "a friend is let in by the drawn buttons, and only the button that says so 
     assert !r.words().contains("Approve")
     r.tell(DialogNews { what: "friend-proved", run, text: "Acorn · Boat · Cedar" })
     assert r.words().contains("Let Cleo in?") && r.words().contains("Words to compare, Acorn, Boat, Cedar")
-    assert r.said(dialog_panel("friend").child("approve").child("action")).contains("button")
+    assert r.said(dialog_panel("friend").child("body").child("approve").child("action")).contains("button")
     let _ = r.orders()
     r.press("friend", "approve")
     assert r.orders() == ["friend-direct"]
@@ -149,7 +149,7 @@ priv fn code_and_key_seen(slip: bool) -> bool {
     let seen = false
     r.tell(DialogNews { what: "pair-offline", run, text: "sealedcode", name: "4821 7730" })
     // Before the key is asked for, only the code. The field's value is spoken.
-    let field = r.said(dialog_panel("devices").child("code").child("text"))
+    let field = r.said(dialog_panel("devices").child("body").child("code").child("text"))
     assert field.contains("sealedcode")
     if r.words().contains("4821") || r.words().contains("7730") { seen = true }
     r.press("devices", "key")
@@ -243,7 +243,7 @@ test "each dialog says its name, fits a phone and closes with its button" {
             r.act(name)
             assert r.words().contains(title)
             // A mark on a paragraph of several lines would reach nobody.
-            assert r.scene.a11y.node(dialog_panel(dialog).child("title").child("name")) is .Some(n) && n.role is .Heading
+            assert r.scene.a11y.node(dialog_panel(dialog).child("header").child("title").child("name")) is .Some(n) && n.role is .Heading
             let at = r.scene.rect_of(dialog_panel(dialog)) ?? ui.Rect.zero()
             assert at.x >= 0.0 && at.x + at.w <= wide && at.w > 300.0
             r.press(dialog, "close")
@@ -323,4 +323,84 @@ test "every button of a dialog is high enough for a finger, on a narrow screen a
             if touch || wide < 700.0 { assert low.is_empty() } else { assert low.len() == all }
         }
     }
+}
+
+test "Connections has one Close in the upper right even after scrolling, including on Tor" {
+    for onion in [true, false] {
+        for width in [360.0f32, 1000.0] {
+            let r = dialog_room(onion, width)
+            r.scene = ui.Scene.open<Msg>(512, width, 240.0)
+            r.act("links")
+            r.act("link-part", "directories")
+            let panel = dialog_panel("links")
+            let edge = r.scene.rect_of(panel) ?? ui.Rect.zero()
+            for down in [false, true] {
+                if down {
+                    r.scene.input_with(mut r.at, .Wheel { x: width / 2.0, y: 150.0, dy: 300.0 }, sitter_draw, sitter_on)
+                    r.draw()
+                    assert r.scene.scroll_of(panel.child("body")) > 0.0
+                }
+                let count: u64 = 0
+                for id in r.scene.slab.v.decl.id {
+                    if r.said(id) == "Close, button" {
+                        let box = r.scene.rect_of(id) ?? ui.Rect.zero()
+                        assert box.y >= edge.y && box.y <= edge.y + 6.0
+                        assert box.x + box.w == edge.x + edge.w - 4.0
+                        count += 1
+                    }
+                }
+                assert count == 1
+            }
+            r.press("links", "close")
+            assert r.at.d.page is .Closed
+        }
+    }
+}
+
+test "a busy key prompt offers neither Close nor Escape until it finishes" {
+    let r = dialog_room(false)
+    r.act("keys")
+    r.at.d.keys.busy = true
+    r.draw()
+    assert !r.words().contains("Close")
+    r.escape()
+    assert r.at.d.page is .Keys
+    r.at.d.keys.busy = false
+    r.draw()
+    r.escape()
+    assert r.at.d.page is .Closed
+}
+
+/// A sheet can be dismissed from either end of its contents, unless an operation prevents dismissal.
+/// The broken sheet keeps the only close action at the bottom of the scrolling contents.
+@derive(Copy, Eq, Hash)
+priv struct SheetState { busy: bool = false, bottom: bool = false, reachable: bool = true }
+@derive(Copy, Eq, Show)
+priv enum SheetEvent { Scroll, Begin, Finish }
+@derive(Copy)
+priv struct SheetRules { footer: bool }
+impl verify.Named<SheetEvent> for SheetRules { fn action_name(_m: Self, a: SheetEvent) -> str { "$a" } }
+impl verify.Model<SheetState, SheetEvent> for SheetRules {
+    fn init(_m: Self, mut out: Vec<SheetState>) { out.push(SheetState { bottom: true }) }
+    fn actions(_m: Self, _s: SheetState, mut out: Vec<SheetEvent>) {
+        for a in [SheetEvent.Scroll, .Begin, .Finish] { out.push(a) }
+    }
+    fn step(m: Self, s: SheetState, a: SheetEvent) -> Option<SheetState> {
+        let busy = match a { .Begin => true, .Finish => false, .Scroll => s.busy }
+        let bottom = if a is .Scroll { !s.bottom } else { s.bottom }
+        .Some(SheetState { busy, bottom, reachable: !busy && (!m.footer || bottom) })
+    }
+    fn check(_m: Self, s: SheetState, mut broken: Vec<verify.FailureId>) {
+        if s.reachable == s.busy { broken.push(verify.FailureId.invariant("Close follows the operation", .Custom("wrong close action"))) }
+    }
+}
+
+priv fn sheet_proof(footer: bool) -> verify.Proof<SheetEvent> {
+    let spec = verify.spec<SheetRules, SheetState, SheetEvent>(SheetRules { footer })
+    spec.try_explore(.{ name: "sheet dismissal", deadlock: false }).verdict
+}
+
+test "only the pending operation can prevent dismissal of a sheet" {
+    sheet_proof(false).assert_proved()
+    verify.breaks("Close scrolls away", sheet_proof(true), .{ kind: .Some(.Custom("wrong close action")) }).assert_caught()
 }
