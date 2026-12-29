@@ -658,6 +658,7 @@ function desktop() {
     if ($("keyInfo").hidden) $("pass").focus();
   };
   function mode(id) {
+    stopTransfer();
     stopScan();
     for (const button of $("modes").querySelectorAll("button")) {
       button.setAttribute("aria-pressed", String(button.dataset.mode === id));
@@ -684,7 +685,7 @@ function desktop() {
     if (id === "join") inspectInvite();
   }
   for (const id of ["useStandard","useTor"]) $(id).onchange = () => { $("problem").textContent = ""; networkStart(); };
-  $("ticket").oninput = inspectInvite;
+  $("ticket").oninput = () => { stopTransfer(); inspectInvite(); };
   $("replaceInvite").onclick = () => {
     $("ticket").value = "";
     inspectInvite();
@@ -749,9 +750,10 @@ function desktop() {
 }
 function readGuestLink() {
   const hash = location.hash;
-  if (hash !== "#join" && !hash.startsWith("#join=")) return false;
+  if (hash !== "#join" && !hash.startsWith("#join=") && !hash.startsWith("#live=")) return false;
   history.replaceState(null, "", location.href.split("#")[0]);
   if (!$("gate")) return false;
+  offerLive(hash);
   $("ticket").value = inviteFromHash(hash);
   return true;
 }
