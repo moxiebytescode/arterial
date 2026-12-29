@@ -440,7 +440,7 @@ $("alerts").addEventListener("beforetoggle", event => {
   if (event.newState === "open") land("#openAlerts");
 });
 $("alerts").addEventListener("toggle", event => {
-  if (event.newState === "open") land("#alertsTitle");
+  if (event.newState === "open") { $("alerts").scrollTop = 0; land("#alertsTitle"); }
   else if (document.activeElement === document.body) land("#openAlerts");
 });
 function reach(spot) {
@@ -745,7 +745,7 @@ document.addEventListener("click", (event) => {
   }
   const button = event.target.closest("[data-act]");
   if (!button) return;
-  if (button.closest("#alerts footer")) $("alerts").hidePopover();
+  if (id === "alertSettings") $("alerts").hidePopover();
   const before = titlebar.firstElementChild;
   const action = button.dataset.act;
   if (action === "poll-close") clearPoll();

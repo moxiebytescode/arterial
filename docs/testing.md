@@ -413,6 +413,13 @@ browser’s `Notification` then records every permission request and notificatio
 them, the fixed words, a click, an old notification and a lock. One edited copy ignores a click on a notification and leaves it
 on screen after a lock. Both must be caught. The operating system’s own notifications are not covered.
 
+The same scenario checks the drawer on a phone, in `e2e/side.blood`. A model with three states (closed, first rows in view, last rows in
+view) gives the expected result of each press, key, scroll and repaint. Both browsers take every transition at 320 × 740 with
+fourteen long rows, and at 320 × 568 with text about twice as large. After each step the drawer must stand at the right edge, Close and
+**Mark all as read** must be in reach, the first or last row must be in reach, and the conversation behind must not have moved. Closing must
+give the focus back to the bell. Six broken copies must each fail for their own reason: a bottom sheet, a header that scrolls away, a
+list that does not scroll, a page that moves behind the drawer, small targets and a forgotten focus. Chrome also checks reduced motion.
+
 The window and community access models in `web/web_tests.blood` and the approval model in
 `web/device_link_tests.blood` still govern the mobile views. Chrome’s `switching` scenario in
 `e2e/communities.blood` checks a focused composer at 320, 360 and 393 pixels wide and in 844 × 390
