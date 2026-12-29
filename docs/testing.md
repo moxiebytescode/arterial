@@ -112,6 +112,19 @@ blood=.toolchain/blood-0.0.24/blood
 - Run `web/check files` separately to transfer 256 MiB between Chrome profiles, reject one byte more, lock and reload partway through, send chat and compare the saved plaintext byte for byte. It reports elapsed times, renderer peak resident memory and the browser’s storage estimate.
   In one run with other checks active, import took 131.1 seconds and the transfer including reload took 131.8 seconds. A chat message arrived in 207 ms. The highest renderer readings before export were 230,884 KiB for the owner and 233,276 KiB for the reader. These are process high-water marks sampled before reload and at completion, excluding browser services and the export. The plaintext matched the input. During the separate 4 MiB Tor check, chat arrived in 291 ms in Chrome and 168 ms in Firefox. These are single observations, not latency bounds.
 
+- **Notification drawer** in `web/alerts_tests.blood`. The model follows messages and a question, a file offer in a direct
+  conversation or a poll in a room, while the person reads, dismisses, opens, answers, switches community and reloads. After each step it
+  compares the drawn rows, their state and the bell’s count with the real `Shell`. Broken copies accept an offer when its row is opened,
+  ring for the conversation in front, forget a dismissed question after a reload, open the wrong conversation, or count a message as read
+  while another community is on screen.
+  A second model follows a download from one person and from a private room, through its end, a switch of community and the loss of the
+  room. Broken copies tell nothing, tell twice, take the community for the one on screen, or keep the row after the room is gone.
+  Examples, not models, check hostile names, a repeated letter, a removed member and a row that is out of date.
+- **Browser notifications** in `web/outside_tests.blood`. The model covers the choice, the browser’s permission, the tab in
+  front or behind, arrivals, reading, a click, a lock and an unlock. The page’s own part, such as closing one at a lock, is a stand-in here.
+  Broken copies show one without the choice, one for each arrival or one while the tab is in front, leave one behind when
+  permission ends or after a lock, or do nothing when chosen.
+  In both files each broken copy must fail at the named step and show the fault it was given.
 - **Delivery after recovery** in `replay/progress_tests.blood`. Before recovery,
   losses, restarts and route changes may repeat. Recovery eventually happens,
   the route stays up, the reader stays open, grants remain valid, and each
@@ -398,12 +411,40 @@ The same run shortens the conversation, as a phone’s keyboard does. The newest
 Chat opened again after scrolling up. A third copy never follows, and a fourth forgets it once Chat was closed. Both must
 hide the message.
 
+`e2e/alerts.blood` drives the drawer in both browsers with two communities. It opens an offer without accepting it, opens a
+finished download, dismisses a poll, returns the focus on Escape, and checks the drawer at five sizes. A stand-in for the
+browser’s `Notification` then records every permission request and notification. It checks the default, a refusal, a browser without
+them, the fixed words, a click, an old notification and a lock. A click must also close Connections and an open dialog, and show the newest
+message of a conversation left further up. One edited copy leaves the drawer and Connections in front, stays at the old messages
+and leaves a notification behind after a lock. Each fault must show by itself after the right conversation has opened. These are
+examples in a real page. The models above cover the decisions behind them.
+The bar of a Tor community is measured from 320 to 600 pixels: no two controls overlap, each can be pressed, and the name has room. The sizes from
+before the bell must fail. The linking scenario chooses a notification while a device is being paired. The pairing must hide and resume, and a request
+for approval must stay in front. A dialog that is only closed must fail. The operating system’s own notifications are not covered.
+
+The same scenario checks the drawer on a phone, in `e2e/side.blood`. A model with three states (closed, first rows in view, last rows in
+view) gives the expected result of each press, key, scroll and repaint. Both browsers take every transition at 320 × 740 with
+fourteen long rows, and at 320 × 568 with text about twice as large. After each step the drawer must stand at the right edge, Close and
+**Mark all as read** must be in reach, the first or last row must be in reach, and the conversation behind must not have moved. Closing must
+give the focus back to the bell. Six broken copies must each fail for their own reason: a bottom sheet, a header that scrolls away, a
+list that does not scroll, a page that moves behind the drawer, small targets and a forgotten focus. Chrome also checks reduced motion.
+
+Run `onion` and `alerts` in full headless Chrome as well as the headless shell when changing these checks.
+`switch_tab` only selects where the driver sends commands. Use `foreground` before measuring a resized panel or scrolling
+by wheel. Full Chrome can pause animation frames and wheel input in a hidden tab. Keep the tab hidden for the checks
+that exercise notifications while the user is away.
+
 The window and community access models in `web/web_tests.blood` and the approval model in
-`web/device_link_tests.blood` still govern the mobile views. Chrome’s `switching` scenario in
-`e2e/communities.blood` checks a focused composer at 320, 360 and 393 pixels wide and in 844 × 390
-landscape. It checks the newest message, dock, Send and bottom sheet placement. A simulated keyboard
-changes the visual viewport height and top offset. Forcing the page back to full height must put Send
-outside the visible area. The linking scenario checks full-page profile setup at 375 × 667.
+`web/device_link_tests.blood` cover the underlying actions. For placement, the three-state Blood model
+in `e2e/panels.blood` covers raising and lowering the keyboard and turning the phone to landscape and
+back. Chrome’s `switching` scenario exercises these four transitions on Help, Add a community, Connections
+and the profile menu. It checks the right edge, visible height, access to the system bar or Close,
+and a forced bottom sheet. The `onion` scenario samples the Tor panel in portrait and landscape.
+
+The same `switching` scenario in `e2e/communities.blood` checks a focused composer at 320, 360 and
+393 pixels wide and in 844 × 390 landscape. It checks the newest message, dock and Send. Forcing the page
+back to full height must put Send outside the visible area. The linking scenario checks full-page
+profile setup at 375 × 667.
 These checks use browser emulation. Test Safari focus zoom and the keyboard on a physical iPhone separately.
 
 `e2e/onion.blood`, part of both runs, drives the onion in the system bar. Only the Tor client is a stand-in, so two tabs meet through

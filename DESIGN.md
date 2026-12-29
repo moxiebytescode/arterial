@@ -126,7 +126,7 @@ Opening an app brings up one opaque window. The app keeps its icon in the title 
 | Chat | Overlapping bubbles | Rooms and direct messages |
 | Directory | Address book | Find people and list your profile |
 | Files | Folder | Organize and share files |
-| Settings | Gear | Animation, file limit and community key |
+| Settings | Gear | Animation, browser notifications, file limit and community key |
 
 Pulse has no dock icon. The heartbeat in the system bar opens it and hides it again.
 
@@ -164,7 +164,7 @@ With two or more communities, a list of them takes a 184px column on the left. A
 | Directory | Up to 760px or 96% | Profile listing control above member rows |
 | Chat | Up to 1080px or 96% | 248px conversation list beside a flexible thread |
 
-At 950px wide and below, hide the clock and extra brand label. At 720px and below, keep the system bar on one row and give the app the available height. Show the conversation list or thread with a back control. At 420px and below, stack the creation fields. Short screens compact the shelf at 790px high and again at 530px.
+At 950px wide and below, hide the clock and extra brand label. At 720px and below, keep the system bar on one row and give the app the available height. At 420px and below, the community name takes the place of the mark and may use two small lines, so that every button keeps its place and size. Show the conversation list or thread with a back control. At 420px and below, stack the creation fields. Short screens compact the shelf at 790px high and again at 530px.
 
 Community directories keep the signed listing separate from the import field. Place Copy and Show together below each community name and align Forget at the far end of the same row. Keep keys hidden until requested or manual copying is needed.
 
@@ -186,11 +186,15 @@ Corners are square everywhere. Draw icons for Arterial in its 64-unit SVG view b
 
 **Dock.** Render the app list in `web/render.blood`. Use the same SVG from `web/host/index.html` in the dock and title bar. The dock adds a 14px by 3px underline to the current launcher. Locked launchers dim to 64% opacity. Show desktop sits before the available apps.
 
-**System bar and window.** The bar holds the community name, then icon buttons for connection, Tor, connections, lock, help and the member menu. Invitations live in Chat and Directory. The connection and Tor icons change shape with their state, and every icon button carries its state in its accessible name and tooltip. The member menu at the right edge shows the name and leads to the Directory listing, Settings, **Add a community**, profile help and, for a profile that opens with a passkey or security key, **Unlock keys**. The title bar puts minimize, resize and close after the app name. Hide resize on small screens. Close turns red on hover.
+**System bar and window.** The bar holds the community name, then icon buttons for connection, Tor, connections, lock, help, notifications and the member menu. Invitations live in Chat and Directory. The connection and Tor icons change shape with their state, and every icon button carries its state in its accessible name and tooltip. The member menu at the right edge shows the name and leads to the Directory listing, Settings, **Add a community**, profile help and, for a profile that opens with a passkey or security key, **Unlock keys**. The title bar puts minimize, resize and close after the app name. Hide resize on small screens. Close turns red on hover.
 
 **Buttons and fields.** A stamp brightens on hover. A secondary action has a 1px border and fills with a warm gray on hover. Keyboard focus uses a 2px accent outline offset by 2px, flush against textareas. Profile access sets Create, Join and Unlock as tabs and underlines the pressed choice in red. Put labels above fields and errors beside the affected task. A refused form moves the focus to the first field still empty. When a control disappears, the focus goes to what replaced it or to what opened the dialog.
 
 **Community access.** A fresh browser starts on Create. Saved profiles start on Unlock, and a guest tab opens Join once. Show the community and member name after a valid paste. Keep the password and key choices beside the same field label. Invite opens a separate dialog so the private invite stays apart from volunteer tickets.
+
+**Notifications.** The bell carries a count of what is new. It opens a drawer at the right edge. On a phone the drawer is as high as the screen and leaves a strip of the page beside it. The heading, Close and **Mark all as read** stay in view while the list scrolls, and the page behind stays where it was. Each row names what happened, who and where, then what choosing it leads to in red. New rows have a warm gray fill and a red rule on the left, and say “New” to a screen reader. A row only opens the place. Accept, decline and vote stay there. The cross beside it hides the row. The drawer names the community, since each has its own.
+
+**Drawers on phones.** Put lists, reading, anything that scrolls and work with several steps in a side drawer or on the full screen. A bottom drawer is for an occasional quick action that fits without scrolling. Use it rarely.
 
 **Several communities.** The list appears with the second community. Each entry shows its name, the member’s name in it, and an unread count. Two communities with one name also show part of their keys. The system bar, the Connections panel, invitations and the room editor all name the community on screen. Add a community opens a dialog with Join and Create as tabs. A refusal sits under the invite and says what to do instead. Focus stays on the entry that was pressed.
 

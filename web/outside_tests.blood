@@ -1,0 +1,212 @@
+/// Browser notifications. The model says when one may ring and when it must go. It runs against real letters, the
+/// real Shell and a small stand-in for the browser.
+namespace arterial.web
+
+@derive(Copy, Eq, Hash, Show)
+struct Post {
+    may: Permission = .Unasked, on: bool = false
+    /// The member is in another tab or app, and has Grace's conversation open in this one.
+    away: bool = false, chat: bool = false
+    came: u64 = 0, row: RowLook = .Absent
+    /// One is showing. The last step rang.
+    up: bool = false, rang: bool = false
+    locked: bool = false
+}
+
+@derive(Copy, Eq, Show)
+enum PostAct { Allow, Refuse, Revoke, Off, Leave, Return, Message, Press, Shut, Chat, Home, Drop, Lock, Unlock }
+
+@derive(Copy)
+struct Postman {}
+impl verify.Named<PostAct> for Postman { fn action_name(_m: Self, a: PostAct) -> str { "$a" } }
+impl verify.Model<Post, PostAct> for Postman {
+    fn init(_m: Self, mut out: Vec<Post>) { out.push(Post {}) }
+    fn actions(_m: Self, s: Post, mut out: Vec<PostAct>) {
+        if s.locked { out.push(.Unlock); return }
+        if s.came < 3 { out.push(.Message) }
+        if s.may is .Granted { out.push(.Revoke) }
+        if s.up { out.push(.Press); out.push(.Shut) }
+        if s.away { out.push(.Return); out.push(.Lock); return }
+        out.push(.Leave)
+        for a in [PostAct.Chat, .Home, .Drop, .Lock] { out.push(a) }
+        // The button in Settings. The browser asks only once.
+        if s.on { out.push(.Off) } else if s.may is .Granted | .Unasked { out.push(.Allow) }
+        if s.may is .Unasked { out.push(.Refuse) }
+    }
+    fn step(_m: Self, s: Post, a: PostAct) -> Option<Post> {
+        let n = Post { rang: false, ..s }
+        match a {
+            .Allow => { n.may = .Granted; n.on = true }
+            .Refuse => n.may = .Denied
+            .Revoke => { n.may = .Denied; n.on = false }
+            .Off => n.on = false
+            .Leave => n.away = true
+            .Return => n.away = false
+            .Message => {
+                n.came += 1
+                n.row = .New
+                if s.on && s.away && !s.up { n.up = true; n.rang = true }
+            }
+            .Press => { n.chat = true; n.away = false }
+            .Shut => n.up = false
+            .Chat => n.chat = true
+            .Home => n.chat = false
+            .Drop => n.row = .Absent
+            // Whatever the page was about to say ends here. The choice is kept, and a message counts as seen, as in Chat.
+            .Lock => { n.locked = true; n.row = .Absent; n.chat = false; n.away = false }
+            .Unlock => n.locked = false
+        }
+        // Without this choice, an open conversation counts as read whether or not the tab is in front.
+        if n.chat && !(n.on && n.away) { n.row = .Absent }
+        if !n.on || !n.away || n.row is .Absent { n.up = false }
+        .Some(n)
+    }
+}
+
+struct PostCheck { bench: Bench, shell: Shell, letters: Vec<arterial.Letter>, came: u64 = 0, up: str = "", rings: u64 = 0, heard: u64 = 0, locked: bool = false, slip: str }
+
+fn PostCheck.press(mut t: PostCheck, name: str, arg: str) { assert (try t.bench.send(mut t.shell, act(name, arg))).is_ok() }
+
+/// What the page does after each event.
+fn PostCheck.browser(mut t: PostCheck) {
+    if t.locked {
+        // `clearBanners` in host.js, which e2e/alerts.blood checks in the page.
+        if t.slip != "outlives the lock" { t.up = "" }
+        return
+    }
+    if t.slip == "rings for each" { t.shell.outside.up = "" }
+    let (away, on) = (t.shell.outside.away, t.shell.outside.on)
+    if t.slip == "rings in front" { t.shell.outside.away = true }
+    if t.slip == "asks nobody" { t.shell.outside.on = true }
+    let order = t.shell.ring()
+    t.shell.outside.away = away
+    t.shell.outside.on = on
+    match order {
+        .Same => {}
+        .Clear => if t.slip != "stays" { t.up = "" }
+        .Show(id) => { t.up = id; t.rings += 1 }
+    }
+}
+
+impl verify.Sut<Post, PostAct> for PostCheck {
+    fn reset(mut t: Self) {
+        t.bench = Bench.new()
+        t.came = 0
+        t.up = ""
+        t.rings = 0
+        t.heard = 0
+        t.locked = false
+        let .Some(s) = (try t.bench.desktop()).ok() else { assert false; return }
+        t.shell = s
+        t.shell.presence(false, "default")
+        t.browser()
+    }
+    fn apply(mut t: Self, a: PostAct) fails { verify.Refused } {
+        t.heard = t.rings
+        let away = t.shell.outside.away
+        match a {
+            .Allow => { t.shell.presence(away, "granted"); t.press("outside-on", "") }
+            .Refuse => { t.shell.presence(away, "denied"); t.press("outside-on", "") }
+            .Revoke => t.shell.presence(away, "denied")
+            .Off => t.press("outside-off", "")
+            .Leave => t.shell.presence(true, t.shell.outside.may.word())
+            .Return => t.shell.presence(false, t.shell.outside.may.word())
+            .Message => { t.bench.arrives(mut t.shell, t.letters[t.came]); t.came += 1 }
+            .Press => {
+                t.press("alert-open", if t.slip == "opens nothing" { "talk-" } else { t.up })
+                t.shell.presence(false, t.shell.outside.may.word())
+            }
+            .Shut => { t.up = ""; t.shell.outside.shut() }
+            .Chat => t.press("talk", card("Grace").id.hex())
+            .Home => t.press("home", "")
+            .Drop => t.press("alert-dismiss", "talk-${card("Grace").id.hex()}")
+            .Lock => t.locked = true
+            .Unlock => {
+                let may = t.shell.outside.may.word()
+                let .Some(s) = (try t.bench.start("")).ok() else { assert false; return }
+                t.shell = s
+                t.bench.enter(mut t.shell, "alone")
+                t.press("home", "")
+                t.shell.presence(false, may)
+                t.locked = false
+            }
+        }
+        t.browser()
+    }
+    fn observe(t: Self) -> Post {
+        let o = t.shell.outside
+        // The page has no shell to ask while it is locked. Nothing may be left on show.
+        if t.locked { return Post { may: o.may, on: o.is_on(), came: t.came, up: !t.up.is_empty(), rang: t.rings > t.heard, locked: true } }
+        Post {
+            may: o.may, on: o.is_on(), away: o.away, came: t.came, up: !t.up.is_empty(), rang: t.rings > t.heard
+            chat: t.shell.front is .Chat && t.shell.peer == .Some(card("Grace").id), row: drawn(t.shell, "talk-${card("Grace").id.hex()}")
+        }
+    }
+}
+
+test "a browser notification rings once, only by choice and only while the member is elsewhere" {
+    let there = act("talk", card("Ada").id.hex())
+    let bench = Bench.new()
+    let t = PostCheck { bench, shell: bench.desktop()?, letters: letters([there, .Compose("one"), .Compose("two"), .Compose("three")])?, slip: "" }
+    let spec = verify.spec<Postman, Post, PostAct>(Postman {})
+    let space = spec.explore(.{ name: "outside", deadlock: true })
+    spec.try_conform(space, mut t, .{ name: "outside" }).assert_proved()
+    for slip in ["asks nobody", "rings for each", "rings in front", "stays", "opens nothing", "outlives the lock"] {
+        t.slip = slip.clone()
+        let proof = spec.try_conform(space, mut t, .{ name: "outside" })
+        let s = t.observe()
+        let (step, seen) = match slip {
+            "asks nobody" => ("PostAct.Message", s.up && !s.on)
+            "rings for each" => ("PostAct.Message", s.up && s.rang && s.came == 2)
+            "rings in front" => ("PostAct.Message", s.up && !s.away)
+            "stays" => ("PostAct.Revoke", s.up && s.may is .Denied)
+            "opens nothing" => ("PostAct.Press", !s.chat)
+            _ => ("PostAct.Lock", s.locked && s.up)
+        }
+        caught(slip, proof, step, seen)
+    }
+}
+
+test "the choice is saved with the profile, and says when the browser refuses" {
+    let b = Bench.new()
+    let s = b.desktop()?
+    let _ = b.send(mut s, act("dock", "Settings"))?
+    s.presence(false, "default")
+    assert s.render(.Dock).contains("data-act='outside-on'")
+    // The browser has to agree first.
+    let _ = b.send(mut s, act("outside-on", ""))?
+    assert !s.outside.is_on()
+    s.presence(false, "granted")
+    assert !s.outside.is_on()
+    let _ = b.send(mut s, act("outside-on", ""))?
+    assert s.outside.is_on() && s.render(.Dock).contains("data-act='outside-off'")
+    s = b.start("")?
+    assert !s.outside.is_on()
+    s.presence(false, "granted")
+    assert s.outside.is_on()
+    let _ = b.send(mut s, act("dock", "Settings"))?
+    for (may, words) in [("denied", "blocks notifications"), ("unsupported", "can’t show notifications")] {
+        s.presence(false, may)
+        assert !s.outside.is_on() && s.render(.Dock).contains(words) && !s.render(.Dock).contains("data-act='outside-")
+    }
+}
+
+test "a file offer that is answered elsewhere takes its notification away" {
+    let there = act("talk", card("Ada").id.hex())
+    let post = letters([there, .Prepared { target: .Chat { peer: card("Ada").id, words: "" }, copy: grace_file("plan.pdf"), reveal: false }])?
+    let b = Bench.new()
+    let s = b.desktop()?
+    s.presence(false, "granted")
+    let _ = b.send(mut s, act("outside-on", ""))?
+    s.presence(true, "granted")
+    s.shown = false
+    b.arrives(mut s, post[0])
+    let path = arterial.ItemKey { from_id: card("Grace").id, id: post[0].id }.path()
+    // A community behind the one on screen may ring too.
+    assert s.ring() is .Show(id) && id == "ask-$path"
+    assert s.ring() is .Same
+    let _ = b.send(mut s, act("files-decline", "c$path"))?
+    assert s.ring() is .Clear
+    assert s.ring() is .Same
+    assert !BANNER.contains("Grace") && !BANNER.contains("plan")
+}

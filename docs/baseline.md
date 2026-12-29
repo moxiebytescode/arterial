@@ -269,6 +269,8 @@ The core and mailbox can still limit a signed package to one build and one room,
 
 One profile can hold several communities. In the member menu, choose **Add a community** and paste an invite or create one. There is no second password. Every community stays connected while the tab is unlocked, so messages arrive in the ones that are not on screen. The list on the left switches between them and counts what is unread. After an unlock, the first community is on screen. As before, unread counts start at zero then.
 
+The bell in the system bar lists new messages, file offers, polls and ended downloads of the community on screen. Settings can turn on [browser notifications](decisions.md#notifications) for it.
+
 - **Saved apart.** The first community keeps its entries under the names that every profile used before. Each later one has the same names under `community/<its public key>/`. All of them are in one encrypted snapshot, so a change is saved whole or not at all. [`mailbox/profile.blood`](../mailbox/profile.blood) holds these rules.
 - **Connected apart.** Each has its own keys, roster, mailbox, link and channel name. The core marks every frame with its community, and the page gives it to that community’s link only.
 - **Adding Tor communities.** Each has [its own address in the tab](tor-hosting.md#several-communities-in-one-tab). At eight you cannot add another. An older profile keeps all its communities.
