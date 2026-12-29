@@ -576,25 +576,34 @@ the page’s real connections. It checks each state, the elapsed time, the panel
 layout at 1280 and 360 pixels. One copy never refreshes, one repeats unchanged words to a screen reader, one ignores a lost
 volunteer and one sends Join before a peer has answered. Each must fail at its own step. Real key presses are tried only in Chrome. In Firefox a click stands in for them.
 
-`e2e/apps.blood`, part of both runs as `apps`, writes Blood apps into the editor and runs them. The programs carry a mark
-made during the check, so no page can have been built with them. Two lay themselves out differently, one of them with
-groups inside groups and helper functions that draw, and one has a type error. A model with 69 states says what the
-editor, the output, Stop, Reset and the worker must be after each step. The page takes every transition: edits, runs,
-presses, a press that overflows, late answers, the time limit, Stop, Reset, minimize, close and open. The check keeps
-answers back and fires the limit by hand, so no step depends on how fast the computer is. The limit also ends one call in
-real time. Separate examples cover markup in an app and in a mistake, 64-bit states and events, a loop without an end, a phone, Lock, and that
-nothing is requested. Seven broken copies must each fail at their own step: a worker that is not ended, no time limit, a forgotten
-state, unescaped text, rows drawn as columns, a request during a run, and Close that only minimizes. Requests are counted on the page and through its
-policy, which the worker inherits. The check does not watch the worker's own network traffic.
+`e2e/apps.blood` writes Blood apps into the editor and runs them on the real evaluator, in both browsers. It has three
+parts. In `apps` and `faults` the programs carry a mark made during the check, so no page can have been built with them.
+Two lay themselves out differently, one of them with groups inside groups and helper functions that draw, and one has a type error.
 
-The same part runs every example as it ships, read from the editor, and the app that [Blood apps](blood-apps.md) shows. It compares the
-whole output after each press. It also checks that:
+- `apps` follows a model with 69 states. It says what the editor, the output, Stop, Reset and the worker must be after
+  each step, and the page takes every transition: edits, runs, presses, a press that overflows, late answers, the time limit, Stop, Reset,
+  minimize, close and open. The check keeps answers back and fires the limit by hand, so no step depends on how fast the
+  computer is. The limit also ends one call in real time. Examples cover markup in an app and in a mistake, 64-bit states and events,
+  a loop that never ends, a phone, Lock, and that the page requests nothing.
+- `faults` runs eight broken copies. Each must fail at its own step: a worker that is not ended, no time limit, a
+  forgotten state, unescaped text, rows drawn as columns, a request during a run, Close that only minimizes, and
+  Lock that leaves the worker to the reload. The workers alive are counted once Lock has emptied the page and before it reloads,
+  because leaving a page ends its workers too.
+- `programs` runs every example as it ships, read from the editor, and the app that [Blood apps](blood-apps.md) shows. It
+  compares the whole output after each press. It also checks what the model leaves out:
+  - 400 letters without a break fit inside a column in a row, 1000 and 360 pixels wide. With wrapping turned off the measurement must fail.
+  - A pressed button below the fold stays in place and keeps the focus. A copy that scrolls back to the top must fail.
+  - A paste above the limit stays whole and is refused in words, for one-byte and three-byte characters. A copy that cuts it must fail.
+  - Close ends the idle worker of an app that failed to start and puts the focus on the launcher. A copy without each must fail.
+  - Two communities in one tab keep their own text, app and state, and Lock drops both. A copy with one shared text must fail.
 
-- 400 letters without a break fit inside a column in a row, 1000 and 360 pixels wide. With wrapping turned off the measurement must fail.
-- A pressed button below the fold stays in place and keeps the focus. A copy that scrolls back to the top must fail.
-- A paste above the limit stays whole and is refused in words, for one-byte and three-byte characters.
-- Close ends the idle worker of an app that failed to start and puts the focus on the launcher. A copy that puts it elsewhere must fail.
-- Two communities in one tab keep their own text, app and state, and Lock drops both. A copy with one shared text must fail.
+`e2e/guest.blood`, the part `guest`, follows the worker itself. Its model says which run is heard and when the worker ends.
+The page takes every step of the model with a stand-in worker and clock, and its broken copies must fail. Then real apps run in a
+real worker. One that never comes back is ended by the 5-second limit, by Stop and by a newer run. Under the page's own policy the worker is
+refused fetch, WebSocket, a further script and eval. A copy with a loose policy lets all four through.
+
+Not covered: the browser with its network switched off, a touch screen, and what an app may use of Blood beyond these
+programs. [The evaluator's format](../runtime/ABI.md) lists its limits.
 
 `web/check peers` also plants an inline script and an `onerror` handler in the finished page. Neither may run, because the
 page's policy names one script by its hash. In a copy without that rule both run, so the rule is what stops them. The edited
