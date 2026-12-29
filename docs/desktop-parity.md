@@ -2,13 +2,40 @@
 
 What a Blood desktop on `experimental/blood-desktop` must keep from `0d86f99`, which tests hold it, and what is still unchecked.
 
-This is an audit by reading. No build or browser check was run for it. The [full run](#the-gate) comes after the implementation.
+The coverage below comes from reading. [G3 and G4](#g3-and-g4-on-the-present-page) have since run against the present page. Nothing here has run against the new shell. The [full run](#the-gate) comes after the implementation.
 
 ## Evidence for the baseline
 
 - GitHub’s checks passed for the pull request that became `0d86f99`.
 - A local `./check` passed on 29 December 2026 in Chrome 159.0.8154.112 and Firefox 162.0.2, with every part of the [browser plan](../.github/browser-plan). That tree was the one just before the last resize fix, with 435 Blood tests.
 - With the fix, 436 Blood tests and the updates scenario passed again in both browsers. The other parts were not repeated locally.
+
+### G3 and G4 on the present page
+
+[`narrow.blood`](../e2e/narrow.blood) from `f526134` adds both to the `updates` part. It changes no page code.
+
+| Evidence, 29 December 2026 | State |
+| --- | --- |
+| `updates` and `alerts` in Chrome and Firefox | Passed, by the logs. They ran in isolated clones of `a9a686c` with the new e2e files copied in and another port, minutes before the commit. The clones are gone, so nobody can compare their files with `f526134` |
+| 300 filtered Blood tests | Reported by the author. No log was found. `f526134` has 437 tests |
+| Review of the check | By reading only. The tour takes all 30 steps between the 8 states of its model |
+| The new shell | **Not run** |
+
+The check does not show:
+
+- **Touch.** It sets the size and calls `click()`. It never makes the pointer coarse, so the landscape half of the phone rule is not part of G3.
+- **The system’s notification.** `Notification` and the focus of the window are stand-ins, and the test calls `onclick` itself.
+- **The draft and the focus throughout.** The draft is not read after the notification. The focus is not read after Back.
+- **A notification on a phone.** Only the broken copy gets there, by accident.
+
+These must be settled before G3 and G4 count for the new shell:
+
+| | Weakness | Fix |
+| --- | --- | --- |
+| R1 | The check accepts any `[data-app=Chat]`, and `checkVisibility()` ignores what lies on top. With several windows open, Chat could stay behind Settings and still pass. `alerts.blood` has the same condition | Require Chat in front, and find the message with `elementFromPoint` |
+| R2 | The copy that ignores `Reveal` passes as caught when a wait of three seconds ends, whatever the reason. It also runs at 720 pixels, where the tour stopped, and the good page at 1280 | Set the same size for both. Require **Links** still pressed and the new message absent |
+| R3 | The three broken layouts are compared with one reading each, and never go through the tour. “Both panes hidden” expects an empty answer, which any covered page gives | Read the good layout at the same size before and after each fault |
+| R4 | `reveal_tests` checks the filter against real code, and `outside_tests` models notifications in one community. No model holds the filter, two communities and a notification together | Add that model, or state the gap when the work is called complete |
 
 ## What decides what today
 
@@ -60,7 +87,7 @@ The phone rule is `(max-width: 720px), (pointer: coarse) and (max-height: 500px)
 | The bar of a Tor community from 320 to 600 pixels | `side.blood` `bar`, both |
 | Filters stay in reach over all six changes between 1280 × 800, 320 × 568 and 640 × 330 | `filter_sizes.blood` in `updates`, both |
 | `data-short` and the phone height are cleared on the way back to a wide window | `filter_sizes.blood`, for `data-short` |
-| Chat shows the list or the conversation, and **Back** returns to the list | **None** ([G3](#gaps-to-close)) |
+| Chat shows the list or the conversation, and **Back** returns to the list | `narrow.blood` in `updates`, both, by size and without touch ([G3](#g3-and-g4-on-the-present-page)) |
 | A dragged or maximized window becomes a phone page and returns | **None** ([G1](#gaps-to-close)) |
 
 ### Notifications and the filter
@@ -72,7 +99,7 @@ A row or a browser notification must show its message even if a saved filter wou
 - show the newest message, and give the focus to the field or the item
 - stay in its own community, and end every browser notification on lock
 
-A browser notification with a filter set is not tested in one flow ([G4](#gaps-to-close)).
+`narrow.blood` checks a browser notification with a filter set, across two communities, with a stand-in for the browser’s own ([G4](#g3-and-g4-on-the-present-page)).
 
 ### Signed live updates
 
@@ -86,7 +113,7 @@ Keep these while the shell changes:
 
 ## Gaps to close
 
-Write these against the present page first, so that they describe the baseline and not the new code.
+Write these against the present page first, so that they describe the baseline and not the new code. G3 and G4 are written and passed there. G1, G2 and G5 are open.
 
 | | Check | Broken copy that must fail |
 | --- | --- | --- |
@@ -137,8 +164,8 @@ web/check files                                      # if Files or storage chang
 Pass means:
 
 - [ ] Every part of `browser-plan` says `ok`: 19 in Chrome, 18 in Firefox. `./check` only prints a warning when it finds no Firefox, so look for both `PASS peers` and `PASS firefox`
-- [ ] At least 436 Blood tests, none skipped, and none of today’s removed
-- [ ] G1 to G4 pass on the old page and on the new one
+- [ ] At least 437 Blood tests, none skipped, and none of today’s removed
+- [ ] G1 to G4 pass on the old page and on the new one, with R1 to R3 fixed and R4 answered
 - [ ] A page from `0d86f99` and the new page exchange messages, and each opens the other’s profile
 - [ ] Releases 2 and 3, as built from `0d86f99`, install in the new page
 - [ ] Screenshots of each app at 1280 × 800, 844 × 390, 393 × 852 and 320 × 568 are compared by eye with the old page
@@ -180,6 +207,10 @@ exec "$HOME/.cache/arterial-browsers/firefox.sh" "$@"
 
 ## Pending
 
-- [ ] G1 to G4 on the present page, before the new shell replaces it
+- [x] G3 and G4 on the present page, within the [limits above](#g3-and-g4-on-the-present-page)
+- [ ] G1 and G2 on the present page, before the new shell replaces it
+- [ ] R1 to R4
+- [ ] G3 and G4 on the finished shell, in both browsers
+- [ ] Back and a hidden message’s notification with real touch, and with the system’s own notification
 - [ ] The gate on the finished branch, by someone who did not write it
-- [ ] Not covered by any run here: Safari and iPhone keyboards, screen readers, real cameras and security keys, the system’s own notifications
+- [ ] Not covered by any run here: Safari and iPhone keyboards, screen readers, real cameras and security keys
