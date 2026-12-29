@@ -61,8 +61,8 @@ or Help, one at a time). Each step:
 1. `d.fit(mut s, window, vp, facts)`, before drawing. Without a profile, `d.fit_alone(vp, facts)`.
 2. All layers are children of one `v.stack` that fills the scene, in this order: `desktop`, which draws each pane;
    `desktop_over`, which draws the contents of `Over`; dialogs; `desktop_notice`.
-3. If `d.takes(name)`, a message goes to `d.act` first. What that returns is routed like any other message, but
-   `desk-save` asks for `Shell.save_windows`. `Msg.Edit` never goes there.
+3. If `d.takes(name)`, a message goes to `d.act` first. What that returns is routed past the desktop and never to `takes`
+   again, which would claim `alert-open` forever. `desk-save` asks for `Shell.save_windows`. `Msg.Edit` never goes there.
 4. Before a message from inside a pane, `d.front_first(s, app)` brings its window forward.
 5. If anything changed, `invalidate` the scene. A step without an event draws nothing new by itself.
 
