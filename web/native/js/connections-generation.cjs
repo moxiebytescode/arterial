@@ -22,7 +22,8 @@ async function run() {
   if (!script.includes("async function checkDesktopUpdate(")) script += fs.readFileSync(join(__dirname,"desktop_release.js"),"utf8");
   // A signature mismatch must stop before trial calls. A refresh-only
   // fault must pass the gate trial and trap on the migrated desktop.
-  if (expected === "numeric" || expected === "refresh") script += `
+  const refresh = expected === "refresh" || expected === "same-refresh";
+  if (expected === "numeric" || refresh) script += `
 const stageFixture = stageNativeGeneration, drawFixture = nativeSmoke;
 globalThis.trials = [];
 stageNativeGeneration = async bytes => {
@@ -33,6 +34,17 @@ stageNativeGeneration = async bytes => {
 nativeSmoke = (...args) => {
   try { drawFixture(...args); trials.push("drawn"); }
   catch (error) { trials.push("trapped"); throw error; }
+};`;
+  // Check the actual link decision and all standard sections. Only the
+  // function bodies (section 10) may differ on the shared-memory path.
+  if (expected === "same-refresh") script += `
+const linkFixture = nativeReplacement;
+nativeReplacement = async (before,after) => {
+  const linked = await linkFixture(before,after);
+  const old = nativeSections(before);
+  globalThis.changedSections = [...nativeSections(after)]
+    .filter(([id,bytes]) => !nativeSame(bytes,old.get(id))).map(([id]) => id);
+  return linked;
 };`;
   // A late participant refuses only after the new core has been selected.
   if (expected === "rollback") script += `
@@ -169,13 +181,14 @@ checkDesktopUpdate = async (...args) => {
     for (let i = 0; i < 100 && !await b.ask("!!globalThis.observed"); i++) await pause(150);
     const result = await b.ask("globalThis.observed");
     assert.deepEqual(await b.ask("requests"),["latest","assets/1","assets/2","assets/3"]);
+    if (expected === "same-refresh") assert.deepEqual(await b.ask("globalThis.changedSections"),[10]);
+    assert.equal(result.status,accepted ? "updated" : "restart-required");
     await pause(500);
     const after = await labels();
     assert(after.includes("Pair trusted devices"));
     await snap("after");
-    assert.equal(result.status,accepted ? "updated" : "restart-required");
     if (expected === "numeric") assert.deepEqual(await b.ask("trials"),["restart-required"]);
-    if (expected === "refresh") assert.deepEqual(await b.ask("trials"),["drawn","ready","trapped"]);
+    if (refresh) assert.deepEqual(await b.ask("trials"),["drawn","ready","trapped"]);
     assert.equal(result.changed,accepted);
     assert.equal(result.newMemory,accepted);
     assert.equal(result.late,expected === "rollback");
