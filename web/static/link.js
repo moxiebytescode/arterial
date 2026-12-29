@@ -118,34 +118,70 @@ function devices(workspace,receive,standard,at) {
   const links = new Set();
   let pendingOffer;
   const report = () => say("paired",links.size + " direct connections");
+  // Session-only opt-in. Any change to this exact set of links ends the grant.
+  let relay = 0, forwarded = 0, windowEnd = 0, left = 0, frames = 0;
+  function relayPanel() {
+    if (!shown) return;
+    $("useRelay").disabled = relay !== 0 || links.size !== 1;
+    $("runRelay").disabled = relay !== 0 || links.size !== 2;
+    $("stopRelay").hidden = !relay;
+    $("relayState").textContent = relay === 2 ? "Forwarded " + forwarded + " packets · limit 8 MiB and 256 packets per minute"
+      : relay === 1 ? "Using one paired helper" : "Relay off";
+  }
+  function setRelay(mode) {
+    relay = standard && shown && allowed() && links.size === mode ? mode : 0;
+    forwarded = 0;
+    relayPanel();
+  }
+  function inbound(packet,source) {
+    const now = performance.now();
+    if (now >= windowEnd) {
+      windowEnd = now + 60000;
+      left = 8*1024*1024;
+      frames = 256;
+    }
+    const action = call("app_relay_action",relay,links.size,packet.hop,packet.bytes.length,left,frames);
+    if (action === 1) {
+      receive(packet,reply => {
+        if (!packet.hop || relay === 1) source(reply,packet.hop ? 1 : 0);
+      });
+    } else if (action === 2 && links.has(source)) {
+      left -= packet.bytes.length;
+      frames--;
+      for (const target of links) if (target !== source && target(packet,2)) forwarded++;
+      relayPanel();
+    }
+  }
   function attach(dc, connected, lost) {
     dc.binaryType = "arraybuffer";
     let frame, offset;
-    function send({id,reply,bytes,rev}) {
+    function send({id,reply,bytes,rev},hop = 0) {
       if (dc.readyState !== "open" || dc.bufferedAmount > 8*1024*1024) return;
       try {
-        dc.send(JSON.stringify({id,reply:!!reply,length:bytes.length,rev}));
+        dc.send(JSON.stringify({id,reply:!!reply,length:bytes.length,rev,hop}));
         for (let i=0;i<bytes.length;i+=16384) dc.send(bytes.subarray(i,i+16384));
+        return true;
       } catch { dc.close(); }
     }
-    dc.onopen = () => { if (!allowed() || stopped) return dc.close(); connected?.(); links.add(send); report(); };
-    dc.onclose = () => { links.delete(send); report(); lost?.(); };
+    dc.onopen = () => { if (!allowed() || stopped) return dc.close(); connected?.(); links.add(send); setRelay(0); report(); };
+    dc.onclose = () => { links.delete(send); setRelay(0); report(); lost?.(); };
     dc.onmessage = ({data}) => {
       if (!allowed() || stopped) return dc.close();
       try {
         if (!frame) {
           if (typeof data !== "string" || data.length>256) return dc.close();
-          const {id,reply,length,rev} = JSON.parse(data);
+          const {id,reply,length,rev,hop = 0} = JSON.parse(data);
+          if (![0,1,2].includes(hop) || (hop && length > 262144)) return dc.close();
           if (typeof reply !== "boolean" || typeof id !== "string" || id.length !== 36 ||
               !Number.isInteger(length) || length<1 || length>5242880) return dc.close();
-          frame = {id,reply,rev,bytes:new Uint8Array(length)};
+          frame = {id,reply,rev,hop,bytes:new Uint8Array(length)};
           offset = 0;
         } else {
           if (!(data instanceof ArrayBuffer) || !data.byteLength || data.byteLength>16384) return dc.close();
           frame.bytes.set(new Uint8Array(data),offset);
           offset += data.byteLength;
           if (offset === frame.bytes.length) {
-            receive(frame,send);
+            inbound(frame,send);
             frame = null;
           }
         }
@@ -302,6 +338,7 @@ function devices(workspace,receive,standard,at) {
     for (const pc of peers) pc.close();
     peers.clear();
     links.clear();
+    setRelay(0);
     pendingOffer = null;
     say("incoming","");
     say("outgoing","");
@@ -317,8 +354,12 @@ function devices(workspace,receive,standard,at) {
       panel.incoming = $("incoming").value;
     }
     shown = on;
+    setRelay(0);
     if (!on) return;
     refresh();
+    $("useRelay").onclick = () => setRelay(1);
+    $("runRelay").onclick = () => setRelay(2);
+    $("stopRelay").onclick = () => setRelay(0);
     $("partner").onchange = updateRemembered;
     $("rememberPeer").onclick = () => {
       const other = Number($("partner").value);
@@ -349,5 +390,8 @@ function devices(workspace,receive,standard,at) {
     $("disconnect").onclick = () => { forget(); end(); };
     $("consent").onchange = () => { if (!$("consent").checked) { forget(); end(); } };
   }
-  return {dial,refresh,send(packet) { for (const send of links) send(packet); },show,end};
+  return {dial,refresh,send(packet) {
+    if (relay === 1 && packet.bytes.length > 262144) return;
+    for (const send of links) send(packet,relay === 1 ? 1 : 0);
+  },show,end};
 }
