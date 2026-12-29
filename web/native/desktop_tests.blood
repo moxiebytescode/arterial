@@ -20,9 +20,14 @@ struct DeskPage {
 struct DeskDrawn { s: arterial.web.Shell, d: Desktop, window: arterial.web.Window, facts: Facts, heard: Vec<Msg> }
 
 /// Each pane is one button, `Inside Files`, and its size.
-fn draw_desk(a: DeskDrawn, mut v: ui.View<Msg>) {
+fn draw_desk(a: DeskDrawn, mut v: ui.View<Msg>) { v.stack("layers", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_layers(a, mut v) } }
+fn draw_layers(a: DeskDrawn, mut v: ui.View<Msg>) {
     desktop(a.d, a.s, a.window, a.facts, mut v) { mut v, app, size =>
         v.button_box("inside", "Inside ${app.label()}", .Fixed { pt: 100.0 }, .Fixed { pt: 30.0 }, ui.StyleId.none(), .Act { name: "inside", arg: "${app.label()} ${size.w.to_i64()} ${size.h.to_i64()}" })
+    }
+    desktop_over(a.d, mut v) { mut v, over, size =>
+        let (name, arg): (str, str) = match over { .Menu => ("publish", "true"), .Alerts => ("alert-open", "x"), .Help(_) => ("help", "Files"), .Nothing => ("", "") }
+        v.button_box("inside", "In ${over}", .Fixed { pt: size.w }, .Fixed { pt: if over is .Menu { 100.0 } else { size.h } }, ui.StyleId.none(), .Act { name, arg })
     }
 }
 fn hear_desk(mut a: DeskDrawn, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> { a.heard.push(move m); move c }
@@ -60,7 +65,7 @@ fn DeskPage.step(mut p: DeskPage, kind: u32, mods: u32, a: i32, b: i32) {
 fn DeskPage.obey(mut p: DeskPage, name: str, arg: str) {
     p.asked.push("$name $arg")
     if p.slip == "back windows stay" && name == "desk-front" { return }
-    if name.starts_with("desk-") {
+    if p.d.takes(name) {
         let how = if p.slip == "cancel keeps" && name == "desk-drop" { "keep" } else { arg }
         if p.d.act(mut p.s, name, how) is .Some(.Act { name: next, arg: what }) {
             if next == "desk-save" { provide { arterial.port.Store.DeskBox(p.store) } { assert (try p.s.save_windows()).is_ok() } }
@@ -394,22 +399,35 @@ test "a pane gets the room inside its frame, and its message brings a back windo
     assert p.d.front_first(p.s, .Files).is_none()
 }
 
-test "the member's menu closes with a choice, with Escape and with a press beside it" {
+test "one thing at a time lies over the windows, and goes away with a choice, Escape or a press beside it" {
     let p = two_windows()?
-    assert p.press("Your profile")
-    assert p.d.menu && !p.controls().any({ c => c.name == "Unlock keys" })
-    // On the title bar of Directory, which must not feel it.
-    p.hand(ui.engine.EV_DOWN, 160.0, 128.0)
-    p.hand(ui.engine.EV_UP, 160.0, 128.0)
-    assert !p.d.menu && !p.d.held && p.s.front.program() == .Some(.Settings)
-    assert p.press("Your profile")
-    p.key(ui.engine.HOST_KEY_ESCAPE)
-    assert !p.d.menu
-    p.facts.keys = true
-    assert p.press("Your profile") && p.controls().any({ c => c.name == "Unlock keys" })
-    p.asked = []
-    assert p.press("Show me in Directory")
-    assert !p.d.menu && p.asked == ["desk-pick publish true"]
+    for opener in ["Your profile", "Notifications", "Help"] {
+        let .Some(shut) = p.find(opener) else { assert false; return }
+        assert shut.flags & arterial.native.look.EXPANDABLE != 0 && shut.flags & ui.EXPANDED == 0
+        for way in ["beside", "Escape", "choice"] {
+            assert p.press(opener) && !(p.d.over is .Nothing)
+            assert p.controls().any({ c => c.name == opener && c.flags & ui.EXPANDED != 0 })
+            let .Some(c) = p.controls().find({ c => c.name.starts_with("In ") }) else { assert false; return }
+            assert c.at.x >= 0.0 && c.at.y >= 0.0 && c.at.x + c.at.w <= 1400.0 && c.at.y + c.at.h <= 900.0
+            if way == "Escape" { p.key(ui.engine.HOST_KEY_ESCAPE) }
+            else if way == "choice" {
+                p.asked = []
+                assert p.press(c.name)
+                if opener == "Help" { assert p.d.over == .Help("Files"); p.key(ui.engine.HOST_KEY_ESCAPE) }
+                else { assert p.asked == [if opener == "Notifications" { "alert-open x" } else { "publish true" }] }
+            } else {
+                // On the title bar of Directory, which must not feel it.
+                p.hand(ui.engine.EV_DOWN, 160.0, 128.0)
+                p.hand(ui.engine.EV_UP, 160.0, 128.0)
+            }
+            assert p.d.over is .Nothing && !p.d.held && p.s.front.program() == .Some(.Settings)
+            assert !p.controls().any({ c => c.name.starts_with("In ") })
+        }
+    }
+    // Before a profile opens there is Help, and no place for the rest.
+    let d = Desktop {}
+    d.fit_alone(ui.Size { w: 390.0, h: 844.0 }, Facts {})
+    assert d.takes("help") && !d.takes("publish")
 }
 
 test "a phone shows one window without frame or edges, and its title does not drag" {
@@ -451,6 +469,26 @@ test "a window covers the words of the one behind it" {
     p.look()
     p.look()
     assert p.covers(100.0, 108.0, "Inside Settings") && !p.covers(110.0, 118.0, "Inside Directory")
+}
+
+fn draw_notice(a: DeskDrawn, mut v: ui.View<Msg>) {
+    v.stack("layers", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        draw_layers(a, mut v)
+        desktop_notice(a.d, mut v) { mut v, size => v.button_box("n", "Notice", .Fixed { pt: size.w }, .Fixed { pt: 40.0 }, ui.StyleId.none(), .Act { name: "dismiss", arg: "" }) }
+    }
+}
+
+test "a notice lies under the bar, in the middle, and a press beside it reaches the window" {
+    let p = two_windows()?
+    let page = DeskDrawn { s: p.s.clone(), d: p.d.clone(), window: p.window.clone(), facts: p.facts.clone(), heard: [] }
+    p.ui.win.invalidate()
+    p.now += 100_000_000
+    let _ = p.ui.step_with(mut page, p.now, 0, 0, 0, 0, draw_notice, hear_desk)
+    let .Some(n) = p.find("Notice") else { assert false; return }
+    assert (n.at.x, n.at.y, n.at.w) == (420.0f32, 62.0f32, 560.0f32)
+    // 380 is in the title bar of Directory, beside the notice.
+    let _ = p.ui.step_with(mut page, p.now + 1, ui.engine.EV_DOWN, 0, 380 * 16, 120 * 16, draw_notice, hear_desk)
+    assert page.heard.len() == 1 && page.heard[0] is .Act { name, arg } && name == "desk-press" && arg == "Directory move 380 120"
 }
 
 /// The outline of the drop as the SVG path draws it, point by point.

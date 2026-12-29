@@ -2,10 +2,14 @@
 namespace arterial.native
 
 /// What only the page knows. `typing` is a phone's keyboard, up for the composer.
-pub struct Facts { pub clock: str = "", pub coarse: bool = false, pub typing: bool = false, pub keys: bool = false, pub onion: Option<arterial.web.OnionWords> = .None }
+pub struct Facts { pub clock: str = "", pub coarse: bool = false, pub typing: bool = false, pub onion: Option<arterial.web.OnionWords> = .None }
 
-/// One per tab. `held` is a window under the hand, and `menu` the member's own menu.
-pub struct Desktop { phone: bool = false, coarse: bool = false, plan: Plan = Plan {}, held: bool = false, menu: bool = false }
+/// What lies over the windows, one at a time. Help has its topic.
+@derive(Eq, Show)
+pub enum Over { Nothing, Menu, Alerts, Help(str) }
+
+/// One per tab. `held` is a window under the hand.
+pub struct Desktop { vp: ui.Size = ui.Size { w: 0.0, h: 0.0 }, phone: bool = false, coarse: bool = false, plan: Plan = Plan {}, held: bool = false, pub over: Over = .Nothing }
 
 const NOWHERE: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
 
@@ -44,10 +48,37 @@ const BENEATH: f32 = 26.0
 const DOCK_GAP: f32 = 10.0
 fn dock_pad(height: f32) -> f32 { if height <= 790.0 { 3.0 } else { 6.0 } }
 
-/// Before each step. Tells the community on screen how much room its windows have.
-pub fn Desktop.fit(mut d: Desktop, mut s: arterial.web.Shell, window: arterial.web.Window, vp: ui.Size, facts: Facts) {
+/// The same while no profile is open. There is only Help then.
+pub fn Desktop.fit_alone(mut d: Desktop, vp: ui.Size, facts: Facts) {
+    d.vp = vp
     d.phone = vp.w <= 720.0 || facts.coarse && vp.h <= 500.0
     d.coarse = facts.coarse
+    d.plan = Plan {}
+}
+
+priv fn at_right(vp: ui.Size, most: f32, top: f32, off: f32) -> ui.Rect {
+    let wide = std.num.min<f32>(most, vp.w)
+    ui.Rect.new(std.num.max<f32>(0.0, vp.w - wide - off), top, wide, vp.h - top)
+}
+
+/// Where the thing over the windows lies. The menu may be lower than this. On a phone a strip stays
+/// free beside the menu and Help to put them away, and the alerts have the whole screen.
+fn Desktop.over_place(d: Desktop) -> ui.Rect {
+    let (w, h, bar) = (d.vp.w, d.vp.h, d.plan.bar.h)
+    match d.over {
+        .Nothing => NOWHERE
+        .Menu => if d.phone { at_right(d.vp, std.num.min<f32>(448.0, w * 0.94), bar, 0.0) } else { at_right(d.vp, 230.0, bar, 10.0) }
+        .Alerts => if d.phone { ui.Rect.new(0.0, 0.0, w, h) } else { at_right(d.vp, 390.0, bar, 0.0) }
+        .Help(_) => if d.phone { at_right(d.vp, std.num.min<f32>(448.0, w * 0.94), 0.0, 0.0) } else {
+            let (wide, high) = (std.num.min<f32>(730.0, w * 0.94), std.num.min<f32>(550.0, h * 0.92))
+            ui.Rect.new((w - wide) / 2.0, (h - high) / 2.0, wide, high)
+        }
+    }
+}
+
+/// Before each step. Tells the community on screen how much room its windows have.
+pub fn Desktop.fit(mut d: Desktop, mut s: arterial.web.Shell, window: arterial.web.Window, vp: ui.Size, facts: Facts) {
+    d.fit_alone(vp, facts)
     d.plan = Plan.of(vp, window.seats.len(), .{ joined: s.is_joined(), phone: d.phone, typing: facts.typing })
     s.screen.measure(d.plan.stage.w.to_i64(), d.plan.stage.h.to_i64(), d.phone)
     if d.phone { d.held = false }
@@ -67,7 +98,12 @@ pub fn Desktop.front_first(_d: Desktop, s: arterial.web.Shell, app: arterial.web
     if s.front.program() == .Some(app) || !(s.screen.showing(app) is .Open) { .None } else { .Some(.Act { name: "window", arg: "front ${app.label()}" }) }
 }
 
-/// Runs a message whose name starts with `desk-`. What it returns goes to `Shell.handle`, but `desk-save` asks for
+/// Whether a message goes to `act` first. While the menu is open every one does, because any choice closes it.
+pub fn Desktop.takes(d: Desktop, name: str) -> bool {
+    name.starts_with("desk-") || d.over is .Menu || ["alerts", "alerts-close", "alert-open", "help", "help-close"].any({ n => n == name })
+}
+
+/// Runs a message that `takes` it. What it returns goes to `Shell.handle`, but `desk-save` asks for
 /// `Shell.save_windows`.
 pub fn Desktop.act(mut d: Desktop, mut s: arterial.web.Shell, name: str, arg: str) -> Option<Msg> {
     let words = arg.split(" ")
@@ -88,14 +124,12 @@ pub fn Desktop.act(mut d: Desktop, mut s: arterial.web.Shell, name: str, arg: st
             let _ = s.screen.nudge(app, words[1], words[2] == "size", at)
         }
         "desk-settle" => return .Some(move save)
-        "desk-menu" => d.menu = arg == "open"
-        // Something chosen in the menu, which closes it.
-        "desk-pick" => {
-            d.menu = false
-            let end = words[0].len()
-            return .Some(.Act { name: words[0].clone(), arg: if arg.len() > end { arg[end + 1..].clone() } else { "" } })
-        }
-        _ => {}
+        "desk-menu" => d.over = if d.over is .Menu { .Nothing } else { .Menu }
+        "desk-over" | "alerts-close" | "help-close" => d.over = .Nothing
+        "alerts" => d.over = if d.over is .Alerts { .Nothing } else { .Alerts }
+        "help" => d.over = .Help(arg.clone())
+        // A row that leads somewhere, or a choice in the menu. Nothing may cover the place it leads to.
+        _ => { d.over = .Nothing; return .Some(.Act { name: name.clone(), arg: arg.clone() }) }
     }
     .None
 }

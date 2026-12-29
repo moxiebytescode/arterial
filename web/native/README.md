@@ -55,15 +55,18 @@ Areas: `Gate`, `Chat`, `Files`, `Dialog`, `Shell`.
 ## The desktop around the panes
 
 `desktop.blood` draws the wallpaper, bar, communities, windows and dock. `desktop_plan.blood` holds the `Desktop` of the
-tab: where the parts lie, the window under the hand and the member's menu. Each step:
+tab: where the parts lie, the window under the hand, and what lies over the windows (`Over`: the member's menu, the alerts
+or Help, one at a time). Each step:
 
-1. `d.fit(mut s, window, vp, facts)`, before drawing.
-2. `desktop(d, s, window, facts, mut v) { mut v, app, size => … }`, which draws each pane. Whatever lies over the windows
-   comes after it.
-3. A message whose name starts with `desk-` goes to `d.act`. What that returns is routed like any other message, but
-   `desk-save` asks for `Shell.save_windows`.
+1. `d.fit(mut s, window, vp, facts)`, before drawing. Without a profile, `d.fit_alone(vp, facts)`.
+2. All layers are children of one `v.stack` that fills the scene, in this order: `desktop`, which draws each pane;
+   `desktop_over`, which draws the contents of `Over`; dialogs; `desktop_notice`.
+3. If `d.takes(name)`, a message goes to `d.act` first. What that returns is routed like any other message, but
+   `desk-save` asks for `Shell.save_windows`. `Msg.Edit` never goes there.
 4. Before a message from inside a pane, `d.front_first(s, app)` brings its window forward.
 5. If anything changed, `invalidate` the scene. A step without an event draws nothing new by itself.
+
+`desktop_over` closes with Escape or a press beside it, and the menu with any choice.
 
 `desktop_tests.blood` replays a model of two overlapping windows and a hand, in 132 states, through the pinned `ui.web`,
 and reads places and order from the controls that the browser gets. Broken copies keep a canceled drag, or leave a window
