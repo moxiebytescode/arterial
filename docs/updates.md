@@ -1,10 +1,10 @@
 # Live updates
 
-An open page can replace the part that shows conversations with a later release. There is no reload and no unlock. The profile, keys, connections, drafts and open conversation stay as they are.
+An open page can replace its conversation view. A native desktop with a separate signing key can also replace compatible versions of the core and desktop assets. There is no reload and no unlock. The profile, keys, connections, drafts and open conversation stay as they are.
 
-Only a page built with a website and a public key does this. Every other page asks nobody.
+Only a page built with an update source and public key does this. Every other page asks nobody.
 
-## What can be replaced
+## What a conversation key can replace
 
 | Part | In an open page |
 | --- | --- |
@@ -16,7 +16,7 @@ A new page means opening Arterial again and unlocking it. Formats, invites, prof
 
 A tab opened before this feature existed has nothing that could load a release. It needs one ordinary reload to get it.
 
-## How a release takes over
+## How a conversation release takes over
 
 A release is a Wasm module built from [`view/`](../view). It imports nothing. The page gives it a description of the open conversation and gets HTML back, or a scene for a page that draws by itself. So it holds no key, profile or connection. As in Erlang, the old and the new code are loaded together, and calls move over.
 
@@ -80,7 +80,7 @@ Release 10 is built into the page that draws scenes. It says what release 3 says
 - The website can hold back a new list. A page cannot tell that from having no news.
 - Ed25519 is not post-quantum.
 
-## Publish a release
+## Publish a conversation release
 
 You need a machine that you trust for signing. **The private key never goes into this repository, GitHub, a workflow, an artifact or the website.** The checks make their own keys and throw them away. Never use those for a real page.
 
@@ -126,7 +126,45 @@ It builds the releases, signs the list, and writes `releases.txt` or `scenes.txt
 | A change of the interface or the core | Publish a new page. Open pages do not notice that by themselves. A list with a release for the new interface, and a floor at that release, tells them |
 | Replace or lose the key | Build the page with a new key and a **new folder**. Open pages keep asking the old folder until they are reloaded |
 
+## Signed native desktop releases
+
+A desktop signer has the privileges of the application itself, including access to keys and conversations. Use a dedicated offline Ed25519 key. Keep it separate from the conversation signer, the GitHub account and the build machine. Generate it as above with different filenames. Distribute only the public key to page builders. A page with only the conversation key cannot install a desktop release.
+
+Build the page from reviewed sources. The example has no Tor configuration. The usual network arguments can follow the two public keys.
+
+```sh
+web/bundle native updates github scene.pub.pem desktop desktop.pub.pem
+```
+
+A Standard profile checks the latest stable GitHub Release in `moxiebytescode/arterial` four seconds after opening and then every six hours when automatic updates are on. **Settings → Updates → Check for updates** shares one discovery with the scene check. With automatic updates off, choose **Update desktop** to apply the offer. GitHub discovery is limited to once a minute and backs off on rate limits. Tor profiles skip requests. A check can reveal the IP address, time, browser origin and requested public filenames to GitHub. It sends no profile data, cookie, token or referrer. A configured HTTPS folder also works in place of `github`.
+
+The signed text starts with `arterial desktop release 1`. It binds a monotonically increasing release number, host interface, and the byte count and SHA-256 of each required file. The envelope uses the same Ed25519 verification as scenes. The page accepts only the desktop pin for this domain. It remembers the highest authenticated manifest in local storage per origin and pin, even after a failed transfer. Web Locks serialize checks across tabs. Missing locks or unavailable storage stop the update. Clearing site data, moving to a different origin or changing pins removes that history. A fresh page trusts its built-in minimum. Raise `DESKTOP_BUILTIN` when shipping a new baseline.
+
+| Part | What happens during activation |
+| --- | --- |
+| `desktop.wasm` | A compatible native core attaches to the live memory after a trial on disposable state. Changes to layout, static data, imports or the host interface can require a new page. |
+| `desktop.assets` | The stylesheet and provider change together. Fresh evaluator and Tor instances use the new modules. Existing work can finish on the previous generation. |
+| Host script, security policy, network configuration | These stay with the page. Script or network mismatches require a new page. Downloaded JavaScript is never evaluated. |
+| Conversation scene | Its own signer, revision and recovery rules still apply independently. |
+
+The host verifies both files before staging either. It commits both changes in one browser turn and reverses a partial activation before returning control. A failed check leaves the running generation in place. If Settings asks for a newer copy, open a verified new page and unlock normally. No forced restart or persistent installation occurs. A bug after a successful desktop activation needs a corrected release with a higher number or a fresh page. An older manifest cannot undo it. Turn automatic updates off before reopening if necessary.
+
+### Prepare and publish
+
+1. Reproduce the reviewed native build on a second machine. Check the page, its embedded public network settings and its hashes. Transfer the reviewed page to the offline signer with a trusted copy of this checkout and the matching `build/embed` executable built from `arterial.embed.main`. No signing key belongs on GitHub or in CI.
+2. On the offline machine run the following command. It creates a new directory. Use a unique number greater than the built-in release and all previous offers. The optional last argument is the host interface, currently 1.
+
+```sh
+web/release-desktop build/native.html /secure/desktop.pem 2 public-files
+```
+
+3. Transfer only `desktop.txt`, `desktop.wasm` and `desktop.assets` to the publishing machine. Include the independently signed `scenes.txt` and its `view-SHA256.wasm` files in the same folder for scene updates. Attach the individual files to a draft GitHub Release. Keep the private keys, page build directory and any private test configuration out of the folder.
+4. Use the draft's **numeric release ID** to create a local, parentless mirror tag in the publishing checkout. For example, run `web/release-mirror 123456 public-files`. Inspect the tree with `git ls-tree arterial-assets-123456`. Push just that tag to the release repository, compare the mirrored bytes with the draft assets and then publish the stable release. Neither tool pushes or publishes anything. Use a fresh release ID and tag for each release.
+5. The browser asks the GitHub API for each asset by numeric ID. If it responds with a redirect, the browser refuses to follow it and reads the same filename under `raw.githubusercontent.com/moxiebytescode/arterial/refs/tags/arterial-assets-123456/`. Both paths require the same signed bytes. Test with a Standard profile before announcing the release.
+
 ## Run the proof
+
+After `web/native/check-preview build/native-test.html`, run `CHROME=/path/to/chrome node web/native/check-desktop.cjs build/native.html` for the offline publisher, real signature and Wasm checks, simulated activation failures and a Chrome profile that updates automatically from a simulated GitHub Release. Run `node web/updates_check.mjs` for transport checks. The Blood model covers serialized checks, failed transfers, incompatible offers and recovery after reload. It requires a conformance failure when a broken receiver forgets its history.
 
 ```sh
 .toolchain/blood-0.0.24/blood test --release web view

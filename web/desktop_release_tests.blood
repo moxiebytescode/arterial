@@ -1,0 +1,71 @@
+namespace arterial.web
+
+test "desktop release binds each part to its role and only accepts canonical signed text" {
+    let wasm = DesktopPart.of("core")
+    let assets = DesktopPart.of("assets")
+    let d = DesktopRelease { release: 2, interface: 1, wasm, assets }
+    assert DesktopRelease.parse(d.text()) == .Some(d.clone())
+    assert DesktopRelease.parse(d.text().replace("desktop", "scene")).is_none()
+    assert DesktopRelease.parse(d.text().replace("release 2", "release 02")).is_none()
+    assert DesktopRelease.parse("${d.text()}extra\n").is_none()
+    assert d.fits(false, 4, std.crypto.sha256("core"))
+    assert !d.fits(true, 4, std.crypto.sha256("core"))
+    assert !d.fits(false, 4, std.crypto.sha256("Core"))
+    assert !d.fits(false, 3, std.crypto.sha256("core"))
+}
+
+/// Each action represents one serialized check. A failed transfer keeps its authenticated
+/// high-water mark. A fresh page starts at release one with the same persistent history.
+@derive(Copy, Eq, Hash, Show)
+priv struct Installed { seen: u64 = 0, running: u64 = 1 }
+
+@derive(Copy)
+priv struct Publisher {}
+impl verify.Named<str> for Publisher { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<Installed, str> for Publisher {
+    fn init(_m: Self, mut out: Vec<Installed>) { out.push(Installed {}) }
+    fn actions(_m: Self, _s: Installed, mut out: Vec<str>) {
+        for a in ["two", "three", "bad part", "another interface", "reload"] { out.push(a.clone()) }
+    }
+    fn step(_m: Self, s: Installed, a: str) -> Option<Installed> {
+        .Some(match a {
+            "reload" => Installed { running: 1, ..s }
+            "two" => if s.seen <= 2 { Installed { seen: 2, running: 2 } } else { s }
+            "three" => if s.seen <= 3 { Installed { seen: 3, running: 3 } } else { s }
+            "bad part" => if s.seen <= 3 { Installed { seen: 3, ..s } } else { s }
+            _ => Installed { seen: 4, ..s }
+        })
+    }
+}
+
+priv struct Receiver { seen: str = "", running: u64 = 1, forget: bool }
+impl verify.Sut<Installed, str> for Receiver {
+    fn reset(mut t: Self) { t.seen = ""; t.running = 1 }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        if a == "reload" { t.running = 1; if t.forget { t.seen = "" }; return }
+        let d = DesktopRelease {
+            release: match a { "two" => 2, "another interface" => 4, _ => 3 }
+            interface: if a == "another interface" { 2 } else { 1 }
+            wasm: DesktopPart.of("wasm"), assets: DesktopPart.of("data")
+        }
+        let issued = d.offer(t.seen, t.running)
+        if issued == 0 { return }
+        t.seen = d.text()
+        if issued > 0 && d.fits(false, 4, std.crypto.sha256("wasm")) && d.fits(true, 4, std.crypto.sha256(if a == "bad part" { "oops" } else { "data" })) {
+            t.running = issued.to_u64()
+        }
+    }
+    fn observe(t: Self) -> Installed {
+        Installed { seen: match DesktopRelease.parse(t.seen) { .Some(d) => d.release, .None => 0 }, running: t.running }
+    }
+}
+
+test "desktop release recovery conforms and a forgotten revision is caught" {
+    let spec = verify.spec<Publisher, Installed, str>(Publisher {})
+    let space = spec.explore(.{ name: "desktop checks", deadlock: false })
+    assert space.generated_edges() >= 30
+    let receiver = Receiver { forget: false }
+    spec.try_conform(space, mut receiver, .{ name: "desktop decisions" }).assert_proved()
+    let broken = Receiver { forget: true }
+    verify.breaks("reload loses history", spec.try_conform(space, mut broken, .{ name: "forgetful" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}

@@ -1,0 +1,142 @@
+// Real publisher, Ed25519 verifier, Wasm decisions and coordinator. The two activation
+// participants stand in so we can force a failure between their synchronous commits.
+const {readFileSync,writeFileSync,mkdtempSync,rmSync} = require("node:fs");
+const {tmpdir} = require("node:os");
+const {join} = require("node:path");
+const {execFileSync} = require("node:child_process");
+const {gzipSync} = require("node:zlib");
+const {createHash,generateKeyPairSync,sign} = require("node:crypto");
+const assert = require("node:assert/strict");
+const dir = mkdtempSync(join(tmpdir(),"desktop-"));
+const file = name => join(dir,name);
+const read = path => readFileSync(path,"utf8");
+Uint8Array.fromBase64 ??= s => new Uint8Array(Buffer.from(s,"base64"));
+
+async function check() {
+  const bytes = readFileSync("build/native/app.wasm");
+  const mod = new WebAssembly.Module(bytes);
+  const env = Object.fromEntries(WebAssembly.Module.imports(mod).map(({name}) => [name,() => { throw Error(name); }]));
+  const wasm = new WebAssembly.Instance(mod,{env}).exports;
+  wasm.__wasm_call_ctors();
+  const {publicKey,privateKey} = generateKeyPairSync("ed25519");
+  const scene = generateKeyPairSync("ed25519");
+  const spki = key => key.export({type:"spki",format:"der"}).toString("base64");
+  const site = {desktopKey:spki(publicKey),key:spki(scene.publicKey)};
+  writeFileSync(file("key"),privateKey.export({type:"pkcs8",format:"pem"}),{mode:0o600});
+  const blob = (id,data) => '<script type="application/octet-stream" id="' + id + '">' + data + '</script>';
+  writeFileSync(file("page"),'<style>body{}</style>' + blob("binary",gzipSync(bytes).toString("base64")) +
+    blob("pq","AA==") + blob("evaluator","AQ==") +
+    '<script type="module">const releaseSite = {desktopKey:"' + site.desktopKey + '"};\nconst drawsScenes = true;</script>');
+  const body = execFileSync("web/release-desktop",[file("page"),file("key"),"2",file("public")]).toString();
+  const publicFiles = new Map(["desktop.txt","desktop.wasm","desktop.assets"].map(name => [name,readFileSync(file("public/" + name))]));
+  assert.deepEqual(publicFiles.get("desktop.wasm"),bytes);
+  execFileSync("git",["init","-q"],{cwd:dir});
+  const git = (...args) => execFileSync("git",args,{cwd:dir,maxBuffer:64 << 20});
+  git("config","user.name","Test");
+  git("config","user.email","test@example.invalid");
+  execFileSync(join(__dirname,"../release-mirror"),["17","public"],{cwd:dir});
+  for (const [name,data] of publicFiles) assert.deepEqual(git("show","arterial-assets-17:" + name),data);
+
+  const source = read("web/static/updates.js") + "\n" + read("web/native/js/desktop_release.js");
+  const lend = /function lend\([^]*?\n}/.exec(read("web/host/host.js"))[0];
+  const history = new Map(), home = {tor:false}, active = new Set();
+  const storage = {getItem:k => history.get(k),setItem:(k,v) => history.set(k,v)};
+  let reject = false, stageCount = 0;
+  const stage = name => async () => {
+    stageCount++;
+    return {status:"ready",activate() { active.add(name); return !(reject && name === "assets"); },rollback() { active.delete(name); }};
+  };
+  const page = () => Function("env","releaseSite","front","navigator","localStorage","wasm","stageNativeGeneration","stageDesktopAssets",`
+    const text = new TextDecoder(), utf8 = new TextEncoder(), stopped = false;
+    ${lend}
+    const call = (name,...args) => lend(wasm,name,args);
+    ${source}
+    return checkDesktopUpdate;
+  `)({},site,home,{locks:{request:(_,fn) => fn()}},storage,wasm,stage("core"),stage("assets"));
+  let run = page(), reads = [];
+  const ask = async (status,changes = {},apply = true) => {
+    reads = [];
+    const result = await run(async (name,most) => {
+      reads.push(name);
+      const data = changes[name] ?? publicFiles.get(name);
+      if (data.length > most) throw Error("oversize");
+      return new Uint8Array(data);
+    },apply);
+    assert.equal(result.status,status);
+  };
+  const signed = (text,key = privateKey) => ({"desktop.txt":Buffer.from("signature " + sign(null,Buffer.from(text),key).toString("base64") + "\n" + text)});
+  home.tor = true;
+  await ask("failed");
+  assert.deepEqual(reads,[]);
+  home.tor = false;
+  await ask("failed",signed(body,scene.privateKey));
+  await ask("failed",signed(body.replace("desktop release","scene releases")));
+  await ask("failed",{"desktop.txt":Buffer.from(publicFiles.get("desktop.txt").toString().replace("release 2","release 3"))});
+  assert.equal(history.size,0);
+  await ask("available",{},false);
+  assert.deepEqual(reads,["desktop.txt"]);
+  await ask("failed",signed(body.replace("interface 1","interface 2")));
+  for (const name of ["desktop.wasm","desktop.assets"]) {
+    const corrupt = Buffer.from(publicFiles.get(name));
+    corrupt[0] ^= 1;
+    await ask("failed",{[name]:corrupt});
+  }
+  assert.equal(stageCount,0);
+  reject = true;
+  await ask("restart-required");
+  assert.equal(active.size,0);
+  reject = false;
+  await ask("updated");
+  assert.deepEqual(active,new Set(["core","assets"]));
+  await ask("current");
+  await ask("restart-required",signed(body.replace("release 2","release 3").replace("interface 1","interface 2")));
+  run = page();
+  await ask("failed");
+  assert.deepEqual(reads,["desktop.txt"]);
+  if (process.argv[2]) await automatic(process.argv[2],site);
+  console.log("desktop release checks passed");
+}
+// In a disposable copy of the network-free native page, exercise the automatic check
+// through the real scheduler. Only GitHub stands in. There is deliberately no scene list.
+async function automatic(path,site) {
+  const {drive,pause} = require("./js/chrome.js");
+  const html = read(path);
+  const original = html.split('<script type="module">')[1].split("</script>")[0];
+  assert(original.includes("const releaseSite = null;"));
+  const script = original.replace("const releaseSite = null;",
+    'const releaseSite = {url:"github",key:"' + site.key + '",desktopKey:"' + site.desktopKey + '"};') +
+    read("web/native/js/desktop_release.js") + `
+    const testNames = ["desktop.txt","desktop.wasm","desktop.assets"];
+    const testFiles = testNames.map(name => Uint8Array.fromBase64(document.getElementById(name).textContent));
+    globalThis.testRelease = () => desktopRunning;
+    globalThis.fetch = async url => {
+      if (url === releasesAPI + "latest") return Response.json({id:1,draft:false,prerelease:false,
+        assets:testNames.map((name,i) => ({id:i+1,name,state:"uploaded",size:testFiles[i].length}))});
+      const index = testNames.findIndex((_,i) => url === releasesAPI + "assets/" + (i+1));
+      if (index < 0) throw Error("Unexpected request");
+      return new Response(testFiles[index]);
+    };
+  `;
+  const hash = source => createHash("sha256").update(source).digest("base64");
+  const copy = html.replace(original,() => script).replace(hash(original),hash(script));
+  const page = file("auto.html");
+  writeFileSync(page,copy);
+  execFileSync("web/release-desktop",[page,file("key"),"2",file("auto")]);
+  const tags = ["desktop.txt","desktop.wasm","desktop.assets"].map(name =>
+    '<script type="application/octet-stream" id="' + name + '">' + readFileSync(file("auto/" + name)).toString("base64") + '</script>').join("");
+  writeFileSync(page,copy.replace('<script type="module">',() => tags + '<script type="module">'));
+  await drive("signed desktop on opening",async b => {
+    await b.call("Page.navigate",{url:require("node:url").pathToFileURL(page).href});
+    await b.fill("Community name","Lab");
+    await b.fill("Your display name","Ada");
+    await b.fill("Choose a password","synthetic look pass");
+    await b.press("Create community");
+    await b.place("Your profile");
+    for (let i = 0; i < 200 && await b.ask("testRelease()") !== 2; i++) await pause(100);
+    assert.equal(await b.ask("testRelease()"),2);
+    await b.press("Your profile");
+    await b.place("Settings");
+    assert.deepEqual(b.errors,[]);
+  });
+}
+check().finally(() => rmSync(dir,{recursive:true,force:true})).catch(error => { console.error(error); process.exitCode = 1; });

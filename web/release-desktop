@@ -1,0 +1,41 @@
+#!/usr/bin/env node
+// Offline only. The output is a new directory containing just the three public files.
+// web/release-desktop PAGE.html KEY.pem RELEASE OUT [INTERFACE]
+const {readFileSync, writeFileSync, mkdirSync} = require("node:fs");
+const {execFileSync} = require("node:child_process");
+const {join} = require("node:path");
+const {createHash} = require("node:crypto");
+const {gunzipSync} = require("node:zlib");
+const [page,key,release,out,abi = "1"] = process.argv.slice(2);
+if (!out || !/^[1-9]\d{0,8}$/.test(release) || !/^[1-9]\d{0,8}$/.test(abi))
+  throw Error("usage: web/release-desktop PAGE.html KEY.pem RELEASE OUT [INTERFACE]");
+const html = readFileSync(page,"utf8");
+function between(start,end,optional = false) {
+  const i = html.indexOf(start);
+  if (i < 0 && optional) return "";
+  const j = html.indexOf(end,i + start.length);
+  if (i < 0 || j < 0 || html.lastIndexOf(start) !== i) throw Error("Missing or ambiguous " + start);
+  return html.slice(i + start.length,j);
+}
+const script = between('<script type="module">','</script>');
+const pin = execFileSync("openssl",["pkey","-in",key,"-pubout","-outform","DER"]).toString("base64");
+if (!script.includes('desktopKey:"' + pin + '"') || !script.includes("const drawsScenes = true;"))
+  throw Error("The page does not pin this desktop key");
+const blob = (id,optional) => between('<script type="application/octet-stream" id="' + id + '">','</script>',optional);
+const binary = gunzipSync(Buffer.from(blob("binary"),"base64"),{maxOutputLength:64 << 20});
+if (!WebAssembly.validate(binary)) throw Error("Invalid desktop Wasm");
+const assets = JSON.stringify({
+  version:1, script:createHash("sha256").update(script).digest("hex"), style:between("<style>","</style>"),
+  evaluator:blob("evaluator"), tor:blob("tor",true), pq:blob("pq"), network:blob("network",true)
+});
+mkdirSync(out);
+const wasm = join(out,"desktop.wasm"), data = join(out,"desktop.assets");
+writeFileSync(wasm,binary);
+writeFileSync(data,assets);
+const body = execFileSync(join(__dirname,"../build/embed"),["desktop",release,abi,wasm,data]);
+// OpenSSL's Ed25519 one-shot operation needs a seekable input.
+const manifest = join(out,"desktop.txt");
+writeFileSync(manifest,body);
+const signature = execFileSync("openssl",["pkeyutl","-sign","-rawin","-inkey",key,"-in",manifest]);
+writeFileSync(manifest,"signature " + signature.toString("base64") + "\n" + body);
+process.stdout.write(body);
