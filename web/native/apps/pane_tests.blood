@@ -1,0 +1,282 @@
+/// The window for apps on a real `ui.web.Surface`, pressed with the pointer where its buttons are drawn.
+///
+/// `Play` says what must be on it after each step. Its app is a counter, so it knows what each frame shows. The answers
+/// are built by hand from runtime/ABI.md, and pass the checks in `arterial.web` like those of a real evaluator.
+namespace arterial.native.apps
+
+struct Reply { status: u32 = 0, next: u64 = 0, count: u32 = 0, body: Vec<u8> = [] }
+fn Reply.node(mut a: Reply, kind: u8, value: u64, label: str) {
+    a.body.push(kind)
+    a.body.push(0)
+    a.body.push_u16_le(label.len().to_u16())
+    a.body.push_u64_le(value)
+    for b in std.bytes.of_str(label) { a.body.push(b) }
+    a.count += 1
+}
+fn Reply.message(mut a: Reply, line: u32, text: str) {
+    a.body.push_u32_le(line)
+    a.body.push_u32_le(3)
+    a.body.push_u32_le(text.len().to_u32())
+    for b in std.bytes.of_str(text) { a.body.push(b) }
+    a.count += 1
+}
+fn Reply.bytes(a: Reply) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u32_le(1)
+    out.push_u32_le(a.status)
+    out.push_u64_le(a.next)
+    out.push_u32_le(a.count)
+    out.push_u32_le(a.body.len().to_u32())
+    for b in a.body { out.push(b) }
+    out
+}
+fn counter(n: u64) -> Vec<u8> {
+    let a = Reply { next: n }
+    a.node(6, n, "")
+    a.node(7, 1, "Add")
+    a.bytes()
+}
+fn trouble() -> Vec<u8> { let a = Reply { status: 3 }; a.message(2, "overflow"); a.bytes() }
+
+/// The window as the page would hold it. Messages wait until the step is over.
+struct Desk { pane: Pane, workshop: arterial.web.Workshop, size: ui.Size, came: Vec<Msg>, now: u64, phone: bool = false }
+fn paint(d: Desk, mut v: ui.View<Msg>) { view(d.pane, d.workshop, mut v, d.size, d.phone) }
+fn hear(mut d: Desk, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> { d.came.push(move m); c }
+
+struct Screen { desk: Desk, surface: ui.web.Surface<Msg>, slip: str }
+fn Screen.new(w: f32, h: f32, slip: str) -> Screen {
+    let s = Screen {
+        desk: Desk { pane: Pane.new(), workshop: arterial.web.Workshop {}, size: ui.Size { w, h }, came: [], now: 1 }
+        surface: ui.web.Surface.open<Msg>(w, h, true), slip: slip.clone()
+    }
+    s.send(0, 0, 0)
+    s
+}
+
+fn Screen.send(mut s: Screen, kind: u32, a: i32, b: i32) {
+    s.desk.now += 1000000
+    let _ = s.surface.step_with(mut s.desk, s.desk.now, kind, 0, a, b, paint, hear)
+    s.settle()
+}
+
+/// Does what came, and draws again.
+fn Screen.settle(mut s: Screen) {
+    let came = std.mem.replace(mut s.desk.came, [])
+    if came.is_empty() { return }
+    for m in came {
+        // Broken copies: one is deaf to Stop, one runs the example and not what was written, one adds a press.
+        if s.slip == "deaf" && m is .Stop { continue }
+        if s.slip == "mixed" && m is .Edit { change, .. } { let _ = s.desk.pane.drafts[0].apply(change); continue }
+        if s.slip == "example" && m is .Run { s.desk.pane.drafts = Pane.new().drafts }
+        let again: Option<Msg> = if s.slip == "twice" && m is .Choose(i) { .Some(.Choose(i + 1)) } else { .None }
+        update(mut s.desk.pane, mut s.desk.workshop, m.clone())
+        if again is .Some(more) { update(mut s.desk.pane, mut s.desk.workshop, more.clone()) }
+    }
+    if s.slip != "stale" { s.surface.win.invalidate() }
+    s.send(0, 0, 0)
+}
+
+struct Control { name: str, id: u64, x: f32, y: f32, w: f32, h: f32, off: bool }
+fn Screen.controls(s: Screen) -> Vec<Control> {
+    let names = s.surface.win.a11y.curr.name_bytes()
+    let out: Vec<Control> = []
+    for c in s.surface.controls {
+        let at = c.label_at.to_u64()
+        out.push(Control { name: std.text.from_utf8_lossy(names[at..at + c.label_len.to_u64()]), id: c.id, x: c.x, y: c.y, w: c.w, h: c.h, off: c.flags & ui.DISABLED != 0 })
+    }
+    out
+}
+fn Screen.control(s: Screen, name: str) -> Option<Control> { for c in s.controls() { if c.name == name { return .Some(c.clone()) } }; .None }
+
+/// Presses the middle of what has this name. False if there is no such button, or it is off.
+fn Screen.press(mut s: Screen, name: str) -> bool {
+    let .Some(c) = s.control(name) else { return false }
+    if c.off { return false }
+    let (x, y) = (((c.x + c.w / 2.0) * 16.0).to_i32(), ((c.y + c.h / 2.0) * 16.0).to_i32())
+    s.send(ui.engine.EV_DOWN, x, y)
+    s.send(ui.engine.EV_UP, x, y)
+    true
+}
+
+struct Words { text: str, x: f32, y: f32, w: f32, h: f32 }
+/// What is written on the surface and can be seen, at least in part.
+fn Screen.texts(s: Screen) -> Vec<Words> {
+    let out: Vec<Words> = []
+    let bytes = s.surface.win.slab.v.decl.bytes.view_of()
+    let clips = s.surface.shell.core.fb.clips
+    for r in s.surface.runs {
+        let at = r.byte_off.to_u64()
+        let (box, clip) = (r.rect.to_array(), r.clip.to_array())
+        if r.align & ui.engine.RUN_CLIP_INDEX != 0 {
+            let ix = clip[0].to_bits()
+            clip = if ix.to_u64() < clips.len() { clips[ix.to_u64()].rect.to_array() } else { [0.0f32, 0.0, s.desk.size.w, s.desk.size.h] }
+        }
+        if box[1] >= clip[1] + clip[3] || box[1] + box[3] <= clip[1] || box[0] >= clip[0] + clip[2] { continue }
+        out.push(Words { text: std.text.from_utf8_lossy(bytes[at..at + r.byte_len.to_u64()]), x: box[0], y: box[1], w: box[2], h: box[3] })
+    }
+    out
+}
+fn Screen.says(s: Screen, text: str) -> bool { s.texts().any({ t => t.text == text }) }
+
+test "the counter runs, counts and stops" {
+    let s = Screen.new(900.0, 600.0, "")
+    assert s.says("Not running") && s.says("Press Run to see your app here.")
+    assert s.press("Counter") && s.press("Run")
+    assert s.says("Starting")
+    let .Some(.Run { id, state, event, source }) = s.desk.workshop.take_order() else { assert false; return }
+    assert state == 0 && event == 0 && source == arterial.web.SAMPLES[1].2
+    assert s.desk.workshop.done(id, 0, counter(0))
+    s.surface.win.invalidate()
+    s.send(0, 0, 0)
+    assert s.says("Running") && s.says("0")
+    assert s.press("Add")
+    assert s.desk.workshop.take_order() is .Some(.Run { state: 0, event: 1, .. })
+    assert s.press("Stop") && s.says("Stopped") && !s.says("0")
+}
+
+/// The editor: the name of its text, and what is in it.
+fn Screen.editor(s: Screen) -> (str, str) {
+    for c in s.controls() {
+        if !c.name.starts_with("Blood source, ") { continue }
+        for f in s.surface.win.slab.v.fields {
+            if f.id.bits != c.id { continue }
+            let decl = s.surface.win.slab.v.decl
+            let at = decl.text_at[f.node.to_u64()].to_u64()
+            return (c.name[14..c.name.len()].clone(), std.text.from_utf8_lossy(decl.bytes.view_of()[at..at + f.value_len.to_u64()]))
+        }
+    }
+    ("", "")
+}
+
+fn Screen.focus(mut s: Screen, id: u64) {
+    s.desk.now += 1000000
+    let (low, high) = ((id & 4294967295).to_u32().to_i32(), (id >> 32).to_u32().to_i32())
+    let _ = s.surface.step_with(mut s.desk, s.desk.now, ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_FOCUS, low, high, paint, hear)
+}
+
+/// Types at the end of the source, as the browser reports it.
+fn Screen.type_in(mut s: Screen, text: str) -> bool {
+    let (id, rev, end) = (0u64, 0u64, 0u32)
+    for f in s.surface.win.slab.v.fields { id = f.id.bits; rev = f.text_rev; end = f.value_len }
+    s.focus(id)
+    let ok = s.surface.edit_with(mut s.desk, id, s.desk.now, rev, ui.web.EDIT_TYPE, end, end, std.bytes.of_str(text).view_of(), paint, hear)
+    s.settle()
+    ok
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum Call { Nothing, Start, Add }
+
+/// `drafts` is for each of two texts whether an x was typed at its end, and `began` which of them runs. `on` is the
+/// buttons on the right that can be pressed.
+@derive(Eq, Hash, Show)
+struct Play { chosen: u64, drafts: (bool, bool), began: Option<(u64, bool)>, asked: Call, shown: Option<u64>, words: str, hint: bool, trouble: bool, on: str }
+
+fn Play.new() -> Play { Play { chosen: 0, drafts: (false, false), began: .None, asked: .Nothing, shown: .None, words: "Not running", hint: true, trouble: false, on: "Run" } }
+
+@derive(Copy)
+struct Playing {}
+impl verify.Named<str> for Playing { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<Play, str> for Playing {
+    fn init(_m: Self, mut out: Vec<Play>) { out.push(Play.new()) }
+    fn actions(_m: Self, s: Play, mut out: Vec<str>) {
+        for a in ["My app", "Counter", "Run", "Stop", "Reset"] { out.push(a.clone()) }
+        if !(if s.chosen == 0 { s.drafts.0 } else { s.drafts.1 }) { out.push("type") }
+        if s.shown is .Some(n) && n < 1 { out.push("Add") }
+        if !(s.asked is .Nothing) { out.push("answer"); out.push("fail") }
+    }
+    fn step(_m: Self, s: Play, a: str) -> Option<Play> {
+        let n = s.clone()
+        let busy = !(s.asked is .Nothing)
+        let begins = a == "Run" || (a == "Reset" && s.began.is_some())
+        match a {
+            "My app" => n.chosen = 0
+            "Counter" => n.chosen = 1
+            "type" => if s.chosen == 0 { n.drafts.0 = true } else { n.drafts.1 = true }
+            "Run" => n.began = .Some((s.chosen, if s.chosen == 0 { s.drafts.0 } else { s.drafts.1 }))
+            "Stop" => if busy || s.shown.is_some() { n.asked = .Nothing; n.shown = .None; n.words = "Stopped"; n.trouble = false; n.hint = true }
+            "Add" => if !busy { n.asked = .Add; n.words = "Working"; n.trouble = false }
+            "answer" => { n.shown = if s.asked is .Start { .Some(0) } else { .Some((s.shown ?? 0) + 1) }; n.asked = .Nothing; n.words = "Running" }
+            "fail" => { n.asked = .Nothing; n.words = "Something went wrong"; n.trouble = true }
+            _ => {}
+        }
+        if begins { n.asked = .Start; n.shown = .None; n.words = "Starting"; n.trouble = false; n.hint = false }
+        n.on = "Run"
+        if !(n.asked is .Nothing) || n.shown.is_some() { n.on.push(" Stop") }
+        if n.began.is_some() { n.on.push(" Reset") }
+        if n.shown.is_some() { n.on.push(" Add") }
+        .Some(n)
+    }
+}
+
+/// The browser's side: `work` is the call that its worker has, and `began` the source it last started with.
+struct Player { screen: Screen, work: Option<(u64, u64, u64)>, began: Option<(u64, bool)>, slip: str }
+fn Player.new(slip: str) -> Player { Player { screen: Screen.new(900.0, 600.0, slip), work: .None, began: .None, slip: slip.clone() } }
+
+/// Which of the two texts this is, and whether an x was typed at its end.
+fn which(text: str) -> (u64, bool) {
+    for i in 0..2 {
+        let source = arterial.web.SAMPLES[i].2
+        if text == source { return (i, false) }
+        if text == "${source}x" { return (i, true) }
+    }
+    (9, false)
+}
+
+impl verify.Sut<Play, str> for Player {
+    fn reset(mut t: Self) { t.screen = Screen.new(900.0, 600.0, t.slip); t.work = .None; t.began = .None }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        match a {
+            "type" => { let _ = t.screen.type_in("x") }
+            "answer" | "fail" => {
+                let .Some((id, state, event)) = t.work else { return }
+                t.work = .None
+                let _ = t.screen.desk.workshop.done(id, 0, if a == "answer" { counter(state + event) } else { trouble() })
+                if t.slip != "stale" { t.screen.surface.win.invalidate() }
+                t.screen.send(0, 0, 0)
+            }
+            _ => { let _ = t.screen.press(a) }
+        }
+        match t.screen.desk.workshop.take_order() {
+            .Some(.Run { id, state, event, source }) => { t.work = .Some((id, state, event)); if event == 0 { t.began = .Some(which(source)) } }
+            .Some(.Stop) => t.work = .None
+            .None => {}
+        }
+    }
+    fn observe(t: Self) -> Play {
+        let (name, text) = t.screen.editor()
+        let chosen: u64 = match name { "My app" => 0, "Counter" => 1, _ => 9 }
+        // The draft that is not in the editor is read where it is kept.
+        let other = which(t.screen.desk.pane.drafts[if chosen == 0 { 1 } else { 0 }].value()).1
+        let mine = which(text)
+        let (words, shown): (str, Option<u64>) = ("", .None)
+        for w in t.screen.texts() {
+            if w.x < 450.0 { continue }
+            for known in ["Not running", "Starting", "Working", "Running", "Something went wrong", "Stopped"] { if w.text == known { words.push(known) } }
+            if (try std.num.parse_u64(w.text)).ok() is .Some(n) { shown = .Some(n) }
+        }
+        let on = ""
+        for c in t.screen.controls() { if c.x > 450.0 && !c.off { if on != "" { on.push(" ") }; on.push(c.name) } }
+        Play {
+            chosen: if mine.0 == chosen { chosen } else { 9 }, drafts: if chosen == 0 { (mine.1, other) } else { (other, mine.1) }
+            began: t.began, asked: match t.work { .None => .Nothing, .Some((_, _, 0)) => .Start, _ => .Add }, shown, words, on
+            hint: t.screen.says("Press Run to see your app here.")
+            trouble: t.screen.says("Your app stopped by itself.") && t.screen.says("Line 2, column 3") && t.screen.says("overflow")
+        }
+    }
+}
+
+test "the window shows and asks what the model says, whatever is pressed, typed and answered" {
+    let spec = verify.spec<Playing, Play, str>(Playing {})
+    let space = spec.explore(.{ name: "playing", deadlock: false })
+    let t = Player.new("")
+    spec.try_conform(space, mut t, .{ name: "playing" }).assert_proved()
+}
+test "a window that is deaf, stale or mixes up its texts is caught" {
+    let spec = verify.spec<Playing, Play, str>(Playing {})
+    let space = spec.explore(.{ name: "playing", deadlock: false })
+    for slip in ["deaf", "example", "mixed", "twice", "stale"] {
+        let t = Player.new(slip)
+        verify.breaks(slip, spec.try_conform(space, mut t, .{ name: "playing" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

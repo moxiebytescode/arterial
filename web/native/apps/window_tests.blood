@@ -1,0 +1,201 @@
+/// Sizes, places, scrolling and focus of the window for apps, on real surfaces.
+namespace arterial.native.apps
+
+const SIZES: [(f32, f32); 4] = [(900.0, 600.0), (640.0, 480.0), (320.0, 700.0), (320.0, 240.0)]
+
+fn Screen.sized(w: f32, h: f32) -> Screen { Screen.new(w, h, "") }
+
+/// Runs what is in the editor and answers with this.
+fn Screen.run(mut s: Screen, answer: Vec<u8>) {
+    assert s.press("Run")
+    s.answer(answer)
+}
+fn Screen.answer(mut s: Screen, answer: Vec<u8>) {
+    let .Some(.Run { id, .. }) = s.desk.workshop.take_order() else { assert false; return }
+    assert s.desk.workshop.done(id, 0, answer)
+    s.redraw()
+}
+fn Screen.redraw(mut s: Screen) { s.surface.win.invalidate(); s.send(0, 0, 0) }
+
+fn many(text: str, n: u64) -> str { let out = ""; for _ in 0..n { out.push(text) }; out }
+
+/// A row of eight buttons, a long text and forty lines.
+fn wide() -> Vec<u8> {
+    let a = Reply {}
+    a.node(2, 0, "")
+    for i in 1u64..9 { a.node(7, i, "Button $i") }
+    a.node(3, 0, "")
+    a.node(5, 0, many("many words ", 40))
+    a.node(7, 99, many("a long label ", 12))
+    for i in 0u64..40 { a.node(5, 0, "line $i") }
+    a.bytes()
+}
+fn complaint() -> Vec<u8> {
+    let a = Reply { status: 1 }
+    for i in 1u32..8 { a.message(i, "remark $i ${many("and more ", 20)}") }
+    a.message(9, "the last one")
+    a.bytes()
+}
+
+/// Where the parts of the window end up: no text or button leaves it at the side, the head and the editor are whole,
+/// and no two buttons share a place.
+fn Screen.tidy(s: Screen) {
+    let size = s.desk.size
+    let all = s.controls()
+    for t in s.texts() { assert t.x >= 0.0 && t.x + t.w <= size.w + 0.5 }
+    for c in all {
+        assert c.x >= 0.0 && c.x + c.w <= size.w + 0.5
+        for name in ["My app", "Counter", "Steps", "Score", "Run", "Stop", "Reset"] { if c.name == name { assert c.y >= 0.0 && c.y + c.h <= size.h } }
+        if c.name.starts_with("Blood source") { assert c.h >= 36.0 && c.y + c.h <= size.h }
+    }
+    for i in 0..all.len() { for j in 0..i {
+        let (a, b) = (all[i].clone(), all[j].clone())
+        assert a.x + a.w <= b.x + 0.1 || b.x + b.w <= a.x + 0.1 || a.y + a.h <= b.y + 0.1 || b.y + b.h <= a.y + 0.1
+    } }
+}
+
+test "in every size the parts stay in the window and apart" {
+    for (w, h) in SIZES {
+        let s = Screen.sized(w, h)
+        s.tidy()
+        s.run(wide())
+        s.tidy()
+        s.run(complaint())
+        s.tidy()
+        assert s.says("Something went wrong") && s.says("Blood refused this source.")
+    }
+}
+
+test "the widths that lines are broken by are those of the buttons" {
+    let s = Screen.sized(900.0, 600.0)
+    s.run(counter(0))
+    for (name, p) in [("My app", tab(true)), ("Counter", tab(false)), ("Run", tool(s.desk.workshop, 0)), ("Stop", tool(s.desk.workshop, 1)), ("Reset", tool(s.desk.workshop, 2)), ("Add", arterial.native.look.Press {})] {
+        let .Some(c) = s.control(name) else { assert false; return }
+        assert (c.w - button_width(name, p)).abs() < 0.1
+    }
+}
+
+/// The highest text of the app that can be seen.
+fn Screen.top_line(s: Screen) -> str { for t in s.texts() { if t.text.starts_with("line ") { return t.text.clone() } }; "" }
+
+test "the output scrolls, a press keeps its place, and a start begins at the top" {
+    let s = Screen.sized(900.0, 600.0)
+    s.run(wide())
+    assert s.says("line 0") && !s.says("line 39")
+    let (x, y) = (700i32 * 16, 400i32 * 16)
+    s.send(ui.engine.EV_MOVE, x, y)
+    s.send(ui.engine.EV_SCROLL, 0, -500 * 16)
+    let there = s.top_line()
+    assert there != "line 0" && s.says("RUN")
+    s.desk.workshop.act("apps-press", "1")
+    s.answer(wide())
+    assert s.top_line() == there
+    s.run(wide())
+    assert s.says("line 0")
+}
+
+test "a long failure takes two fifths of the height, and the rest of it is reached by scrolling" {
+    for (w, h) in SIZES {
+        let s = Screen.sized(w, h)
+        s.run(counter(5))
+        s.desk.workshop.act("apps-press", "1")
+        s.answer(complaint())
+        let seen = s.texts()
+        let (top, low) = (h, 0.0f32)
+        for t in seen { if t.text == "Blood refused this source." { top = t.y } }
+        for t in seen { if t.text.starts_with("remark ") || t.text.starts_with("Line ") { low = std.num.max(low, t.y) } }
+        assert top < h && low - top <= bench(s.desk.size).stage.h * 0.4 + 1.0
+        assert !s.says("the last one")
+        s.send(ui.engine.EV_MOVE, ((w - 60.0) * 16.0).to_i32(), ((top + 6.0) * 16.0).to_i32())
+        s.send(ui.engine.EV_SCROLL, 0, -9000 * 16)
+        assert s.says("the last one")
+    }
+}
+
+/// Every button on the right is known by its own identity, and found again by it.
+fn Screen.found(s: Screen, name: str) -> Option<Spot> {
+    let .Some(c) = s.control(name) else { return .None }
+    let held = holding(s.desk.pane, s.desk.workshop, s.desk.size, ui.Id.root(), ui.Id { bits: c.id })
+    if held is .Some(spot) { assert landing(s.desk.pane, s.desk.workshop, s.desk.size, ui.Id.root(), spot).bits == c.id }
+    held
+}
+
+test "the focus finds its button again after lines break elsewhere, and goes to Run if the button is gone" {
+    for (w, h) in SIZES {
+        let s = Screen.sized(w, h)
+        s.run(wide())
+        for i in 1u64..5 { assert s.found("Button $i") is .Some(.Drawn { event, twin: 0 }) && event == i }
+        for (i, name) in [(0u64, "Run"), (1, "Stop"), (2, "Reset")] { assert s.found(name) is .Some(.Tool(n)) && n == i }
+        assert s.found("My app") is .None
+        let .Some(held) = s.found("Button 4") else { assert false; return }
+        let .Some(stop) = s.found("Stop") else { assert false; return }
+        // The same window, narrower.
+        s.desk.size = ui.Size { w: 300.0, h }
+        s.redraw()
+        let .Some(c) = s.control("Button 4") else { assert h < 300.0; continue }
+        assert landing(s.desk.pane, s.desk.workshop, s.desk.size, ui.Id.root(), held).bits == c.id
+        s.run(counter(0))
+        assert s.control("Run") is .Some(run) && landing(s.desk.pane, s.desk.workshop, s.desk.size, ui.Id.root(), held).bits == run.id
+        assert s.press("Stop")
+        assert s.control("Run") is .Some(run) && landing(s.desk.pane, s.desk.workshop, s.desk.size, ui.Id.root(), stop).bits == run.id
+    }
+}
+
+test "two buttons with one number are two places for the focus" {
+    let s = Screen.sized(900.0, 600.0)
+    let a = Reply {}
+    a.node(7, 3, "One")
+    a.node(7, 3, "Two")
+    s.run(a.bytes())
+    assert s.found("One") is .Some(.Drawn { event: 3, twin: 0 }) && s.found("Two") is .Some(.Drawn { event: 3, twin: 1 })
+}
+
+test "what an app writes is shown letter by letter, with tabs as spaces" {
+    for text in ["<img src=x onerror=alert(1)>", "\"'&lt;b>", "$$name {x}"] {
+        for kind in [4u8, 5, 7] {
+            let s = Screen.sized(900.0, 600.0)
+            let a = Reply {}
+            a.node(kind, if kind == 7 { 1 } else { 0 }, text)
+            s.run(a.bytes())
+            assert s.says(text)
+        }
+    }
+    let s = Screen.sized(900.0, 600.0)
+    let a = Reply {}
+    a.node(5, 0, "a\tb")
+    a.node(7, 1, "two\nlines")
+    s.run(a.bytes())
+    assert s.says("a    b") && s.says("two") && s.says("lines")
+}
+
+test "drafts outlive the window, and each text has its own" {
+    let s = Screen.sized(900.0, 600.0)
+    assert s.type_in("// mine")
+    s.run(counter(0))
+    s.desk.workshop.close()
+    s.redraw()
+    assert s.says("Not running") && s.editor().1.ends_with("// mine")
+    assert s.press("Counter") && !s.editor().1.ends_with("// mine")
+    assert s.press("My app") && s.editor().1.ends_with("// mine")
+}
+
+test "a screen reader hears the reason with the words" {
+    let s = Screen.sized(900.0, 600.0)
+    assert announcement(s.desk.workshop) == "Not running"
+    s.run(trouble())
+    assert announcement(s.desk.workshop) == "Something went wrong. Your app stopped by itself."
+}
+
+fn Screen.letters(s: Screen) -> f32 {
+    let v = s.surface.win.slab.v
+    v.decl.font[v.fields[0].node.to_u64()].size_pt
+}
+
+test "on a phone the source is written in 16 points, so that the page does not zoom" {
+    let s = Screen.sized(320.0, 700.0)
+    assert s.letters() > 0.0 && s.letters() < 16.0
+    s.desk.phone = true
+    s.redraw()
+    assert s.letters() >= 16.0
+    s.tidy()
+}

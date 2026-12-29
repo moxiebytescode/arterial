@@ -1,0 +1,166 @@
+/// A model of where an app's texts stand. It follows the rules of the guide: a column puts one thing below the other,
+/// a row puts them side by side and goes on below when it is full. It knows no plan and no native node.
+namespace arterial.native.apps
+
+struct Seen { frame: Vec<arterial.web.GuestNode>, width: f32, pressed: Vec<u64> }
+@derive(Copy)
+enum Got { Press(u64) }
+
+fn show(s: Seen, mut v: ui.View<Got>) {
+    v.col("root", ui.Box { w: .Fixed(s.width) }) { mut v => draw(s.frame, s.width, mut v, { e => Got.Press(e) }) }
+}
+fn heed(mut s: Seen, move m: Got, move c: ui.Cmds<Got>) -> ui.Cmds<Got> {
+    match m { .Press(e) => s.pressed.push(e) }
+    c
+}
+
+/// Every text on the surface, with where it begins and where the middle of its line is, in the order they are drawn.
+fn drawn(move nodes: Vec<arterial.web.GuestNode>, width: f32) -> Vec<(str, f32, f32)> {
+    let s = Seen { frame: move nodes, width, pressed: [] }
+    let surface = ui.web.Surface.open<Got>(800.0, 2000.0, true)
+    let _ = surface.step_with(mut s, 1, 0, 0, 0, 0, show, heed)
+    let out: Vec<(str, f32, f32)> = []
+    let bytes = surface.win.slab.v.decl.bytes.view_of()
+    for r in surface.runs {
+        let at = r.byte_off.to_u64()
+        let box = r.rect.to_array()
+        out.push((std.text.from_utf8_lossy(bytes[at..at + r.byte_len.to_u64()]), box[0], box[1] + box[3] / 2.0))
+    }
+    out
+}
+
+test "a frame puts its texts below each other, and those of a row side by side" {
+    let got = drawn([.Text("one"), .Row, .Text("two"), .Text("three"), .End], 400.0)
+    assert got.len() == 3
+    assert got[0].0 == "one" && got[1].0 == "two" && got[2].0 == "three"
+    assert got[1].2 > got[0].2 && got[1].2 == got[2].2 && got[2].1 > got[1].1
+}
+
+/// A box is what a group takes up when it is closed: its size, and the texts in it with their places from its corner.
+/// Nothing is ever wider than the output, so a closed box needs to know nothing of what is around it.
+@derive(Eq)
+struct Crate { col: bool, w: f32, h: f32, spots: Vec<Mark> }
+@derive(Copy, Eq)
+struct Mark { letters: u64, x: f32, y: f32 }
+
+const OUTPUT: f32 = 100.0
+/// A letter of the body type, a line of it, and the distance between two things.
+const LETTER: f32 = 8.4
+const LINE: f32 = 21.0
+const APART: f32 = 12.0
+
+/// 11 letters go on a line of the output. The long text breaks inside its only word.
+fn written(name: str) -> Crate {
+    match name {
+        "short" => Crate { col: false, w: 4.0 * LETTER, h: LINE, spots: [Mark { letters: 4, x: 0.0, y: 0.0 }] }
+        _ => Crate { col: false, w: OUTPUT, h: 2.0 * LINE, spots: [Mark { letters: 11, x: 0.0, y: 0.0 }, Mark { letters: 3, x: 0.0, y: LINE }] }
+    }
+}
+
+fn Crate.take(mut c: Crate, other: Crate, x: f32, y: f32) {
+    for s in other.spots { c.spots.push(Mark { letters: s.letters, x: s.x + x, y: s.y + y }) }
+    c.w = std.num.max(c.w, x + other.w)
+    c.h = std.num.max(c.h, y + other.h)
+}
+
+fn below(parts: Vec<Crate>, col: bool) -> Crate {
+    let all = Crate { col, w: 0.0, h: 0.0, spots: [] }
+    // An empty group takes no room, but it keeps its distance like any other thing.
+    for i in 0..parts.len() { all.take(parts[i], 0.0, if i > 0 { all.h + APART } else { 0.0 }) }
+    all
+}
+
+fn beside(parts: Vec<Crate>) -> Crate {
+    let rows: Vec<Crate> = []
+    let next: Vec<Crate> = []
+    for i in 0..parts.len() + 1 {
+        let used: f32 = 0.0
+        for n in next { used += n.w + APART }
+        if i == parts.len() || used + parts[i].w > OUTPUT + 0.1 {
+            let high: f32 = 0.0
+            for n in next { high = std.num.max(high, n.h) }
+            let row = Crate { col: false, w: 0.0, h: high, spots: [] }
+            let x: f32 = 0.0
+            for n in next { row.take(n, x, if n.col { 0.0 } else { (high - n.h) / 2.0 }); x += n.w + APART }
+            if !next.is_empty() { rows.push(row) }
+            next = []
+        }
+        if i < parts.len() { next.push(parts[i].clone()) }
+    }
+    below(rows, false)
+}
+
+/// The places of these calls. Groups that are still open are closed at the end.
+fn places(calls: Vec<str>) -> Vec<Mark> {
+    let open: Vec<(bool, Vec<Crate>)> = [(true, [])]
+    let all = calls.clone()
+    for _ in 0..calls.count({ c => c == "col" || c == "row" }) - calls.count({ c => c == "end" }) { all.push("end") }
+    for c in all {
+        match c {
+            "col" => open.push((true, []))
+            "row" => open.push((false, []))
+            "end" => {
+                let (col, parts) = (try open.pop()).ok() ?? (true, [])
+                let last = open.len() - 1
+                open[last].1.push(if col { below(parts, true) } else { beside(parts) })
+            }
+            _ => { let last = open.len() - 1; open[last].1.push(written(c)) }
+        }
+    }
+    below(open[0].1, true).spots
+}
+
+/// Places in tenths of a point.
+@derive(Eq, Hash, Show)
+struct Sheet { calls: Vec<str>, spots: Vec<(u64, i64, i64)> }
+fn tenths(n: f32) -> i64 { std.f32.round(n * 10.0).to_i64() }
+fn sheet(calls: Vec<str>) -> Sheet { Sheet { calls: calls.clone(), spots: [(s.letters, tenths(s.x), tenths(s.y + LINE / 2.0)) for s in places(calls)] } }
+
+const MOST_CALLS: u64 = 5
+
+@derive(Copy)
+struct Placing {}
+impl verify.Named<str> for Placing { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<Sheet, str> for Placing {
+    fn init(_m: Self, mut out: Vec<Sheet>) { out.push(sheet([])) }
+    fn actions(_m: Self, s: Sheet, mut out: Vec<str>) {
+        if s.calls.len() == MOST_CALLS { return }
+        for a in ["col", "row", "short", "long"] { out.push(a.clone()) }
+        if s.calls.count({ c => c == "col" || c == "row" }) > s.calls.count({ c => c == "end" }) { out.push("end") }
+    }
+    fn step(_m: Self, s: Sheet, a: str) -> Option<Sheet> { let calls = s.calls.clone(); calls.push(a.clone()); .Some(sheet(calls)) }
+}
+
+struct RealSheet { calls: Vec<str>, slip: str }
+impl verify.Sut<Sheet, str> for RealSheet {
+    fn reset(mut t: Self) { t.calls = [] }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } { t.calls.push(a.clone()) }
+    fn observe(t: Self) -> Sheet {
+        let nodes: Vec<arterial.web.GuestNode> = []
+        let open: u64 = 0
+        for c in t.calls {
+            nodes.push(match c {
+                "col" => { open += 1; .Col }
+                "row" => { open += 1; if t.slip == "turned" { .Col } else { .Row } }
+                "end" => { open -= 1; .End }
+                "short" => .Text("four")
+                _ => .Text("fourteenletter")
+            })
+        }
+        for _ in 0..open { nodes.push(.End) }
+        // A row that never goes on below itself runs out of the output.
+        let got = drawn(nodes, if t.slip == "endless" { 1000.0 } else { OUTPUT })
+        Sheet { calls: t.calls.clone(), spots: [(text.len(), tenths(x), tenths(y) + if t.slip == "loose" && x > 0.0 { 10 } else { 0 }) for (text, x, y) in got] }
+    }
+}
+
+test "every text stands where the groups around it say, and a full row goes on below" {
+    let spec = verify.spec<Placing, Sheet, str>(Placing {})
+    let space = spec.explore(.{ name: "placing", deadlock: false })
+    let t = RealSheet { calls: [], slip: "" }
+    spec.try_conform(space, mut t, .{ name: "placing" }).assert_proved()
+    for slip in ["turned", "endless", "loose"] {
+        t.slip = slip.clone()
+        verify.breaks(slip, spec.try_conform(space, mut t, .{ name: "placing" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
