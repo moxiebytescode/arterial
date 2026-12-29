@@ -37,12 +37,28 @@ stand beside it.
 Groups can stand inside groups, up to 16 deep. [The evaluator’s format](../runtime/ABI.md#limits) lists every limit.
 To remember two things, put both into the one number, as the example **Score** does.
 
+### How much of Blood runs here
+
+The evaluator takes a small part of the language. These runs were tried on it on 29 December 2026:
+
+| Runs | Does not run yet |
+| --- | --- |
+| Plain functions beside `app`, which may also draw and return text or a tuple | Recursion, and functions with type parameters |
+| `if` and `else`, `match`, `for`, `while`, `loop` and `break` | `struct`, `enum` and `const` |
+| `let`, whole numbers, `bool`, fixed text, tuples and arrays | The standard library: `std`, `Option`, `Vec` and methods such as `.len()` |
+| Groups inside groups | Values in text, such as `"$count"`. Use `ui.number(count)` |
+
+What is outside is refused with a message, and nothing is drawn. A number that gets too large or goes below 0 stops the
+app, so test before you subtract.
+
 ## Run it
 
 - **Run** starts the text in the editor from state 0. Later changes to the text wait for the next **Run**.
 - **Reset** starts the app that ran last from state 0, also if the text has changed since.
 - **Stop** ends the app and clears its output.
 - If a start fails, there is no output. If a button fails, the app keeps the state and the screen it had.
+- A press keeps the place you scrolled to. **Run** and **Reset** start at the top.
+- A source may have 65,536 bytes. The editor cuts nothing off, and **Run** says if it is too long.
 - Minimizing keeps the app. Closing the window ends it and keeps the text.
 - **My app** and each example keep their own text. Choosing another one does not touch the app that runs.
 
@@ -55,8 +71,9 @@ the network, the clock or the page. Three layers hold that, each on its own:
 
 1. The [evaluator](../runtime/ABI.md) is a Wasm module without imports. It runs in a worker, which the page ends after
    a time limit.
-2. [`guest.blood`](../web/guest.blood) trusts neither of them. It checks every byte, limit and group of an answer again,
-   and refuses the whole frame if one is wrong.
+2. [`guest.blood`](../web/guest.blood) trusts neither of them. It checks the header, every length, limit, group and label of
+   a frame again, and refuses the whole frame if one is wrong. In the words of an error message, broken UTF-8 is
+   replaced with a mark instead, because a damaged reason is better than none.
 3. Every tag and attribute that is drawn comes from Arterial. Labels and error messages are escaped text. A button of
    an app sends its number back to that app, and only while it is on the screen.
 
@@ -66,7 +83,8 @@ An app can still show any words, for example a false request for a password. Rea
 
 [`workshop.blood`](../web/workshop.blood) holds the source, the state and the number of the call that is awaited.
 Nothing else answers for a run: an answer with any other number is dropped, so one that comes after **Stop** or a newer
-**Run** changes nothing. Its orders go out through `host_guest_run` and `host_guest_stop`, and answers come back through
+**Run** changes nothing. Closing always orders a stop, because a worker outlives a refused source.
+Its orders go out through `host_guest_run` and `host_guest_stop`, and answers come back through
 [`app_guest_done`](../web/wasm/apps.blood). The editor and the stage are two panes, so a running app never repaints the
 text that is being typed.
 
@@ -74,7 +92,7 @@ text that is being typed.
 
 | Model | Says | Broken copies it catches |
 | --- | --- | --- |
-| `BenchRule` | What is on the stage after every button, answer, failure and late answer, for a counter up to 2 | A late answer that counts, a Stop that the worker never hears, a state that is lost, a failed press that clears the screen, a Close that only minimizes |
+| `BenchRule` | What is on the stage after every button, answer, failure and late answer, for a counter up to 2 | A late answer that counts, a Stop that the worker never hears, a worker that is left behind when a failed app is closed, a state that is lost, a failed press that clears the screen, a Close that only minimizes |
 | `Nesting` | In which groups every text stands, for all sequences of up to 5 calls | Groups closed too late, rows drawn as columns |
 
 They do not run the evaluator or a browser. The worker is a stand-in that answers by the rules of the format.

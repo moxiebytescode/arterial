@@ -126,6 +126,7 @@ Each app opens in its own opaque window. Several can stand open, and the last on
 | Chat | Overlapping bubbles | Rooms and direct messages |
 | Directory | Address book | Find people and list your profile |
 | Files | Folder | Organize and share files |
+| Apps | Screen with a prompt | Write and run small Blood apps |
 | Settings | Gear | Animation, browser notifications, file limit and community key |
 
 Pulse has no dock icon. The heartbeat in the system bar opens it and hides it again.
@@ -160,6 +161,7 @@ With two or more communities, a list of them takes a 184px column on the left. A
 | Profile access | Up to 500px or 94% | Two name fields side by side when creating a community |
 | Files | Up to 1040px or 96% | 186px locations sidebar, flexible grid or list and a 292px details pane |
 | Pulse | Up to 860px or 96% | Counts flank the heart and move below it at 620px or less |
+| Apps | Up to 1040px or 96% | The source on the left and the running app on the right, or one above the other up to 640px wide or 300px high |
 | Settings | Up to 610px or 96% | One scrolling column |
 | Directory | Up to 760px or 96% | Profile listing control above member rows |
 | Chat | Up to 1080px or 96% | 248px conversation list beside a flexible thread |
@@ -205,6 +207,8 @@ Corners are square everywhere. Draw icons for Arterial in its 64-unit SVG view b
 **Chat and Directory.** Mark the selected conversation with a red rule on its left. Keep the thread header visible while messages scroll. Limit each message to the smaller of 75% and 560px on wider screens, or 88% on narrow screens. In Directory, pair the profile visibility explanation with its button inside one outlined group. Separate members with rules. Show part of a key beside a name only where two people share that name.
 
 **Files.** Show the current folder path above the file list. On narrow screens, place locations in one row, mark the current one underneath, and let the selected file fill the window. When opened from Chat, keep the destination and Cancel visible above the toolbar.
+
+**Apps.** Run is the stamp, and Stop, Reset and the state stay beside it. This head and the reason for a failure stay in view while the app scrolls below. What an app draws uses the type, buttons and colors of Arterial, and long words break inside their group. A press keeps the scroll position.
 
 **Polls.** The form replaces the composer in the open room and gives the half-written message back afterwards. In the thread a poll is one card. Each answer is a button with its count, its voters and a bar behind the words. An outline marks the member's own choice.
 

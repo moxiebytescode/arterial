@@ -459,6 +459,8 @@ function paint(pane, html) {
   const menuOpen = $("me")?.open;
   el.innerHTML = html;
   if (el.id === "account" && $("me")) $("me").open = !!menuOpen;
+  // An app that starts over starts at the top, even if it draws before the browser has laid the empty stage out.
+  if (el.id === "app-stage" && !el.querySelector("[data-ui]")) el.scrollTop = 0;
 
   for (const time of el.querySelectorAll("time")) stamp(time);
   const draft = el.querySelector("form") && drafts.get(el.querySelector("form").dataset.peer);

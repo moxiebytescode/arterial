@@ -173,28 +173,37 @@ test "source that is empty or too long is never given to the evaluator" {
         w.act("apps-run", source)
         assert (w.take_order() is .Some(.Run { .. })) == runs
         assert (w.stage is .Error) != runs
+        if source.len() > 65536 { assert w.trouble.contains("too long") }
     }
+    // Two bytes for each letter: the limit counts bytes, and the page counts otherwise. So the page may cut nothing.
+    let w = Workshop {}
+    w.act("apps-run", times("é", 32769))
+    assert w.trouble.contains("too long")
+    let bench = Bench.new()
+    let s = bench.joined("Grace")?
+    bench.send(mut s, act("dock", "Apps"))?
+    assert !s.render(.Inside(.Apps)).contains("maxlength")
 }
 
 @derive(Copy, Eq, Hash, Show)
 enum Asked { Nothing, Start, Add, Break }
 
 /// `shown` is the number on the stage. `asked` is what the evaluator works on. `ran` is whether Reset has something
-/// to start.
+/// to start. `worker` is whether the page still has one: it outlives a refused source and a trap.
 @derive(Eq, Hash, Show)
-struct StagePlay { place: Showing, state: str, shown: Option<u64>, asked: Asked, ran: bool }
+struct StagePlay { place: Showing, state: str, shown: Option<u64>, asked: Asked, ran: bool, worker: bool }
 
 @derive(Copy)
 struct BenchRule {}
 
 impl verify.Named<str> for BenchRule { fn action_name(_m: Self, a: str) -> str { a.clone() } }
 impl verify.Model<StagePlay, str> for BenchRule {
-    fn init(_m: Self, mut out: Vec<StagePlay>) { out.push(StagePlay { place: .Closed, state: "none", shown: .None, asked: .Nothing, ran: false }) }
+    fn init(_m: Self, mut out: Vec<StagePlay>) { out.push(StagePlay { place: .Closed, state: "none", shown: .None, asked: .Nothing, ran: false, worker: false }) }
     fn actions(_m: Self, s: StagePlay, mut out: Vec<str>) {
         // Late: an answer to a call that nobody waits for.
         out.push("late")
         out.push("open")
-        if !(s.asked is .Nothing) { out.push("fail"); out.push("time"); if !(s.asked is .Break) { out.push("answer") } }
+        if !(s.asked is .Nothing) { for a in ["fail", "trap", "time"] { out.push(a.clone()) }; if !(s.asked is .Break) { out.push("answer") } }
         if !(s.place is .Open) { return }
         for a in ["minimize", "close", "run", "empty", "reset", "stop", "ghost"] { out.push(a.clone()) }
         if s.shown is .Some(n) { out.push("break"); if n < 2 { out.push("add") } }
@@ -205,16 +214,18 @@ impl verify.Model<StagePlay, str> for BenchRule {
         match a {
             "open" => { n.place = .Open; if s.place is .Closed { n.state = "idle" } }
             "minimize" => n.place = .Minimized
-            "close" => return .Some(StagePlay { place: .Closed, state: "none", shown: .None, asked: .Nothing, ran: false })
-            "run" => { n.state = "running"; n.shown = .None; n.asked = .Start; n.ran = true }
-            "reset" => if s.ran { n.state = "running"; n.shown = .None; n.asked = .Start }
-            "empty" => { n.state = "error"; n.shown = .None; n.asked = .Nothing }
-            "stop" => if busy || s.shown.is_some() { n.state = "stopped"; n.shown = .None; n.asked = .Nothing }
-            "add" => if !busy { n.state = "running"; n.asked = .Add }
-            "break" => if !busy { n.state = "running"; n.asked = .Break }
+            "close" => return .Some(StagePlay { place: .Closed, state: "none", shown: .None, asked: .Nothing, ran: false, worker: false })
+            "run" => { n.state = "running"; n.shown = .None; n.asked = .Start; n.ran = true; n.worker = true }
+            "reset" => if s.ran { n.state = "running"; n.shown = .None; n.asked = .Start; n.worker = true }
+            "empty" => { n.state = "error"; n.shown = .None; n.asked = .Nothing; n.worker = false }
+            "stop" => if busy || s.shown.is_some() { n.state = "stopped"; n.shown = .None; n.asked = .Nothing; n.worker = false }
+            "add" => if !busy { n.state = "running"; n.asked = .Add; n.worker = true }
+            "break" => if !busy { n.state = "running"; n.asked = .Break; n.worker = true }
             "answer" => { n.state = "ready"; n.shown = if s.asked is .Start { .Some(0) } else { .Some((s.shown ?? 0) + 1) }; n.asked = .Nothing }
             // A failed start shows nothing. A failed press leaves the app as it was.
-            "fail" | "time" => { n.state = "error"; n.asked = .Nothing }
+            "fail" | "trap" => { n.state = "error"; n.asked = .Nothing }
+            // The page can end a call only with its worker.
+            "time" => { n.state = "error"; n.asked = .Nothing; n.worker = false }
             _ => {}
         }
         .Some(n)
@@ -222,12 +233,12 @@ impl verify.Model<StagePlay, str> for BenchRule {
 }
 
 /// `work` is the call that a worker would have, by the orders alone. The page does what they say and nothing else.
-struct BenchCheck { bench: Bench, shell: Shell, work: Option<(u64, u64, u64)>, slip: str }
+struct BenchCheck { bench: Bench, shell: Shell, work: Option<(u64, u64, u64)>, worker: bool, slip: str }
 
 fn BenchCheck.obey(mut t: BenchCheck) {
     match t.shell.workshop.take_order() {
-        .Some(.Run { id, state, event, source }) => { assert source == "fn app"; t.work = .Some((id, state, event)) }
-        .Some(.Stop) => if t.slip != "deaf" { t.work = .None }
+        .Some(.Run { id, state, event, source }) => { assert source == "fn app"; t.work = .Some((id, state, event)); t.worker = true }
+        .Some(.Stop) => if t.slip != "deaf" { t.work = .None; t.worker = false }
         .None => {}
     }
 }
@@ -238,6 +249,7 @@ impl verify.Sut<StagePlay, str> for BenchCheck {
         let .Some(s) = (try t.bench.joined("Grace")).ok() else { assert false; return }
         t.shell = s
         t.work = .None
+        t.worker = false
     }
     fn apply(mut t: Self, a: str) fails { verify.Refused } {
         if a == "late" {
@@ -248,10 +260,11 @@ impl verify.Sut<StagePlay, str> for BenchCheck {
             if t.slip == "late" { let _ = t.shell.workshop.done(ended, 0, counter(7)) }
             return
         }
-        if a == "answer" || a == "fail" || a == "time" {
+        if a == "answer" || a == "fail" || a == "trap" || a == "time" {
             let .Some((id, state, event)) = t.work else { return }
             t.work = .None
-            let good = match a { "answer" => t.shell.workshop.done(id, 0, counter(state + event)), "fail" => t.shell.workshop.done(id, 0, trouble(3, 2, "overflow")), _ => t.shell.workshop.done(id, 3, []) }
+            if a == "time" { t.worker = false }
+            let good = match a { "answer" => t.shell.workshop.done(id, 0, counter(state + event)), "fail" => t.shell.workshop.done(id, 0, trouble(3, 2, "overflow")), "trap" => t.shell.workshop.done(id, 2, []), _ => t.shell.workshop.done(id, 3, []) }
             assert good
             if t.slip == "forgets" && a == "answer" { t.shell.workshop.state = 0 }
             if t.slip == "wipes" && a != "answer" { t.shell.workshop.frame = .None }
@@ -269,7 +282,10 @@ impl verify.Sut<StagePlay, str> for BenchCheck {
             "ghost" => act("apps-press", "5")
             _ => act("apps-$a", "")
         }
+        let empty = t.work.is_none() && t.shell.workshop.frame.is_none()
         assert (try t.bench.send(mut t.shell, event)).is_ok()
+        // Stopping only what shows or still works leaves the worker of a failed start behind.
+        if t.slip == "lingers" && a == "close" && empty { let _ = t.shell.workshop.take_order() }
         t.obey()
     }
     fn observe(t: Self) -> StagePlay {
@@ -286,19 +302,20 @@ impl verify.Sut<StagePlay, str> for BenchCheck {
             assert html.contains("data-act='apps-stop' disabled") == (shown.is_none() && t.work.is_none())
         }
         let asked: Asked = match t.work { .None => .Nothing, .Some((_, _, 0)) => .Start, .Some((_, _, 1)) => .Add, _ => .Break }
-        StagePlay { place, state: state_of(html), shown, asked, ran: !html.is_empty() && !html.contains("data-act='apps-reset' disabled") }
+        StagePlay { place, state: state_of(html), shown, asked, ran: !html.is_empty() && !html.contains("data-act='apps-reset' disabled"), worker: t.worker }
     }
 }
 
 test "the stage follows the last call only, and a failed press leaves the app as it was" {
     let spec = verify.spec<BenchRule, StagePlay, str>(BenchRule {})
     let space = spec.explore(.{ name: "stage", deadlock: true })
-    // Closed, and with an open or minimized window: idle, 6 calls under way, 3 numbers, 5 failures, stopped.
-    assert space.states_len() == 1 + 2 * 16
+    // Closed, and with an open or minimized window: idle, 6 calls under way, 3 numbers and
+    // stopped. Then failures: 3 without output, and one for each number, with and without a worker.
+    assert space.states_len() == 1 + 2 * (1 + 6 + 3 + 1 + 3 + 6)
     let bench = Bench.new()
-    let t = BenchCheck { bench, shell: bench.joined("Grace")?, work: .None, slip: "" }
+    let t = BenchCheck { bench, shell: bench.joined("Grace")?, work: .None, worker: false, slip: "" }
     spec.try_conform(space, mut t, .{ name: "stage" }).assert_proved()
-    for slip in ["late", "deaf", "forgets", "wipes", "keeps"] {
+    for slip in ["late", "deaf", "lingers", "forgets", "wipes", "keeps"] {
         t.slip = slip.clone()
         verify.breaks(slip, spec.try_conform(space, mut t, .{ name: "stage" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
     }
