@@ -85,7 +85,7 @@ openssl pkey -in release-key.pem -pubout -out release-key.pub.pem
 **Build the page** with the address of the folder on your site. The other arguments stay as they were. The one for GitHub Pages is:
 
 ```sh
-web/bundle updates https://SITE/arterial/updates/ release-key.pub.pem online public CLIENT_CONF index.html
+web/bundle updates https://SITE/arterial/updates/ release-key.pub.pem public CLIENT_CONF index.html
 grep -a '^const releaseSite' index.html
 ```
 

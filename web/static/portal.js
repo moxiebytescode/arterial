@@ -229,7 +229,7 @@ function showInvite(index) {
   $("manual").open = false;
   stopFrames();
   $("guestLink").value = $("guestKey").value = "";
-  $("hostAuto").hidden = !introductionBroker || front.tor;
+  $("hostAuto").hidden = !introduction().by || front.tor;
   $("dialStatus").textContent = "";
   $("dialGuest").onclick = () => front.dial(index,true);
   $("inviteName").textContent = "Invite " + auth.names[index-1];
@@ -256,7 +256,7 @@ function manageInvites() {
     stopFrames();
     $("share").hidden = page !== 2;
     $("addGuest").hidden = page !== 1;
-    $("friendOption").hidden = !auth.manages || !auth.space || (!front.tor && !introductionBroker) || !!sendingDevice;
+    $("friendOption").hidden = !auth.manages || !auth.space || (!front.tor && !introduction().by) || !!sendingDevice;
     $("friendInvite").textContent = friend ? "Resume friend invite" : "Invite a friend";
     $("friendRoute").textContent = friendRoute(front.tor);
     $("inviteTitle").textContent = page === 2 ? "Invite ready" : "Invite someone";
@@ -723,7 +723,7 @@ function inspectInvite(link = false) {
     return;
   }
   const {community,name,volunteer:hosting,onion} = JSON.parse(decoded(24));
-  $("joinAuto").hidden = !introductionBroker || hosting || onion || !value.startsWith("arterial-rooms-1.");
+  $("joinAuto").hidden = !introduction().by || hosting || onion || !value.startsWith("arterial-rooms-1.");
   $("joinCommunity").textContent = community;
   $("joinRole").textContent = deviceTicket ? "Linking as " : hosting ? "Volunteer mailbox" : "Joining as ";
   $("joinName").textContent = name;
@@ -911,6 +911,7 @@ async function boot() {
   $("keySupport").hidden = available;
   $("standardOnly").hidden = !!torNetwork;
   $("routes").hidden = !torNetwork;
+  for (const {id,text} of introduction().places ?? []) $(id).textContent = text;
   call("app_tor",utf8.encode(torNetwork));
   $("torNote").textContent = decoded(15);
   $("gate").dataset.preferKey = keys && !passwords && available ? "yes" : "no";

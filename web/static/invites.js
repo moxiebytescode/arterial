@@ -28,7 +28,7 @@ function inviteURL(code) {
 function prepareInvite(code) {
   $("guestKey").value = code;
   const hosted = location.protocol === "https:" || (location.protocol === "http:" && isSecureContext);
-  const link = guestCode.test(code) && call("app_invite_links",Number(hosted),Number(front.tor),Number(!!introductionBroker),utf8.encode(code),utf8.encode(torNetwork));
+  const link = guestCode.test(code) && call("app_invite_links",Number(hosted),Number(front.tor),Number(!!introduction().by),utf8.encode(code),utf8.encode(torNetwork));
   $("guestLink").value = link ? inviteURL(code) : "";
   $("liveShare").dataset.available = String(link === 2);
   $("torShort").hidden = !front.tor || !front.auth.manages;
@@ -234,7 +234,7 @@ $("scanInvite").onclick = async () => {
 addEventListener("pagehide", () => { stopFrames(); stopScan(); });
 
 // A short link carries a random capability. The sender must still have this
-// invitation open and the receiver explicitly requests it from the broker.
+// invitation open and the receiver explicitly requests it through the introducer.
 let liveTransfer;
 function stopTransfer() {
   liveTransfer?.abort();
@@ -305,8 +305,8 @@ $("copyShort").onclick = async () => {
 };
 function offerLive(hash) {
   const match = /^#live=([0-9a-f]{64})$/.exec(hash);
-  $("retrieve").hidden = !match || !introductionBroker;
-  if (!match || !introductionBroker) return;
+  $("retrieve").hidden = !match || !introduction().by;
+  if (!match || !introduction().by) return;
   $("retrieveLink").onclick = async () => {
     if (phonePair) return;
     const challenge = crypto.getRandomValues(new Uint8Array(16)).toHex();
@@ -411,12 +411,12 @@ $("linkDevice").onclick = () => {
   $("linkIdentity").textContent = auth.names[auth.slot-1] + " · " + auth.community;
   $("pairChoices").hidden = false;
   for (const hint of document.querySelectorAll(".pairHint")) togglePairHint(hint,false);
-  $("liveChoice").hidden = !front.tor && !introductionBroker;
+  $("liveChoice").hidden = !front.tor && !introduction().by;
   $("devicesTitle").textContent = "Link a device";
   $("deviceFrames").hidden = $("deviceOptions").hidden = true;
   $("copyDevice").textContent = "Copy encrypted code";
   $("deviceQR").hidden = false;
-  $("deviceHelp").textContent = front.tor ? "QR linking uses Tor on both devices." : introductionBroker ? "QR linking shares your IP with the other device, EMQX and Cloudflare STUN." : "";
+  $("deviceHelp").textContent = front.tor ? "QR linking uses Tor on both devices." : introduction().device;
   endFriend();
   sendingDevice = {at:auth.at};
   $("devicesDialog").showModal();

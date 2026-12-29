@@ -1046,8 +1046,8 @@ pub fn app_password() needs { Host, Portal } {
 }
 
 @export("app_help")
-pub fn app_help(topic: [u8], tor: u32) needs { Portal } {
-    Portal.emit(15, arterial.web.help_page(std.text.from_utf8_lossy(topic), tor_reach(tor)))
+pub fn app_help(topic: [u8], tor: u32, broker: bool) needs { Portal } {
+    Portal.emit(15, arterial.web.help_page(std.text.from_utf8_lossy(topic), tor_reach(tor), arterial.web.introducer(tor != 0, broker)))
 }
 
 /// Which Tor network this copy of the page has: 0 none, 1 a private one and 2 the public one. Emits it in words.
@@ -1128,6 +1128,107 @@ pub fn app_introduction(at: u64, other: u32, consent: bool, visible: bool) -> u3
     Portal.emit(31, std.crypto.hmac_sha256(key, "remember member v1").to_vec())
     role
 }
+
+/// Who introduces two people of a Standard community on this page. Field 15 gets its name and what people read.
+@export("app_introducer")
+pub fn app_introducer(network: [u8], broker: bool) needs { Portal } {
+    let read = (try arterial.web.TorNetwork.read(std.text.from_utf8_lossy(network))).ok()
+    let stun = if read is .Some(n) { n.stun_for(0) } else { "" }
+    Portal.emit(15, std.json.encode(arterial.web.introduction_words(arterial.web.introducer(read.is_some(), broker), stun)))
+}
+
+@derive(std.Json)
+priv struct Order { act: str, text: str = "" }
+
+@export("app_meeting_open")
+pub fn app_meeting_open(offers: bool, nonce: [u8]) -> u64 {
+    std.hot.box_new<arterial.web.Introduction>(arterial.web.Introduction.open(offers, std.text.from_utf8_lossy(nonce)))
+}
+
+/// `what` is 0 for a tick, 1 when the person agreed, 2 to send `data`, 3 when it was heard, 4 when it is our
+/// description, 5 when the devices are connected, 6 when the introducer is lost and 7 to stop. Field 30 gets the
+/// orders and field 15 the state in words. `done` and `failed` are the last ones, and close the handle.
+@export("app_meeting")
+pub fn app_meeting(meeting: u64, what: u32, data: [u8], left: u32) needs { Portal } {
+    let text = std.text.from_utf8_lossy(data)
+    let input: arterial.web.IntroInput = match what {
+        1 => .Agree
+        2 => .Text(text)
+        3 => .Heard(text)
+        4 => .Described(text)
+        5 => .Connected
+        6 => .Lost
+        7 => .Stop
+        _ => .Tick
+    }
+    let m = std.hot.box_take<arterial.web.Introduction>(meeting)
+    let orders = m.step(input, left)
+    let over = m.is_over()
+    Portal.emit(15, m.state().words())
+    std.hot.box_put<arterial.web.Introduction>(meeting, move m)
+    if over { let _ = std.hot.box_into_inner<arterial.web.Introduction>(meeting) }
+    let out: Vec<Order> = []
+    for order in orders {
+        out.push(match order {
+            .Say(s) => Order { act: "say", text: s.clone() }
+            .Met => Order { act: "met" }
+            .Text(s) => Order { act: "text", text: s.clone() }
+            .Offer => Order { act: "offer" }
+            .Answer(s) => Order { act: "answer", text: s.clone() }
+            .Accept(s) => Order { act: "accept", text: s.clone() }
+            .End(.Connected) => Order { act: "done" }
+            .End(_) => Order { act: "failed" }
+        })
+    }
+    Portal.emit(30, std.json.encode(out))
+}
+
+@export("app_onion_line_open")
+pub fn app_onion_line_open(caller: [u8]) -> u64 {
+    let key: Option<[u8; 32]> = .None
+    if caller.len == 32 { let k: [u8; 32] = [0; 32]; for i in 0..32u64 { k[i] = caller[i] }; key = .Some(k) }
+    std.hot.box_new<arterial.web.OnionLine>(arterial.web.OnionLine.open(key))
+}
+
+/// `what` is an event of tor/wasm/exports.blood, 0 for a tick, 8 when Tor is ready or lost (`id`), 9 to say `data`
+/// and 10 for the number that `host` or `dial` got. Field 30 gets an order and a number a line, field 24 its bytes.
+@export("app_onion_line")
+pub fn app_onion_line(handle: u64, what: u32, id: u64, data: [u8], now: u64) needs { Portal } {
+    let input: arterial.web.OnionInput = match what {
+        1 => .Opened(id)
+        2 => .Data { line: id, bytes: data.to_vec() }
+        3 | 4 => .Closed(id)
+        5 => {
+            let key: [u8; 32] = [0; 32]
+            let address = 0u64
+            if data.len == 40 {
+                for i in 0..8u64 { address = address * 256 + data[i].to_u64() }
+                for i in 0..32u64 { key[i] = data[i + 8] }
+            }
+            .Called { line: id, address, key }
+        }
+        8 => .Up(id != 0)
+        9 => .Say(data.to_vec())
+        10 => .Placed(id)
+        _ => .Tick
+    }
+    let o = std.hot.box_take<arterial.web.OnionLine>(handle)
+    let lines = ""
+    for order in o.step(input, now) {
+        match order {
+            .Host => lines.push("host 0\n")
+            .Dial => lines.push("dial 0\n")
+            .Hang(line) => lines.push("hang $line\n")
+            .Send { line, bytes } => { lines.push("send $line\n"); Portal.emit(24, bytes) }
+            .Heard(bytes) => { lines.push("heard 0\n"); Portal.emit(24, bytes) }
+        }
+    }
+    std.hot.box_put<arterial.web.OnionLine>(handle, move o)
+    Portal.emit(30, lines)
+}
+
+@export("app_onion_line_close")
+pub fn app_onion_line_close(handle: u64) { let _ = std.hot.box_into_inner<arterial.web.OnionLine>(handle) }
 
 @export("app_invite_links")
 pub fn app_invite_links(hosted: bool, tor: bool, broker: bool, text: [u8], network: [u8]) -> u32 needs { Provider } {

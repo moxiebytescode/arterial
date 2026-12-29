@@ -49,12 +49,13 @@ Run `./web/check tor` for a Tor community on a private test network. [Tor commun
 | `tor/` | An experimental Tor client that runs in the tab, and its private test network. |
 | `e2e/` | The Chrome tests |
 
-Four Blood modules decide how messages travel between tabs. Each has its own model, and the page carries out what they say.
+Five Blood modules decide how messages travel between tabs. Each has its own model, and the page carries out what they say.
 
 | Module | What it promises | Decides | Page code | Model |
 | --- | --- | --- | --- | --- |
 | Delivery | Every request gets one result, and the page never learns who helped | `mailbox/delivery.blood` | `web/static/portal.js` | `replay/helpers_tests.blood` |
 | Community link | The signed community record picks one way, Tor or this computer, and packets use no other. A request with no way out is held until the route is next reported, for at most a minute. Then it leaves or is reported as not sent | `web/link.blood` | `web/static/link.js` | `web/link_tests.blood` |
+| Introductions | An address leaves only after both people agreed, over any introducer, and the introducer is gone afterwards | `web/introduction.blood`, `web/onion_line.blood` | `web/static/introduction.js` | `web/introduction_tests.blood`, `web/onion_line_tests.blood` |
 | Members' tabs | Two tabs that are both online keep exactly one connection. Only members of the community get in, and none of them can use up a tab's memory | `web/peers.blood` | `web/static/peers.js` | `web/peers_tests.blood` and [others](docs/tor-hosting.md) |
 | Tor carrier | Bytes arrive complete and in order, or the connection ends. One attempt runs at a time | `web/reconnect.blood` | `web/static/carrier.js`, `web/static/tor.js` | `web/reconnect_tests.blood` |
 

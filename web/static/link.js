@@ -105,7 +105,7 @@ function localBus({room,workspace,at}, receive, standard) {
   };
 }
 
-// Chrome supplies ordered data channels. No broker or automatic dialing. STUN is opt-in. The panel shows one
+// The browser supplies ordered data channels. STUN and introductions are opt-in. The panel shows one
 // community at a time. What it says about this one waits here while another is on screen.
 function devices(workspace,receive,standard,at) {
   const panel = {incoming:"",outgoing:"",paired:""};
@@ -193,7 +193,7 @@ function devices(workspace,receive,standard,at) {
   }
   function connection(route, gathered, connected, lost) {
     if (peers.size >= 7) throw Error();
-    const iceServers = route === 2 ? [{urls:"stun:stun.cloudflare.com:3478"}] : [];
+    const iceServers = route === 2 ? [{urls:introduction().stun}] : [];
     const pc = new RTCPeerConnection({iceServers});
     peers.add(pc);
     pc.ondatachannel = e => {
@@ -248,7 +248,7 @@ function devices(workspace,receive,standard,at) {
     return bytes?.length === 33 ? bytes[0] : 0;
   }
   function updateRemembered() {
-    if (!shown || !introductionBroker) return;
+    if (!shown || !introduction().by) return;
     const other = remembered();
     $("forgetPeer").hidden = !other;
     $("remembered").textContent = other ? "Reconnect enabled for " + (front.auth.names[other-1] || "unavailable member") : "";
@@ -263,7 +263,7 @@ function devices(workspace,receive,standard,at) {
   function reconnect() {
     clearTimeout(retryTimer);
     const other = remembered();
-    if (!other || !shown || stopped || !introductionBroker || !standard) return;
+    if (!other || !shown || stopped || !introduction().by || !standard) return;
     const role = call("app_introduction",at,other,1,1);
     // No answer is no reason to forget.
     if (role === false) return;
@@ -286,13 +286,13 @@ function devices(workspace,receive,standard,at) {
   function refresh() {
     if (!shown) return;
     const {names,slot,rooms} = front.auth;
-    $("automatic").hidden = !introductionBroker || !slot || !rooms || names.length < 2;
+    $("automatic").hidden = !introduction().by || !slot || !rooms || names.length < 2;
     $("partner").replaceChildren(...names.flatMap((name,i) => i+1 === slot ? [] : [new Option(name,String(i+1))]));
     updateRemembered();
   }
   function dial(other, shortcut = false) {
     if (active.has(other)) return;
-    if (!shown || !introductionBroker || !standard || stopped) return;
+    if (!shown || !introduction().by || !standard || stopped) return;
     if (shortcut) $("internetPair").checked = $("consent").checked = true;
     const role = call("app_introduction",at,other,Number(allowed() && $("internetPair").checked),Number(shown));
     if (!role) return say("paired","Choose a member and allow both direct and internet connections.");
@@ -302,23 +302,24 @@ function devices(workspace,receive,standard,at) {
     let pc;
     function finish(success = false) {
       if (control.signal.aborted) return;
-      clearTimeout(timer);
       attempts.delete(other);
       control.abort();
       if (!success) {
         pc?.close();
         peers.delete(pc);
         retry(other);
-        say("paired","Could not connect. Retry or exchange codes manually.");
+        say("paired",/^Could not/.test(words) ? words : "Could not connect. Retry or exchange codes manually.");
       }
     }
     const fail = () => finish(false);
-    const timer = setTimeout(fail,120000);
+    const start = performance.now(), wall = Date.now(), {wait_ms} = introduction();
+    const left = () => Math.max(0,Math.ceil(wait_ms-Math.max(performance.now()-start,Date.now()-wall)));
     attempts.set(other,fail);
-    say("paired","Waiting for the other member to connect…");
-    introduce(key,workspace,role,control,ready => {
+    let words;
+    const meeting = introduce(key,workspace,role === 1,control,{left,fail,note(now) { if (now !== words) say("paired",words = now); },make(ready) {
       pc = connection(2,ready,() => {
         if (control.signal.aborted) return pc.close();
+        meeting.connected();
         finish(true);
         active.set(other,{pc,identity});
         if (remembered() === other) retries = 0;
@@ -332,7 +333,8 @@ function devices(workspace,receive,standard,at) {
         retry(other);
       });
       return pc;
-    },fail).catch(fail);
+    }});
+    meeting.agree();
   }
   function end() {
     clearTimeout(retryTimer);

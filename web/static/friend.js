@@ -3,7 +3,7 @@
 let friend;
 const friendEncoding = {alphabet:"base64url",omitPadding:true};
 const friendRoute = tor => tor ? "Both of you connect through Tor. Keep this tab open and unlocked."
-  : "Connecting shares your IP with the other person, EMQX and Cloudflare STUN. Keep this tab open and unlocked.";
+  : introduction().friend;
 function endFriend() { friend?.close(); }
 addEventListener("pagehide",endFriend);
 $("friendDialog").oncancel = endFriend;
@@ -37,7 +37,7 @@ function offerFriend(hash) {
   endFriend();
   const tor = /^#friend=[tr]/.test(hash);
   if (!/^#friend=(s[A-Za-z0-9_-]{43}|[tr][A-Za-z0-9_-]{128})$/.test(hash) ||
-      (tor ? !torKind() : !introductionBroker)) {
+      (tor ? !torKind() : !introduction().by)) {
     $("ticketStatus").textContent = "This link is incomplete or needs another build. Ask for a saved invite.";
     return;
   }
@@ -106,7 +106,7 @@ function startFriend(home,hash,seed,remote,factor,existing = null) {
     if (stage === 5) step(5,0);
     if (!dialog.open) dialog.showModal();
   }
-  const session = friend = {home,control,active,note,fail,close,resume,existing,friend:true};
+  const session = friend = {home,control,left:clock.left,active,note,fail,close,resume,existing,friend:true};
   watchInvite(control.signal,() => {
     if (!active()) return fail();
     $("friendTime").textContent = clock.words();
@@ -121,7 +121,7 @@ function startFriend(home,hash,seed,remote,factor,existing = null) {
     clearShare();
     $("friendWords").textContent = words;
     show(existing ? "Share the invite for "+existing.name+"?" : home ? "Let "+name+" in?" : "Compare these words",
-      "Call your friend or use a chat you already trust. "+(home ? "Ask them to read all three words in order. Cancel if any differ." : "Read all three words in order. Keep this open while they approve."));
+      "Call your friend or use a chat you already trust. "+(home ? "Ask them to read all three words in order. Cancel if any differ." : "Read all three words in order. Keep this open while they approve.") + (home && !tor ? " "+introduction().approve : ""));
     if (home) {
       cancel.textContent = "Decline";
       cancel.focus();
@@ -132,6 +132,11 @@ function startFriend(home,hash,seed,remote,factor,existing = null) {
         action.onclick = null;
         try {
           step(2,2);
+          // Nobody is added if the devices cannot reach each other.
+          if (!tor) {
+            note("Connecting directly…");
+            await session.direct();
+          }
           if (existing) {
             if (!home.auth.invites.includes(existing.slot) || !call("app_invitation",home.auth.at,existing.slot) ||
                 decoded(0) !== existing.code) throw Error();
@@ -150,11 +155,11 @@ function startFriend(home,hash,seed,remote,factor,existing = null) {
   }
   let release;
   async function connect(name) {
-    note(tor ? "Connecting to Tor…" : "Waiting for your friend…");
+    note(tor || introduction().by === "onion" ? "Connecting to Tor…" : "Waiting for your friend…");
     release = await friendChannel(session,hash,seed,remote,factor,name,compare,step,() => {
       if (!active()) return fail();
       if (tor || !home.auth.owner) return finish("Invite delivered","Your friend can now save their profile. The link has closed.");
-      finish("Invite delivered","Ask your friend to choose “Join and connect to the creator”. Connect here within two minutes. This shares your IP with them, EMQX and Cloudflare STUN.");
+      finish("Invite delivered",introduction().delivered);
       action.hidden = false;
       action.textContent = "Connect to guest";
       action.onclick = () => {
@@ -221,6 +226,8 @@ async function friendChannel(session,hash,seed,remote,factor,name,compare,step,d
     const words = decoded(24);
     key = await crypto.subtle.importKey("raw",raw,"AES-GCM",false,["encrypt","decrypt"]);
     raw.fill(0);
+    // The words vouch for this key, so an address stays closed to others who have the link.
+    session.cover = {seal:async (kind,value) => JSON.stringify(await seal(kind,value)),open:(kind,value) => read(kind,JSON.parse(value))};
     return words;
   }
   const params = (iv,purpose) => ({name:"AES-GCM",iv,additionalData:utf8.encode(context+purpose)});

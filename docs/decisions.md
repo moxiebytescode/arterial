@@ -29,6 +29,8 @@ An invite fixes the policy to `Standard` or `TorOnly`. `Policy.route` gates mail
 ## Several communities in one profile
 
 - **Tor and Standard never share a profile.** All communities of a profile are connected at once in one window. An open direct connection would show the network address of someone who uses Tor beside it. So a profile takes only communities of the kind it started with. [`profile.blood`](../mailbox/profile.blood) refuses the other kind and says to make a separate profile in a new tab.
+- **A Standard profile may start Tor for a moment.** It only [introduces two devices](introductions.md) that then connect directly. The profile still takes no Tor community, and a Tor profile still makes no direct connection.
+- **Not decided:** a self-hosted introducer. [How to add one](introductions.md#add-an-introducer) is written down.
 - **A community is named by its key.** A profile takes each one once. A volunteer’s profile holds one mailbox and takes no community.
 - **Not decided:** leaving a community, their order, muting, and search across them.
 

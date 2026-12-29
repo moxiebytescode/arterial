@@ -1,0 +1,126 @@
+/// The onion introducer: one side hosts a short-lived onion service, the other calls it, and messages go both ways
+/// on that one connection. A connection that ends is made again until the page leaves. The last message goes
+/// out again then, and an older one may be lost. `Introduction` allows for that.
+namespace arterial.web
+
+priv const MAX_FRAME: u64 = 262_144
+priv const REDIAL_MS: u64 = 3_000
+
+pub struct OnionLine {
+    /// The only key that may call, or `.None` on the side that calls.
+    priv caller: Option<[u8; 32]>
+    priv up: bool = false
+    /// The number of the hosted address, or 0.
+    priv address: u64 = 0
+    /// The connection, or 0.
+    priv line: u64 = 0
+    priv is_open: bool = false
+    priv again: u64 = 0
+    priv last: Vec<u8> = []
+    priv got: Vec<u8> = []
+}
+
+pub enum OnionInput {
+    Tick
+    /// Whether this page has Tor now. Losing it ends the address and every connection.
+    Up(bool)
+    /// The number that a `Host` or `Dial` got, or 0.
+    Placed(u64)
+    Called { line: u64, address: u64, key: [u8; 32] }
+    Opened(u64)
+    Data { line: u64, bytes: Vec<u8> }
+    Closed(u64)
+    Say(Vec<u8>)
+}
+
+@derive(Eq, Show)
+pub enum OnionOrder { Host, Dial, Send { line: u64, bytes: Vec<u8> }, Hang(u64), Heard(Vec<u8>) }
+
+pub fn OnionLine.open(caller: Option<[u8; 32]>) -> OnionLine { OnionLine { caller } }
+
+/// `now` is in milliseconds and never goes back. Gives at most one `Send` or `Heard`.
+pub fn OnionLine.step(mut o: OnionLine, move input: OnionInput, now: u64) -> Vec<OnionOrder> {
+    let out: Vec<OnionOrder> = []
+    match input {
+        .Tick => {}
+        .Up(on) => {
+            o.up = on
+            o.address = 0
+            o.again = now
+            o.drop()
+        }
+        .Placed(n) => if o.caller.is_some() { o.address = n } else { o.line = n }
+        .Called { line, address, key } => {
+            if o.address == 0 || address != o.address || o.caller != .Some(key) {
+                out.push(.Hang(line))
+                return out
+            }
+            // The caller has the only key, so a second call means that the first one broke.
+            if o.line != 0 { out.push(.Hang(o.line)) }
+            o.drop()
+            o.line = line
+            o.greet(mut out)
+        }
+        .Opened(line) => if o.caller.is_none() && line != 0 && line == o.line && !o.is_open { o.greet(mut out) }
+        .Data { line, bytes } => {
+            if line != o.line || !o.is_open { return out }
+            o.got.push_bytes(bytes)
+            if !o.read(mut out) {
+                out.push(.Hang(line))
+                o.drop()
+                o.again = now + REDIAL_MS
+            }
+        }
+        .Closed(line) => if line != 0 && line == o.line {
+            o.drop()
+            o.again = now + REDIAL_MS
+        }
+        .Say(message) => {
+            if message.is_empty() || message.len() > MAX_FRAME { return out }
+            o.last = frame(message)
+            if o.is_open { out.push(.Send { line: o.line, bytes: o.last.clone() }) }
+        }
+    }
+    let hosts = o.caller.is_some()
+    if o.up && now >= o.again && (if hosts { o.address } else { o.line }) == 0 {
+        o.again = now + REDIAL_MS
+        out.push(if hosts { .Host } else { .Dial })
+    }
+    out
+}
+
+priv fn OnionLine.drop(mut o: OnionLine) {
+    o.line = 0
+    o.is_open = false
+    o.got = []
+}
+
+priv fn OnionLine.greet(mut o: OnionLine, mut out: Vec<OnionOrder>) {
+    o.is_open = true
+    if !o.last.is_empty() { out.push(.Send { line: o.line, bytes: o.last.clone() }) }
+}
+
+priv fn frame(message: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n = message.len
+    for shift in [24u64, 16, 8, 0] { out.push(((n >> shift) & 255).to_u8()) }
+    out.push_bytes(message)
+    out
+}
+
+/// Takes the whole messages out of what arrived, and passes on the newest. False if one is too long.
+priv fn OnionLine.read(mut o: OnionLine, mut out: Vec<OnionOrder>) -> bool {
+    let newest: Option<Vec<u8>> = .None
+    let at = 0u64
+    while o.got.len() - at >= 4 {
+        let size = 0u64
+        for i in 0..4u64 { size = size * 256 + o.got[at + i].to_u64() }
+        if size == 0 || size > MAX_FRAME { return false }
+        if o.got.len() - at - 4 < size { break }
+        newest = .Some(std.slice.to_vec(o.got[at + 4..at + 4 + size]))
+        at += 4 + size
+    }
+    if at > 0 { o.got = std.slice.to_vec(o.got[at..]) }
+    if newest is .Some(message) { out.push(.Heard(message)) }
+    true
+}
