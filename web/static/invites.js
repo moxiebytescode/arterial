@@ -21,7 +21,7 @@ function inviteField(id) {
 function prepareInvite(code) {
   $("guestKey").value = code;
   const hosted = location.protocol === "https:" || (location.protocol === "http:" && isSecureContext);
-  const link = hosted && !front.tor && !torNetwork && /^arterial-(rooms-1|pair-2)\./.test(code);
+  const link = hosted && !front.tor && /^arterial-(rooms-1|pair-2)\./.test(code);
   $("guestLink").value = link ? location.origin + location.pathname + "#join=" + encodeURIComponent(code) : "";
   $("formats").querySelector('[data-format="link"]').disabled = !link;
   selectFormat(link ? "link" : "code");
