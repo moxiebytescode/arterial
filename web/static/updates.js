@@ -53,7 +53,7 @@ Object.assign(env,{
     }
     const consent = desktopOptOut;
     const tor = code >= 4, home = front, session = vault;
-    const line = tor && releaseSite?.url === "github" ? torLine : null;
+    const line = tor && torDesktopSource() ? torLine : null;
     const intent = ["discover","manual","automatic","import"][tor ? code - 4 : code];
     queueMicrotask(() => bringDesktop(intent,tor,consent,home,session,line).catch(crash));
   },
@@ -63,6 +63,12 @@ Object.assign(env,{
     queueMicrotask(() => bringUpdate(attempt,file,Number(size)).catch(crash));
   },
 });
+
+const desktopPages = "https://moxiebytescode.github.io/arterial/updates/";
+function torDesktopSource() {
+  const source = releaseSite?.url;
+  return source === desktopPages || source === "github" ? source : null;
+}
 
 const releasesAPI = "https://api.github.com/repos/moxiebytescode/arterial/releases/";
 const releasesMirror = "https://raw.githubusercontent.com/moxiebytescode/arterial/refs/tags/arterial-assets-";
@@ -164,7 +170,7 @@ let desktopFile, sceneFile;
 async function bringDesktop(intent,tor,consent,home,session,line) {
   let result = {status:"failed"};
   try {
-    if (session !== vault || home !== front || (tor && releaseSite?.url === "github" && line !== torLine))
+    if (session !== vault || home !== front || (tor && torDesktopSource() && line !== torLine))
       throw Error("Community changed");
     if (tor) {
       if (front?.tor === true && releaseSite?.desktopKey) result = await checkDesktopUpdate(null,intent,consent);

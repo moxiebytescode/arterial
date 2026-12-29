@@ -90,6 +90,7 @@ async function check() {
     ${lend}
     const call = (name,...args) => lend(wasm,name,args);
     ${source}
+    localDesktopReader = async () => null; // empty offline cache
     return Object.assign(checkDesktopUpdate,{cancel:() => env.host_desktop_fetch(8)});
   `)(line,name => { assert.equal(name,"update-connected"); reconnects++; },{},site,home,{locks},storage,wasm,stage("core"),stage("assets"),() => writer,delay,{now:() => waits*1000});
   let run = page(), reads = [];
@@ -336,6 +337,27 @@ async function check() {
   reject = "throw";
   await github("automatic","activation",all);
   reject = false;
+  const pages = "https://moxiebytescode.github.io/arterial/updates/";
+  site.url = pages;
+  line.client = {async readRelease(url,most,signal) {
+    calls.push(url);
+    assert(!signal.aborted);
+    const name = all.find(name => url === pages+name);
+    assert(name && most === (name === "desktop.txt" ? 2048 : 64 << 20));
+    return {status,bytes:new Uint8Array(publicFiles.get(name))};
+  }};
+  history.clear();
+  run = page();
+  const urls = all.map(name => pages+name);
+  await github("discover","available",urls.slice(0,1));
+  await github("manual","updated",urls);
+  run = page();
+  for (status of [302,404]) await github("automatic","interrupted",urls.slice(0,1));
+  status = 200;
+  await github("automatic","updated",urls);
+  run = page();
+  for (site.url of [pages+"extra/",pages.replace(".io/",".io.evil/"),pages.replace("https","http")])
+    await github("automatic","empty",[]);
   delete site.url;
   home.tor = false;
   if (process.argv[2]) await automatic(process.argv[2],site);

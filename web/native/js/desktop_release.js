@@ -101,7 +101,8 @@ async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
   const prior = desktopOffered;
   desktopOffered = undefined;
   prior?.close();
-  const local = tor && (releaseSite.url !== "github" || intent === "import" || (intent === "manual" && prior?.local));
+  const source = torDesktopSource();
+  const local = tor && (!source || intent === "import" || (intent === "manual" && prior?.local));
   const remote = tor && !local;
   const line = remote ? torLine : null, client = line?.client;
   const controller = new AbortController();
@@ -109,7 +110,7 @@ async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
   let unwatch;
   const pin = releaseSite.desktopKey;
   const valid = () => allowed() && releaseSite.desktopKey === pin && !controller.signal.aborted &&
-    (!remote || (line === torLine && client === line?.client && releaseSite.url === "github"));
+    (!remote || (line === torLine && client === line?.client && torDesktopSource() === source));
   const ready = () => valid() && (!remote || desktopLineReady(line));
   const cancelled = () => !ready() || (intent === "automatic" && consent !== desktopOptOut);
   const close = () => {
@@ -167,8 +168,8 @@ async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
         if (!["desktop.txt","desktop.wasm","desktop.assets"].includes(name)) throw Error("Invalid desktop request");
         const read = request.bind(null,manifest);
         failure = "invalid";
-        listing ??= githubRelease(await read(releasesAPI + "latest",1 << 20));
-        const bytes = await listing(name,most,read);
+        if (source === "github") listing ??= githubRelease(await read(releasesAPI + "latest",1 << 20));
+        const bytes = source === desktopPages ? await read(desktopPages + name,most) : await listing(name,most,read);
         failure = "failed";
         return bytes;
       };

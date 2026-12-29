@@ -20,7 +20,7 @@ async function check() {
   const pin = key => key.export({type:"spki",format:"der"}).toString("base64");
   writeFileSync(file("key"),pair.privateKey.export({type:"pkcs8",format:"pem"}),{mode:0o600});
   const script = original.replace("const releaseSite = null;",
-    'const releaseSite = {url:"offline",key:"' + pin(generateKeyPairSync("ed25519").publicKey) +
+    'const releaseSite = {url:"https://offline.example/",key:"' + pin(generateKeyPairSync("ed25519").publicKey) +
     '",desktopKey:"' + pin(pair.publicKey) + '"};') + read("web/native/js/desktop_release.js") + `
     globalThis.requests = [];
     globalThis.fetch = async url => { if (url !== "http://127.0.0.1:9002/client") requests.push(String(url)); throw Error("unexpected fetch"); };
@@ -115,12 +115,18 @@ async function check() {
         await damage();
       }
       globalThis.stopMirror = () => {
-        releaseSite.url = "offline";
+        releaseSite.url = "https://offline.example/";
         mirrorReads.length = 0;
       };
-      releaseSite.url = "github";
+      releaseSite.url = input ? "https://moxiebytescode.github.io/arterial/updates/" : "github";
       torLine.up = false;
-      githubFixture(files,name => files[name]);
+      if (input) {
+        torLine.client.readRelease = async url => {
+          const name = Object.keys(files).find(name => url === releaseSite.url + name);
+          mirrorReads.push(name);
+          return {status:200,bytes:files[name]};
+        };
+      } else githubFixture(files,name => files[name]);
       globalThis.connectMirror = () => {
         torLine.up = true;
         torLine.paused = false;
