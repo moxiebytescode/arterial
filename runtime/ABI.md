@@ -25,11 +25,23 @@ The page's policy must allow `'wasm-unsafe-eval'`.
 fn app(state: u64, event: u64) -> u64 { ... }
 ```
 
-The entry is `app`. Any other plain functions may stand beside it, in any order. The result is the next state.
+The entry is `app`. Other definitions may stand beside it, in any order. The result is the next state.
 
-Integers, `bool`, `str`, tuples and arrays run, with `if`, `match`, `for`, `while` and `loop`. Apps have no standard
-library, so there is no `"$n"` in a text, no `Option` and no `Vec`. Type parameters, structs, enums, constants, tests,
-namespaces, intrinsics, `extern`, and functions that call themselves or each other in a circle are refused as well.
+| Runs | Notes |
+| --- | --- |
+| Numbers, `bool`, `str`, tuples, arrays, `if`, `match`, `for`, `while`, `loop` | |
+| Functions, also with type parameters, and closures | They may call themselves and each other. A stored closure takes nothing from around it. |
+| `struct`, `enum`, `const` | A type can contain itself in a `Vec`. Two types can't contain each other. |
+| `impl` of `Eq`, `Ord`, `Show` or `Default` for a type of the app | Of the derives only `@derive(Copy)` runs. |
+| `"$n of ${v.len()}"` | For everything with an impl of `Show`. |
+| `Option`, `Vec`, and functions of `std` for numbers and text | `evaluator/library.blood` and `evaluator/plain.blood` hold all of them. |
+
+The library is a part of Blood's own source, word for word, or in `plain.blood` with the same signatures and simpler bodies.
+Its private functions, and everything else in `std`, are refused. So are tests, traits and services of the app, namespaces,
+intrinsics, `extern`, and the names `std`, `ui`, `blood` and `compiler` for a definition. `Map`, `Set` and text for fractions
+do not run yet. Where Blood itself has a limit, it holds here too: a closure stored in a struct is taken out with `let`
+before it is called, a function can't call itself with ever other types, and arrays nested more than 64 deep are refused with a message
+about linear values.
 
 | Call | Kind | Value | Label |
 | --- | --- | --- | --- |
@@ -61,7 +73,7 @@ Groups are always balanced.
 
 With any other status each record is a message, and there is at least one:
 `u32` line, `u32` column, `u32` text length in bytes, then the text in UTF-8.
-Line and column count from 1, the column in bytes. Both are 0 if the place is unknown.
+Line and column count from 1, the column in bytes. Both are 0 if the place is unknown or in the library.
 A trap names the place where the program was. So does the step limit, or the beginning of the function if the last step
 was a jump. Labels and messages contain what the author wrote. Show them as text, never as HTML.
 
@@ -80,10 +92,13 @@ was a jump. Labels and messages contain what the author wrote. Show them as text
 | What | At most |
 | --- | --- |
 | Source | 65,536 bytes |
-| Functions | 64 |
+| Functions, types, constants and impls | 64 |
 | Words and signs in one function | 8,192 |
 | Loops and branches in one function | 256 |
 | Loops and branches in the source | 1,024 |
+| Compiled bodies, with those of the library that the app reaches, each closure, and each use of a function with other types | 256 |
+| Operations in all compiled bodies together | 32,768 |
+| Parts of a type written out in full | 4,096 |
 | Steps in one frame | 100,000 |
 | Memory of the running program | 16 MiB |
 | Nodes, `ui.end()` included | 256 |
@@ -94,7 +109,7 @@ was a jump. Labels and messages contain what the author wrote. Show them as text
 
 Loops and branches are `if`, `match`, `for`, `while`, `loop`, `is`, `&&`, `||`, `?`, `??` and the `else` of a `let`. Words and
 signs are the tokens of Blood's lexer, so `+=` is two. The compiler's work on a function grows with the square of these.
-A function can lower its own number of steps with `@budget`, not raise it.
+An operation is one step of the compiler's own form of a function: `n += f(x)` makes six. A function can lower its own number of steps with `@budget`, not raise it.
 
 ## State
 

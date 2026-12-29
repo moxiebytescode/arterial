@@ -15,6 +15,7 @@ struct Limits {
     steps: u64 = MOST_STEPS
     memory: u64 = MOST_MEMORY
     labels: u64 = MOST_LABELS
+    ops: u64 = MOST_OPS
 }
 
 fn node(kind: Kind, args: Vec<blood.eval.Val>) -> Node {
@@ -50,19 +51,23 @@ fn is_memory(gap: str) -> bool {
     parts.any({ part => gap.contains(part) })
 }
 
+/// The tokens in the holes of a text. A text with a mistake has none, and the parser says what is wrong.
+fn holes(text: str) -> Vec<blood.LexToken> {
+    let out: Vec<blood.LexToken> = []
+    if !text.contains("$${") { return out }
+    let frame = (try blood.string_frame(text, 0)).ok() ?? return out
+    for p in frame.pieces {
+        if p is .Expr { lo, hi } { for t in (try blood.parse_lex_hole(text[lo..hi])).ok() ?? [] { out.push(t.clone()) } }
+    }
+    out
+}
+
 /// The loops and branches that a token begins, without `else`.
 fn branches(t: blood.LexToken) -> u64 {
     match t.kind {
         .Keyword { k: .If | .For | .While | .Loop | .Match } => 1
         .Context { k: .Is } => 1
         .Punct { p: .And | .Or | .Coalesce | .Question } => 1
-        // Code inside a text counts too, rather too much of it than too little.
-        .Quoted => {
-            if !t.text.contains("$${") { return 0 }
-            let n = 0u64
-            for word in ["if", "is", "else", "for", "while", "loop", "match", "&&", "||", "?"] { n += t.text.split(word).len() - 1 }
-            n
-        }
         _ => 0
     }
 }
@@ -80,12 +85,13 @@ fn Size.take(mut s: Size, t: blood.LexToken) {
     s.after_if_block = false
     match t.kind {
         .End => return
-        .Keyword { k: .Fn } => if s.blocks.len() == 0 { s.start = t.span.lo.to_u64(); s.words = 0; s.branches = 0 }
+        .Keyword { k: .Fn | .Struct | .Enum | .Const } | .Context { k: .Impl } => if s.blocks.len() == 0 { s.start = t.span.lo.to_u64(); s.words = 0; s.branches = 0 }
         .Keyword { k: .If } => s.after_if = true
         // After the block of an `if` it belongs to that, which counts already. Any other is a `let ... else`.
         .Keyword { k: .Else } => if !closed { n = 1 }
         .Punct { p: .LBrace } => { s.blocks.push(s.after_if); s.after_if = false }
         .Punct { p: .RBrace } => s.after_if_block = s.blocks.pop() ?? false
+        .Quoted => for inner in holes(t.text) { s.take(inner) }
         _ => ()
     }
     s.words += 1
@@ -119,7 +125,7 @@ fn run_once(src: [u8], state: u64, event: u64, most: Limits = Limits {}) -> (u64
     if src.len > most.source { fail Fault.of(.Limit, "The source has at most ${most.source} bytes.") }
     let text = try { std.text.from_utf8_slice(src)? } catch { _ => fail Fault.of(.Refused, "The source is not UTF-8.") }
     check_size(text, most)?
-    let p = build(text)?
+    let p = build(text, most.ops)?
     let h = blood.eval.heap_new()
     h.recorded = p.recorded.clone()
     h.most_calls = MOST_NODES

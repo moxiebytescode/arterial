@@ -212,76 +212,199 @@ test "only frames with closed groups and usable buttons are drawn" {
     }
 }
 
-// Three: calls between functions. Any order in the text works, and circles are refused.
+// Three: calls between functions, in any order in the text and in circles. Each call hands on one less, and 0 calls nobody.
 
-/// Bit `3 * from + to` is a call from one of three helpers to another one. A helper that calls itself has a test of its own. `result` is what `app` returns, or None if refused.
+const HELPERS: u64 = 3
+/// The calls that the model can add: helper `from` to helper `to`.
+const CALLS: [(u64, u64); 7] = [(0, 0), (0, 1), (1, 0), (1, 1), (1, 2), (2, 0), (2, 2)]
+
+/// Bit `i` stands for `CALLS[i]`. `result` is what the app returns, or None if it does not run.
 @derive(Copy, Eq, Hash, Show)
 struct Calls { edges: u64, result: Option<u64> }
 
-fn has(edges: u64, from: u64, to: u64) -> bool { (edges >> (3 * from + to)) & 1 == 1 }
-
-/// By closing the relation: a helper on a circle reaches itself.
-fn promised(edges: u64) -> Option<u64> {
-    let reach = edges
-    for k in 0u64..3 { for i in 0u64..3 { for j in 0u64..3 {
-        if has(reach, i, k) && has(reach, k, j) { reach = reach | (1 << (3 * i + j)) }
-    } } }
-    for i in 0u64..3 { if has(reach, i, i) { return .None } }
-    // Every helper answers 1 and the answers of those it calls. Without circles no way is longer than two calls.
-    let sums = [1u64, 1, 1]
-    for _ in 0..3 {
-        let next = [1u64, 1, 1]
-        for i in 0u64..3 { for j in 0u64..3 { if has(edges, i, j) { next[i] += sums[j] } } }
-        sums = next
+/// Every call counts 1, so helper 0 with `n` left answers the number of ways through the calls with at most `n` steps.
+/// This counts them from their ends, one length after the other, and knows nothing of functions.
+fn ways(edges: u64, n: u64) -> u64 {
+    let at = [1u64, 0, 0]
+    let total = 1u64
+    for _ in 0..n {
+        let next = [0u64, 0, 0]
+        for i in 0..CALLS.len { if (edges >> i) & 1 == 1 { next[CALLS[i].1] += at[CALLS[i].0] } }
+        at = next
+        total += at[0] + at[1] + at[2]
     }
-    .Some(sums[0])
+    total
 }
 
 @derive(Copy)
 struct Graph {}
 
-impl verify.Named<u64> for Graph { fn action_name(_m: Self, a: u64) -> str { "call ${a / 3} to ${a % 3}" } }
+impl verify.Named<u64> for Graph { fn action_name(_m: Self, a: u64) -> str { "call ${CALLS[a].0} to ${CALLS[a].1}" } }
 
 impl verify.Model<Calls, u64> for Graph {
     fn init(_m: Self, mut out: Vec<Calls>) { out.push(Calls { edges: 0, result: .Some(1) }) }
-    fn actions(_m: Self, s: Calls, mut out: Vec<u64>) { for a in [1u64, 2, 3, 5, 6, 7] { if (s.edges >> a) & 1 == 0 { out.push(a) } } }
+    fn actions(_m: Self, s: Calls, mut out: Vec<u64>) { for a in 0..CALLS.len { if (s.edges >> a) & 1 == 0 { out.push(a) } } }
     fn step(_m: Self, s: Calls, a: u64) -> Option<Calls> {
         let edges = s.edges | (1 << a)
-        .Some(Calls { edges, result: promised(edges) })
+        .Some(Calls { edges, result: .Some(ways(edges, 4)) })
     }
 }
 
-@derive(Copy)
-struct Linker { s: Calls, one_pass: bool = false }
+/// The broken copies: calls reach only what stands above them in the text, no function calls itself, or a circle ends early.
+@derive(Copy, Eq)
+enum Link { Real, OnePass, NoSelf, OneRound }
+
+/// `known` keeps the answer to each program, since many ways through the model write the same one.
+struct Linker { s: Calls, link: Link = .Real, known: Map<u64, Option<u64>> = Map.new() }
+
+fn Linker.answer(mut l: Linker, edges: u64) -> Option<u64> {
+    if l.known.get_cloned(edges) is .Some(r) { return r }
+    let src = "fn app(state: u64, event: u64) -> u64 { f0(state) }\n"
+    for i in 0..HELPERS {
+        src.push("fn f$i(n: u64) -> u64 { if n == 0 { 1 } else { 1")
+        for k in 0..CALLS.len { if (edges >> k) & 1 == 1 && CALLS[k].0 == i { src.push(" + f${CALLS[k].1}(n - 1)") } }
+        src.push(" } }\n")
+    }
+    let r = answer(std.bytes.of_str(src), if l.link is .OneRound { 3 } else { 4 }, 0)
+    let refused = for k in 0..CALLS.len {
+        let (from, to) = CALLS[k]
+        if (edges >> k) & 1 == 1 && (l.link is .OnePass && to > from || l.link is .NoSelf && to == from) { break true }
+    } else { false }
+    let out = if r.status is .Frame && !refused { .Some(r.state) } else { Option<u64>.None }
+    l.known.insert(edges, out)
+    out
+}
 
 impl verify.Sut<Calls, u64> for Linker {
     fn reset(mut l: Self) { l.s = Calls { edges: 0, result: .Some(1) } }
     fn apply(mut l: Self, a: u64) fails { verify.Refused } {
         l.s.edges = l.s.edges | (1 << a)
-        let src = "fn app(state: u64, event: u64) -> u64 { f0() }\n"
-        for i in 0u64..3 {
-            src.push("fn f$i() -> u64 { 1")
-            for j in 0u64..3 { if has(l.s.edges, i, j) { src.push(" + f$j()") } }
-            src.push(" }\n")
-        }
-        let r = answer(std.bytes.of_str(src), 0, 0)
-        // The broken copy reads the text once, so a function can call only those above it.
-        let forward = has(l.s.edges, 0, 1) || has(l.s.edges, 0, 2) || has(l.s.edges, 1, 2)
-        l.s.result = if r.status is .Frame && !(l.one_pass && forward) { .Some(r.state) } else { .None }
+        let edges = l.s.edges
+        l.s.result = l.answer(edges)
     }
     fn observe(l: Self) -> Calls { l.s }
 }
 
-test "functions call each other in any order, and circles are refused" {
+test "functions call each other and themselves in any order" {
     let spec = verify.spec<Graph, Calls, u64>(Graph {})
     let space = spec.explore(.{ name: "calls" })
     let l = Linker { s: Calls { edges: 0, result: .Some(1) } }
     spec.try_conform(space, mut l, .{ name: "calls" }).assert_proved()
-    l.one_pass = true
-    verify.breaks("reads the text once", spec.try_conform(space, mut l, .{ name: "calls" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    for (name, link) in [("reads the text once", Link.OnePass), ("refuses a function that calls itself", .NoSelf), ("leaves a circle one round early", .OneRound)] {
+        l.link = link
+        l.known = Map.new()
+        verify.breaks(name, spec.try_conform(space, mut l, .{ name: "calls" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
 }
 
-// Four: limits. Each may be reached and none passed, whatever else the app uses up. The first one that is passed answers.
+// Four: the lists of the standard library, whose functions reach an app as instances of generic ones.
+
+@derive(Copy, Eq, Show)
+enum Step { Push(u64), Pop, RemoveFirst, Sort, Reverse, DropOnes }
+
+/// `items` are digits, the last one first: a list as a number, with a 1 before it. `got` is what Pop or RemoveFirst answered.
+@derive(Copy, Eq, Hash, Show)
+struct Digits { items: u64, got: Option<u64> }
+
+@derive(Copy)
+struct Lists {}
+
+impl verify.Named<Step> for Lists { fn action_name(_m: Self, a: Step) -> str { "$a" } }
+
+/// How many digits of `n` are `d`, without the 1 in front.
+fn count(n: u64, d: u64) -> u64 { let c = 0u64; let left = n; while left >= 10 { if left % 10 == d { c += 1 }; left /= 10 }; c }
+
+impl verify.Model<Digits, Step> for Lists {
+    fn init(_m: Self, mut out: Vec<Digits>) { out.push(Digits { items: 1, got: .None }) }
+    fn actions(_m: Self, s: Digits, mut out: Vec<Step>) {
+        if s.items < 1000 { for d in [1u64, 2] { out.push(.Push(d)) } }
+        for a in [Step.Pop, .RemoveFirst, .Sort, .Reverse, .DropOnes] { out.push(a) }
+    }
+    fn step(_m: Self, s: Digits, a: Step) -> Option<Digits> {
+        let top = 1u64
+        while top * 10 <= s.items { top *= 10 }
+        .Some(match a {
+            .Push(d) => Digits { items: s.items * 10 + d, got: .None }
+            .Pop => if top == 1 { Digits { items: 1, got: .None } } else { Digits { items: s.items / 10, got: .Some(s.items % 10) } }
+            .RemoveFirst => if top == 1 { Digits { items: 1, got: .None } } else {
+                let rest = s.items - top
+                Digits { items: top / 10 + rest % (top / 10), got: .Some(rest / (top / 10)) }
+            }
+            .Sort => {
+                let n = 1u64
+                for d in [1u64, 2] { for _ in 0..count(s.items, d) { n = n * 10 + d } }
+                Digits { items: n, got: .None }
+            }
+            .Reverse => {
+                let n = 1u64
+                let left = s.items
+                while left >= 10 { n = n * 10 + left % 10; left /= 10 }
+                Digits { items: n, got: .None }
+            }
+            .DropOnes => {
+                let n = 1u64
+                let place = top / 10
+                while place > 0 {
+                    let d = s.items / place % 10
+                    if d != 1 { n = n * 10 + d }
+                    place /= 10
+                }
+                Digits { items: n, got: .None }
+            }
+        })
+    }
+}
+
+/// The broken copies: Sort puts the largest first, Pop and RemoveFirst are the same, or DropOnes stops after one.
+@derive(Copy, Eq)
+enum Mixup { None, Descending, OneEnd, FirstOnly }
+
+/// The app fills a list as it was, takes one step, and answers the list as the model writes it, then what the step took, or 9.
+struct Player { s: Digits, mixup: Mixup = .None, known: Map<str, u64> = Map.new() }
+
+fn Player.line(p: Player, a: Step) -> str {
+    match a {
+        .Push(d) => "v.push($d); got = .None\n"
+        .Pop => "got = v.try_pop()\n"
+        .RemoveFirst => if p.mixup is .OneEnd { "got = v.try_pop()\n" } else { "got = v.try_remove(0)\n" }
+        .Sort => if p.mixup is .Descending { "v.sort_by({ a, b => b.cmp(a) }); got = .None\n" } else { "v.sort(); got = .None\n" }
+        .Reverse => "v.reverse(); got = .None\n"
+        .DropOnes => if p.mixup is .FirstOnly { "if v.find_index({ x => x == 1 }) is .Some(i) { let _ = v.try_remove(i) }; got = .None\n" } else { "v = v.filter({ x => x != 1 }); got = .None\n" }
+    }
+}
+
+impl verify.Sut<Digits, Step> for Player {
+    fn reset(mut p: Self) { p.s = Digits { items: 1, got: .None } }
+    fn apply(mut p: Self, a: Step) fails { verify.Refused } {
+        let body = ""
+        let rest = p.s.items
+        while rest >= 10 { body = "v.push(${rest % 10})\n$body"; rest /= 10 }
+        body.push(p.line(a))
+        let n = p.known.get_cloned(body) ?? {
+            let src = "fn number(v: Vec<u64>) -> u64 { v.fold(1, { n, x => n * 10 + x }) }\nfn app(state: u64, event: u64) -> u64 {\nlet v: Vec<u64> = []\nlet got: Option<u64> = .None\n${body}number(v) * 10 + got.unwrap_or(9)\n}"
+            let r = answer(std.bytes.of_str(src), 0, 0)
+            let n = if r.status is .Frame { r.state } else { 0 }
+            p.known.insert(body.clone(), n)
+            n
+        }
+        p.s = Digits { items: n / 10, got: if n % 10 == 9 { .None } else { .Some(n % 10) } }
+    }
+    fn observe(p: Self) -> Digits { p.s }
+}
+
+test "lists keep, sort and give up their items" {
+    let spec = verify.spec<Lists, Digits, Step>(Lists {})
+    let space = spec.explore(.{ name: "lists" })
+    let p = Player { s: Digits { items: 1, got: .None } }
+    spec.try_conform(space, mut p, .{ name: "lists" }).assert_proved()
+    for (name, m) in [("sorts the wrong way", Mixup.Descending), ("takes the last item for the first", .OneEnd), ("drops only one of several", .FirstOnly)] {
+        p.mixup = m
+        p.known = Map.new()
+        verify.breaks(name, spec.try_conform(space, mut p, .{ name: "lists" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+// Five: limits. Each may be reached and none passed, whatever else the app uses up. The first one that is passed answers.
 
 @derive(Copy, Eq, Hash, Show)
 enum Limit { Source, Memory, Labels, Steps }
@@ -362,7 +485,7 @@ test "every limit may be reached and none passed" {
     }
 }
 
-// Five: the size of functions. The loops and branches count in each function and in the whole source, the length only
+// Six: the size of functions. The loops and branches count in each function and in the whole source, the length only
 // in each function. A source that is refused stays refused, whatever follows.
 
 /// `Half` writes half of the branches that a function may have, `Long` over half of its words. The next four write one
@@ -471,5 +594,68 @@ test "a function and a source are refused at their size, and each function start
         w.most = most
         w.miscount = miscount
         verify.breaks(name, conforms(spec, mut w, "sizes"), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+// Seven: the size of an app. A generic function is compiled again for each type that it is used with, and all of these together
+// may only be so large.
+
+@derive(Copy, Eq, Show)
+enum Grow { Longer, Use }
+
+/// A generic function of `lines` lines, and the number of types that it is used with.
+@derive(Copy, Eq, Hash, Show)
+struct Bulk { lines: u64, uses: u64, status: u32 }
+
+@derive(Copy)
+struct Bulks {}
+
+impl verify.Named<Grow> for Bulks { fn action_name(_m: Self, a: Grow) -> str { "$a" } }
+
+/// One line makes 103 operations. What `app` itself needs is far below a line's.
+impl verify.Model<Bulk, Grow> for Bulks {
+    fn init(_m: Self, mut out: Vec<Bulk>) { out.push(Bulk { lines: 0, uses: 0, status: 0 }) }
+    fn actions(_m: Self, _s: Bulk, mut out: Vec<Grow>) { out.push(.Longer); out.push(.Use) }
+    fn step(_m: Self, s: Bulk, a: Grow) -> Option<Bulk> {
+        let n = grown(s, a)
+        n.status = if n.lines * 103 * n.uses > 32768 { 5 } else { 0 }
+        .Some(n)
+    }
+}
+
+fn grown(s: Bulk, a: Grow) -> Bulk {
+    match a {
+        .Longer => Bulk { lines: if s.lines == 0 { 35 } else { 39 }, uses: s.uses, status: 0 }
+        .Use => Bulk { lines: s.lines, uses: std.num.min(s.uses + 2, 9), status: 0 }
+    }
+}
+
+/// `known` has the answers so far, because a model takes many ways to the same app.
+struct Builder { s: Bulk, most: Limits = Limits {}, known: Map<(u64, u64), u32> = Map.new() }
+
+impl verify.Sut<Bulk, Grow> for Builder {
+    fn reset(mut b: Self) { b.s = Bulk { lines: 0, uses: 0, status: 0 } }
+    fn apply(mut b: Self, a: Grow) fails { verify.Refused } {
+        b.s = grown(b.s, a)
+        let app = (b.s.lines, b.s.uses)
+        b.s.status = b.known.get_cloned(app) ?? {
+            let line = "let a = [event${std.text.repeat(", event", 99)}]\n"
+            let src = "fn g<T>(move x: T, event: u64) {\n${std.text.repeat(line, b.s.lines)}}\nfn app(state: u64, event: u64) -> u64 {\n"
+            for one in ["1u8", "1u16", "1u32", "1u64", "1i8", "1i16", "1i32", "1i64", "true"][0..b.s.uses] { src.push("g($one, event)\n") }
+            answer_within(std.bytes.of_str("${src}state }"), 0, 0, b.most).status.code()
+        }
+        b.known.insert(app, b.s.status)
+    }
+    fn observe(b: Self) -> Bulk { b.s }
+}
+
+test "an app may be large, and no larger, however its functions are used" {
+    let spec = verify.spec<Bulks, Bulk, Grow>(Bulks {})
+    let b = Builder { s: Bulk { lines: 0, uses: 0, status: 0 } }
+    conforms(spec, mut b, "bulk").assert_proved()
+    for (name, ops) in [("no limit", 1000000u64), ("a use too many", 36200), ("a use too few", 32100)] {
+        b.most = Limits { ops }
+        b.known = Map.new()
+        verify.breaks(name, conforms(spec, mut b, "bulk"), .{ kind: .Some(.ConformDrift) }).assert_caught()
     }
 }
