@@ -3,8 +3,9 @@
 function snowflake(config, Peer) {
   return ({opened, bytes, lost, resume, pause}) => {
     const state = call("app_snow_open",utf8.encode(config)), broker = decoded(24);
-    let pc, channel, request, done = false;
+    let pc, channel, request, retry, done = false;
     function close() {
+      clearTimeout(retry);
       request?.abort();
       pc?.close();
       pc = channel = request = null;
@@ -27,11 +28,13 @@ function snowflake(config, Peer) {
     async function poll(id,body) {
       request = new AbortController();
       const reply = await fetch(broker,{method:"POST",body,signal:request.signal,credentials:"omit",referrerPolicy:"no-referrer",redirect:"error"});
+      if (reply.status !== 200 || reply.headers.has("Retry-After")) return step(4,id);
       step(2,id,new Uint8Array(await reply.arrayBuffer()));
     }
     function step(event,id = 0,data = empty) {
       if (done || stopped) return;
-      call("app_snow",state,event,id,BigInt(Math.ceil(performance.now())),event === 5 ? empty : data);
+      const entropy = event === 2 ? crypto.getRandomValues(new Uint32Array(1))[0] : 0;
+      const wait = call("app_snow",state,event,id,BigInt(Math.ceil(performance.now())),event === 5 ? empty : data,entropy);
       const [order,n] = decoded(30).split(" ");
       if (order === "dial") dial(Number(n),decoded(24).split(" ")).catch(() => step(4,Number(n)));
       if (order === "offer") offer(Number(n),pc);
@@ -40,7 +43,11 @@ function snowflake(config, Peer) {
       if (order === "open") opened();
       if (order === "reopen") resume();
       if (order === "read") bytes(data);
-      if (order === "close") { close(); pause(); }
+      if (order === "close") {
+        close();
+        if (wait) retry = setTimeout(step,wait,0);
+        pause();
+      }
       if (order === "end") lost();
     }
     queueMicrotask(() => step(0));

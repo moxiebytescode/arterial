@@ -210,11 +210,7 @@ function startFriend(home,hash,seed,remote,factor,existing = null) {
 async function friendChannel(session,hash,seed,remote,factor,name,compare,step,delivered) {
   const {home,active,fail,close} = session, tor = /^#friend=[tr]/.test(hash);
   const resend = hash.startsWith("#friend=r");
-  let send, keys, publicKey, key, context, buffer = "", expected = home ? "request" : "challenge";
-  if (!home) {
-    keys = await crypto.subtle.generateKey({...rsaLink,modulusLength:3072,publicExponent:new Uint8Array([1,0,1])},false,["decrypt","encrypt"]);
-    publicKey = new Uint8Array(await crypto.subtle.exportKey("spki",keys.publicKey)).toBase64();
-  }
+  let send, privateKey, publicKey, key, context, buffer = "", expected = home ? "request" : "challenge";
   function write(message) {
     const line = JSON.stringify(message)+"\n";
     if (!active() || line.length>linkLimit) throw Error();
@@ -263,7 +259,7 @@ async function friendChannel(session,hash,seed,remote,factor,name,compare,step,d
         expected = "proof";
         write(new Uint8Array(challenge).toBase64());
       } else {
-        words = await install(new Uint8Array(await crypto.subtle.decrypt(wrap,keys.privateKey,Uint8Array.fromBase64(message))));
+        words = await install(new Uint8Array(await crypto.subtle.decrypt(wrap,privateKey,Uint8Array.fromBase64(message))));
         const proof = await seal("proof","ready");
         expected = "invite";
         write(proof);
@@ -298,9 +294,11 @@ async function friendChannel(session,hash,seed,remote,factor,name,compare,step,d
     try { handle(kind,JSON.parse(buffer)).catch(fail); } catch { fail(); }
     buffer = "";
   }
-  if (!active()) return;
-  if (tor) onionPair(session,seed,remote,factor,!!home,open,receive);
-  else await directPair(session,factor,!!home,open,receive);
+  await pairTransport(session,tor,seed,remote,factor,!!home,open,receive,async () => {
+    const [secret,pub] = await requestKey();
+    privateKey = secret;
+    publicKey = pub.toBase64();
+  });
   return async code => {
     const message = await seal("invite",code);
     step(3,4);

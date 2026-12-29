@@ -28,9 +28,17 @@ priv fn pairing_fixture() -> Client {
     assert id > 0 && c.service.is_empty()
     assert !c.finish_pair(id, 2000)
     c.conns[0].is_open = true
+    assert !c.finish_pair(id, 2000)
+    c.tls.stage = .Open
+    c.link = .Open
+    c.open_circuit(.Meeting(id), [])
+    c.circuits[0].hops.push(Hop.relay(std.rand.stream_bytes(1, 72)))
+    c.begin(0, .Connection(id), 1, "", [])
+    c.circuits[0].streams[0].is_open = true
+    assert c.send(id, b"receipt")
     assert !c.finish_pair(id + 1, 2000)
     assert c.finish_pair(id, 2000)
-    assert c.conns.is_empty() && c.service.is_empty()
+    assert c.conns.is_empty() && c.circuits.is_empty() && c.service.is_empty() && !c.send(id, b"again")
     c
 }
 
@@ -59,6 +67,59 @@ test "a completed pairing link belongs to one ticket during its short lifetime" 
     spec.try_conform(space, mut t, .{ name: "take once" }).assert_proved()
     t.bypass = true
     verify.breaks("ignore ticket replacement", spec.try_conform(space, mut t, .{ name: "any ticket" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+/// Once the receipt has been handed to the stream, nothing else can be
+/// sent on that line. Only one side needs to close the old circuit.
+@derive(Copy, Eq, Hash, Show)
+priv struct LastReceipt { pending: bool = true, destroys: u8 = 0 }
+@derive(Copy, Eq, Show)
+priv enum CircuitEnd { Other, Remote, Before, Deadline }
+@derive(Copy)
+priv struct ReceiptModel {}
+
+impl verify.Named<CircuitEnd> for ReceiptModel { fn action_name(_m: Self, a: CircuitEnd) -> str { "$a" } }
+impl verify.Model<LastReceipt, CircuitEnd> for ReceiptModel {
+    fn init(_m: Self, mut out: Vec<LastReceipt>) { out.push(LastReceipt {}) }
+    fn actions(_m: Self, s: LastReceipt, mut out: Vec<CircuitEnd>) {
+        out.push(.Remote)
+        out.push(.Other)
+        out.push(.Deadline)
+        if s.pending { out.push(.Before) }
+    }
+    fn step(_m: Self, s: LastReceipt, a: CircuitEnd) -> Option<LastReceipt> {
+        if !s.pending || a is .Other | .Before { return .Some(s) }
+        .Some(LastReceipt { pending: false, destroys: if a is .Deadline { 1 } else { 0 } })
+    }
+}
+
+priv struct ClosingCall { c: Client, sent: u8, premature: bool }
+impl verify.Sut<LastReceipt, CircuitEnd> for ClosingCall {
+    fn reset(mut t: Self) {
+        t.c = pairing_fixture()
+        t.sent = 0
+        assert t.c.take_pair(true, 0, 2000)
+        if t.premature { t.c.retiring = .None; t.sent = 1 }
+    }
+    fn apply(mut t: Self, a: CircuitEnd) fails { verify.Refused } {
+        let before = t.c.tx.len()
+        if a is .Other | .Remote {
+            let id = if a is .Remote { 0x80000001u32 } else { 0x80000002u32 }
+            if (try t.c.cell(id, 4, [0u8])).is_err() { fail verify.Refused {} }
+        } else if (try t.c.tick(if a is .Before { 16999 } else { 17000 })).is_err() { fail verify.Refused {} }
+        if t.c.tx.len() > before { t.sent += 1 }
+    }
+    fn observe(t: Self) -> LastReceipt { LastReceipt { pending: t.c.retiring.is_some(), destroys: t.sent } }
+}
+
+test "teardown cannot overtake the receipt and a silent circuit is reclaimed once" {
+    let spec = verify.spec<ReceiptModel, LastReceipt, CircuitEnd>(ReceiptModel {})
+    let space = spec.explore(.{ name: "pairing receipt", deadlock: true })
+    let t = ClosingCall { c: ready_fixture(), sent: 0, premature: false }
+    spec.try_conform(space, mut t, .{ name: "pairing receipt" }).assert_proved()
+    t.premature = true
+    verify.breaks("destroy alongside receipt", spec.try_conform(space, mut t, .{ name: "pairing receipt" }),
+        .{ kind: .Some(.ConformReset) }).assert_caught()
 }
 
 /// A single, removable invitation follows all the normal services. Closing
