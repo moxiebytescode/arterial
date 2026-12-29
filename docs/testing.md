@@ -162,6 +162,13 @@ blood=.toolchain/blood-0.0.24/blood
   run. `web/reveal_tests.blood` opens notifications about a message and a poll that an earlier filter hides,
   with the real release 3 and state from release 2. Not covered: a release that loops forever, and a real
   website. See [updates.md](updates.md).
+- **Scenes**, which releases for the canvas desktop give in place of HTML, in `view/scene_tests.blood` and
+  `web/scene_updates_tests.blood`. For 2,208 conversations a scene has the same words and actions as the HTML of
+  release 3. A model with its own table of what can be done with a file and a poll checks what the page offers. A page
+  that takes any answer and one that keeps old buttons are caught. A second model lets pages of both kinds read the
+  same signed lists. Pages that forget the interface, start a release without reading its scene, or leave an earlier
+  answer on screen are caught. The list `three` in `e2e/updates-fixture` also names release 10, and the HTML page of
+  the browser check passes over it. Not covered here: how the canvas draws a scene.
 - **Live links** in `replay/live_link_tests.blood`. A model of who may be handed what, without formats or
   records, is replayed on real invites: before and after the first admin, made by an admin, for Tor, volunteer
   tickets, damaged and forged ones, and one above the size limit. The sender’s offer, its answer and the

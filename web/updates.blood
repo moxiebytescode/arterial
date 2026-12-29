@@ -47,11 +47,14 @@ priv struct Loaded { slot: u32, about: arterial.view.About }
 @derive(Copy, Eq, std.Json)
 priv struct Kept { by_itself: bool, revision: u64, floor: u64 }
 
-priv struct Drawn { model: str, html: str }
+/// `answer` is what the release said. A page that draws scenes keeps what it read in that, too.
+priv struct Drawn { model: str, answer: str, scene: Option<arterial.view.Scene> = .None, spoken: Option<arterial.view.Spoken> = .None }
 
 pub struct Views {
     /// Whether this copy of the page names a website and a key.
     on: bool
+    /// The one interface that this page can show: HTML or scenes. It never changes while the page is open.
+    speaks: u64 = arterial.view.INTERFACE
     kind: Kind = .Unknown
     running: Loaded
     built_in: u64
@@ -75,11 +78,12 @@ priv fn about(slot: u32) -> Option<arterial.view.About> needs { Modules } {
     (try std.json.decode<arterial.view.About>(Modules.about(slot)?)).ok()
 }
 
-/// `slot` has the release that is built into the page.
-pub fn Views.start(slot: u32, on: bool) -> Option<Views> needs { Modules } {
+/// `slot` has the release that is built into the page. `speaks` is arterial.view.INTERFACE for a page that shows HTML,
+/// and arterial.view.SCENES for one that draws by itself.
+pub fn Views.start(slot: u32, on: bool, speaks: u64 = arterial.view.INTERFACE) -> Option<Views> needs { Modules } {
     let known = about(slot)?
-    if known.interface != arterial.view.INTERFACE { return .None }
-    .Some(Views { on, running: Loaded { slot, about: known }, built_in: known.release })
+    if known.interface != speaks { return .None }
+    .Some(Views { on, speaks, running: Loaded { slot, about: known }, built_in: known.release })
 }
 
 /// A community of the profile opened. `order` is its first position that this person has not seen.
@@ -209,7 +213,7 @@ priv fn Views.prepared(v: Views, o: Offer, slot: u32, model: str) -> Option<Load
     if !Modules.take(slot, v.running.about.writes, state) { return .None }
     // What it would hand on must be readable too.
     if !Modules.take(slot, known.writes, Modules.save(slot)?) { return .None }
-    for pane in [arterial.view.THREAD, arterial.view.ANNOUNCE] { let _ = Modules.draw(slot, pane, model)? }
+    for pane in [arterial.view.THREAD, arterial.view.ANNOUNCE] { let _ = v.judged(pane, model, Modules.draw(slot, pane, model)?)? }
     .Some(Loaded { slot, about: known })
 }
 
@@ -238,54 +242,116 @@ pub fn Views.act(mut v: Views, at: u64, arg: str) needs { Modules } {
     if !Modules.act(v.running.slot, at, arg) { let _ = v.go_back() }
 }
 
-pub fn Views.draw(mut v: Views, pane: u32, model: str) -> str needs { Modules } {
+/// What a release said, if this page may show it. Scenes are read here, so nothing else has to doubt them.
+priv fn Views.judged(v: Views, pane: u32, model: str, answer: str) -> Option<Drawn> {
+    let out = Drawn { model: model.clone(), answer: answer.clone() }
+    if v.speaks != arterial.view.SCENES { return .Some(out) }
+    let c = (try std.json.decode<arterial.view.Conversation>(model)).ok()?
+    if pane == arterial.view.ANNOUNCE { out.spoken = arterial.view.Spoken.read(answer, c)? }
+    else { out.scene = .Some(arterial.view.Scene.read(answer, c, model.len())?) }
+    .Some(out)
+}
+
+/// Fills `drawn` for this pane. A release that gives no answer, or one that this page may not show, has stopped.
+priv fn Views.look(mut v: Views, pane: u32, model: str) -> bool needs { Modules } {
     let i = pane.to_u64()
-    if v.drawn[i] is .Some(d) { if d.model == model { return d.html.clone() } }
+    if v.drawn[i] is .Some(d) { if d.model == model { return true } }
     for _ in 0..2 {
-        if Modules.draw(v.running.slot, pane, model) is .Some(html) {
-            v.drawn[i] = .Some(Drawn { model: model.clone(), html: html.clone() })
-            return html
+        if Modules.draw(v.running.slot, pane, model) is .Some(answer) {
+            if v.judged(pane, model, answer) is .Some(d) { v.drawn[i] = .Some(d); return true }
         }
         if !v.go_back() { break }
     }
-    if pane == arterial.view.ANNOUNCE { "" } else { "<p class='empty'>Conversations can’t be shown. Your messages are safe. When you are ready, open Arterial again.</p>" }
+    false
+}
+
+/// HTML for a pane. Only for a page that shows HTML: a scene has a person's words as they are.
+pub fn Views.draw(mut v: Views, pane: u32, model: str) -> str needs { Modules } {
+    if v.speaks == arterial.view.INTERFACE && v.look(pane, model) {
+        if v.drawn[pane.to_u64()] is .Some(d) { return d.answer.clone() }
+    }
+    if pane == arterial.view.ANNOUNCE { "" } else { "<p class='empty'>$CANNOT_SHOW</p>" }
+}
+
+/// What a page says in place of a conversation that no release can show.
+pub const CANNOT_SHOW: str = "Conversations can’t be shown. Your messages are safe. When you are ready, open Arterial again."
+
+/// The conversation for a page that draws scenes. It is read and fits `c`. Without one, say CANNOT_SHOW.
+/// The same conversation again costs no call to the release.
+pub fn Views.scene(mut v: Views, c: arterial.view.Conversation) -> Option<arterial.view.Scene> needs { Modules } {
+    if v.speaks != arterial.view.SCENES || !v.look(arterial.view.THREAD, std.json.encode(c)) { return .None }
+    if v.drawn[arterial.view.THREAD.to_u64()] is .Some(d) { d.scene.clone() } else { .None }
+}
+
+/// What a screen reader should hear now, or nothing. Say it when `order` changes.
+pub fn Views.spoken(mut v: Views, c: arterial.view.Conversation) -> Option<arterial.view.Spoken> needs { Modules } {
+    if v.speaks != arterial.view.SCENES || !v.look(arterial.view.ANNOUNCE, std.json.encode(c)) { return .None }
+    if v.drawn[arterial.view.ANNOUNCE.to_u64()] is .Some(d) { d.spoken.clone() } else { .None }
 }
 
 /// Something a person should know now, once.
 pub fn Views.tell(mut v: Views) -> str { std.mem.replace(mut v.news, "") }
 
-/// The part of Settings about it.
-pub fn Views.settings(v: Views) -> str {
-    let m = arterial.view.Markup.new()
+/// The part of Settings about it, for a page that draws by itself. `settings` has the same as HTML.
+@derive(Eq, Show)
+pub struct Standing {
+    pub release: u64, pub from: str
+    /// Whether this page may ask the website. Without that, `why` says so and the rest is empty.
+    pub asks: bool, pub why: str = ""
+    /// Empty unless the running release has reached its end of support. `ended` says so, and `advice` what to do.
+    pub ended: str = "", pub advice: str = ""
+    /// Announce it when it changes.
+    pub status: str = ""
+    /// The next release that fits, and what it brings.
+    pub next: Option<(u64, str)> = .None
+    /// Something is being fetched, so neither `update-now` nor `update-check` can be pressed.
+    pub busy: bool = false, pub automatic: bool = false
+}
+
+pub fn Views.standing(v: Views) -> Standing {
     let now = v.release()
-    let from = if now == v.built_in { "It came with this page." } else { "It was loaded while this page was open." }
-    m.raw("<h3>Updates</h3><p id='view-release' data-release='$now' data-ended='${v.ended()}'>Conversations use release $now. $from</p>")
-    if !v.asks() {
-        let why = if v.on && v.kind is .Tor { "A Tor profile doesn’t check for updates, because the website would see your network address." }
+    let s = Standing { release: now, asks: v.asks(), from: if now == v.built_in { "It came with this page." } else { "It was loaded while this page was open." } }
+    if !s.asks {
+        s.why = if v.on && v.kind is .Tor { "A Tor profile doesn’t check for updates, because the website would see your network address." }
             else { "This copy of Arterial doesn’t check for updates." }
-        m.raw("<p>$why</p>")
-        return m.finish()
+        return s
     }
     let next = v.next()
     if v.ended() {
-        m.raw("<p id='view-ended'><strong>Release $now has reached its end of support.</strong> It still works, and nothing is deleted. ")
-        m.raw(if next.is_some() { "You can update here. Your messages, drafts and connections stay as they are." }
+        s.ended = "Release $now has reached its end of support."
+        let how = if next.is_some() { "You can update here. Your messages, drafts and connections stay as they are." }
             else if v.list.is_none() { "Check for updates to see what to do." }
             else if v.stuck() { "The update didn’t work in this page. Check again later, or open Arterial again when you are ready." }
-            else { "The next release needs a newer copy of this page. Finish what you are writing, then open Arterial again and unlock it. Your messages stay on this device." })
-        m.raw("</p>")
+            else { "The next release needs a newer copy of this page. Finish what you are writing, then open Arterial again and unlock it. Your messages stay on this device." }
+        s.advice = "It still works, and nothing is deleted. $how"
     }
-    m.raw("<p id='view-status' role='status'>${v.status()}</p>")
-    if next is .Some(o) {
-        m.raw("<p>Release ${o.release}: ")
-        m.text(o.news)
+    s.status = v.status()
+    if next is .Some(o) { s.next = .Some((o.release, o.news.clone())) }
+    s.busy = !(v.doing is .Idle)
+    s.automatic = v.kept.by_itself
+    s
+}
+
+pub fn Views.settings(v: Views) -> str {
+    let s = v.standing()
+    let m = arterial.view.Markup.new()
+    m.raw("<h3>Updates</h3><p id='view-release' data-release='${s.release}' data-ended='${v.ended()}'>Conversations use release ${s.release}. ${s.from}</p>")
+    if !s.asks {
+        m.raw("<p>${s.why}</p>")
+        return m.finish()
+    }
+    if !s.ended.is_empty() { m.raw("<p id='view-ended'><strong>${s.ended}</strong> ${s.advice}</p>") }
+    m.raw("<p id='view-status' role='status'>${s.status}</p>")
+    if s.next is .Some(n) {
+        m.raw("<p>Release ${n.0}: ")
+        m.text(n.1)
         m.raw("</p>")
     }
     m.raw("<div class='tools'>")
-    if next is .Some(o) && v.doing is .Idle { m.raw("<button id='update-now' class='primary' data-act='update-now'>Update to release ${o.release}</button>") }
-    let off = if v.doing is .Idle { "" } else { " disabled" }
+    if s.next is .Some(n) && !s.busy { m.raw("<button id='update-now' class='primary' data-act='update-now'>Update to release ${n.0}</button>") }
+    let off = if s.busy { " disabled" } else { "" }
     m.raw("<button id='update-check' data-act='update-check'$off>Check for updates</button>")
-    m.raw("<button id='update-auto' data-act='update-auto' aria-pressed='${v.kept.by_itself}'>Update automatically: ${if v.kept.by_itself { "on" } else { "off" }}</button></div>")
+    m.raw("<button id='update-auto' data-act='update-auto' aria-pressed='${s.automatic}'>Update automatically: ${if s.automatic { "on" } else { "off" }}</button></div>")
     m.finish()
 }
 

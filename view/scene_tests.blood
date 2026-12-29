@@ -1,0 +1,358 @@
+/// What a scene may say. Release 3 says the same in HTML and was written first, so for thousands of conversations the
+/// words and actions of both are compared. The model below has its own table of what a person can do with a message.
+/// The page's reading of a scene is checked against it, also when a release answers with something else.
+namespace arterial.view
+
+priv const STAGES: [str; 6] = ["offered", "declined", "paused", "waiting", "downloading", "ready"]
+priv const STATES: [str; 5] = ["queued", "sent", "received", "refused", "broken"]
+
+priv fn with_file(stage: str, ask: bool, state: str, mine: bool) -> Message {
+    let m = Message { id: "i1", path: "p1", mine, at_ms: 5, state: state.clone(), why: "too-large", text: "see <b>this</b> & \"that\"", author: if mine { "" } else { "Grace" } }
+    m.file = .Some(Attachment { id: "f1", key: "k1", name: "a<i>.txt", size: 1536, stage: stage.clone(), done: 1, count: 3, ask })
+    m
+}
+priv fn with_poll(closed: bool, vote: str, voters: u64, mine: bool) -> Message {
+    let who = [Voter { you: true, name: "Ada" }, Voter { you: false, name: "" }, Voter { you: false, name: "Gr'ace" }]
+    Message { id: "i2", path: "p2", mine, at_ms: 6, state: "received", poll: .Some(Poll {
+        question: "Where to?", closed, vote: vote.clone()
+        answers: [Answer { text: "North <1>", chosen: voters > 0, voters: who[..voters].to_vec() }, Answer { text: "South", chosen: false, voters: if voters == 3 { [who[2].clone()] } else { [] } }]
+    }) }
+}
+priv fn talk_of(messages: Vec<Message>, room: u64) -> Conversation {
+    Conversation {
+        at: 7, chat: true, peer: "aa", title: "gen & eral", mark: if room == 0 { "ab12" } else { "" }, messages: messages.clone()
+        newest: .Some(Newest { order: 9, mine: false, poll: room == 1, from: "Gr<ace" })
+        room: match room {
+            0 => .None
+            1 => .Some(Room { hidden: false, members: ["Ada"] })
+            _ => .Some(Room { hidden: true, members: ["Ada", "Grace"], access: .Some(3) })
+        }
+    }
+}
+
+/// The words of a page without its tags, and what its buttons do.
+priv fn from_html(html: str) -> (str, Vec<str>) {
+    let words = ""
+    let acts: Vec<str> = []
+    let parts = html.split("<")
+    let hidden = false
+    for i in 0..parts.len() {
+        if i == 0 { words.push(parts[0]); continue }
+        let end = parts[i].find(">") ?? 0
+        let tag = parts[i][..end].clone()
+        if tag == "style" || tag == "/style" { hidden = tag == "style" }
+        if !hidden { words.push(parts[i][end + 1..]) }
+        if tag.ends_with(" disabled") { continue }
+        if tag.contains("data-act='") { acts.push("${tag.split("data-act='")[1].split("'")[0]} ${tag.split("data-arg='")[1].split("'")[0]}") }
+        if tag.contains("roomAccess") { acts.push("members ${tag.split("data-room='")[1].split("'")[0]}") }
+    }
+    for (code, plain) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&amp;", "&")] { words = words.replace(code, plain) }
+    (words, acts)
+}
+
+priv fn from_buttons(c: Conversation, path: str, buttons: Vec<Button>, mut words: str, mut acts: Vec<str>) {
+    for b in buttons {
+        // In the page this one is an icon with a label.
+        if !(b.act is .Back) { words.push(b.label) }
+        if b.act is .OpenFile | .SaveFile { words.push(" a<i>.txt") }
+        if b.on { if deed(c, path, b.act) is .Some(d) { acts.push("${d.0} ${d.1}") } }
+    }
+}
+
+/// The same from a scene, in the order of the page.
+priv fn from_scene(c: Conversation, s: Scene) -> (str, Vec<str>) {
+    let words = ""
+    let acts: Vec<str> = []
+    if s.head is .Some(h) {
+        let back = h.buttons.filter({ b => b.act is .Back })
+        from_buttons(c, "", back, mut words, mut acts)
+        words.push("${h.title}${h.mark}${h.detail}")
+        if !h.names.is_empty() { words.push(" · ${std.text.join(h.names, ", ")}") }
+        from_buttons(c, "", h.buttons.filter({ b => !(b.act is .Back) }), mut words, mut acts)
+    }
+    from_buttons(c, "", s.tools, mut words, mut acts)
+    words.push(s.tally)
+    for e in s.entries {
+        if c.messages.any({ m => m.path == e.path && m.mine }) { words.push("You: ") }
+        for p in e.parts {
+            match p {
+                .Words { role: _, text } => words.push(text)
+                .Time => {}
+                .File { name, size, note, buttons } => { words.push("$name$size$note"); from_buttons(c, e.path, buttons, mut words, mut acts) }
+                .Choice { button, share: _, count, voters } => {
+                    from_buttons(c, e.path, [button.clone()], mut words, mut acts)
+                    words.push("$count ${if count == 1 { "vote" } else { "votes" }}${std.text.join(voters, ", ")}")
+                }
+            }
+        }
+    }
+    words.push(s.empty)
+    (words, acts)
+}
+
+priv fn drawn(r: Ten, c: Conversation) -> Option<Scene> {
+    Scene.read(r.draw(THREAD, c), c, std.json.encode(c).len())
+}
+
+priv fn agree(ten: Ten, three: Three, c: Conversation) -> bool {
+    let .Some(s) = drawn(ten, c) else { return false }
+    from_scene(c, s) == from_html(three.draw(THREAD, c))
+}
+
+test "a scene has the words and actions of the page in HTML, for every kind of message" {
+    let cases: u64 = 0
+    for pick in ["all", "files", "polls", "links"] {
+        let ten: Ten = Release.fresh()
+        let three: Three = Release.fresh()
+        ten.opened(7, 1)
+        three.opened(7, 1)
+        ten.act(7, "aa/$pick")
+        three.act(7, "aa/$pick")
+        for room in 0..3u64 {
+            assert agree(ten, three, talk_of([], room))
+            for mine in [false, true] {
+                for stage in STAGES { for state in STATES { for ask in [false, true] {
+                    let c = talk_of([with_file(stage, ask, state, mine), with_poll(ask, "", 0, mine)], room)
+                    assert agree(ten, three, c)
+                    cases += 1
+                } } }
+                for vote in ["", "queued", "refused", "sent"] { for voters in 0..4u64 { for closed in [false, true] {
+                    assert agree(ten, three, talk_of([with_poll(closed, vote, voters, mine)], room))
+                    cases += 1
+                } } }
+            }
+        }
+        for c in [Conversation { at: 7 }, Conversation { at: 7, chat: true }] { assert agree(ten, three, c) }
+    }
+    assert cases == 4 * 3 * 2 * (60 + 32)
+    // The comparison notices one word and one action.
+    let ten: Ten = Release.fresh()
+    let c = talk_of([with_file("ready", false, "sent", false)], 0)
+    let .Some(s) = drawn(ten, c) else { assert false; return }
+    let html = Release.fresh<Three>().draw(THREAD, c)
+    assert from_scene(c, s) == from_html(html)
+    assert from_scene(c, s) != from_html(html.replace("2 KB", "3 KB")) && from_scene(c, s) != from_html(html.replace("KB", "KB "))
+    assert from_scene(c, s) != from_html(html.replace("'files-open'", "'files-take'"))
+}
+
+/// One message with a file and one with a poll. `offers` has a bit for each thing a person can do now.
+@derive(Copy, Eq, Hash, Show)
+priv struct Sight { stage: u64 = 0, ask: bool = false, broken: bool = false, closed: bool = false, only: u64 = 0, offers: u32 = 0, refused: bool = false }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Turn { Stage(u64), Ask, Break, Close, Choose(u64), Answer(u64) }
+
+priv const OPEN: u32 = 1
+priv const SAVE: u32 = 2
+priv const TAKE: u32 = 4
+priv const DECLINE: u32 = 8
+priv const VOTE: u32 = 16
+/// For each stage in STAGES. Only someone who was asked can decline.
+priv const CAN: [u32; 6] = [12, 4, 4, 0, 0, 3]
+
+@derive(Copy)
+priv struct Seeing {}
+impl verify.Named<Turn> for Seeing { fn action_name(_m: Self, a: Turn) -> str { "$a" } }
+priv fn Sight.told(s: Sight) -> Sight {
+    let file: u32 = if s.broken || s.only == 2 { 0 } else if s.ask { CAN[s.stage] } else { CAN[s.stage] & 7 }
+    let vote: u32 = if s.closed || s.only == 1 { 0 } else { VOTE }
+    Sight { offers: file | vote, refused: false, ..s }
+}
+impl verify.Model<Sight, Turn> for Seeing {
+    fn init(_m: Self, mut out: Vec<Sight>) { out.push(Sight {}.told()) }
+    fn actions(_m: Self, _s: Sight, mut out: Vec<Turn>) {
+        for i in 0..6u64 { out.push(.Stage(i)) }
+        for a in [Turn.Ask, .Break, .Close] { out.push(a) }
+        for i in 0..3u64 { out.push(.Choose(i)) }
+        for i in 0..SPOILS { out.push(.Answer(i)) }
+    }
+    fn step(_m: Self, s: Sight, a: Turn) -> Option<Sight> {
+        let n = s
+        match a {
+            .Stage(i) => n.stage = i
+            .Ask => n.ask = !s.ask
+            .Break => n.broken = !s.broken
+            .Close => n.closed = !s.closed
+            .Choose(i) => n.only = i
+            // Nothing of such an answer is shown.
+            .Answer(_) => return .Some(Sight { refused: true, offers: 0, ..s })
+        }
+        .Some(n.told())
+    }
+}
+
+priv const PICKED: [str; 3] = ["all", "files", "polls"]
+
+/// Answers that no page may show, made from one that it may.
+priv const SPOILS: u64 = 12
+priv fn bare() -> Head { Head { title: "", mark: "", detail: "", names: [], buttons: [] } }
+priv fn tool(label: str, act: Act) -> str {
+    std.json.encode(Scene { head: .Some(bare()), tools: [Button { label: label.clone(), act: act.clone() }] })
+}
+priv fn part(path: str, act: Act) -> str {
+    std.json.encode(Scene { head: .Some(bare()), entries: [Entry { path: path.clone(), parts: [.File { name: "", size: "", note: "", buttons: [Button { label: "x", act: act.clone() }] }] }] })
+}
+priv fn spoiled(how: u64, c: Conversation, real: str) -> str {
+    match how {
+        0 => ""
+        1 => Release.fresh<Three>().draw(THREAD, c)
+        2 => real[..real.len() - 1].clone()
+        // An id of its own, a message that is not here, a choice that is no word, and an act without its message.
+        3 => tool("x", .Choose("aa/../<b>"))
+        4 => part("p9", .Vote(0))
+        5 => tool("x", .Vote(0))
+        6 => tool("x", .OpenFile)
+        // The first message has no poll, and the second no third answer and no file.
+        7 => part("p1", .Vote(0))
+        8 => part("p2", .Vote(2))
+        9 => part("p2", .OpenFile)
+        10 => std.json.encode(Scene { empty: "No head" })
+        _ => tool("", .Back)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Miss { Nothing, TakesAnyAnswer, TrustsOldButtons }
+
+priv struct Looking { release: Ten, now: Sight, miss: Miss, before: Option<Scene>, answer: Option<u64> }
+
+priv fn Looking.talk(t: Looking) -> Conversation {
+    talk_of([with_file(STAGES[t.now.stage], t.now.ask, if t.now.broken { "broken" } else { "received" }, false), with_poll(t.now.closed, "", 0, false)], 2)
+}
+
+impl verify.Sut<Sight, Turn> for Looking {
+    fn reset(mut t: Self) { t.release = Release.fresh(); t.release.opened(7, 1); t.now = Sight {}; t.before = .None; t.answer = .None }
+    fn apply(mut t: Self, a: Turn) fails { verify.Refused } {
+        t.before = drawn(t.release, t.talk())
+        t.answer = .None
+        match a {
+            .Stage(i) => t.now.stage = i
+            .Ask => t.now.ask = !t.now.ask
+            .Break => t.now.broken = !t.now.broken
+            .Close => t.now.closed = !t.now.closed
+            .Choose(i) => {
+                t.now.only = i
+                let .Some(d) = deed(t.talk(), "", .Choose(PICKED[i].clone())) else { fail verify.Refused {} }
+                t.release.act(7, d.1)
+            }
+            .Answer(i) => t.answer = .Some(i)
+        }
+    }
+    /// Read from the buttons that work. The rest is what the test itself set.
+    fn observe(t: Self) -> Sight {
+        let c = t.talk()
+        let real = t.release.draw(THREAD, c)
+        let text = if t.answer is .Some(i) { spoiled(i, c, real) } else { real }
+        let read = if t.miss is .TakesAnyAnswer { (try std.json.decode<Scene>(text)).ok() } else { Scene.read(text, c, std.json.encode(c).len()) }
+        if t.miss is .TrustsOldButtons && t.answer.is_none() && t.before.is_some() { read = t.before.clone() }
+        let seen = Sight { offers: 0, refused: read.is_none(), ..t.now }
+        let .Some(s) = read else { return seen }
+        for e in s.entries {
+            for p in e.parts {
+                let buttons: Vec<Button> = match p { .File { name: _, size: _, note: _, buttons } => buttons.clone(), .Choice { button, share: _, count: _, voters: _ } => [button.clone()], _ => [] }
+                for b in buttons {
+                    if !b.on { continue }
+                    seen.offers = seen.offers | match b.act { .OpenFile => OPEN, .SaveFile => SAVE, .TakeFile => TAKE, .DeclineFile => DECLINE, .Vote(_) => VOTE, _ => 64 }
+                }
+            }
+        }
+        seen
+    }
+}
+
+test "a page offers what can be done with each message, and shows no answer that says otherwise" {
+    let spec = verify.spec<Seeing, Sight, Turn>(Seeing {})
+    let space = spec.explore(.{ name: "scenes", deadlock: false })
+    let t = Looking { release: Release.fresh(), now: Sight {}, miss: .Nothing, before: .None, answer: .None }
+    spec.try_conform(space, mut t, .{ name: "real scenes" }).assert_proved()
+    for (what, miss) in [("any answer is shown", Miss.TakesAnyAnswer), ("buttons from before are kept", .TrustsOldButtons)] {
+        t.miss = miss
+        verify.breaks(what, spec.try_conform(space, mut t, .{ name: "broken page" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "every spoiled answer is refused, and pressing an old button does nothing" {
+    let r: Ten = Release.fresh()
+    let c = talk_of([with_file("ready", false, "sent", false), with_poll(false, "", 0, false)], 2)
+    let size = std.json.encode(c).len()
+    let real = r.draw(THREAD, c)
+    assert Scene.read(real, c, size).is_some()
+    for how in 0..SPOILS { assert Scene.read(spoiled(how, c, real), c, size).is_none() }
+    let .Some(s) = Scene.read(real, c, size) else { assert false; return }
+    // Twice, in another order, and about another conversation.
+    let twice = Scene.read(std.json.encode(Scene { entries: [s.entries[0].clone(), s.entries[0].clone()], ..s.clone() }), c, size)
+    let turned = Scene.read(std.json.encode(Scene { entries: [s.entries[1].clone(), s.entries[0].clone()], ..s.clone() }), c, size)
+    assert twice.is_none() && turned.is_none()
+    assert Scene.read(real, Conversation { at: 7 }, size).is_none() && Scene.read(real, talk_of([], 0), size).is_none()
+    // An act that this page does not know, too much text, and more depth than any scene has.
+    assert Scene.read(real.replace("OpenFile", "RunFile"), c, size).is_none() && real.contains("OpenFile")
+    let long = std.json.encode(Scene { empty: "x".repeat(most_scene(size)), ..s.clone() })
+    assert Scene.read(long, c, size).is_none() && Scene.read(long, c, 2 * size).is_some()
+    let deep = "[".repeat(16000)
+    for text in [deep.clone(), "{\"tools\":$deep", "{\"unknown\":$deep"] { assert Scene.read(text, c, size).is_none() }
+    // The file has gone and the poll has ended since the buttons were drawn.
+    let later = talk_of([with_file("declined", false, "sent", false), with_poll(true, "", 0, false)], 1)
+    for (path, act) in [("p1", Act.OpenFile), ("p1", .SaveFile), ("p1", .DeclineFile), ("p2", .Vote(0)), ("", .Members), ("p9", .TakeFile)] {
+        assert deed(later, path, act).is_none()
+    }
+    assert deed(later, "p1", .TakeFile) == .Some(("files-take", "k1")) && deed(c, "p2", .Vote(1)) == .Some(("vote", "p2/1"))
+}
+
+test "the newest message is spoken once it is new, and no release can speak of another" {
+    let r: Ten = Release.fresh()
+    let c = talk_of([], 1)
+    assert r.draw(ANNOUNCE, c).is_empty() && Spoken.read("", c) == .Some(.None)
+    r.opened(7, 9)
+    assert Spoken.read(r.draw(ANNOUNCE, c), c) == .Some(.Some(Spoken { order: 9, text: "New poll from \u{2068}Gr<ace\u{2069}" }))
+    r = Release.fresh()
+    r.opened(7, 10)
+    assert r.draw(ANNOUNCE, c).is_empty()
+    for bad in [Spoken { order: 8, text: "New message" }, Spoken { order: 9, text: "" }, Spoken { order: 9, text: "x".repeat(2000) }] {
+        assert Spoken.read(std.json.encode(bad), c).is_none()
+    }
+    let mine = Conversation { newest: .Some(Newest { order: 9, mine: true, poll: false, from: "Ada" }), ..c.clone() }
+    assert Spoken.read(std.json.encode(Spoken { order: 9, text: "New message" }), mine).is_none()
+    // A name cannot turn around the words beside it.
+    assert isolated("a\u{2069}\u{202e}b") == "\u{2068}ab\u{2069}"
+}
+
+test "no conversation makes a scene that is too long to be read" {
+    let r: Ten = Release.fresh()
+    let short = Message { id: "", path: "", mine: false, at_ms: 0, state: "" }
+    let voter = Voter { you: false, name: "" }
+    let answer = Answer { text: "", chosen: false, voters: [] }
+    let poll = Poll { question: "", answers: [answer.clone(), answer.clone(), answer.clone(), answer.clone(), answer.clone(), answer.clone()], closed: false }
+    let full = Poll { answers: [Answer { voters: [voter.clone(), voter.clone(), voter.clone(), voter.clone()], ..answer.clone() }, answer.clone()], ..poll.clone() }
+    let file = Attachment { id: "", key: "", name: "", size: 0, stage: "ready" }
+    let escaped = "\u{1}\"\\\n<é".repeat(200)
+    let kinds = [
+        short.clone(), Message { state: "refused", ..short.clone() }, Message { poll: .Some(poll), ..short.clone() }, Message { poll: .Some(full), ..short.clone() }
+        Message { file: .Some(file.clone()), ..short.clone() }, Message { file: .Some(Attachment { stage: "offered", ask: true, ..file.clone() }), ..short.clone() }
+        Message { file: .Some(Attachment { name: escaped.clone(), ..file.clone() }), ..short.clone() }, Message { text: escaped.clone(), ..short.clone() }
+        Message { poll: .Some(Poll { question: "", closed: false, answers: [Answer { text: escaped.clone(), voters: [Voter { you: false, name: escaped.clone() }], ..answer.clone() }] }), ..short.clone() }
+    ]
+    for kind in kinds {
+        let c = Conversation { at: 0, chat: true, peer: "a" }
+        for i in 0..500u64 { c.messages.push(Message { path: "$i", ..kind.clone() }) }
+        let size = std.json.encode(c).len()
+        let text = r.draw(THREAD, c)
+        assert text.len() * 2 < most_scene(size)
+        assert Scene.read(text, c, size).is_some()
+    }
+}
+
+test "release 10 keeps its state, and takes none from the releases for HTML" {
+    let r: Ten = Release.fresh()
+    r.opened(7, 4)
+    r.act(7, "aa/links")
+    let again: Option<Ten> = Release.take(10, r.save())
+    assert again == .Some(r.clone())
+    for form in [0u64, 1, 2, 3, 11] { let refused: Option<Ten> = Release.take(form, r.save()); assert refused.is_none() }
+    let damaged: Option<Ten> = Release.take(10, r.save().replace("links", "nonsense"))
+    assert damaged.is_none()
+    let back: Option<Three> = Release.take(10, r.save())
+    assert back.is_none()
+    for (release, interface) in [(Release.about<One>(), 1u64), (Release.about<Two>(), 1), (Release.about<Three>(), 1), (Release.about<Ten>(), 2)] {
+        assert release.interface == interface && (interface == 2) == (release.release >= 10) && (interface == 2) == (release.reads >= 10)
+    }
+}

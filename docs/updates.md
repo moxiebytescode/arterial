@@ -18,7 +18,7 @@ A tab opened before this feature existed has nothing that could load a release. 
 
 ## How a release takes over
 
-A release is a Wasm module built from [`view/`](../view). It imports nothing. The page gives it a description of the open conversation and gets HTML back, so it holds no key, profile or connection. As in Erlang, the old and the new code are loaded together, and calls move over.
+A release is a Wasm module built from [`view/`](../view). It imports nothing. The page gives it a description of the open conversation and gets HTML back, or a scene for a page that draws by itself. So it holds no key, profile or connection. As in Erlang, the old and the new code are loaded together, and calls move over.
 
 1. The page fetches `releases.txt` and checks its Ed25519 signature against the key it was built with.
 2. It picks the newest release that fits, fetches it and compares its size and SHA-256 with the list.
@@ -41,7 +41,11 @@ After a reload the page starts with the release built into it and loads the late
 | Revision | The list. It rises with every list, and a page refuses a lower one than it has seen, also after a restart |
 | Floor | The oldest release still supported |
 
-The repository has three releases. Release 1 is built into every page. Release 2 filters a community’s conversations by files or polls. Release 3 adds links and remembers the filter for each conversation. Opening a notification sets the filter back to **All**, so it cannot hide what the notification was about.
+The repository has three releases for pages that show HTML, and one for pages that draw scenes. Release 1 is built into every page that shows HTML. Release 2 filters a community’s conversations by files or polls. Release 3 adds links and remembers the filter for each conversation. Opening a notification sets the filter back to **All**, so it cannot hide what the notification was about.
+
+**Two kinds of pages.** Interface 1 answers with HTML. Interface 2 is for the desktop that draws on a canvas, and answers with a *scene*: text, and buttons from a fixed set of actions, as JSON ([`view/scene.blood`](../view/scene.blood)). A scene has no markup, address, colour or position. A button names no person, file or message. It belongs to the message it stands in, and the page looks up the rest. The page refuses a scene that is too long for its conversation, nests too deep, names a message that is not there, or offers what cannot be done. For the page, a release with such an answer has stopped, so it does not take over, or the one before it returns.
+
+One signed list serves both kinds. A page only ever loads releases of its own interface, and pages from before scenes read such a list as they always did. Releases for HTML have the numbers and forms below 10, and those with scenes start at 10. A list needs the newest number and the highest interface first, so the gap leaves room for later fixes in HTML. Release 10 is built into the page that draws scenes, says what release 3 says, and takes no state from the others.
 
 **Migrations.** Each release contains the ordered steps from every form it reads. Release 3 takes form 1 to form 2 to form 3. The original state stays with the running release until the new one has proved that it works, so an interrupted migration starts again from the original. A state that a release cannot read is refused before anything changes.
 
@@ -55,13 +59,14 @@ The repository has three releases. Release 1 is built into every page. Release 2
 | A list in another format, or older than one seen before | Ignored |
 | Bytes that are not the signed ones | Thrown away. Tried again at the next check |
 | A release that does not start, or fails with the state or the open conversation | Left out in this page. **Check for updates** tries it again |
+| A scene that the page may not show | Counts as a release that stopped |
 | Another interface, or no steps from the state in use | Never fetched. A new page is needed |
 
 ## Privacy and trust
 
 - **Tor profiles never ask.** The website would see the person’s network address. A page with a Tor network and a website asks only for a Standard profile.
 - A check tells the website the network address and the time. It sends no cookie, account or referrer. A browser may add the address of the page’s own site.
-- The signer decides what conversations look like. A bad release can show wrong text or buttons. It cannot read keys or connect, and the page’s policy stops images, forms and requests in what it draws. It could still draw a link or a redirect that carries the open conversation to another site. Protect the key like the page itself.
+- The signer decides what conversations look like. A bad release can show wrong text or buttons. It cannot read keys or connect, and the page’s policy stops images, forms and requests in what it draws. In HTML it could still draw a link or a redirect that carries the open conversation to another site. A scene cannot. Protect the key like the page itself.
 - A release that loops forever freezes the page, because it runs in the page’s main thread. Opening the page again starts with the built-in release. The page may then load the bad one again, so publish a list without it at once.
 - The website can hold back a new list. A page cannot tell that from having no news.
 - Ed25519 is not post-quantum.
@@ -92,7 +97,7 @@ The address must start with `https://` and end with `/`. It becomes part of the 
 web/release FOLDER/updates /secure/release-key.pem REVISION FLOOR 3 "Show only files, polls or links."
 ```
 
-It builds the releases, signs the list, and writes `releases.txt` and one `view-SHA256.wasm` for each release. Name several releases, newest first, if some pages need one in between. Two clean builds of one commit on Linux x86-64 were the same byte for byte. Before publishing, build again on a second machine and compare the hashes in the list.
+It builds the releases, signs the list, and writes `releases.txt` and one `view-SHA256.wasm` for each release. Name several releases, newest first, if some pages need one in between. If there are pages of both kinds, name the newest release for each: `10 "…" 3 "…"`. A page whose kind is missing keeps the release it has. Two clean builds of one commit on Linux x86-64 were the same byte for byte. Before publishing, build again on a second machine and compare the hashes in the list.
 
 **Publish the folder.** The names of the releases contain their hashes, so they never change and can be cached forever. Do not cache `releases.txt` for long. GitHub Pages may serve the old one for about ten minutes, which is harmless. Add new releases before or together with the list. Keep the files of earlier lists for some days.
 

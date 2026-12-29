@@ -1,0 +1,156 @@
+/// Interface 2: a release answers with what to show, and the page draws it. A scene is text and buttons, as JSON.
+/// It has no markup, address, colour or position, so there is nothing in it that a page could run or load.
+///
+/// A release and the page can have different ages. A change to these types, or to conversation.blood, needs a new number.
+namespace arterial.view
+
+pub const SCENES: u64 = 2
+
+/// The pane THREAD.
+@derive(Eq, Show, std.Json)
+pub struct Scene {
+    pub head: Option<Head> = .None
+    /// Stay in reach while the messages scroll. `tally` belongs beside them.
+    pub tools: Vec<Button> = []
+    pub tally: str = ""
+    /// The messages to show, in the order of the conversation. Some can be missing, and none comes twice.
+    pub entries: Vec<Entry> = []
+    /// What to say instead of messages.
+    pub empty: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Head { pub title: str, pub mark: str, pub detail: str, pub names: Vec<str>, pub buttons: Vec<Button> }
+
+/// `path` is that of the message. The page knows who wrote it and says so to a screen reader.
+@derive(Eq, Show, std.Json)
+pub struct Entry { pub path: str, pub parts: Vec<Part> }
+
+@derive(Eq, Show, std.Json)
+pub enum Part {
+    Words { role: Role, text: str }
+    /// The time of the message goes here, as the page writes times.
+    Time
+    File { name: str, size: str, note: str, buttons: Vec<Button> }
+    /// One answer of a poll. `share` is out of a hundred.
+    Choice { button: Button, share: u64, count: u64, voters: Vec<str> }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Role { Author, Text, Question, Note, State }
+
+/// `name` is what a screen reader says, if that is more than `label`. `pressed` is for buttons that stay down.
+/// A button that is not `on` is drawn and does nothing.
+@derive(Eq, Show, std.Json)
+pub struct Button { pub label: str, pub name: str = "", pub act: Act, pub pressed: Option<bool> = .None, pub on: bool = true }
+
+/// All that a release can offer. None of it names a person, file or message: an act belongs to the message it stands in,
+/// and the page looks up the rest itself.
+@derive(Eq, Show, std.Json)
+pub enum Act { Back, Members, Choose(str), Vote(u64), OpenFile, SaveFile, TakeFile, DeclineFile }
+
+/// The pane ANNOUNCE. A new `order` is a new message, even with the same words. No answer means silence.
+@derive(Eq, Show, std.Json)
+pub struct Spoken { pub order: u64, pub text: str }
+
+/// A release may answer with this much for a description of `model` bytes. A real one needs less than half.
+pub fn most_scene(model: u64) -> u64 { 16384 + 8 * model }
+
+/// What a page may draw, or nothing. `model` is the length of `c` as the release read it.
+pub fn Scene.read(answer: str, c: Conversation, model: u64) -> Option<Scene> {
+    if answer.len() > most_scene(model) || !shallow(answer) { return .None }
+    let s = (try std.json.decode<Scene>(answer)).ok()?
+    if s.holds(c) { .Some(s) } else { .None }
+}
+
+/// `.Some(.None)` is silence, and `.None` an answer that no page may speak.
+pub fn Spoken.read(answer: str, c: Conversation) -> Option<Option<Spoken>> {
+    if answer.is_empty() { return .Some(.None) }
+    let last = c.newest.clone()?
+    if last.mine || answer.len() > 1024 + 8 * last.from.len() || !shallow(answer) { return .None }
+    let s = (try std.json.decode<Spoken>(answer)).ok()?
+    if s.order != last.order || s.text.is_empty() { return .None }
+    .Some(.Some(s))
+}
+
+/// These types nest a few levels. Whatever nests deeper is not read, because reading could then use up the stack.
+priv fn shallow(json: str) -> bool {
+    let depth: u64 = 0
+    let quoted = false
+    let skip = false
+    for at in 0..json.len() {
+        let b = json.byte(at)
+        if skip { skip = false; continue }
+        if quoted {
+            if b == '\\' { skip = true } else if b == '"' { quoted = false }
+            continue
+        }
+        if b == '"' { quoted = true }
+        else if b == '{' || b == '[' { depth += 1; if depth > 16 { return false } }
+        else if (b == '}' || b == ']') && depth > 0 { depth -= 1 }
+    }
+    true
+}
+
+/// Whether everything in it is about this conversation and can be done now.
+priv fn Scene.holds(s: Scene, c: Conversation) -> bool {
+    if !c.chat || c.peer.is_empty() {
+        if s.head.is_some() || !s.tools.is_empty() || !s.entries.is_empty() { return false }
+        return c.chat || s.empty.is_empty()
+    }
+    let .Some(h) = s.head else { return false }
+    if !h.buttons.all({ b => b.usable(on_page(c, b.act)) }) || !s.tools.all({ b => b.usable(on_page(c, b.act)) }) { return false }
+    let at: u64 = 0
+    for e in s.entries {
+        while at < c.messages.len() && c.messages[at].path != e.path { at += 1 }
+        if at == c.messages.len() { return false }
+        for p in e.parts {
+            let good = match p {
+                .File { name: _, size: _, note: _, buttons } => buttons.all({ b => b.usable(on_message(c.messages[at], b.act)) })
+                .Choice { button, share, count: _, voters: _ } => share <= 100 && button.act is .Vote(_) && (!button.on || on_message(c.messages[at], button.act).is_some())
+                .Words { .. } | .Time => true
+            }
+            if !good { return false }
+        }
+        at += 1
+    }
+    true
+}
+
+priv fn Button.usable(b: Button, does: Option<(str, str)>) -> bool { !b.label.is_empty() && (!b.on || does.is_some()) }
+
+/// What pressing a button means to the page: a `data-act` and `data-arg` as in render.blood. `path` is that of the message
+/// it stands in, or empty. Nothing if that cannot be done now, because the conversation may have changed since.
+pub fn deed(c: Conversation, path: str, act: Act) -> Option<(str, str)> {
+    if path.is_empty() { return on_page(c, act) }
+    on_message(c.messages.find({ m => m.path == path })?, act)
+}
+
+priv fn on_page(c: Conversation, act: Act) -> Option<(str, str)> {
+    match act {
+        .Back => .Some(("show", "contacts"))
+        .Members => if c.room is .Some(r) && r.access.is_some() { .Some(("members", c.peer.clone())) } else { .None }
+        .Choose(what) => {
+            let plain = !what.is_empty() && what.len() <= 32 && std.bytes.of_str(what).all({ b => b >= 'a' && b <= 'z' || b == '-' })
+            if plain { .Some(("view", "${c.peer}/$what")) } else { .None }
+        }
+        .Vote(_) | .OpenFile | .SaveFile | .TakeFile | .DeclineFile => .None
+    }
+}
+
+priv fn on_message(m: Message, act: Act) -> Option<(str, str)> {
+    if act is .Vote(i) {
+        return if m.poll is .Some(p) && !p.closed && i < p.answers.len() { .Some(("vote", "${m.path}/$i")) } else { .None }
+    }
+    let f = m.file.clone()?
+    if m.state == "broken" { return .None }
+    let ready = f.stage == "ready"
+    let rests = f.stage == "offered" || f.stage == "declined" || f.stage == "paused"
+    match act {
+        .OpenFile if ready => .Some(("files-open", f.key.clone()))
+        .SaveFile if ready => .Some(("save", m.path.clone()))
+        .TakeFile if rests => .Some(("files-take", f.key.clone()))
+        .DeclineFile if f.ask && f.stage == "offered" => .Some(("files-decline", f.key.clone()))
+        _ => .None
+    }
+}

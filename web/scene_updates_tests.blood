@@ -1,0 +1,250 @@
+/// Pages that show HTML and pages that draw scenes read the same signed lists. The model says which release each of
+/// them runs, what it fetches and whether the conversation is on screen. It has its own table of what is on each list.
+/// The implementation side runs the real rules, lists and releases. Starting a module is a stand-in.
+namespace arterial.web
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Say { Right, Nothing, Html, Other, Deep }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum SceneAct {
+    Check, Hears(u64)
+    /// The release that was fetched starts, and draws like this.
+    Starts(Say)
+    /// The running one draws like this from now on.
+    Turns(Say)
+}
+
+/// `waits` is 0 for nothing, 1 for a list, and otherwise the release that is fetched.
+@derive(Copy, Eq, Hash, Show)
+priv struct OnScreen { running: u64, older: u64 = 0, list: Option<u64> = .None, failed: u32 = 0, waits: u64 = 0, shown: bool = true }
+
+/// What a page for HTML and a page for scenes find on each list, newest first. 0 is nothing.
+priv const FOR_HTML: [[u64; 2]; 4] = [[3, 2], [3, 0], [3, 2], [3, 0]]
+priv const FOR_SCENES: [[u64; 2]; 4] = [[0, 0], [11, 0], [12, 11], [0, 0]]
+
+/// As the publisher signs them. Release 13 needs a page that nobody has yet.
+priv fn mixed(i: u64) -> ReleaseList {
+    let three = made(3, 1, 3)
+    let two = made(2, 1, 2)
+    let offers: Vec<Offer> = match i {
+        0 => [three, two]
+        1 => [scenic(11), three]
+        2 => [scenic(12), scenic(11), three, two]
+        _ => [Offer { interface: 3, ..made(13, 1, 13) }, three]
+    }
+    ReleaseList { revision: i + 1, floor: 1, offers }
+}
+
+@derive(Copy)
+priv struct Kinds { scenes: bool }
+impl verify.Named<SceneAct> for Kinds { fn action_name(_m: Self, a: SceneAct) -> str { "$a" } }
+
+priv fn Kinds.go(m: Kinds, mut s: OnScreen) {
+    s.waits = 0
+    let .Some(l) = s.list else { return }
+    for release in if m.scenes { FOR_SCENES[l] } else { FOR_HTML[l] } {
+        if release > s.running && s.failed & (1u32 << release.to_u32()) == 0 { s.waits = release; return }
+    }
+}
+/// HTML is right only for a page that shows it. That page cannot tell one text from another.
+priv fn Kinds.good(m: Kinds, say: Say) -> bool { if m.scenes { say is .Right } else { !(say is .Nothing) } }
+
+impl verify.Model<OnScreen, SceneAct> for Kinds {
+    fn init(m: Self, mut out: Vec<OnScreen>) { out.push(OnScreen { running: if m.scenes { 10 } else { 1 } }) }
+    fn actions(m: Self, s: OnScreen, mut out: Vec<SceneAct>) {
+        if s.waits == 0 { out.push(.Check) }
+        if s.waits == 1 { for i in 0..4u64 { out.push(.Hears(i)) } }
+        for say in [Say.Right, .Nothing, .Html, .Other, .Deep] {
+            if !m.scenes && !(say is .Right | .Nothing) { continue }
+            if s.waits > 1 { out.push(.Starts(say)) }
+            if s.older > 0 && !(say is .Right) { out.push(.Turns(say)) }
+        }
+    }
+    fn step(m: Self, s: OnScreen, a: SceneAct) -> Option<OnScreen> {
+        let n = s
+        match a {
+            .Check => { n.waits = 1; n.failed = 0 }
+            .Hears(i) => {
+                n.waits = 0
+                if i >= (s.list ?? 0u64) { n.list = .Some(i); m.go(mut n) }
+            }
+            .Starts(say) => {
+                if m.good(say) { n.older = s.running; n.running = s.waits } else { n.failed = s.failed | (1u32 << s.waits.to_u32()) }
+                m.go(mut n)
+            }
+            .Turns(_) => { n.failed = s.failed | (1u32 << s.running.to_u32()); n.running = s.older; n.older = 0 }
+        }
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum SceneSlip { Nothing, ForgetsKinds, StartsUnread, ShowsUnread }
+
+priv struct ScenePage { at: u64, views: Views, scenes: bool, slip: SceneSlip, asked: u64, now: u64, seen: bool }
+
+priv fn opened_views(at: u64, scenes: bool) -> Views {
+    let slot = begin(at, if scenes { 10 } else { 1 })
+    let speaks = if scenes { arterial.view.SCENES } else { arterial.view.INTERFACE }
+    provide { Modules.InSlots(at) } {
+        let known = arterial.view.About { release: 0, interface: speaks, reads: 1, writes: 1 }
+        let v = Views.start(slot, true, speaks) ?? Views { on: false, running: Loaded { slot, about: known }, built_in: 0 }
+        v.opened(7, OPENED, false)
+        v
+    }
+}
+priv fn ScenePage.new(scenes: bool, slip: SceneSlip) -> ScenePage {
+    let at = std.hot.box_new<ViewSlots>(ViewSlots { about: [], live: [], slip: .Nothing })
+    ScenePage { at, views: opened_views(at, scenes), scenes, slip, asked: 0, now: 1_000_000, seen: true }
+}
+priv fn ScenePage.went(mut t: ScenePage, f: Option<UpdateFetch>) {
+    match f {
+        .Some(.List(_)) => t.asked = 1
+        .Some(.Module { attempt: _, name, size: _ }) => {
+            t.asked = 99
+            for release in 2..14u64 { if name == made(release, 1, 1).file() { t.asked = release } }
+        }
+        .None => {}
+    }
+}
+priv fn talk_on_screen() -> arterial.view.Conversation {
+    (try std.json.decode<arterial.view.Conversation>(screen())).ok() ?? arterial.view.Conversation { at: 0 }
+}
+priv fn says(at: u64, say: Say, scenes: bool) {
+    let c = talk_on_screen()
+    let text = match say {
+        .Html => arterial.view.Release.fresh<arterial.view.Three>().draw(arterial.view.THREAD, c)
+        // A good scene about another conversation.
+        .Other => arterial.view.Release.fresh<arterial.view.Ten>().draw(arterial.view.THREAD, arterial.view.Conversation {
+            messages: [arterial.view.Message { path: "elsewhere", ..c.messages[0].clone() }], ..c.clone()
+        })
+        .Deep => "[".repeat(9000)
+        _ => ""
+    }
+    std.hot.with_box_mut<ViewSlots, ()>(at, { mut w =>
+        w.says = text.clone()
+        if say is .Nothing && !scenes { w.live[w.about.len() - 1] = .None }
+        if say is .Nothing && scenes { w.says = " " }
+    })
+}
+
+/// What a person has in front of them.
+priv fn ScenePage.look(mut t: ScenePage) -> bool {
+    let c = talk_on_screen()
+    provide { Modules.InSlots(t.at) } {
+        let html = t.views.draw(arterial.view.THREAD, screen())
+        if !t.scenes { return html.contains("data-id='words'") && t.views.scene(c).is_none() && t.views.spoken(c).is_none() }
+        // HTML from a page for scenes would carry a person's words as they are.
+        if html != "<p class='empty'>$CANNOT_SHOW</p>" { return false }
+        let heard = t.views.spoken(c) == .Some(arterial.view.Spoken { order: OPENED, text: "New message from \u{2068}Grace\u{2069}" })
+        t.views.scene(c) is .Some(s) && s.entries.len() == 2 && heard
+    }
+}
+
+impl verify.Sut<OnScreen, SceneAct> for ScenePage {
+    fn reset(mut t: Self) {
+        std.hot.with_box_mut<ViewSlots, ()>(t.at, { mut w => w.about = []; w.live = []; w.says = "" })
+        t.views = opened_views(t.at, t.scenes)
+        t.asked = 0
+        t.seen = t.look()
+    }
+    fn apply(mut t: Self, a: SceneAct) fails { verify.Refused } {
+        t.now += 1000
+        let attempt = t.views.attempt
+        let was = t.asked
+        let speaks = t.views.speaks
+        provide { Modules.InSlots(t.at) } {
+            match a {
+                .Check => t.went(t.views.press("check", t.now))
+                .Hears(i) => {
+                    t.asked = 0
+                    let text = mixed(i).text()
+                    if t.slip is .ForgetsKinds { text = text.replace("interface 3", "interface 1") }
+                    t.went(t.views.heard(attempt, .Signed, text))
+                }
+                .Starts(say) => {
+                    t.asked = 0
+                    if !t.views.fits(attempt, bytes_of(was)) { fail verify.Refused {} }
+                    std.hot.with_box_mut<ViewSlots, ()>(t.at, { mut w => w.says = "" })
+                    let slot = begin(t.at, was)
+                    if !(say is .Right) { says(t.at, say, t.scenes) }
+                    if t.slip is .StartsUnread { t.views.speaks = arterial.view.INTERFACE }
+                    let more = t.views.started(attempt, slot, screen())
+                    t.views.speaks = speaks
+                    std.hot.with_box_mut<ViewSlots, ()>(t.at, { mut w => w.says = "" })
+                    t.went(more)
+                }
+                .Turns(say) => {
+                    // Only the running slot says it. The newest may be one that failed and stopped.
+                    let slot = t.views.running.slot.to_u64()
+                    std.hot.with_box_mut<ViewSlots, ()>(t.at, { mut w =>
+                        while w.about.len() > slot { let _ = try w.about.pop(); let _ = try w.live.pop() }
+                    })
+                    says(t.at, say, t.scenes)
+                    if !(t.slip is .ShowsUnread) { t.views.drawn = [.None, .None] }
+                }
+            }
+        }
+        t.seen = t.look()
+        std.hot.with_box_mut<ViewSlots, ()>(t.at, { mut w => w.says = "" })
+    }
+    fn observe(t: Self) -> OnScreen {
+        let v = t.views
+        let failed: u32 = 0
+        for n in v.failed { failed = failed | (1u32 << n.to_u32()) }
+        OnScreen {
+            running: v.release(), older: if v.older is .Some(o) { o.about.release } else { 0 }
+            list: if v.list is .Some(l) { .Some(l.revision - 1) } else { .None }, failed, waits: t.asked, shown: t.seen
+        }
+    }
+}
+
+test "pages for HTML and pages for scenes share signed lists, and neither ever runs a release of the other kind" {
+    for scenes in [false, true] {
+        let spec = verify.spec<Kinds, OnScreen, SceneAct>(Kinds { scenes })
+        let space = spec.explore(.{ name: "two kinds of pages", deadlock: false })
+        assert space.generated_edges() > if scenes { 200 } else { 50 }
+        let t = ScenePage.new(scenes, .Nothing)
+        spec.try_conform(space, mut t, .{ name: "real rules" }).assert_proved()
+        let slips = if scenes { [("a release starts unread", SceneSlip.StartsUnread), ("an answer from before stays on screen", .ShowsUnread)].to_vec() }
+            else { [("a list for a newer page counts", SceneSlip.ForgetsKinds)].to_vec() }
+        for (what, slip) in slips {
+            let broken = ScenePage.new(scenes, slip)
+            verify.breaks(what, spec.try_conform(space, mut broken, .{ name: "broken rules" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+        }
+    }
+}
+
+test "every list for both kinds reads back, and a release for HTML cannot follow one with scenes" {
+    for i in 0..4u64 { assert ReleaseList.parse(mixed(i).text()) == .Some(mixed(i)) }
+    // The publisher keeps numbers below 10 for later fixes in HTML.
+    assert ReleaseList { revision: 1, floor: 1, offers: [scenic(11), made(5, 1, 4), made(3, 1, 3)] }.sound()
+    assert !ReleaseList { revision: 1, floor: 1, offers: [made(12, 1, 3), scenic(11)] }.sound()
+    let at = std.hot.box_new<ViewSlots>(ViewSlots { about: [], live: [], slip: .Nothing })
+    let html = begin(at, 1)
+    let scenes = begin(at, 10)
+    provide { Modules.InSlots(at) } {
+        assert Views.start(html, true).is_some() && Views.start(scenes, true).is_none()
+        assert Views.start(html, true, arterial.view.SCENES).is_none() && Views.start(scenes, true, arterial.view.SCENES).is_some()
+    }
+}
+
+priv fn hear(mut v: Views, l: ReleaseList) {
+    let _ = v.press("check", 1)
+    let _ = v.heard(v.attempt, .Signed, l.text())
+}
+
+test "a page for scenes says when a list ends its support or has nothing for it" {
+    let t = ScenePage.new(true, .Nothing)
+    provide { Modules.InSlots(t.at) } {
+        hear(mut t.views, mixed(0))
+        let s = t.views.standing()
+        assert s.asks && s.release == 10 && s.status == "You have the newest release." && s.next.is_none() && s.ended.is_empty()
+        hear(mut t.views, ReleaseList { floor: 13, ..mixed(3) })
+        let s = t.views.standing()
+        assert s.status == "A newer release exists, but this page can’t load it."
+        assert s.ended == "Release 10 has reached its end of support." && s.advice.contains("nothing is deleted") && s.advice.contains("newer copy of this page")
+        assert t.views.tell().contains("end of support") && t.look()
+    }
+}
