@@ -1,0 +1,199 @@
+/// The state that one release hands to the next. The model keeps, for each community and conversation, the two
+/// things a person would notice: which messages were there before, and what they chose to see. It knows nothing
+/// about the forms. Every path from form 1, 2 or 3 to form 3 must keep both.
+namespace arterial.view
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Do {
+    Open(u64)
+    /// Community, conversation and choice. Before form 2 there is nothing to choose.
+    Pick { at: u64, room: u64, what: u64 }
+    Upgrade(u64)
+    /// An upgrade that stops half way, and one that is asked for again.
+    Interrupt
+    Repeat
+}
+
+/// `chosen` is what a person sees in each of two conversations of two communities.
+@derive(Copy, Eq, Hash, Show)
+priv struct Known { release: u64, open: [bool; 2], chosen: [[u64; 2]; 2] }
+
+priv const PICKS: [str; 4] = ["all", "files", "polls", "links"]
+priv const ROOMS: [str; 2] = ["aa", "bb"]
+
+@derive(Copy)
+priv struct Forms {}
+impl verify.Named<Do> for Forms { fn action_name(_m: Self, a: Do) -> str { "$a" } }
+impl verify.Model<Known, Do> for Forms {
+    fn init(_m: Self, mut out: Vec<Known>) { out.push(Known { release: 1, open: [false; 2], chosen: [[0; 2]; 2] }) }
+    fn actions(_m: Self, s: Known, mut out: Vec<Do>) {
+        for at in 0..2u64 {
+            out.push(.Open(at))
+            if !s.open[at] || s.release == 1 { continue }
+            for room in 0..2u64 { for what in 0..(s.release + 1) { out.push(.Pick { at, room, what }) } }
+        }
+        for to in (s.release + 1)..4 { out.push(.Upgrade(to)) }
+        out.push(.Interrupt)
+        out.push(.Repeat)
+    }
+    fn step(_m: Self, s: Known, a: Do) -> Option<Known> {
+        let n = s
+        match a {
+            .Open(at) => n.open[at] = true
+            // Release 2 has one choice for a whole community. Release 3 has one for each conversation.
+            .Pick { at, room, what } => if s.release == 2 { n.chosen[at] = [what; 2] } else { n.chosen[at][room] = what }
+            .Upgrade(to) => n.release = to
+            .Interrupt | .Repeat => {}
+        }
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Slip { Nothing, ForgetsChoice, ForgetsPlaces, SkipsAStep, HalfDone, AppliesTwice }
+
+priv enum Live { First(One), Second(Two), Third(Three) }
+
+priv struct Tab { live: Live, slip: Slip, open: [bool; 2] }
+
+priv fn form(l: Live) -> u64 { match l { .First(_) => 1, .Second(_) => 2, .Third(_) => 3 } }
+priv fn saved(l: Live) -> str { match l { .First(r) => r.save(), .Second(r) => r.save(), .Third(r) => r.save() } }
+
+priv fn Tab.change(mut t: Tab, to: u64) fails { verify.Refused } {
+    let from = form(t.live)
+    let state = saved(t.live)
+    if t.slip is .ForgetsPlaces { state = "{\"places\":[]}" }
+    if t.slip is .ForgetsChoice { state = state.replace("\"only\":\"files\"", "\"only\":\"all\"") }
+    // A release that claims an old state is already in the form before its own.
+    if t.slip is .SkipsAStep && from == 1 { from = 2 }
+    if to == 2 {
+        let r: Option<Two> = Release.take(from, state)
+        let .Some(two) = r else { fail verify.Refused {} }
+        t.live = .Second(two)
+    } else {
+        let r: Option<Three> = Release.take(from, state)
+        let .Some(three) = r else { fail verify.Refused {} }
+        t.live = .Third(three)
+    }
+}
+
+priv fn sample(path: str, text: str) -> Message {
+    Message { id: path.clone(), path: path.clone(), mine: false, at_ms: 1, state: "received", text: text.clone() }
+}
+
+priv fn talk(at: u64, room: u64) -> Conversation {
+    let file = sample("file", "")
+    file.file = .Some(Attachment { id: "f", key: "cf", name: "a.txt", size: 5, stage: "ready" })
+    let poll = sample("poll", "")
+    poll.poll = .Some(Poll { question: "Q", answers: [], closed: false })
+    Conversation {
+        at, chat: true, peer: ROOMS[room].clone(), title: "general"
+        messages: [sample("words", "plain"), file, poll, sample("link", "see https://example.org/")]
+        newest: .Some(Newest { order: 4 + at, mine: false, poll: false, from: "Grace" })
+    }
+}
+
+priv fn page(l: Live, pane: u32, c: Conversation) -> str {
+    match l { .First(r) => r.draw(pane, c), .Second(r) => r.draw(pane, c), .Third(r) => r.draw(pane, c) }
+}
+
+impl verify.Sut<Known, Do> for Tab {
+    fn reset(mut t: Self) { t.live = .First(Release.fresh()); t.open = [false; 2] }
+    fn apply(mut t: Self, a: Do) fails { verify.Refused } {
+        match a {
+            .Open(at) => {
+                // Community `at` had 4 + at messages. The newest one in `talk` came with the next.
+                let order = 4 + at
+                t.live = match t.live {
+                    .First(r) => { let n = r.clone(); n.opened(at, order); .First(n) }
+                    .Second(r) => { let n = r.clone(); n.opened(at, order); .Second(n) }
+                    .Third(r) => { let n = r.clone(); n.opened(at, order); .Third(n) }
+                }
+                t.open[at] = true
+            }
+            .Pick { at, room, what } => {
+                let arg = "${ROOMS[room]}/${PICKS[what]}"
+                t.live = match t.live {
+                    .First(r) => { let n = r.clone(); n.act(at, arg); .First(n) }
+                    .Second(r) => { let n = r.clone(); n.act(at, arg); .Second(n) }
+                    .Third(r) => { let n = r.clone(); n.act(at, arg); .Third(n) }
+                }
+            }
+            .Upgrade(to) => t.change(to)?
+            .Interrupt => {
+                // The next release has started and is lost before anything was handed over.
+                let r: Option<Three> = Release.take(form(t.live), saved(t.live))
+                if r.is_none() { fail verify.Refused {} }
+                if t.slip is .HalfDone && form(t.live) == 2 { t.live = .Third(Release.fresh()) }
+            }
+            .Repeat => {
+                let at = form(t.live)
+                if at == 1 { return }
+                if t.slip is .AppliesTwice && at == 3 {
+                    let r: Option<Three> = Release.take(2, saved(t.live))
+                    let .Some(three) = r else { fail verify.Refused {} }
+                    t.live = .Third(three)
+                } else { t.change(at)? }
+            }
+        }
+    }
+    /// Read from what a person sees and hears, not from the state.
+    fn observe(t: Self) -> Known {
+        let seen = Known { release: form(t.live), open: [false; 2], chosen: [[0; 2]; 2] }
+        for at in 0..2u64 {
+            // Heard only if the community is known to have been open before this message.
+            seen.open[at] = page(t.live, ANNOUNCE, talk(at, 0)).contains("Grace")
+            for room in 0..2u64 {
+                let html = page(t.live, THREAD, talk(at, room))
+                let shown = [html.contains("data-id='words'"), html.contains("data-id='file'"), html.contains("data-id='poll'"), html.contains("data-id='link'")]
+                seen.chosen[at][room] = if shown[0] { if shown[1] && shown[2] && shown[3] { 0 } else { 9 } }
+                    else if shown[1] { 1 } else if shown[2] { 2 } else if shown[3] { 3 } else { 9 }
+            }
+        }
+        seen
+    }
+}
+
+test "every way to form 3 keeps what was open and what was chosen" {
+    let spec = verify.spec<Forms, Known, Do>(Forms {})
+    let space = spec.explore(.{ name: "forms", deadlock: false })
+    let t = Tab { live: .First(Release.fresh()), slip: .Nothing, open: [false; 2] }
+    spec.try_conform(space, mut t, .{ name: "real migrations" }).assert_proved()
+    for (what, slip) in [("the choice is lost", Slip.ForgetsChoice), ("open communities are lost", .ForgetsPlaces), ("half an upgrade counts", .HalfDone)] {
+        t.slip = slip
+        verify.breaks(what, spec.try_conform(space, mut t, .{ name: "broken migration" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+    // The next release notices these two by itself and does not start.
+    for (what, slip) in [("a step is left out", Slip.SkipsAStep), ("a step runs twice", .AppliesTwice)] {
+        t.slip = slip
+        verify.breaks(what, spec.try_conform(space, mut t, .{ name: "broken migration" }), .{ kind: .Some(.ConformRefused) }).assert_caught()
+    }
+}
+
+test "a release takes only what it can read, and says no to the rest" {
+    let one = "{\"places\":[{\"at\":18446744073709551615,\"order\":3}]}"
+    let two = "{\"places\":[{\"at\":7,\"order\":3,\"only\":\"files\"}]}"
+    let three = "{\"places\":[{\"at\":7,\"order\":3,\"rest\":\"files\",\"picks\":[{\"peer\":\"aa\",\"only\":\"links\"}]}]}"
+    let first: Option<One> = Release.take(1, one)
+    let .Some(r) = first else { assert false; return }
+    assert r.save() == one
+    // From a later release, from before the first form, and damaged.
+    for (form, state) in [(2u64, two.clone()), (3u64, three.clone()), (0u64, one.clone()), (1u64, "{\"places\""), (1u64, "{\"places\":[{\"at\":1,\"order\":1},{\"at\":1,\"order\":2}]}")] {
+        let refused: Option<One> = Release.take(form, state)
+        assert refused.is_none()
+    }
+    for (form, state) in [(3u64, three.clone()), (4u64, three.clone()), (0u64, one.clone()), (2u64, two.replace("files", "nonsense")), (2u64, one.clone())] {
+        let refused: Option<Two> = Release.take(form, state)
+        assert refused.is_none()
+    }
+    for (form, state) in [(4u64, three.clone()), (0u64, one.clone()), (3u64, three.replace("links", "nonsense")), (3u64, two.clone())] {
+        let refused: Option<Three> = Release.take(form, state)
+        assert refused.is_none()
+    }
+    let direct: Option<Three> = Release.take(1, one)
+    let .Some(r) = direct else { assert false; return }
+    assert r.save() == "{\"places\":[{\"at\":18446744073709551615,\"order\":3,\"rest\":\"all\",\"picks\":[]}]}"
+    let next: Option<Three> = Release.take(2, two)
+    let .Some(r) = next else { assert false; return }
+    assert r.save() == "{\"places\":[{\"at\":7,\"order\":3,\"rest\":\"files\",\"picks\":[]}]}"
+}
