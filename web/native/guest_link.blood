@@ -1,0 +1,90 @@
+/// The three private links that a guest can follow before a profile exists: a friend's link, a live link and the QR code
+/// of this member's own desktop. Each holds secrets for one meeting, and never a membership.
+namespace arterial.native
+
+@derive(Copy, Eq, Hash, Show)
+pub enum GuestKind {
+    Friend
+    /// A friend's link to an invite that they saved for this guest before.
+    Again
+    Live
+    /// This device joins the profile of the desktop.
+    Phone
+}
+
+/// `seed` and `remote` are only for Tor: this guest's key and the address of the other side.
+@derive(Eq, Show)
+pub struct GuestLink { pub kind: GuestKind, pub onion: bool, pub text: str, pub seed: Vec<u8> = [], pub remote: Vec<u8> = [], pub factor: Vec<u8> }
+
+/// What a text is taken for by its beginning, whole or not.
+pub fn guest_kind(text: str) -> Option<GuestKind> {
+    if text.starts_with("art-pair-1.") { return .Some(.Phone) }
+    let hash = fragment(text)
+    let low = hash.lower()
+    if low.starts_with("#live=") { return .Some(.Live) }
+    if low.starts_with("#friend=r") { return .Some(.Again) }
+    if low.starts_with("#friend=") { return .Some(.Friend) }
+    .None
+}
+
+/// A link as it was pasted, scanned or opened. A page address before it is dropped and never visited.
+pub fn GuestLink.read(text: str) -> Option<GuestLink> {
+    let kind = guest_kind(text)?
+    match kind {
+        .Phone => {
+            let body = text["art-pair-1.".len..].clone()
+            let parts = body.split(".")
+            let onion = parts[0] == "t"
+            if !onion && parts[0] != "s" || parts.len() != (if onion { 4 } else { 2 }) { return .None }
+            let bytes: Vec<u8> = []
+            for i in 1..parts.len() {
+                let one = (try std.enc.base64_decode_vec(parts[i], .Standard)).ok()?
+                if one.len() != 32 { return .None }
+                bytes.push_bytes(one)
+            }
+            GuestLink.of(kind, onion, text, bytes)
+        }
+        .Live => {
+            let hash = fragment(text)
+            let code = hash["#live=".len..]
+            if code.len != 64 || code.lower() != code { return .None }
+            GuestLink.of(kind, false, hash, (try std.enc.hex_decode_vec(code)).ok()?)
+        }
+        .Friend | .Again => {
+            let hash = fragment(text)
+            if !hash.starts_with("#friend=") || hash.len < 10 { return .None }
+            let onion = hash.byte(8) != 's'
+            if onion && hash.byte(8) != 't' && hash.byte(8) != 'r' { return .None }
+            let bytes = (try std.enc.base64_decode_vec(hash[9..], .UrlNoPad)).ok()?
+            GuestLink.of(kind, onion, hash, bytes)
+        }
+    }
+}
+
+priv fn GuestLink.of(kind: GuestKind, onion: bool, text: str, bytes: Vec<u8>) -> Option<GuestLink> {
+    if bytes.len() != (if onion { 96 } else { 32 }) { return .None }
+    let all = bytes.view_of()
+    if !onion { return .Some(GuestLink { kind, onion, text: text.clone(), factor: bytes.clone() }) }
+    .Some(GuestLink { kind, onion, text: text.clone(), remote: std.slice.to_vec(all[0..32]), seed: std.slice.to_vec(all[32..64]), factor: std.slice.to_vec(all[64..96]) })
+}
+
+priv fn fragment(text: str) -> str {
+    if text.starts_with("#") { return text.clone() }
+    if !text.starts_with("https://") && !text.starts_with("http://") { return "" }
+    let .Ok(at) = try text.find("#") else { return "" }
+    text[at..].clone()
+}
+
+/// The invite inside a page address, or the text itself. Apps for messages cut an address at a full stop, so it is
+/// written there as %2E.
+pub fn invite_code(text: str) -> str {
+    let hash = fragment(text)
+    if !hash.starts_with("#join=") || text.len > 1_000_000 { return text.clone() }
+    let code = ""
+    if (try std.url.decode_component(hash["#join=".len..], mut code)).is_err() { return text.clone() }
+    if is_invite(code) { code } else { text.clone() }
+}
+
+pub fn is_invite(code: str) -> bool {
+    ["arterial-rooms-1.", "arterial-pair-2.", "arterial-tor-1.", "arterial-admins-1."].any({ p => code.starts_with(p) })
+}
