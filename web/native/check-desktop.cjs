@@ -161,7 +161,13 @@ async function automatic(path,site) {
     await b.press("Create community");
     await b.place("Your profile");
     await installed(2);
-    await press("Settings");
+    async function readNotice(label) {
+      await press("Dismiss update notices");
+      await press(/^Notifications, 1 new/);
+      await press(label);
+      await b.place("Check for updates");
+    }
+    await readNotice(/^New: Desktop release 2 installed/);
     await b.place("Update automatically: on");
     await b.call("Input.dispatchMouseEvent",{type:"mouseWheel",x:600,y:550,deltaX:0,deltaY:1000});
     await pause(400);
@@ -174,8 +180,10 @@ async function automatic(path,site) {
     await b.place("Update desktop");
     assert.equal(await b.ask("testRequests.length"),6);
     assert.equal(await b.ask("testRelease()"),2);
+    await readNotice(/^New: Desktop release 3 available/);
     await press("Update desktop");
     await installed(3);
+    await readNotice(/^New: Desktop release 3 installed/);
     assert.equal(await b.ask("testRequests.length"),9);
     await press("Update automatically: off");
     await b.place("Update automatically: on");
