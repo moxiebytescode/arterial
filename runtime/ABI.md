@@ -96,9 +96,10 @@ was a jump. Labels and messages contain what the author wrote. Show them as text
 | Words and signs in one function | 8,192 |
 | Loops and branches in one function | 256 |
 | Loops and branches in the source | 1,024 |
-| Compiled bodies, with those of the library that the app reaches, each closure, and each use of a function with other types | 256 |
+| Compiled bodies that the app reaches | 256 |
 | Operations in all compiled bodies together | 32,768 |
 | Parts of a type written out in full | 4,096 |
+| Parts of all types in one definition together | 65,536 |
 | Steps in one frame | 100,000 |
 | Memory of the running program | 16 MiB |
 | Nodes, `ui.end()` included | 256 |
@@ -109,6 +110,11 @@ was a jump. Labels and messages contain what the author wrote. Show them as text
 
 Loops and branches are `if`, `match`, `for`, `while`, `loop`, `is`, `&&`, `||`, `?`, `??` and the `else` of a `let`. Words and
 signs are the tokens of Blood's lexer, so `+=` is two. The compiler's work on a function grows with the square of these.
+A body is a function, a closure, a constant or a `ui` call, also of the library. It counts once, however often it is used, but a
+generic function counts for each type that it is used with. What nothing uses does not count.
+A type is one part and those of the types in it, so `(u64, u64)` has 3. In a definition the types that its text spells out count,
+and those that the compiler adds where the text has none: one for each `let` with one part more, and those of closures, `for` and
+type arguments. The next definition starts again.
 An operation is one step of the compiler's own form of a function: `n += f(x)` makes six. A function can lower its own number of steps with `@budget`, not raise it.
 
 ## State

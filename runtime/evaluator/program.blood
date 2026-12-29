@@ -40,6 +40,7 @@ fn Body.graphs(b: Body) -> Vec<blood.cfg.Cfg> { if b.ops.len() > 0 { b.ops.clone
 
 /// Everything compiled so far. All of the library is bound by name, but goes no further than an app takes it. The id of `items[i]` is `i + 1`, and row `r` of `all` is item `rows[r]`.
 struct Built {
+    most: Limits = Limits {}
     names: blood.Names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude() }
     all: blood.Sigs = blood.Sigs.empty()
     items: Vec<Item> = []
@@ -90,12 +91,12 @@ fn Place.rejected(p: Place, diags: Vec<blood.Diag>) -> Fault {
 
 fn Place.unsupported(p: Place, gap: blood.Unsupported) -> Fault { p.fault(.Unsupported, .Unsupported { gap }) }
 
-/// The operations of `graphs`, whose types have to be small enough.
-fn Place.sized(p: Place, graphs: Vec<blood.cfg.Cfg>) -> u64 fails { Fault } {
+/// The operations of `graphs`, whose types have at most `most` parts each.
+fn Place.sized(p: Place, graphs: Vec<blood.cfg.Cfg>, most: u64) -> u64 fails { Fault } {
     let all = 0u64
     for g in graphs {
         let (ops, parts) = blood.check.guest_size(g)
-        if parts > MOST_PARTS { fail p.says(.Limit, "A type has at most $MOST_PARTS parts.") }
+        if parts > most { fail p.says(.Limit, "A type has at most $most parts.") }
         all += ops
     }
     all
@@ -328,10 +329,10 @@ fn Built.check_with(mut b: Built, i: u64, operators: bool) -> bool fails { Fault
     }
     try {
         let sig = b.all.sig_view(item.row.to_u64()).to_owned()
-        let checked = blood.check.check_guest(draft, before, sig, item.name, item.library, [b.items[j].library for j in b.rows])?
+        let checked = blood.check.check_guest(draft, before, sig, item.name, item.library, [b.items[j].library for j in b.rows], b.most.type_rows)?
         let env = slots(b.all, checked.def)
         for old in checked.closing { env.slot.push(if old.to_u64() < before.slot.len() { before.slot[old.to_u64()] } else { std.u32.MAX }) }
-        let _ = item.place.sized(if checked.ops.len() > 0 { checked.ops.clone() } else { [checked.cfg.clone()] })?
+        let _ = item.place.sized(if checked.ops.len() > 0 { checked.ops.clone() } else { [checked.cfg.clone()] }, b.most.parts)?
         // What an impl does shows only in the signatures of its trait, so nobody has to wait for its proof.
         if checked.ops.len() > 0 {
             let facts = blood.own.empty_sig(0)
@@ -483,7 +484,7 @@ fn unread(move env: blood.Sigs) -> blood.Sigs {
 /// The unit that computes the constant in `row`.
 fn thunk(row: u32) -> blood.Hash { blood.Hash { a: row.to_u64(), b: 1, c: 0, d: 0 } }
 
-fn Built.reach(mut b: Built, entry: u64, most_ops: u64) -> Reached fails { Fault } {
+fn Built.reach(mut b: Built, entry: u64) -> Reached fails { Fault } {
     let out = Reached {}
     let start = b.items[entry].clone()
     let queue: Vec<Wanted> = [.Code(blood.link.QueuedCallee { key: blood.link.key_blank(.Instance { id: start.id }, .None), id: start.id })]
@@ -491,7 +492,7 @@ fn Built.reach(mut b: Built, entry: u64, most_ops: u64) -> Reached fails { Fault
     let at = 0u64
     let ops = 0u64
     while at < queue.len() {
-        if out.units.len() == MOST_BODIES { fail start.place.says(.Limit, "An app has at most $MOST_BODIES bodies, counting each closure and each use of a function with other types.") }
+        if out.units.len() == b.most.bodies { fail start.place.says(.Limit, "An app has at most ${b.most.bodies} bodies, counting each closure and each use of a function with other types.") }
         let want = queue[at].clone()
         at += 1
         let (id, item) = match want {
@@ -504,8 +505,8 @@ fn Built.reach(mut b: Built, entry: u64, most_ops: u64) -> Reached fails { Fault
         try {
             let (cfg, env, checked, args) = b.solved(want, item)?
             env = unread(move env)
-            ops += place.sized([cfg.clone()])?
-            if ops > most_ops { fail start.place.says(.Limit, "This app is too large: it takes more than $most_ops operations, counting each use of a function with other types.") }
+            ops += place.sized([cfg.clone()], b.most.parts)?
+            if ops > b.most.ops { fail start.place.says(.Limit, "This app is too large: it takes more than ${b.most.ops} operations, counting each use of a function with other types.") }
             let planned = blood.link.plan_unit(checked, args, env)?
             let unit = planned.unit.clone()
             unit.hash = id
@@ -574,8 +575,8 @@ fn is_entry(m: compiler.BirModule, f: compiler.BirFunction) -> bool {
     f.params.len() == 2 && word(m, f.params[0].ty) && word(m, f.params[1].ty) && word(m, f.return_type)
 }
 
-pub fn build(source: str, most_ops: u64) -> Program fails { Fault } {
-    let b = Built {}
+fn build(source: str, most: Limits) -> Program fails { Fault } {
+    let b = Built { most: most.clone() }
     b.shelve(UI)
     b.shelve(STD)
     b.shelve(PLAIN)
@@ -583,7 +584,7 @@ pub fn build(source: str, most_ops: u64) -> Program fails { Fault } {
     b.bind(source)?
     b.ready([i for i in first..b.items.len()])?
     let .Some(entry) = b.names.bindings.get_cloned("app") else { fail Fault.of(.Refused, "There is no fn app(state: u64, event: u64) -> u64.") }
-    let reached = b.reach(entry.a - 1, most_ops)?
+    let reached = b.reach(entry.a - 1)?
     // The linker wants a library's units in the order of their hashes.
     reached.units.sort_by { x, y => if blood.hash_before(x.id, y.id) { .Less } else if x.id == y.id { .Equal } else { .Greater } }
     let linked = try {

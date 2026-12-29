@@ -480,7 +480,7 @@ test "every limit may be reached and none passed" {
         ("a byte more of labels", Limits { labels: 32769 })
         ("ten times the steps", Limits { steps: 1000000 })
     ] {
-        g.most = most
+        g.most = most.clone()
         verify.breaks(name, conforms(spec, mut g, "limits"), .{ kind: .Some(.ConformDrift) }).assert_caught()
     }
 }
@@ -591,7 +591,7 @@ test "a function and a source are refused at their size, and each function start
         ("a new function goes on counting", Limits {}, .NeverStartsAgain)
         ("a new function forgets the source", Limits {}, .StartsAllAgain)
     ] {
-        w.most = most
+        w.most = most.clone()
         w.miscount = miscount
         verify.breaks(name, conforms(spec, mut w, "sizes"), .{ kind: .Some(.ConformDrift) }).assert_caught()
     }
@@ -657,5 +657,324 @@ test "an app may be large, and no larger, however its functions are used" {
         b.most = Limits { ops }
         b.known = Map.new()
         verify.breaks(name, conforms(spec, mut b, "bulk"), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+/// Which limit an answer names, so that no other one can stand in for it.
+@derive(Copy, Eq, Hash, Show)
+enum Passed { Nothing, Bodies, Parts, Rows, Other }
+
+fn passed(src: str, most: Limits) -> Passed {
+    let a = answer_within(std.bytes.of_str(src), 0, 0, most)
+    if a.status is .Frame { return .Nothing }
+    if !(a.status is .Limit) || a.messages.len() != 1 { return .Other }
+    let text = a.messages[0].text
+    if text.starts_with("An app has at most ") && text.contains(" bodies,") { return .Bodies }
+    if text.starts_with("A type has at most ") { return .Parts }
+    if text == "The types of this function are too large." { return .Rows }
+    .Other
+}
+
+// Eight: the bodies that an app reaches. A closure, a constant, a ui call and a function are one each, however often they are
+// used, and a generic function is one for each type. What nothing uses is none.
+
+/// `Chain` uses 51 generic functions that call each other with one more type. `Closures` is a function and 50 closures.
+@derive(Copy, Eq, Show)
+enum Reach { Chain, Closures, Closure, Function, Constant, Ui, Again, Unused }
+
+@derive(Copy, Eq, Hash, Show)
+struct Reaches { chains: u64, closures: u64, function: bool, constant: bool, ui: bool, again: bool, unused: bool, passed: Passed }
+
+const ALONE: Reaches = Reaches { chains: 0, closures: 0, function: false, constant: false, ui: false, again: false, unused: false, passed: .Nothing }
+
+fn reached(s: Reaches, a: Reach) -> Reaches {
+    let n = s
+    match a {
+        .Chain => n.chains += 1
+        .Closures => n.closures += 50
+        .Closure => n.closures += 1
+        .Function => n.function = true
+        .Constant => n.constant = true
+        .Ui => n.ui = true
+        .Again => n.again = true
+        .Unused => n.unused = true
+    }
+    n
+}
+
+@derive(Copy)
+struct Bodies {}
+
+impl verify.Named<Reach> for Bodies { fn action_name(_m: Self, a: Reach) -> str { "$a" } }
+
+fn one(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+impl verify.Model<Reaches, Reach> for Bodies {
+    fn init(_m: Self, mut out: Vec<Reaches>) { out.push(ALONE) }
+    fn actions(_m: Self, s: Reaches, mut out: Vec<Reach>) {
+        // The app and five times 51 are all that is allowed. Single bodies matter only there.
+        let big = s.chains + s.closures / 50
+        if big < 5 { out.push(.Chain); if s.closures == 0 && s.chains == 4 { out.push(.Closures) } }
+        else if s.passed is .Nothing && !s.again && !s.unused { for a in [Reach.Chain, .Closure, .Function, .Constant, .Ui, .Again, .Unused] { out.push(a) } }
+        else { out.push(.Again) }
+    }
+    fn step(_m: Self, s: Reaches, a: Reach) -> Option<Reaches> {
+        let n = reached(s, a)
+        let all = 1 + 51 * n.chains + n.closures + one(n.closures > 0) + one(n.function) + one(n.constant) + one(n.ui)
+        n.passed = if all > 256 { .Bodies } else { .Nothing }
+        .Some(n)
+    }
+}
+
+/// Runs the apps. A broken copy is the real evaluator with a limit that is wrong by what the copy would not count, or count too
+/// often. `known` has the answer to each app with each limit, for all copies.
+struct Reacher { s: Reaches, most: fn(Reaches) -> u64, known: Map<(Reaches, u64), Passed> = Map.new() }
+
+fn reaching(s: Reaches) -> str {
+    let src = "fn c50<T>(move x: T) -> u64 { 1 }\nfn on(f: fn(u64) -> u64) -> u64 { f(1) }\n"
+    for i in 0..50 { src.push("fn c$i<T>(move x: T) -> u64 { c${i + 1}(x) }\n") }
+    if s.function || s.unused { src.push("fn one() {}\n") }
+    if s.constant || s.unused { src.push("const C: u64 = 3\n") }
+    src.push("fn app(state: u64, event: u64) -> u64 {\n")
+    let types = ["1u8", "1u16", "1u32", "1u64", "1i32", "1i64"]
+    for i in 0..s.chains { src.push("c0(${types[i]})\n") }
+    src.push(std.text.repeat("on({ x => x + 1 })\n", s.closures))
+    if s.function { src.push("one()\n") }
+    if s.constant { src.push("let c = C\n") }
+    if s.ui { src.push("ui.number(1)\n") }
+    if s.again { src.push("c0(2u8)\nc7(3u8)\n") }
+    src.push("state }")
+    src
+}
+
+impl verify.Sut<Reaches, Reach> for Reacher {
+    fn reset(mut r: Self) { r.s = ALONE }
+    fn apply(mut r: Self, a: Reach) fails { verify.Refused } {
+        let s = reached(r.s, a)
+        s.passed = .Nothing
+        let most = r.most
+        let bodies = most(s)
+        let got = r.known.get_cloned((s, bodies)) ?? passed(reaching(s), Limits { bodies })
+        r.known.insert((s, bodies), got)
+        r.s = s
+        r.s.passed = got
+    }
+    fn observe(r: Self) -> Reaches { r.s }
+}
+
+test "an app reaches at most 256 bodies, each counted once" {
+    let spec = verify.spec<Bodies, Reaches, Reach>(Bodies {})
+    let r = Reacher { s: ALONE, most: { _ => MOST_BODIES } }
+    conforms(spec, mut r, "bodies").assert_proved()
+    let broken: Vec<(str, fn(Reaches) -> u64)> = [
+        ("no limit", { _ => 1000000 })
+        ("one more", { _ => 257 })
+        ("one less", { _ => 255 })
+        ("does not count closures", { s => 256 + s.closures })
+        ("counts a generic function once", { s => 256 + 51 * std.num.max(s.chains, 1) - 51 })
+        ("does not count constants", { s => if s.constant { 257 } else { 256 } })
+        ("does not count ui calls", { s => if s.ui { 257 } else { 256 } })
+        ("counts a second use with the same type", { s => if s.again { 255 } else { 256 } })
+        ("counts what nothing uses", { s => if s.unused { 254 } else { 256 } })
+    ]
+    for (name, most) in broken {
+        r.most = most
+        verify.breaks(name, conforms(spec, mut r, "bodies"), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+// Nine: the parts of a type that is written out in full. A pair has the parts of both sides and itself. The limit also holds where
+// only a use of a generic function or the inside of a closure has the type.
+
+/// `Pairs` makes a pair of pairs eleven deep. The next four go on from the last value. `Generic` and `Closure` make an array of it,
+/// but only inside.
+@derive(Copy, Eq, Show)
+enum Nest { Pairs, Pair, Array, Some, Triple, Generic, Closure, Little }
+
+/// The parts of the last value, which is the largest in `app`, and whether something larger is only inside.
+@derive(Copy, Eq, Hash, Show)
+struct Nested { parts: u64, generic: bool, closure: bool, last: u64, passed: Passed }
+
+const FLAT: Nested = Nested { parts: 1, generic: false, closure: false, last: 0, passed: .Nothing }
+
+@derive(Copy)
+struct Nests {}
+
+impl verify.Named<Nest> for Nests { fn action_name(_m: Self, a: Nest) -> str { "$a" } }
+
+impl verify.Model<Nested, Nest> for Nests {
+    fn init(_m: Self, mut out: Vec<Nested>) { out.push(FLAT) }
+    fn actions(_m: Self, s: Nested, mut out: Vec<Nest>) {
+        if s.parts == 1 { out.push(.Pairs) }
+        else if s.passed is .Nothing && !s.generic && !s.closure {
+            for a in [Nest.Pair, .Array, .Some, .Triple, .Closure, .Little] { out.push(a) }
+            // A generic function cannot take an Option yet if it does not name Option itself.
+            if s.last != 3 { out.push(.Generic) }
+        }
+        else { out.push(.Little) }
+    }
+    fn step(_m: Self, s: Nested, a: Nest) -> Option<Nested> {
+        let n = nested(s, a)
+        let most = if n.generic || n.closure { n.parts + 1 } else { n.parts }
+        n.passed = if most > 4096 { .Parts } else { .Nothing }
+        .Some(n)
+    }
+}
+
+/// `last` tells the ways to the same number of parts apart.
+fn nested(s: Nested, a: Nest) -> Nested {
+    let n = s
+    match a {
+        .Pairs => n.parts = 4095
+        .Pair => { n.parts = 2 * s.parts + 1; n.last = 1 }
+        .Array => { n.parts = s.parts + 1; n.last = 2 }
+        .Some => { n.parts = s.parts + 1; n.last = 3 }
+        // With two numbers beside it.
+        .Triple => { n.parts = s.parts + 3; n.last = 4 }
+        .Generic => n.generic = true
+        .Closure => n.closure = true
+        .Little => ()
+    }
+    n
+}
+
+/// Writes the app and runs it. A broken copy is made as in eight.
+struct Nester { s: Nested, src: str = "", lets: str = "", most: fn(Nested) -> u64, known: Map<(str, u64), Passed> = Map.new() }
+
+impl verify.Sut<Nested, Nest> for Nester {
+    fn reset(mut w: Self) { w.s = FLAT; w.src = "fn wrap<T>(move x: T) -> u64 { let y = [x]; 1 }\nfn on(f: fn(u64) -> u64) -> u64 { f(1) }\nfn app(state: u64, event: u64) -> u64 {\n"; w.lets = "let a = event\n"; w.src.push(w.lets) }
+    fn apply(mut w: Self, a: Nest) fails { verify.Refused } {
+        w.s = nested(w.s, a)
+        let more = match a {
+            .Pairs => std.text.repeat("let a = (a, a)\n", 11)
+            .Pair => "let a = (a, a)\n"
+            .Array => "let a = [a]\n"
+            .Some => "let a = Option.Some(a)\n"
+            .Triple => "let a = (a, event, event)\n"
+            .Generic => "wrap(a)\n"
+            // A stored closure sees nothing from around it, so it makes the value again.
+            .Closure => "on({ event => {\n${w.lets}let y = [a]\nevent } })\n"
+            .Little => "let b = (event, event)\n"
+        }
+        w.src.push(more)
+        if !(a is .Generic | .Closure | .Little) { w.lets.push(more) }
+        let src = "${w.src}state }"
+        let most = w.most
+        let parts = most(w.s)
+        let got = w.known.get_cloned((src.clone(), parts)) ?? passed(src, Limits { parts })
+        w.known.insert((src, parts), got)
+        w.s.passed = got
+    }
+    fn observe(w: Self) -> Nested { w.s }
+}
+
+test "a type has at most 4096 parts, wherever it is used" {
+    let spec = verify.spec<Nests, Nested, Nest>(Nests {})
+    let w = Nester { s: FLAT, most: { _ => MOST_PARTS } }
+    conforms(spec, mut w, "parts").assert_proved()
+    let broken: Vec<(str, fn(Nested) -> u64)> = [
+        ("no limit", { _ => 1000000 })
+        ("one more", { _ => 4097 })
+        ("one less", { _ => 4095 })
+        ("does not look into generic functions", { s => if s.generic { 4096 + 1 } else { 4096 } })
+        ("does not look into closures", { s => if s.closure { 4096 + 1 } else { 4096 } })
+    ]
+    for (name, most) in broken {
+        w.most = most
+        verify.breaks(name, conforms(spec, mut w, "parts"), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+// Ten: the parts of all types that one definition writes down, where the compiler itself stops. Each `let` without
+// a type writes out the type of its value, and one part for the type that is not there. The next function starts again.
+
+/// `Fill` leaves room for 8 more. A pair of numbers has 3 parts and an array of one number 2, so `Pair` writes 4 and `Array` 3.
+@derive(Copy, Eq, Show)
+enum Line { Fill, Pair, Array, Next }
+
+/// The parts in the last function, with the 3 of its own signature, and in the one before.
+@derive(Copy, Eq, Hash, Show)
+struct Lines { rows: u64, before: u64, passed: Passed }
+
+const BLANK: Lines = Lines { rows: 3, before: 0, passed: .Nothing }
+
+@derive(Copy)
+struct Rows {}
+
+impl verify.Named<Line> for Rows { fn action_name(_m: Self, a: Line) -> str { "$a" } }
+
+impl verify.Model<Lines, Line> for Rows {
+    fn init(_m: Self, mut out: Vec<Lines>) { out.push(BLANK) }
+    fn actions(_m: Self, s: Lines, mut out: Vec<Line>) {
+        if s.rows == 3 { out.push(.Fill) }
+        else if s.passed is .Nothing { out.push(.Pair); out.push(.Array); if s.rows == 65536 && s.before == 0 { out.push(.Next) } }
+        else { out.push(.Pair) }
+    }
+    fn step(_m: Self, s: Lines, a: Line) -> Option<Lines> {
+        let n = lined(s, a)
+        // A refused function stays refused, and more of it tells nothing new.
+        if s.passed is .Rows { return .Some(s) }
+        n.passed = if n.rows > 65536 { .Rows } else { .Nothing }
+        .Some(n)
+    }
+}
+
+fn lined(s: Lines, a: Line) -> Lines {
+    match a {
+        .Fill => Lines { rows: 65528, ..s }
+        .Pair => Lines { rows: s.rows + 4, ..s }
+        .Array => Lines { rows: s.rows + 3, ..s }
+        .Next => Lines { rows: 3, before: s.rows, passed: .Nothing }
+    }
+}
+
+/// Pair `n` is a pair of pair `n - 1`. It has 2^(n + 1) - 1 parts, so a `let` of it writes 2^(n + 1).
+/// 3 + (4 + 8 + ... + 4096) + 13 * 4097 + (32 + 64 + ... + 2048) + 3 * 4 = 65528.
+fn full() -> str {
+    let out = "let a1 = (event, event)\n"
+    for n in 1..11 { out.push("let a${n + 1} = (a$n, a$n)\n") }
+    out.push(std.text.repeat("let b = [a11]\n", 13))
+    for n in 4..11 { out.push("let b = a$n\n") }
+    out.push(std.text.repeat("let b = (event, event)\n", 3))
+    out
+}
+
+/// Writes the functions and runs them. A broken copy is made as in eight.
+struct Liner { s: Lines, src: str = "", most: fn(Lines) -> u64, known: Map<(str, u64), Passed> = Map.new() }
+
+impl verify.Sut<Lines, Line> for Liner {
+    fn reset(mut w: Self) { w.s = BLANK; w.src = "fn app(state: u64, event: u64) -> u64 {\n" }
+    fn apply(mut w: Self, a: Line) fails { verify.Refused } {
+        if w.s.passed is .Rows { return }
+        w.s = lined(w.s, a)
+        w.src.push(match a {
+            .Fill => full()
+            .Pair => "let c = (event, event)\n"
+            .Array => "let c = [event]\n"
+            .Next => "state }\nfn other(state: u64, event: u64) -> u64 {\n"
+        })
+        let src = "${w.src}state }"
+        let most = w.most
+        let type_rows = most(w.s)
+        let got = w.known.get_cloned((src.clone(), type_rows)) ?? passed(src, Limits { type_rows })
+        w.known.insert((src, type_rows), got)
+        w.s.passed = got
+    }
+    fn observe(w: Self) -> Lines { w.s }
+}
+
+test "a definition writes at most 65536 parts of types, and each starts again" {
+    let spec = verify.spec<Rows, Lines, Line>(Rows {})
+    let w = Liner { s: BLANK, most: { _ => MOST_TYPE_ROWS } }
+    conforms(spec, mut w, "rows").assert_proved()
+    let broken: Vec<(str, fn(Lines) -> u64)> = [
+        ("no limit", { _ => 1000000 })
+        ("one more", { _ => 65537 })
+        ("one less", { _ => 65535 })
+        ("the next function goes on counting", { s => std.u64.saturating_sub(65536, s.before) })
+    ]
+    for (name, most) in broken {
+        w.most = most
+        verify.breaks(name, conforms(spec, mut w, "rows"), .{ kind: .Some(.ConformDrift) }).assert_caught()
     }
 }
