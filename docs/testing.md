@@ -251,7 +251,8 @@ blood=.toolchain/blood-0.0.24/blood
   `page-steady` and `page-steady-bare`, which has no `moveBefore`, watch the composer, a dialog and the gate frame by frame:
   in view after 200 ms, then still for 2 seconds. Three broken pages must each fail for their own reason.
   `web/native/gate_try_tests.blood` follows a password while it is tried: its field stays, takes what is typed, and
-  never offers the profiles of an earlier password. Broken copies cover the form, drop letters or offer the wrong profiles.
+  never offers the profiles of an earlier password. After a refusal the next letter begins another password. Broken copies
+  cover the form, drop letters, offer the wrong profiles or add to the refused password.
   `web/native/gate_place_tests.blood` puts the gate at the top above a keyboard, so that a refusal does not move the field, and
   `web/native/input/reach_tests.blood` scrolls a field back into view when the surface gets smaller.
   **No software keyboard and no physical iPhone was used.** The checks set `visualViewport` themselves in Chrome and
