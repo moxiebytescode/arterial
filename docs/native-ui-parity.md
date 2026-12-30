@@ -253,7 +253,7 @@ Two broken copies must fail it: one that loads the page again after an update, a
 | Part | Shows |
 | --- | --- |
 | `sight` | `sound` accepts the whole page and refuses five faults. A control is usable exactly when none of four rules is broken, in all 16 combinations of the model. Faults: text cut to a sliver, in the colour of its ground, under a shape, or on a canvas that is hidden or cut away, nine kinds of HTML, a copy out of a WebGPU canvas where the browser has one, and lines that are cut, on each other or broken inside a flag |
-| `hands` | Mouse, finger, keys, held keys and wheel arrive. Faults: no focus frame, and tabs that become spaces when pasted or at the next key |
+| `hands` | Mouse, finger, keys, held keys and wheel arrive. A focus frame that the browser draws late counts. Faults: no focus frame, and tabs that become spaces when pasted or at the next key |
 | `told` | Faults: no word about the choice, a disabled button that is gone or still works, a change that is silent, said twice or said again when the mouse moves, a closed menu that is silent or still open, an ordinary button that says it is closed |
 | `answers` | The tour above with its four faults, and a chooser that opens after the press |
 | `camera` | The two faults above |
