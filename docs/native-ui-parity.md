@@ -170,7 +170,7 @@ Read in `ui.web` at `41b020d` (v0.0.24). “Done” means that the named check p
 | A disabled button drawn as a plain box is not in the mirror | Every disabled button | Look | The platform saw **Stop** and **Reset** in the mirror while they are off. No check on the page asserts it |
 | Lines were broken by code point, inside flags and families of emoji | Messages, names | Look | No check on the page has emoji |
 | Arrows, Home, End and Delete, held keys, Ctrl, Alt and Meta are dropped | Windows, menus, editor | Input | `input` has them for fields and rows. Not checked for windows |
-| No scrolling by touch | Phones | Input | Done in `input` with a simulated finger. Not checked on the page |
+| No scrolling by touch | Phones | Input | Done with a simulated finger, in `input` and at the gate in `input_gate`, also from fields. Not checked on an iPhone |
 | A closed menu gets no `aria-expanded="false"` | Menus, disclosures | Look, input | `look` and `desktop.blood` send bit 64. Done. `page-menu` reads it on the page |
 | No selecting or copying of drawn text | Messages, codes, fingerprints | None yet | Open |
 

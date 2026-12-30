@@ -258,6 +258,17 @@ blood=.toolchain/blood-0.0.24/blood
   **No software keyboard and no physical iPhone was used.** The checks set `visualViewport` themselves in Chrome and
   Firefox. They reproduce the defects found in the page, and say nothing about what Safari does on its own.
 
+- **A finger on a form that scrolls** in `e2e/input_swipe.blood`. The model has every start (blank, a button, a field of one line,
+  an area), every place of the area's text and of the pane around it (no room, top, middle, end), and a tap or a swipe either
+  way. It proves that at most one of the two scrolls, that one does if either has room that way, that the text goes before the
+  pane, and that a swipe never focuses a field while a tap does. Broken copies leave out fields, let the pane go first, scroll both, or
+  focus as the finger comes down. `web/native/input/check` with `TARGETS=gate` tries all 84 touches on the Join form in Chrome and Firefox
+  and compares each with the model. At 390 × 640 it swipes from every field of the Create form there and back, looks where a tap puts
+  the caret, and reaches the last control from fields above a simulated keyboard. Five broken pages must each fail at
+  their own step. The one whose short swipe still counts as a tap runs only in Chrome, because Firefox's simulated finger does not tap then.
+  A form is always two pixels higher than its window, also with room to spare. The check does not count that as scrolling.
+  **No physical iPhone was used.** What Safari does with a finger that rests on text or drags the ends of a selection is unknown.
+
 - **Friend links on the native desktop** in `e2e/native_tor.blood`. Run `web/check tor "canvasmeet canvastor"` with the private
   Snowflake fixture. Chrome and Firefox each open two profiles. The model tracks what each person sees, who has approved,
   when a direct connection is allowed and which messages each person has read. Both people compare the same three words.
@@ -793,7 +804,7 @@ It also runs the real `check-signed-generation` and `paint-check`. Each candidat
 exactly what it does when all five share one edited copy, as they do in `./check`, and the pictures of the three
 pieces have to be together the pictures of the whole check. A page that is wrong in one picture fails.
 `e2e/input_workers_tests.blood` does the same for the fields: every browser and target runs its steps and each of the
-two shares of its broken copies once, one browser or target alone runs none of the other's, and one that was asked for
+two shares of its broken copies once, the gate also its fingers, one browser or target alone runs none of the other's, and one that was asked for
 by name and is missing fails. `e2e/share_tests.blood` shows that the shares take every case exactly once.
 
 The organization runs 60 jobs at once, and one pull request takes most of them. After a merge, main therefore
@@ -867,7 +878,8 @@ the draft. Only that job can write to the repository. It has no checkout.
 - Two physical computers in one community.
 - Delivery speed. The earlier measurements used the native node, which has been removed.
 - A browser with a visible window, and any browser other than Chrome and Firefox. Safari is one.
-- A phone's software keyboard, and a physical iPhone. The keyboard checks only change the visual viewport.
+- A phone's software keyboard, and Safari on a physical iPhone. The keyboard checks only change the visual viewport, and
+  every finger is simulated.
 - Simultaneous traffic in more than two Tor communities in one tab over a real network.
 - In Firefox: passkeys, the list of communities on a 360-pixel page, and the `interop` check.
 - macOS and Linux arm64. The launcher pins their compilers, but nobody has run them.
