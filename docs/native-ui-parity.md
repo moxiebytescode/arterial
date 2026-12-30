@@ -296,7 +296,7 @@ The five dialog checks run together as `canvasdialogs` in Chrome and Firefox. Th
 - Clips other than rectangles are ignored, so the picture decides alone there.
 - Emoji have colours of their own, so for text with one any colour but the ground counts.
 - `direct` still accepts an `await` of something that is ready already.
-- The older desktop results above cover Canvas 2D. The separate `paint-check` exercises a working WebGPU device, its loss and repeated layers in Chrome.
+- The older desktop results above cover Canvas 2D. The separate `paint-check` exercises WebGPU, device loss and repeated layers in Chrome at one device pixel per CSS pixel. It also checks text at 6016 × 3384 with Canvas 2D.
 
 ## What comes next
 
