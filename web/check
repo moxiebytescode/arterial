@@ -19,13 +19,36 @@ finish_batch() {
     cat "$dir/$name.log"
   done >&2
 }
+# Runs scenarios side by side, prints the log of each, and fails if one of them failed.
+run_all() { # BROWSER PAGE LIMIT SCENARIOS
+  # Everything with a site at the port of `updates` waits its turn. That list comes first, because it takes longest. The
+  # rest runs beside it.
+  updates=
+  others=
+  for part in $4; do
+    case "${part%%.*}" in
+      updates|page-updates|page-updates-*|canvasupdates) updates="$updates,$part" ;;
+      *) others="$others $part" ;;
+    esac
+  done
+  # shellcheck disable=SC2086 # The names are words.
+  printf '%s\n' ${updates#,} $others | xargs -P "$3" -n 1 web/run-scenarios "$1" "$2" "$dir" >&2 || failed=yes
+  for part in $4; do
+    echo "--- $part"
+    cat "$dir/$part.log"
+  done >&2
+  [ -z "$failed" ] || { echo "FAIL $mode" >&2; exit 1; }
+}
 blood=.toolchain/blood-0.0.24/blood
 prepared=false
 case "$mode/${2:-}" in
   peers/--prepared|firefox/--prepared)
     prepared=true
     : "${3:?expected browser scenarios}"
-    case "$3" in *[!a-z" "]*|" "*) echo "check: invalid scenarios" >&2; exit 2 ;; esac
+    # Words with nothing for the shell to expand, each a name with at most one share.
+    case "$3" in *[!a-z0-9.\ -]*) echo "check: invalid scenarios" >&2; exit 2 ;; esac
+    # shellcheck disable=SC2086 # The names are words.
+    if printf '%s\n' $3 | grep -Evqx '[a-z]+(-[a-z]+)*([.][0-9]+of[0-9]+)?'; then echo "check: invalid scenarios" >&2; exit 2; fi
     ;;
 esac
 if [ "$mode" = firefox ]; then
@@ -125,14 +148,6 @@ own=$dir
 [ "$mode" = passkeys ] || own=$dir/passkeys
 mkdir -p "$own"
 [ -z "${EARLIER:-}" ] || cp "$EARLIER" "$own/earlier.html"
-if [ "$mode" != passkeys ]; then
-  mkdir -p "$dir/updates"
-  cp -R build/updates "$dir/updates/site"
-  if [ -n "${EARLIER:-}" ]; then
-    cp "$EARLIER" "$dir/updates/site/earlier.html"
-    cp "$PAGE" "$dir/updates/site/default.html"
-  fi
-fi
 # Only scenarios using the localhost origin need the shared fixture.
 if [ "$mode" = passkeys ]; then
   parts=passkeys
@@ -145,57 +160,30 @@ else
   : "${parts:?missing browser plan}"
 fi
 site=
-trap 'for one in $site; do kill "$one" 2>/dev/null || true; done' EXIT
+trap '[ -z "$site" ] || kill "$site" 2>/dev/null || true' EXIT
 for part in $parts; do
-  case "$part" in
+  case "${part%%.*}" in
     passkeys|admins|switching|communities|introduction)
-      if [ -z "${served:-}" ]; then
-        served=yes
-        ln -s "$page" "$own/index.html"
-        build/passkey-site "$own" &
-        site="$site $!"
-      fi ;;
-    updates)
-      build/passkey-site "$dir/updates/site" updates &
-      site="$site $!" ;;
+      ln -s "$page" "$own/index.html"
+      build/passkey-site "$own" &
+      site=$!
+      break ;;
   esac
 done
 if [ "$mode" = passkeys ]; then
   build/baseline "$browser" "$page" "$dir" passkeys
 else
-  batch=
-  count=0
-  limit=7
-  if [ "$mode" = firefox ]; then limit=2; fi
-  last=
-  for part in $parts; do
-    mkdir -p "$dir/$part"
-    # It has a site of its own at the port of `updates`, so it waits until that one has ended.
-    if [ "$part" = canvasupdates ]; then last=$part; continue; fi
-    case "$part" in
-      canvas*) e2e/native-run build/native-check "$browser" "$dir/$part" "$part" >"$dir/$part.log" 2>&1 & ;;
-      *) build/baseline "$browser" "$page" "$dir/$part" "$part" >"$dir/$part.log" 2>&1 & ;;
-    esac
-    batch="$batch $!:$part"
-    count=$((count + 1))
-    if [ "$count" -eq "$limit" ]; then
-      finish_batch $batch
-      batch=
-      count=0
-    fi
-  done
-  finish_batch $batch
-  if [ -n "$last" ]; then
-    for one in $site; do kill "$one"; wait "$one" || true; done
-    site=
-    e2e/native-run build/native-check "$browser" "$dir/$last" "$last" >"$dir/$last.log" 2>&1 &
-    finish_batch "$!:$last"
-  fi
-  [ -z "$failed" ] || { echo "FAIL$failed" >&2; exit 1; }
+  # Firefox keeps a processor busy, and Chrome mostly waits. A runner of GitHub has four processors, and more than
+  # twice that many would fill the memory of a small computer.
+  cores=$(nproc)
+  [ "$cores" -le 8 ] || cores=8
+  limit=$((cores * 7 / 4))
+  if [ "$mode" = firefox ]; then limit=$cores; fi
+  run_all "$browser" "$page" "$limit" "$parts"
   echo "PASS $mode" >&2
 fi
-for one in $site; do
-  kill "$one"
-  wait "$one"
-done
+if [ -n "$site" ]; then
+  kill "$site"
+  wait "$site"
+fi
 trap - EXIT

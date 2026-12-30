@@ -74,17 +74,33 @@ fn tour() -> Vec<Step> {
     }
 }
 
-test "the tour of the evaluator takes every step of its model" {
-    let space = verify.spec<Running, Desk, Step>(Running {}).explore(.{ name: "programs on the canvas", deadlock: true })
+/// The steps of one share of the tour, from the start.
+fn walk_of(share: arterial.e2e.share.Share) -> Vec<Step> { share.walk(tour(), START, STEPS.to_vec(), { s, a => after(s, a) }) }
+
+/// Every step of the model that some of these shares take. Each share begins at the start, like the browser that walks it.
+priv fn taken_by(shares: Vec<arterial.e2e.share.Share>) -> Vec<(Desk, Step)> {
     let taken: Vec<(Desk, Step)> = []
-    let s = START
-    for a in tour() {
-        assert after(s, a).is_some()
-        if !taken.contains((s, a)) { taken.push((s, a)) }
-        s = after(s, a) ?? s
-        if s.refused && s.shown.is_some() { assert s.wrong && s.ran == .Some(false) }
+    for share in shares {
+        let s = START
+        for a in walk_of(share) {
+            assert after(s, a).is_some()
+            if !taken.contains((s, a)) { taken.push((s, a)) }
+            s = after(s, a) ?? s
+            if s.refused && s.shown.is_some() { assert s.wrong && s.ran == .Some(false) }
+        }
     }
-    assert taken.len() == space.generated_edges()
+    taken
+}
+
+test "the tour of the evaluator takes every step of its model, whole and in any number of shares" {
+    let space = verify.spec<Running, Desk, Step>(Running {}).explore(.{ name: "programs on the canvas", deadlock: true })
+    for of in 1..arterial.e2e.share.MOST + 1 {
+        let shares: Vec<arterial.e2e.share.Share> = [arterial.e2e.share.Share { at, of } for at in 0..of]
+        assert taken_by(shares).len() == space.generated_edges()
+        // The check itself: a cut without its last share misses a step.
+        let _ = try shares.pop()
+        assert taken_by(shares).len() < space.generated_edges()
+    }
 }
 
 /// Two numbers that only this run knows, of three and four digits.
@@ -283,8 +299,8 @@ fn live(mut b: arterial.e2e.Browser) -> str needs { std.sys.Clock } fails { arte
 }
 
 /// From the desktop of an open community. Where the page first went wrong, or nothing. Chrome is cut off from
-/// every network before Apps opens. Firefox cannot be told that. In both, nothing may be asked for.
-pub fn walk(mut b: arterial.e2e.Browser) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+/// every network before Apps opens. Firefox cannot be told that. In both, nothing may be asked for, at any step.
+fn walk(mut b: arterial.e2e.Browser, steps: Vec<Step>) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
     let seed = std.sys.Clock.now() / 1000
     let m = Mark { a: 100 + seed % 890, b: 1000 + seed / 890 % 8900 }
     let _ = b.eval("globalThis.breaches=[]; addEventListener('securitypolicyviolation',e=>breaches.push(e.blockedURI)); 0")?
@@ -295,7 +311,7 @@ pub fn walk(mut b: arterial.e2e.Browser) -> str needs { std.sys.Clock } fails { 
     let s = START
     let first = settles(mut b, m, s)?
     if first != "" { return "Open: $first" }
-    for a in tour() {
+    for a in steps {
         match a {
             .Edit => write(mut b, program(m, !s.wrong))?
             .Press => arterial.e2e.native.click(mut b, "Rise ${m.a}")?
@@ -307,9 +323,9 @@ pub fn walk(mut b: arterial.e2e.Browser) -> str needs { std.sys.Clock } fails { 
         s = after(s, a) ?? s
         let wrong = settles(mut b, m, s)?
         if wrong != "" { return "${named(a)}: $wrong" }
+        let silent = b.eval("breaches.length===0")?.as_bool() ?? false
+        if !silent || b.requested[asked..].any({ u => !u.starts_with("blob:") && !u.starts_with("data:") }) { return "something was requested" }
     }
-    let silent = b.eval("breaches.length===0")?.as_bool() ?? false
-    if !silent || b.requested[asked..].any({ u => !u.starts_with("blob:") && !u.starts_with("data:") }) { return "something was requested" }
     ""
 }
 
@@ -323,6 +339,39 @@ pub const FAULTS: [(str, str, str, str); 6] = [
     ("covered", "\n</style>", "\n#access:has(textarea[aria-label^=\"Blood source\"]) button { background: #131210 !important; }\n</style>", "Open: nobody can read My app on its button")
     ("short", "\n</style>", "\n#access:has(textarea[aria-label^=\"Blood source\"]) textarea { max-height: 30vh !important; }\n</style>", "Open: the field for the source does not fill its place")
 ]
+/// The steps that bring out one of these mistakes, or no steps for one that shows as soon as the window opens. The tour
+/// takes the last of them in the same state, so the page as it is has to pass there. The last one also has to change what
+/// a person reads: a wrong text says nothing before the program runs.
+fn way_to(name: str) -> Vec<Step> {
+    match name { "forgetful" => [.Run, .Press, .Press], "deaf" => [.Run, .Edit], "chatty" => [.Run], _ => [] }
+}
+
+/// Whether the last of these steps changes what a person reads, and the tour takes it in the same state.
+priv fn brings_out(steps: Vec<Step>, taken: Vec<(Desk, Step)>) -> bool {
+    let s = START
+    let seen = false
+    for a in steps {
+        let .Some(next) = after(s, a) else { return false }
+        seen = taken.contains((s, a)) && (next.shown != s.shown || next.refused != s.refused)
+        s = next
+    }
+    seen
+}
+
+test "the last step that brings out a mistake changes what is read, and the tour takes it" {
+    let taken = taken_by([arterial.e2e.share.WHOLE])
+    let shown: u64 = 0
+    for (name, _, _, end) in FAULTS {
+        let way = way_to(name)
+        if way.is_empty() { assert name == "cold" || end.starts_with("Open: "); continue }
+        assert brings_out(way, taken) && (name == "chatty" || end.starts_with(named(way[way.len() - 1])))
+        shown += 1
+    }
+    assert shown == 3
+    // The check itself: a wrong text before anything runs shows no reason, and nothing can be pressed there.
+    assert !brings_out([.Edit], taken) && !brings_out([.Press], taken)
+}
+
 /// The page with one of these mistakes, or as it is for an empty name. Any script may run in it.
 pub fn copy_of(source: str, name: str) -> str fails { arterial.e2e.Problem } {
     let open = arterial.e2e.rules.any_script(source)?
@@ -342,9 +391,10 @@ pub fn prepare(page: str, part: str) needs { std.sys.Fs } fails { arterial.e2e.P
 }
 
 /// Walks through the open community, and requires the end that belongs to this part. What is true then, in words.
-pub fn judge(mut b: arterial.e2e.Browser, part: str) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+/// Only the page as it is has the whole tour to go, in shares.
+pub fn judge(mut b: arterial.e2e.Browser, part: str, share: arterial.e2e.share.Share) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
     let name = copy_in(part)
-    let got = if name == "live" || name == "cold" { live(mut b)? } else { walk(mut b)? }
+    let got = if name == "live" || name == "cold" { live(mut b)? } else { walk(mut b, if name == "" { walk_of(share) } else { way_to(name) })? }
     let want = ""
     for (known, _, _, end) in FAULTS { if known == name { want = end.clone() } }
     if got != want { fail problem(b, "the evaluator behind the canvas, copy “$name”: expected “$want” and got “$got”") }

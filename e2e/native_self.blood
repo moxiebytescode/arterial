@@ -482,8 +482,9 @@ fn is_launcher(name: str, app: str) -> bool { name == app || name.starts_with("$
 /// `whole` says how much of each was light while nothing was open.
 fn missing(mut b: arterial.e2e.Browser, whole: Vec<(str, u64)>, windows: Vec<str>) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
     let out: Vec<str> = []
+    // One picture for all of it, so what is light and what can be read belong to the same moment.
     let now = lit(mut b)?
-    let words = read(mut b)?
+    let words = inked(mut b)?
     for (name, before) in whole {
         let found = now.filter({ x => (is_launcher(x.0.name, name) || x.0.name == name) && x.0.kind == "button" })
         if found.len() != 1 { out.push("$name (${found.len()} controls)"); continue }
@@ -492,7 +493,10 @@ fn missing(mut b: arterial.e2e.Browser, whole: Vec<(str, u64)>, windows: Vec<str
         if n * 2 < before { out.push("$name ($n of $before light pixels)") }
         else if APPS.any({ a => a == name }) && !words.any({ w => w.text == name && within(w, c) }) { out.push("the name of $name") }
     }
-    for app in windows { if !labelled(mut b, "$app window", app.upper())? { out.push("the title of $app") } }
+    for app in windows {
+        let title = now.find({ x => x.0.kind == "button" && x.0.name == "$app window" })
+        if !(title is .Some((c, _)) && words.any({ w => w.text.contains(app.upper()) && within(w, c) })) { out.push("the title of $app") }
+    }
     std.text.join(out, ", ")
 }
 fn complete(mut b: arterial.e2e.Browser, whole: Vec<(str, u64)>, windows: Vec<str>, when: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
@@ -546,8 +550,9 @@ fn page_size(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arteri
     }
 }
 /// The bar, all launchers and the title in front stay in the picture while windows open, move, hide, lie on each other
-/// and close, on a dense screen.
-fn page_desk(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+/// and close, on a dense screen. Every share takes the same steps, so the windows lie the same way. It looks closely at
+/// its own cases: an app each, the check itself, and closing them all.
+fn page_desk(mut b: arterial.e2e.Browser, share: arterial.e2e.share.Share) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
     must(fills(mut b)?, "the bar does not reach the edge of the window")?
     let whole: Vec<(str, u64)> = []
     for (c, n) in lit(mut b)? {
@@ -557,27 +562,32 @@ fn page_desk(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arteri
     must(whole.len() == 10, "the bare desktop has ${whole.len()} of its 10 launchers and signs")?
     for (name, n) in whole { must(n >= 20, "$name is dark before anything is open")? }
     complete(mut b, whole, [], "nothing")?
+    let cases = share.cases()
     for app in APPS {
+        let mine = cases.mine()
         launch(mut b, app)?
-        complete(mut b, whole, [app.clone()], "opening $app")?
+        if mine { complete(mut b, whole, [app.clone()], "opening $app")? }
         must(gpu_copies(mut b)? == 0, "${b.name}: with $app open the page copies from WebGPU without a successful trial")?
         let c = control(mut b, "button", "$app window")? ?? fail arterial.e2e.Problem { what: "${b.name}: $app has no title to hold" }
         let grip = ((c.x + c.w / 2.0).to_i64(), (c.y + c.h / 2.0).to_i64())
         drag(mut b, grip, (grip.0 - 60, grip.1 + 30))?
-        complete(mut b, whole, [app.clone()], "moving $app")?
+        if mine { complete(mut b, whole, [app.clone()], "moving $app")? }
         click(mut b, "Minimize")?
-        complete(mut b, whole, [], "minimizing $app")?
+        if mine { complete(mut b, whole, [], "minimizing $app")? }
         launch(mut b, app)?
-        complete(mut b, whole, [app.clone()], "bringing $app back")?
+        if mine { complete(mut b, whole, [app.clone()], "bringing $app back")? }
     }
     // The check itself: without the canvas of the words something is gone, though every control is still there.
-    for id in ["labels"] {
+    if cases.mine() { for id in ["labels"] {
         let _ = b.eval("document.querySelector('#$id').style.clipPath = 'inset(100%)'; 0")?
         b.idle(200)?
         let gone = missing(mut b, whole, ["Settings"])?
         let _ = b.eval("document.querySelector('#$id').style.clipPath = ''; 0")?
         must(!gone.is_empty(), "called a desktop without its #$id complete")?
-    }
+    } }
+    let closes = cases.mine()
+    let _ = cases.done()?
+    if !closes { return }
     // From the top down. Only the window in front has the short name, and after it closes none is in front.
     for n in 0..APPS.len() {
         let left = APPS.len() - 1 - n
@@ -596,7 +606,7 @@ fn enter(mut b: arterial.e2e.Browser, name: str, text: str) needs { std.sys.Cloc
 }
 
 /// The page that `web/native/bundle` makes, from its gate to its first community. It names nothing that the page draws.
-fn page(mut b: arterial.e2e.Browser, url: str, part: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+fn page(mut b: arterial.e2e.Browser, url: str, part: str, share: arterial.e2e.share.Share) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
     if part == "page-enter-spoilt" { spoil(mut b)? }
     open(mut b, url)?
     b.wait_for("the page", "document.body?.dataset.ready==='yes'", 60_000)?
@@ -653,30 +663,35 @@ fn page(mut b: arterial.e2e.Browser, url: str, part: str) needs { std.sys.Clock,
         }
         "page-links" | "page-device" | "page-invite" | "page-add" => { page_dialogs(mut b, part[5..])?; "the dialogs of ${part[5..]} can be opened, read and used" }
         "page-size" => { page_size(mut b)?; "the desktop follows the size of the window by itself" }
-        "page-desk" => { page_desk(mut b)?; "the bar, every launcher and the titles stay in the picture around five windows" }
-        _ if part.starts_with(arterial.e2e.native_apps.PART) => arterial.e2e.native_apps.judge(mut b, part)?
-        _ if arterial.e2e.native_keyboard.is_part(part) => arterial.e2e.native_keyboard.judge(mut b, part)?
-        _ if part.starts_with(arterial.e2e.native_files_page.PART) => arterial.e2e.native_files_page.judge(mut b, part)?
+        "page-desk" => { page_desk(mut b, share)?; "the bar, every launcher and the titles stay in the picture around five windows" }
+        _ if part.starts_with(arterial.e2e.native_apps.PART) => arterial.e2e.native_apps.judge(mut b, part, share)?
+        _ if arterial.e2e.native_keyboard.is_part(part) => arterial.e2e.native_keyboard.judge(mut b, part, share)?
+        _ if part.starts_with(arterial.e2e.native_files_page.PART) => arterial.e2e.native_files_page.judge(mut b, part, share)?
         "page" => { sound(mut b)?; "what is there can be read and used" }
         _ => fail arterial.e2e.Problem { what: "no part $part" }
     }
     must(b.errors.is_empty(), "the page reported an error")?
     std.sys.Stdio.eprintln("ok   ${b.name}: the page opens a community on the canvas, and $shown")
 }
+/// The parts that go a tour long enough to share it out. Every other part runs whole.
+pub const SHARED: [str; 5] = [arterial.e2e.native_apps.PART, arterial.e2e.native_files_page.PART, "page-keyboard", "page-keyboard-low", "page-desk"]
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         try {
             let a = std.os.args()
-            if a.len() != 3 { fail arterial.e2e.Problem { what: "expected BROWSER DIR sight|hands|told|answers|camera|page|page-menu|page-chat|page-text|page-desk|page-size|page-side|page-enter[-spoilt]|page-follow|page-directory[-FAULT]|page-files[-FAULT]|page-updates[-away|-reload|-astray]" } }
+            if a.len() != 3 { fail arterial.e2e.Problem { what: "expected BROWSER DIR PART[.1of2], where PART is sight|hands|told|answers|camera|page|page-menu|page-chat|page-text|page-desk|page-size|page-side|page-enter[-spoilt]|page-follow|page-directory[-FAULT]|page-files[-FAULT]|page-updates[-away|-reload|-astray]" } }
+            let (part, share) = arterial.e2e.share.parse(a[2])?
+            if share != arterial.e2e.share.WHOLE && !SHARED.to_vec().contains(part) { fail arterial.e2e.Problem { what: "$part has no shares" } }
             let b = arterial.e2e.Browser.start(a[0], "${a[1]}/profile", if a[0].contains("firefox") { "Firefox" } else { "Chrome" })?
             defer b.quit()
-            arterial.e2e.native_files_page.prepare("${a[1]}/page.html", a[2])?
-            if a[2].starts_with(arterial.e2e.native_apps.PART) { arterial.e2e.native_apps.prepare("${a[1]}/page.html", a[2])? }
-            if arterial.e2e.native_keyboard.is_part(a[2]) { arterial.e2e.native_keyboard.prepare("${a[1]}/page.html", a[2])? }
+            arterial.e2e.native_files_page.prepare("${a[1]}/page.html", part)?
+            if part.starts_with(arterial.e2e.native_apps.PART) { arterial.e2e.native_apps.prepare("${a[1]}/page.html", part)? }
+            if arterial.e2e.native_keyboard.is_part(part) { arterial.e2e.native_keyboard.prepare("${a[1]}/page.html", part)? }
             try {
-                if a[2].starts_with(arterial.e2e.native_directory.PART) { std.sys.Stdio.eprintln("ok   ${b.name}: ${arterial.e2e.native_directory.judge(mut b, a[1], a[2])?}") }
-                else if a[2].starts_with(arterial.e2e.native_updates.PART) { std.sys.Stdio.eprintln("ok   ${b.name}: ${arterial.e2e.native_updates.judge(mut b, a[1], a[2])?}") }
-                else if a[2].starts_with("page") { page(mut b, "file://${a[1]}/page.html", a[2])? } else { self_check(mut b, "${a[1]}/stand.html", a[2])? }
+                if part.starts_with(arterial.e2e.native_directory.PART) { std.sys.Stdio.eprintln("ok   ${b.name}: ${arterial.e2e.native_directory.judge(mut b, a[1], part)?}") }
+                else if part.starts_with(arterial.e2e.native_updates.PART) { std.sys.Stdio.eprintln("ok   ${b.name}: ${arterial.e2e.native_updates.judge(mut b, a[1], part)?}") }
+                else if part.starts_with("page") { page(mut b, "file://${a[1]}/page.html", part, share)? } else { self_check(mut b, "${a[1]}/stand.html", part)? }
             }
             catch { arterial.e2e.Problem { what } => { b.screenshot("${a[1]}/failed.png")?; fail arterial.e2e.Problem { what: "$what. See ${a[1]}/failed.png" } }, _ => ? }
             std.sys.Stdio.eprintln("PASS native ${a[2]}")

@@ -207,8 +207,8 @@ fn laboratory(source: str, broker: bool) -> str fails { arterial.e2e.Problem } {
     arterial.e2e.rules.swap(page, "boot().catch(crash);", "${arterial.e2e.onion.FAKE_CLIENT}$LAB boot().catch(crash);")?
 }
 
-/// Served by e2e/site from the file that this check writes next to the page.
-const HOSTED: str = "http://localhost:17912/introduction"
+/// Served by e2e/site from the file that this check writes next to the page. Every share has its own.
+fn hosted(share: arterial.e2e.share.Share) -> str { "http://localhost:17912/introduction/${share.name()}" }
 const PANEL: str = "document.querySelector('#links').open=true; document.querySelector('#pair').open=true; 0"
 
 /// Ada's community and Grace in it, each in a tab with the panel open. Returns the tabs.
@@ -528,32 +528,49 @@ fn holds(mut b: arterial.e2e.Browser, js: str) -> bool needs { std.sys.Clock } f
     try { b.wait_for("the introduction", js, 10_000)?; true } catch { arterial.e2e.Problem { .. } => false }
 }
 
-pub fn run(chrome: str, page: str, dir: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
+/// Into how many cases the ways of one page are cut.
+const PIECES: u64 = 4
+
+pub fn run(chrome: str, page: str, dir: str, share: arterial.e2e.share.Share) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
     fails { arterial.e2e.Problem, std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir)?
     std.sys.Fs.make_dir_all("$dir/../../passkeys")?
     let source = arterial.e2e.rules.any_script(std.text.from_utf8_lossy(std.sys.Fs.read(page)?))?
     let b = arterial.e2e.Browser.start(chrome, "$dir/profile", "Introduction")?
     defer b.quit()
+    let (site, copy) = (hosted(share), "introduction-${share.name()}")
+    let cases = share.cases()
+    let all = ways()
     // As deployed, and with a broker as well, which must stay unused.
     for (name, broker) in [("deployed", false), ("both", true)] {
         let url = saved(laboratory(source, broker)?, dir, name)?
-        let wrong = replay(mut b, url, ways())?
-        if wrong != "" { fail arterial.e2e.Problem { what: "$name page: $wrong" } }
-        let wrong = returns(mut b, url, "Quay $name")?
-        if wrong != "" { fail arterial.e2e.Problem { what: "$name page, a reload: $wrong" } }
+        // The ways are independent of each other, so they are dealt out in pieces.
+        for piece in 0..PIECES {
+            if !cases.mine() { continue }
+            let (from, to) = arterial.e2e.share.Share { at: piece, of: PIECES }.stretch(all.len())
+            let wrong = replay(mut b, url, all[from..to].to_vec())?
+            if wrong != "" { fail arterial.e2e.Problem { what: "$name page: $wrong" } }
+        }
+        if cases.mine() {
+            let wrong = returns(mut b, url, "Quay $name")?
+            if wrong != "" { fail arterial.e2e.Problem { what: "$name page, a reload: $wrong" } }
+        }
         for end in [FriendEnd.Approve, .GuestFirst, .Decline, .GuestDecline, .Late, .NoTor, .Blocked] {
+            if !cases.mine() { continue }
             let wrong = friend(mut b, url, end)?
             if wrong != "" { fail arterial.e2e.Problem { what: "$name page, friend invite, $end: $wrong. It says ${b.text("document.body.innerText")?}" } }
         }
         for link in [Link.Approved, .PhoneFirst, .Refused, .Blocked] {
+            if !cases.mine() { continue }
             let wrong = device(mut b, url, link)?
             if wrong != "" { fail arterial.e2e.Problem { what: "$name page, device link, $link: $wrong. It says ${b.text("document.body.innerText")?}" } }
         }
-        let _ = saved(laboratory(source, broker)?, "$dir/../../passkeys", "introduction")?
-        let wrong = live(mut b, HOSTED)?
-        if wrong != "" { fail arterial.e2e.Problem { what: "$name page, live link: $wrong. It says ${b.text("document.body.innerText")?}" } }
-        std.sys.Stdio.eprintln("ok   the $name page took all ${ways().len()} ways and seven friend invites, four device links and a live link over Tor only, and connected directly only after both agreed")
+        if cases.mine() {
+            let _ = saved(laboratory(source, broker)?, "$dir/../../passkeys", copy)?
+            let wrong = live(mut b, site)?
+            if wrong != "" { fail arterial.e2e.Problem { what: "$name page, live link: $wrong. It says ${b.text("document.body.innerText")?}" } }
+        }
+        std.sys.Stdio.eprintln("ok   the $name page took this share of all ${all.len()} ways, seven friend invites, four device links and a live link over Tor only, and connected directly only after both agreed")
     }
     // One rule taken out of the page each time. The replay must fail with what that rule prevents, and the friend invite at its step.
     for (name, rule, without, caught) in [
@@ -562,8 +579,9 @@ pub fn run(chrome: str, page: str, dir: str) needs { std.sys.Clock, std.sys.Stdi
         ("lingers", "    client.end();\n    call(\"app_onion_line_close\",handle);", "    call(\"app_onion_line_close\",handle);", "tor"),
         ("public", "route === 2 ? [{urls:introduction().stun}]", "route === 2 ? [{urls:[\"stun:stun.cloudflare.com:3478\"]}]", "direct broker"),
     ] {
+        if !cases.mine() { continue }
         let url = saved(laboratory(arterial.e2e.rules.swap(source, rule, without)?, false)?, dir, name)?
-        let wrong = replay(mut b, url, ways())?
+        let wrong = replay(mut b, url, all)?
         if wrong == "" || !wrong.contains(caught) { fail arterial.e2e.Problem { what: "the broken copy '$name' was to show '$caught' and not '$wrong'" } }
     }
     // Each side in turn agrees without a press. The other side's press alone then connects both.
@@ -572,6 +590,7 @@ pub fn run(chrome: str, page: str, dir: str) needs { std.sys.Clock, std.sys.Stdi
         ("eager-inviter", "    if (!tor) session.shown();", "    if (!tor) { session.shown(); if (home) session.direct(); }", FriendEnd.Decline),
         ("eager-guest", "    if (!tor) session.shown();", "    if (!tor) { session.shown(); if (!home) session.direct(); }", .GuestDecline),
     ] {
+        if !cases.mine() { continue }
         let url = saved(laboratory(arterial.e2e.rules.swap(source, rule, without)?, false)?, dir, name)?
         let at = friend(mut b, url, end, true)?
         if at != early { fail arterial.e2e.Problem { what: "the broken copy '$name' was caught at '$at'" } }
@@ -580,21 +599,26 @@ pub fn run(chrome: str, page: str, dir: str) needs { std.sys.Clock, std.sys.Stdi
         ("eager-desktop", "    session.shown?.();", "    session.shown?.(); if (!tor) session.direct();", Link.Refused),
         ("eager-phone", "        session.shown();", "        session.shown(); session.direct();", .Approved),
     ] {
+        if !cases.mine() { continue }
         let url = saved(laboratory(arterial.e2e.rules.swap(source, rule, without)?, false)?, dir, name)?
         let at = device(mut b, url, link, true)?
         if at != early { fail arterial.e2e.Problem { what: "the broken copy '$name' was caught at '$at'" } }
     }
     let invite = "step(10,client.invite(host,factor,guest));"
-    let _ = saved(laboratory(arterial.e2e.rules.swap(source, invite, "{ $invite step(6,1n,new Uint8Array([1])); }")?, false)?, "$dir/../../passkeys", "introduction")?
-    let soon = live(mut b, HOSTED)?
-    if soon != "a live link that nobody can find" { fail arterial.e2e.Problem { what: "the copy that shows a live link too early was caught at '$soon'" } }
+    if cases.mine() {
+        let _ = saved(laboratory(arterial.e2e.rules.swap(source, invite, "{ $invite step(6,1n,new Uint8Array([1])); }")?, false)?, "$dir/../../passkeys", copy)?
+        let soon = live(mut b, site)?
+        if soon != "a live link that nobody can find" { fail arterial.e2e.Problem { what: "the copy that shows a live link too early was caught at '$soon'" } }
+    }
     let kept = "        stopTransfer();\n        $(\"ticket\").value = response.code;"
-    let _ = saved(laboratory(arterial.e2e.rules.swap(source, kept, "        $(\"ticket\").value = response.code;")?, false)?, "$dir/../../passkeys", "introduction")?
-    let after = live(mut b, HOSTED)?
-    if after != "the first guest's Tor afterwards" { fail arterial.e2e.Problem { what: "the copy whose guest keeps Tor after the invite was caught at '$after'" } }
-    std.sys.Stdio.eprintln("ok   ten broken copies are caught, each for its own fault")
+    if cases.mine() {
+        let _ = saved(laboratory(arterial.e2e.rules.swap(source, kept, "        $(\"ticket\").value = response.code;")?, false)?, "$dir/../../passkeys", copy)?
+        let after = live(mut b, site)?
+        if after != "the first guest's Tor afterwards" { fail arterial.e2e.Problem { what: "the copy whose guest keeps Tor after the invite was caught at '$after'" } }
+    }
+    std.sys.Stdio.eprintln("ok   ${cases.done()?} cases, and each of the ten broken copies among them is caught for its own fault")
     // Firefox asks this check's own server for an icon by itself.
-    if !b.requested.all({ u => u == "http://localhost:17912/favicon.ico" || u.starts_with("file://") || u.starts_with("data:") || u.starts_with("blob:") || u.starts_with(HOSTED) || u == "about:blank" }) {
+    if !b.requested.all({ u => u == "http://localhost:17912/favicon.ico" || u.starts_with("file://") || u.starts_with("data:") || u.starts_with("blob:") || u.starts_with(site) || u == "about:blank" }) {
         fail arterial.e2e.Problem { what: "the page asked for something: ${b.requested}" }
     }
     if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "a page reported an error: ${b.errors[0]}" } }

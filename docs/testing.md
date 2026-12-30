@@ -713,7 +713,8 @@ The existing nine community mixups and three address faults still have to be cau
   so such a test carries the tag `tape` and runs in a second pass. The optimized pass refuses an untagged one, which
   fails the run.
 - **Local runs use the same scenario list as CI.** Each part has its own directory and profiles.
-  The launcher runs up to seven Chrome or two Firefox scenarios at once. A single browser command
+  The launcher keeps seven Chrome or four Firefox scenarios going on four processors, twice that on eight or more,
+  and starts the next one as soon as a place is free. A single browser command
   checks a control and clicks it, or focuses a field and inserts text in Firefox. Chrome retains
   its native input command. The driver retries only when the page confirms it took no action.
 
@@ -791,16 +792,25 @@ Each browser job verifies the archive digest and the extracted desktop digest, t
 encrypted mount. Baseline scenarios use `build/legacy.html`, including on localhost.
 The ordinary canvas page scenarios use the exact `build/arterial.html` whose digest goes to the draft job. Each line of
 `.github/browser-plan` starts a job. Jobs that need the localhost origin start one
-loopback server for their scenarios. The words that begin with `canvas` are the
-groups of `e2e/native/parts`, which `e2e/native-run` runs on the native page. `canvasupdates`
-runs last and alone, because it uses the port of `updates`. More jobs can reduce
+loopback server for their scenarios. The words `sight`, `hands`, `told`, `answers`, `camera` and `page…` are parts of
+the native page, which `e2e/native-run` runs. `updates` and the parts `page-updates…` use one fixed port, so in a job
+they run one after another beside everything else. More jobs can reduce
 elapsed time at the cost of more runner minutes and possible queueing.
 
+A long scenario is cut into shares: `windows.2of12` runs every twelfth case of `windows`, beginning with the second.
+[`e2e/share.blood`](../e2e/share.blood) deals the cases and says how many each share ran. A share without a case fails,
+so a plan cannot ask for more shares than there are cases. The tours of the evaluator, the keyboard and Files are one
+walk each, so a share takes a stretch of the steps and first goes the shortest way to where that begins. Every share checks its own cases as the whole
+scenario does, with the same broken copies. The scenarios that have shares are listed in `SHARED` of
+`e2e/baseline.blood` and `e2e/native_self.blood`, and asking any other for a share fails.
+
 `e2e/pipeline_tests.blood` checks all browser and scenario combinations
-against the plan. Every supported pair occurs exactly once. Only Chrome runs
-`passkeys` and `canvaskeys`. `e2e/native_parts_tests.blood` checks that every native part is in
-exactly one group. Copies missing or repeating the direct connection scenario
-must fail. GitHub runs the generated matrix with fail-fast disabled. The
+against the plan. Every case of every supported pair runs exactly once, however it is cut. Only Chrome runs
+`passkeys`, `page-enter`, `page-enter-spoilt` and `page-follow`. The list of native parts comes from the harness itself.
+Copies of the plan that miss or repeat a scenario or a share, take one share twice, mix two cuts of one scenario, or
+name something unknown must fail. `e2e/share_tests.blood` checks the dealing itself, with a share that is
+lost and shares that overlap. `e2e/native_parts_tests.blood` checks that every native part is in
+exactly one group of `e2e/native/parts`, for running a group by hand. GitHub runs the generated matrix with fail-fast disabled. The
 required Chrome and Firefox checks both wait for the entire matrix.
 
 For a tag, the independent release build runs alongside verification. The draft
