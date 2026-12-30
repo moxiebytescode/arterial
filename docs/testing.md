@@ -279,7 +279,8 @@ blood=.toolchain/blood-0.0.24/blood
   Copies of the page with the lock, and with a press after a movement, must each fail for that. At the gate the step
   `turns` swipes sideways or down and then up on the Create form, and leaves **Generate password** unpressed under a finger that moved.
   In `page-desk` a finger moves a window by its title and widens it by its edge. The model of the phone's list of communities in
-  `web/native/desktop_rooms_tests.blood` also has a finger that goes up or down on a community, which must not open it.
+  `web/native/desktop_rooms_tests.blood` also has a finger that goes up or down on a community. It must not
+  open it, and a broken copy does.
   There is no slider in the page. **No physical phone was used.**
 
 - **Friend links on the native desktop** in `e2e/native_tor.blood`. Run `web/check tor "canvasmeet canvastor"` with the private
