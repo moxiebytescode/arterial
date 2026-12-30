@@ -56,6 +56,22 @@ export function prepare(frame) {
   return frame
 }
 
+// Where each element belongs, asked for one control after another, in the order of reading. The answer is the element that
+// has to follow it. The one with the keyboard stays, and the others go around it: taking it out of the page would close
+// the keyboard of a phone. What is about to go counts as gone.
+export function order(controls, nodes) {
+  const live = new Set(controls.map(c => nodes.get(c.id)))
+  const last = new Map()
+  return (host, b) => {
+    const before = last.get(host)
+    if (b.parentNode === host || !b.isComposing?.()) last.set(host, b)
+    if (b === document.activeElement && b.parentNode === host) return b
+    let next = before ? before.nextSibling : host.firstChild
+    while (next && !live.has(next)) next = next.nextSibling
+    return next
+  }
+}
+
 export const matches = (b, c) => b.dataset.kind === kindOf(c)
 
 export function element(c) {
