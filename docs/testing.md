@@ -241,6 +241,22 @@ blood=.toolchain/blood-0.0.24/blood
   Ten copies of the page with one rule taken out must each fail at their own step: another introducer, a broker when Tor breaks down, Tor
   that stays, a public STUN server, an inviter, a guest, a desktop and a phone whose page each agrees by itself, a 15-minute link shown while nobody can find its address, and a guest who keeps Tor after one.
 
+- **A field above a phone's keyboard** in `e2e/native_steady.blood`. The model says which part of the page can be seen with the
+  keyboard down, up, or up with the page moved under it, on a phone upright and on its side, and when the bar and dock give
+  way. Meanwhile the composer gains and loses the focus, and controls before it come, go and change places. A focused composer
+  must be inside the visible part once the page is drawn, must not move without something happening, and must never be
+  taken out of the page. Broken copies keep the surface as high as the page, leave the bar and dock to a timer, or insert
+  the composer again. The part `page-steady-walk` takes every action in every state on the real page. It also runs the page's own
+  rule for the order of its controls on every change of up to three controls around the focused one.
+  `page-steady` and `page-steady-bare`, which has no `moveBefore`, watch the composer, a dialog and the gate frame by frame:
+  in view after 200 ms, then still for 2 seconds. Three broken pages must each fail for their own reason.
+  `web/native/gate_try_tests.blood` follows a password while it is tried: its field stays, takes what is typed, and
+  never offers the profiles of an earlier password. Broken copies cover the form, drop letters or offer the wrong profiles.
+  `web/native/gate_place_tests.blood` puts the gate at the top above a keyboard, so that a refusal does not move the field, and
+  `web/native/input/reach_tests.blood` scrolls a field back into view when the surface gets smaller.
+  **No software keyboard and no physical iPhone was used.** The checks set `visualViewport` themselves in Chrome and
+  Firefox. They reproduce the defects found in the page, and say nothing about what Safari does on its own.
+
 - **Friend links on the native desktop** in `e2e/native_tor.blood`. Run `web/check tor "canvasmeet canvastor"` with the private
   Snowflake fixture. Chrome and Firefox each open two profiles. The model tracks what each person sees, who has approved,
   when a direct connection is allowed and which messages each person has read. Both people compare the same three words.
@@ -850,6 +866,7 @@ the draft. Only that job can write to the repository. It has no checkout.
 - Two physical computers in one community.
 - Delivery speed. The earlier measurements used the native node, which has been removed.
 - A browser with a visible window, and any browser other than Chrome and Firefox. Safari is one.
+- A phone's software keyboard, and a physical iPhone. The keyboard checks only change the visual viewport.
 - Simultaneous traffic in more than two Tor communities in one tab over a real network.
 - In Firefox: passkeys, the list of communities on a 360-pixel page, and the `interop` check.
 - macOS and Linux arm64. The launcher pins their compilers, but nobody has run them.

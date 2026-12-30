@@ -1,10 +1,172 @@
 /// A phone's keyboard over the canvas. The visual viewport is made smaller here, as a keyboard makes it, and moved down,
-/// as Safari does to show a field. No software keyboard is involved: replay `Hand` in web/native/steady_tests.blood
-/// says what has to follow, and this looks at whether the page does that in a real browser.
+/// as Safari does to show a field. No software keyboard is involved. `Hold` says what has to follow, without looking at
+/// how the page does it, and `walk` and `tour` look at whether the page does that in a real browser.
 namespace arterial.e2e.native_steady
 
+/// The keyboard of the phone. `Panned`: the browser also moved the page under it.
+@derive(Copy, Eq, Hash, Show)
+enum Keys { Down, Raised, Panned }
+/// What the person did last. `wide`: the phone lies on its side, where this page is a desktop. `typing`: the composer
+/// has the focus.
+@derive(Copy, Eq, Hash, Show)
+struct Hand { keys: Keys, wide: bool, typing: bool }
+/// `Say` sends a message, which puts a control before the composer.
+@derive(Copy, Eq, Hash, Show)
+enum Act { Raise, Pan, Lower, Turn, Focus, Blur, Say }
+const ACTS: [Act; 7] = [.Raise, .Pan, .Lower, .Turn, .Focus, .Blur, .Say]
+const REST: Hand = Hand { keys: .Down, wide: false, typing: false }
+
+fn after(h: Hand, a: Act) -> Option<Hand> {
+    match a {
+        .Raise => if h.typing && !h.wide && h.keys is .Down { .Some(Hand { keys: .Raised, ..h }) } else { .None }
+        .Pan => if h.keys is .Raised { .Some(Hand { keys: .Panned, ..h }) } else { .None }
+        .Lower => if h.keys is .Down { .None } else { .Some(Hand { keys: .Down, ..h }) }
+        .Turn => if h.keys is .Down { .Some(Hand { wide: !h.wide, ..h }) } else { .None }
+        .Focus => if h.typing { .None } else { .Some(Hand { typing: true, ..h }) }
+        .Blur => if h.typing { .Some(Hand { typing: false, ..h }) } else { .None }
+        .Say => if h.typing { .Some(h) } else { .None }
+    }
+}
+
+/// The part of the page that can be seen: where it begins and how high it is.
+fn seen(h: Hand) -> (i64, i64) {
+    if h.wide { return (0, 390) }
+    match h.keys { .Down => (0, 844), .Raised => (35, 400), .Panned => (80, 400) }
+}
+/// The bar and the dock are in the way while somebody writes above a keyboard.
+fn bare(h: Hand) -> bool { h.typing && !(h.keys is .Down) }
+
+/// How high the dock of a phone is, the row of buttons below the composer with the space around it, and the composer.
+const DOCK: i64 = 59
+const BELOW: i64 = 60
+const FIELD: i64 = 41
+
+/// `at` is the surface as it was drawn last, and `bar` whether it had the bar and the dock. `fresh`: something happened
+/// that is not drawn yet. `older` counts the messages before the composer, and `turned` changes when two of them change
+/// places. `moved` and `torn` stay once the field moved without a reason, or was taken out of the page.
+@derive(Copy, Eq, Hash, Show)
+struct Screen { hand: Hand, at: (i64, i64), bar: bool, fresh: bool, older: u64, turned: bool, moved: bool, torn: bool }
+@derive(Copy, Eq, Hash, Show)
+enum Beat { Do(Act), Drop, Swap, Draw, Second }
+
+/// `Tall`: the surface stays as high as the page. `Late`: only the timer looks at the keyboard. `Torn`: whatever changes
+/// before the composer takes it out and puts it back.
+@derive(Copy, Eq)
+enum Slip { Nothing, Tall, Late, Torn }
+@derive(Copy)
+struct Hold { slip: Slip }
+
+priv fn lowest(s: Screen) -> i64 { s.at.0 + s.at.1 - (if s.bar { DOCK } else { 0 }) - BELOW }
+
+impl verify.Named<Beat> for Hold { fn action_name(_m: Self, b: Beat) -> str { "$b" } }
+impl verify.Model<Screen, Beat> for Hold {
+    fn init(_m: Self, mut out: Vec<Screen>) { out.push(Screen { hand: REST, at: seen(REST), bar: true, fresh: false, older: 0, turned: false, moved: false, torn: false }) }
+    fn actions(_m: Self, s: Screen, mut out: Vec<Beat>) {
+        for a in ACTS { if after(s.hand, a).is_some() && !(a is .Say && s.older == 2) { out.push(.Do(a)) } }
+        if s.older > 0 { out.push(.Drop) }
+        if s.older == 2 { out.push(.Swap) }
+        out.push(if s.fresh { .Draw } else { .Second })
+    }
+    fn step(m: Self, s: Screen, b: Beat) -> Option<Screen> {
+        let n = Screen { fresh: true, ..s }
+        match b {
+            .Do(a) => { n.hand = after(s.hand, a)?; if a is .Say { n.older += 1 } }
+            .Drop => n.older -= 1
+            .Swap => n.turned = !s.turned
+            .Draw => {
+                n.fresh = false
+                if !(m.slip is .Tall) { n.at = seen(s.hand) }
+                if !(m.slip is .Late) { n.bar = !bare(s.hand) }
+            }
+            .Second => {
+                n.fresh = false
+                n.bar = !bare(s.hand)
+                // Nobody did anything since the last picture.
+                if s.hand.typing && lowest(n) != lowest(s) { n.moved = true }
+            }
+        }
+        let changed = n.older != s.older || n.turned != s.turned || n.bar != s.bar
+        if m.slip is .Torn && s.hand.typing && n.hand.typing && changed { n.torn = true }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Screen, mut broken: Vec<verify.FailureId>) {
+        let (top, high) = seen(s.hand)
+        let inside = lowest(s) <= top + high && lowest(s) - FIELD >= top
+        if s.hand.typing && !s.fresh && !inside { broken.push(verify.FailureId.invariant("field", .Custom("behind the keyboard"))) }
+        if s.moved { broken.push(verify.FailureId.invariant("field", .Custom("moves by itself"))) }
+        if s.torn { broken.push(verify.FailureId.invariant("field", .Custom("taken out of the page"))) }
+    }
+}
+
+/// Everything that can be done in every state, each by the shortest way to something not done yet.
+fn round() -> Vec<Act> {
+    let out: Vec<Act> = []
+    let taken: Vec<(Hand, Act)> = []
+    let h = REST
+    loop {
+        let known: Vec<(Hand, Vec<Act>)> = [(h, [])]
+        let i = 0u64
+        let found: Option<Vec<Act>> = .None
+        while found.is_none() && i < known.len() {
+            let (at, way) = known[i].clone()
+            for a in ACTS {
+                let .Some(next) = after(at, a) else { continue }
+                let more = way.clone()
+                more.push(a)
+                if !taken.contains((at, a)) { found = .Some(move more); break }
+                if !known.any({ k => k.0 == next }) { known.push((next, move more)) }
+            }
+            i += 1
+        }
+        let .Some(way) = found else { return out }
+        for a in way { if !taken.contains((h, a)) { taken.push((h, a)) }; out.push(a); h = after(h, a) ?? h }
+    }
+}
+
+test "a field above a keyboard is in view, moves only for a reason and stays in the page" {
+    let good = verify.spec<Hold, Screen, Beat>(Hold { slip: .Nothing })
+    good.try_explore(.{ name: "keyboard" }).verdict.assert_proved()
+    for (slip, end) in [(Slip.Tall, "behind the keyboard"), (.Late, "moves by itself"), (.Torn, "taken out of the page")] {
+        let broken = verify.spec<Hold, Screen, Beat>(Hold { slip })
+        verify.breaks(end.clone(), broken.try_explore(.{ name: "keyboard" }).verdict, .{ op: .Some("field"), kind: .Some(.Custom(end.clone())) }).assert_caught()
+    }
+}
+
+test "the walk does everything that a hand can do in every state" {
+    let states: Vec<Hand> = [REST]
+    let i = 0u64
+    let left: Vec<(Hand, Act)> = []
+    while i < states.len() {
+        for a in ACTS { if after(states[i], a) is .Some(next) { left.push((states[i], a)); if !states.contains(next) { states.push(next) } } }
+        i += 1
+    }
+    assert states.len() == 8
+    let h = REST
+    for a in round() { let at = h; left.retain({ x => x != (at, a) }); h = after(h, a) ?? h }
+    assert left.is_empty()
+}
+
+/// Every way in which up to three controls can become others with the one that has the focus among them: what was there,
+/// what there is then, both in their order. 0 has the focus, and is always there.
+fn changes() -> Vec<(Vec<u64>, Vec<u64>)> {
+    let rows: Vec<Vec<u64>> = [[0]]
+    let i = 0u64
+    while i < rows.len() {
+        for n in 1..4u64 {
+            if rows[i].contains(n) { continue }
+            for at in 0..rows[i].len() + 1 { let more = rows[i][..at].to_vec(); more.push(n); for m in rows[i][at..] { more.push(m) }; if !rows.contains(more) { rows.push(more) } }
+        }
+        i += 1
+    }
+    let out: Vec<(Vec<u64>, Vec<u64>)> = []
+    for a in rows { for b in rows { out.push((a.clone(), b.clone())) } }
+    out
+}
+test "every order of up to three controls around the focused one is there" { assert changes().len() == 49 * 49 }
+
 /// Follows whatever has the keyboard, frame by frame. `after` does something and answers with the first thing that is
-/// wrong, or nothing. The field has 200 milliseconds to be in view, and must then be still for 2 seconds.
+/// wrong, or nothing. The field has 200 milliseconds to be in view, or two frames where the browser draws more slowly than
+/// that, and must then be still for 2 seconds.
 const WATCH: str = r#"globalThis.steady = (() => {
   const surface = document.getElementById("surface"), view = visualViewport;
   const box = el => { const r = el.getBoundingClientRect(); return {x:r.left,y:r.top,w:r.width,h:r.height}; };
@@ -39,13 +201,15 @@ const WATCH: str = r#"globalThis.steady = (() => {
   }
   const wait = ms => new Promise(done => setTimeout(done,ms));
   function begin() { field = document.activeElement; seen = []; return name(field); }
-  async function settled(since = performance.now()) {
+  async function settled(since = performance.now(),ms = 2000) {
+    const drawn = (async () => { for (let i = 0; i < 2; i++) await new Promise(requestAnimationFrame); await wait(0); })();
     await wait(Math.max(0,since + 200 - performance.now()));
+    await drawn;
     const first = wrong();
     if (first) return first;
     const rest = box(field), start = performance.now();
     let moved = "";
-    while (performance.now() - start < 2000) {
+    while (performance.now() - start < ms) {
       await new Promise(requestAnimationFrame);
       const now = box(field), by = Math.max(Math.abs(now.y - rest.y),Math.abs(now.x - rest.x),Math.abs(now.h - rest.h));
       if (by > .5 && !moved) moved = `${name(field)} moves by ${Math.round(by)} after ${Math.round(performance.now() - since)} ms`;
@@ -53,12 +217,16 @@ const WATCH: str = r#"globalThis.steady = (() => {
     return seen[0] || moved || wrong();
   }
   return {
-    begin, settled, seen:() => seen, at:() => Math.round(box(field).y),
+    begin, settled, whole() { part = [0,innerHeight]; return 0; }, seen:() => seen, at:() => Math.round(box(field).y),
+    put(step,...how) {
+      steps[step](...how);
+      if (step !== "zoom") part = [view.offsetTop,view.height];
+      return 0;
+    },
     after(step,...how) {
       begin();
       const since = performance.now();
-      steps[step](...how);
-      if (step !== "zoom") part = [view.offsetTop,view.height];
+      this.put(step,...how);
       return settled(since);
     },
   };
@@ -97,8 +265,8 @@ const PASSWORD: str = "synthetic vault only"
 const RAISE: str = "after('raise',400,35)"
 const DESK: str = "nativeProbe.controls().some(c=>c.name==='Your profile')"
 
-/// Begins on the open desktop of a community whose password is PASSWORD.
-fn tour(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+/// On the open desktop of a community with one member, the dialog that invites the next one, and then the open Chat.
+fn invite(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
     arterial.e2e.native.resize(mut b, 390, 844)?
     let _ = b.eval(WATCH)?
     // Whoever is invited is a member at once, and nobody writes to an empty room.
@@ -121,6 +289,10 @@ fn tour(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.sys.Fs
 
     let chat = arterial.e2e.native.controls(mut b)?.find({ c => c.kind == "button" && (c.name == "Chat" || c.name.starts_with("Chat,")) }) ?? fail problem(b, "nothing opens Chat")
     arterial.e2e.native.click(mut b, chat.name)?
+}
+
+/// Goes on where `invite` ends, in a community whose password is PASSWORD.
+fn tour(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
     into(mut b, "Message to")?
     still(mut b, "the composer with the keyboard up", RAISE)?
     arterial.e2e.native.keys(mut b, "first")?
@@ -166,14 +338,100 @@ fn tour(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.sys.Fs
     b.wait_for("the desktop after the refusals", DESK, 60_000)?
 }
 
+/// What `native.js` of this page says about the place of each control, tried on real elements without `moveBefore`. The
+/// first change that ends in another order or takes the focused element out, or nothing. `naive` counts the elements that
+/// are there instead.
+fn arranges(mut b: arterial.e2e.Browser, page: str, naive: bool = false) -> str needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let source = std.text.from_utf8_lossy(std.sys.Fs.read(page)?)
+    let parts = source.split("function order(controls, nodes) {")
+    if parts.len() != 2 { fail problem(b, "the page has no single function `order`") }
+    let body = if naive { "let ix = 0; return host => host.children[ix++] ?? null" } else { parts[1].split("\n}\n")[0].clone() }
+    let cases = changes().map({ c => "[${list(c.0)},${list(c.1)}]" })
+    b.text(r#"(() => {
+        const order = (controls, nodes) => {BODY
+        };
+        const host = document.createElement("div");
+        document.body.append(host);
+        try { for (const [was,now] of [CASES]) {
+            const nodes = new Map(was.map(id => [id,document.createElement("button")]));
+            host.replaceChildren(...nodes.values());
+            nodes.get(0).focus();
+            const watch = new MutationObserver(() => {});
+            watch.observe(host,{childList:true});
+            const next = order(now.map(id => ({id})),nodes);
+            for (const id of now) {
+                if (!nodes.has(id)) nodes.set(id,document.createElement("button"));
+                const b = nodes.get(id), ref = next(host,b);
+                if (b.parentNode !== host || ref !== b && b.nextSibling !== ref) host.insertBefore(b,ref);
+            }
+            for (const [id,b] of nodes) if (!now.includes(id)) b.remove();
+            const got = [...host.children].map(b => [...nodes].find(([,n]) => n === b)[0]), what = `from ${was} to ${now}`;
+            if (String(got) !== String(now)) return `${what} ends in ${got}`;
+            if (watch.takeRecords().some(m => [...m.removedNodes].includes(nodes.get(0)))) return `${what} takes out the focused one`;
+        } } finally { host.remove(); }
+        return "";
+    })()"#.replace("BODY", body).replace("CASES", std.text.join(cases, ",")))?
+}
+fn list(row: Vec<u64>) -> str { "[${std.text.join(row.map({ n => "$n" }), ",")}]" }
+
+/// Goes through `round` on the open composer, and compares the page with the model after each step.
+fn walk(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let h = REST
+    // How far the composer ends above the dock, from the first time that it has the focus.
+    let below: Option<i64> = .None
+    let sent = 0u64
+    for a in round() {
+        let when = "$a in $h"
+        h = after(h, a) ?? h
+        let _ = b.eval("steady.begin()")?
+        match a {
+            .Raise => { let _ = b.eval("steady.put('raise',400,35)")? }
+            .Pan => { let _ = b.eval("steady.put('pan',80)")? }
+            .Lower => { let _ = b.eval("steady.put('lower')")? }
+            .Turn => { if h.wide { arterial.e2e.native.resize(mut b, 844, 390)? } else { arterial.e2e.native.resize(mut b, 390, 844)? }; let _ = b.eval("steady.whole()")? }
+            .Focus => { into(mut b, "Message to")?; let _ = b.eval("steady.begin()")? }
+            // As the Done key above a phone's keyboard does.
+            .Blur => { let _ = b.eval("document.activeElement.blur()")? }
+            .Say => { sent += 1; arterial.e2e.native.keys(mut b, "row $sent")?; arterial.e2e.native.press(mut b, "Enter")? }
+        }
+        // Longer than the page's timer.
+        if h.typing { still(mut b, when, "settled(performance.now(),1200)")? } else { b.idle(200)? }
+        let (top, high) = seen(h)
+        let got = b.text("(r => r.top + ' ' + r.height)(document.querySelector('#surface').getBoundingClientRect())")?
+        if got != "$top $high" { fail problem(b, "$when: the surface is at $got, not at $top $high") }
+        if b.eval("document.activeElement.matches('#surface textarea')")?.as_bool() != .Some(h.typing) { fail problem(b, "$when: the composer has the keyboard, or has lost it") }
+        let bar = arterial.e2e.native.control(mut b, "button", "Your profile")?.is_some()
+        if bar == bare(h) { fail problem(b, "$when: the bar is ${if bar { "there" } else { "gone" }}") }
+        if h.typing && !h.wide {
+            let low = b.count("Math.round(document.activeElement.getBoundingClientRect().bottom)")?.to_i64()
+            let want = top + high - if bar { DOCK } else { 0 }
+            if below is .None { below = .Some(want - low) }
+            if below != .Some(want - low) { fail problem(b, "$when: the composer ends ${want - low} above what is below it, not ${below ?? 0}") }
+        }
+    }
+}
+
+/// The keyboard of the composer up and down. Twelve times, because a timer can also happen to look just after the keyboard moved.
+fn rocks(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    into(mut b, "Message to")?
+    for _ in 0..6 {
+        still(mut b, "the composer with the keyboard up", RAISE)?
+        still(mut b, "the composer with the keyboard down", "after('lower')")?
+    }
+}
+
 /// Takes `moveBefore` away before the page begins, as in a browser that never had it.
 const BARE: (str, str) = ("const nativeShader = ", "for (const owner of [Element,Document,DocumentFragment]) delete owner.prototype.moveBefore;\nconst nativeShader = ")
 
-/// Mistakes in the page, and what the tour has to say about each.
-pub const FAULTS: [(str, str, str, str); 0] = []
+/// Mistakes in the page, and what the check has to say about each.
+pub const FAULTS: [(str, str, str, str); 3] = [
+    ("tall", "inset: var(--visible-top, 0px) 0 auto; height: var(--visible-height, 100%); z-index: 40", "inset: 0; z-index: 40", "the surface is at 0 and 844 high")
+    ("late", "  for (const type of [\"resize\",\"scroll\"]) window.visualViewport?.addEventListener(type,nativeFacts);\n", "", "Message to # general moves by 59")
+    ("torn", "        const ref = next(host, b)\n", "        const ref = host.children[idx] ?? null\n", "detached Their display name")
+]
 pub const PART: str = "page-steady"
 /// With and without `moveBefore`.
-pub const PARTS: [str; 2] = ["page-steady", "page-steady-bare"]
+pub const PARTS: [str; 3] = ["page-steady", "page-steady-bare", "page-steady-walk"]
 
 pub fn is_part(part: str) -> bool { part.starts_with(PART) }
 
@@ -187,11 +445,20 @@ pub fn prepare(page: str, part: str) needs { std.sys.Fs } fails { arterial.e2e.P
 }
 
 pub fn judge(mut b: arterial.e2e.Browser, url: str, part: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
-    let got = try { tour(mut b, url)?; "" } catch { arterial.e2e.Problem { what } => what, _ => ? }
+    let got = try {
+        invite(mut b)?
+        if part == "$PART-walk" { 
+            walk(mut b)?
+            let naive = arranges(mut b, url[7..].clone(), true)?
+            if !naive.contains("takes out the focused one") { fail problem(b, "elements that are only counted: $naive") }
+            arranges(mut b, url[7..].clone())?
+        } else if part == "$PART-late" { rocks(mut b)?; "" } else { tour(mut b, url)?; "" }
+    } catch { arterial.e2e.Problem { what } => what, _ => ? }
     for (name, _, _, end) in FAULTS { if "$PART-$name" == part {
         if !got.contains(end) { fail problem(b, "the $name copy: expected “$end” and got “$got”") }
         return "the $name copy is caught: $got"
     } }
     if got != "" { fail problem(b, got) }
-    "a field stays in view, still and focused under a phone's keyboard${if part == PART { "" } else { ", also without moveBefore" }}"
+    if part == "$PART-walk" { return "the composer is where the model says after each of ${round().len()} steps, and ${changes().len()} changes around the focused control leave it alone" }
+    "a field stays in view, still and focused above a phone's keyboard${if part == PART { "" } else { ", also without moveBefore" }}"
 }

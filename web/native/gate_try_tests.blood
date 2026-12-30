@@ -1,0 +1,108 @@
+/// `Trying` says what a person sees of the field while their password is tried on the profiles here, without looking at how
+/// the gate does it. Each step is replayed on the drawn page.
+namespace arterial.native
+
+/// `typed` is how many letters are in the field and `tried` how many were there at Go. `search`: the
+/// profile is not found yet. `field`: it is on the page, in
+/// the place that it had. `offers`: profiles to choose from are there.
+@derive(Copy, Eq, Hash, Show)
+priv struct Trying { typed: u64, tried: Option<u64>, search: bool, field: bool, offers: bool, refused: bool, open: bool }
+@derive(Copy, Eq, Show)
+priv enum TryAct { Letter, Go, None, One, Two, Step, Fail, Open }
+
+@derive(Copy)
+priv struct TryRule {}
+impl verify.Named<TryAct> for TryRule { fn action_name(_m: Self, a: TryAct) -> str { "$a" } }
+impl verify.Model<Trying, TryAct> for TryRule {
+    fn init(_m: Self, mut out: Vec<Trying>) { out.push(Trying { typed: 0, tried: .None, search: false, field: true, offers: false, refused: false, open: false }) }
+    fn actions(_m: Self, s: Trying, mut out: Vec<TryAct>) {
+        if !s.open && s.typed < 3 { out.push(.Letter) }
+        if s.tried.is_none() && !s.open && !s.offers { out.push(.Go) }
+        for a in [TryAct.None, .One, .Two, .Step, .Fail, .Open] { out.push(a) }
+    }
+    fn step(_m: Self, s: Trying, a: TryAct) -> Option<Trying> {
+        let n = s
+        let waits = s.tried.is_some()
+        match a {
+            // The profiles on offer are those of the old password.
+            .Letter => { n.typed += 1; n.offers = false; n.refused = false }
+            .Go => { n.tried = .Some(s.typed); n.search = true; n.refused = false }
+            .None => if s.search { n.tried = .None; n.search = false; n.refused = true }
+            .Fail => if waits { n.tried = .None; n.search = false; n.refused = true }
+            .Two => if s.search { n.tried = .None; n.search = false; n.offers = s.tried == .Some(s.typed) }
+            // It is opened with the password that found it.
+            .One => n.search = false
+            .Step => {}
+            .Open => if waits { return .Some(Trying { typed: 0, tried: .None, search: false, field: false, offers: false, refused: false, open: true }) }
+        }
+        .Some(n)
+    }
+}
+
+/// `Covers` puts a page about waiting in the place of the form. `Deaf` drops what is typed during a try. `Stale` offers the
+/// profiles of the password before.
+@derive(Copy, Eq)
+priv enum TrySlip { Nothing, Covers, Deaf, Stale }
+priv struct TryCheck { stand: Stand, slip: TrySlip, typed: u64, tried: Option<u64>, looking: bool }
+
+priv const BASE: str = "a long enough password"
+priv fn word(n: u64) -> str { "$BASE${"x".repeat(n)}" }
+
+impl verify.Sut<Trying, TryAct> for TryCheck {
+    fn reset(mut t: Self) {
+        t.stand = Stand.ready(390.0, GateFacts { tor: .Some(.Public), by: "onion" })
+        t.stand.gate.update(.Mode(.Unlock))
+        t.stand.gate.update(.Pass(ui.FieldChange { operation: .Paste, selection: ui.FieldSelection {}, text: word(0) }))
+        t.typed = 0
+        t.tried = .None
+        t.looking = false
+    }
+    fn apply(mut t: Self, a: TryAct) fails { verify.Refused } {
+        let two: Vec<GateProfile> = [GateProfile { id: "peer-v3/a", name: "The Lab" }, GateProfile { id: "peer-v3/b", name: "Garden" }]
+        let busy = t.tried
+        match a {
+            .Letter => {
+                t.typed += 1
+                if !(t.slip is .Deaf && busy.is_some()) { t.stand.gate.update(.Pass(ui.FieldChange { operation: .Paste, selection: ui.FieldSelection {}, text: word(t.typed) })) }
+            }
+            .Go => if !t.stand.press("Unlock desktop") { fail verify.Refused {} }
+            .None => t.stand.gate.tell(.Found([]))
+            .One => t.stand.gate.tell(.Found([two[0].clone()]))
+            .Two => {
+                t.stand.gate.tell(.Found(two.clone()))
+                if t.slip is .Stale && t.looking { t.stand.gate.found = two }
+            }
+            .Step => t.stand.gate.tell(.Step("Looking at the next profile…"))
+            .Fail => t.stand.gate.tell(.Failed("It is gone."))
+            .Open => t.stand.gate.tell(.Opened { tor: false })
+        }
+        for o in t.stand.orders() { if o is .Enter(e) {
+            // What is asked of the host is always the password of the try.
+            let want = if e.id.is_empty() { t.typed } else { busy ?? 99 }
+            if e.password != word(want) { fail verify.Refused {} }
+        } }
+        t.looking = t.stand.gate.entering is .Some(e) && e.id.is_empty()
+        t.tried = if t.stand.gate.entering is .Some(e) { .Some(e.password.len() - BASE.len()) } else { .None }
+        if t.slip is .Covers && t.stand.gate.entering is .Some(e) { t.stand.gate.entering = .Some(GateEntry { fresh: true, ..e.clone() }) }
+        t.stand.draw()
+    }
+    fn observe(t: Self) -> Trying {
+        let g = t.stand.gate
+        let open = g.cover is .Open
+        Trying {
+            typed: if open { g.pass.value().len() } else { g.pass.value().len() - BASE.len() }, tried: t.tried, search: t.looking, open
+            field: t.stand.scene.rect_of(gate_spot(ui.Id.root(), .Pass)).is_some(), offers: t.stand.scene.rect_of(gate_spot(ui.Id.root(), .Choice)).is_some(), refused: !g.problem.is_empty()
+        }
+    }
+}
+
+test "the field stays while its password is tried, takes what is typed, and offers only the profiles of what it holds" {
+    let spec = verify.spec<TryRule, Trying, TryAct>(TryRule {})
+    let space = spec.explore(.{ name: "a try", deadlock: false })
+    let t = TryCheck { stand: Stand.new(390.0), slip: .Nothing, typed: 0, tried: .None, looking: false }
+    spec.try_conform(space, mut t, .{ name: "a try" }).assert_proved()
+    for (what, slip) in [("a page in the place of the form", TrySlip.Covers), ("letters lost during a try", .Deaf), ("profiles of another password", .Stale)] {
+        t.slip = slip
+        verify.breaks(what, spec.try_conform(space, mut t, .{ name: "a try" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

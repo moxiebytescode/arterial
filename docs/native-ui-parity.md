@@ -279,9 +279,11 @@ These parts open the page that `web/native/bundle` made, as in `PAGE=build/nativ
 | `page-invite` | Reject a blank name, invite by Enter, read the private code, pause the QR display, press Next and find a volunteer ticket |
 | `page-add` | Open Add a community, type an invalid invite, create a second community and check its name |
 | `page-phone` | At 390 × 844, check six button heights of at least 44 points and tap to open and close device linking. This uses a desktop browser |
+| `page-steady`, `page-steady-bare` | At 390 × 844 with a smaller and shifted visual viewport: the invite dialog, the first and second message, a pan, a pinch, the keyboard down, the phone on its side, the long Create form and refused passwords. After 200 ms the field is inside the visible part, and for 2 seconds it does not move, lose the keyboard or leave the page. `-bare` runs the same page without `moveBefore`. Faults: `-tall`, a surface as high as the page, `-late`, a bar and dock that only a timer refreshes, and `-torn`, controls that are inserted again. See [testing](testing.md) |
+| `page-steady-walk` | Every action in every state of the keyboard model, with the surface, the bar, the focus and the place of the composer compared after each. Then 2,401 changes of the controls around the focused one, on real elements without `moveBefore`. Fault: a count of the elements that are there |
 | `page-evaluator` | [blood-apps.md](blood-apps.md) |
 
-The five dialog checks, the group `canvasdialogs`, run in Chrome and Firefox. The page checks never fall back to the small page. `page-text` still makes its invite through the old dialog behind the canvas. The editor of an app’s source needs `keeps_source` as soon as its pane is on the page.
+The five dialog checks, the group `canvasdialogs`, and the keyboard checks, the group `canvassteady`, run in Chrome and Firefox. No software keyboard and no iPhone was used. The page checks never fall back to the small page. `page-text` still makes its invite through the old dialog behind the canvas. The editor of an app’s source needs `keeps_source` as soon as its pane is on the page.
 
 [`e2e/native/parts`](../e2e/native/parts) puts every part in one group, and `e2e/native_parts_tests.blood` fails if one is missing, twice or unknown. `e2e/native-run` runs a part or a group in one browser.
 
