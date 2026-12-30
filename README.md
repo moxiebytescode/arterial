@@ -25,7 +25,7 @@ Each unlocked tab keeps a mailbox and helps deliver messages for a small, invite
 
 <p align="center">
   <a href="https://moxiebytescode.github.io/arterial/inside-arterial.mp4"><img src="assets/reel.png" width="800" alt="Play Inside Arterial, a 58-second tour of the browser OS"></a><br>
-  <a href="https://moxiebytescode.github.io/arterial/inside-arterial.mp4">Watch Inside Arterial</a> · 58 seconds · <a href="https://github.com/moxiebytescode/arterial/releases/tag/reel-1">4K edition</a>
+  <a href="https://moxiebytescode.github.io/arterial/inside-arterial.mp4">Watch Inside Arterial</a> · 58 seconds
 </p>
 
 ## Inside the desktop
