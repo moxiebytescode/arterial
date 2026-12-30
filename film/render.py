@@ -614,7 +614,7 @@ def poster():
     triangle.close()
     c.drawPath(triangle, paint(W))
     label("Inside Arterial", 400, 149, 104, W, align=0)
-    tag("00:58   /   4K   /   MP4", 404, 280, M, 42, align=0)
+    tag("PLAY   /   00:58", 404, 280, M, 42, align=0)
     line(1310, 204, 1640, 204, W, 3)
     tab(1310, 204, 0.67, "RUBY", True)
     tab(1640, 204, 0.67, "SCARLET", True)
