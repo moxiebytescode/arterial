@@ -14,6 +14,10 @@ on:
         description: Use no cache and skip nothing. Releases do.
         type: boolean
         default: true
+# Each push and release has its own group. Only newer commits to the same PR supersede work.
+concurrency:
+  group: checks-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 env:
@@ -21,6 +25,26 @@ env:
   BLOOD_NO_VERDICT_CACHE: 1
   BLOOD_TEST_TIMEOUT_MS: 180000
 jobs:
+  scope:
+    name: Check scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      suite: ${{ steps.choose.outputs.suite }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: choose
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          FRESH: ${{ inputs.fresh }}
+        run: |
+          suite=$(.github/ci-scope "$BASE")
+          echo "suite=$suite" >> "$GITHUB_OUTPUT"
+          echo "Selected $suite checks"
+      - run: .github/check-readme
   safety:
     name: Secrets and scripts
     runs-on: ubuntu-24.04
@@ -44,7 +68,20 @@ jobs:
       - run: '"$RUNNER_TEMP/actionlint"'
       - name: Check the shell scripts
         run: git grep -lzE '^#!/bin/(ba)?sh' -- ':!*.md' | xargs -0 shellcheck --severity=warning
+  adapters:
+    name: Browser adapters
+    needs: scope
+    if: needs.scope.outputs.suite != 'docs'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: web/native/js/test
   lint:
+    needs: scope
+    if: needs.scope.outputs.suite != 'docs'
     name: Types and lint
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -59,6 +96,8 @@ jobs:
       - run: .toolchain/blood-0.0.24/blood check
       - run: .toolchain/blood-0.0.24/blood lint
   slices:
+    needs: scope
+    if: needs.scope.outputs.suite != 'docs'
     name: Blood / ${{ matrix.suite }}
     strategy:
       fail-fast: false
@@ -89,8 +128,8 @@ jobs:
         run: .toolchain/blood-0.0.24/blood test --tag tape
   test:
     name: Tests
-    needs: slices
-    if: always()
+    needs: [scope, slices]
+    if: always() && needs.scope.outputs.suite != 'docs'
     runs-on: ubuntu-24.04
     permissions: {}
     timeout-minutes: 5
@@ -103,6 +142,8 @@ jobs:
           jq -e '. as $s | all(["replay","web","tor","other"][];
             ($s[.] | length) == 64 and $s[.] == $s["expected_" + .])' <<<"$SUITES"
   evaluator:
+    needs: scope
+    if: needs.scope.outputs.suite != 'docs'
     name: Evaluator
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -116,6 +157,8 @@ jobs:
           fresh: ${{ inputs.fresh }}
       - run: runtime/check
   build:
+    needs: scope
+    if: needs.scope.outputs.suite != 'docs'
     name: Build
     outputs:
       bundle: browsers-${{ github.run_attempt }}
@@ -202,6 +245,8 @@ jobs:
             *) exit 1 ;;
           esac
   preview:
+    needs: scope
+    if: needs.scope.outputs.suite != 'docs'
     name: Native preview
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -218,7 +263,6 @@ jobs:
       - run: node web/updates_check.mjs
       - run: node web/native/check-github-reader.cjs build/tor.wasm
       - run: web/native/check-generation build/native-test.html
-      - run: web/native/js/test
       - run: web/native/js/surface-check
       - run: web/native/js/paint-check
       - run: web/native/js/fault-check
@@ -230,8 +274,8 @@ jobs:
           FIREFOX=$firefox web/native/check-pieces
   # Preserve both required check names. Neither may pass on a partial matrix.
   verified:
-    needs: [build, browser, evaluator, preview]
-    if: always()
+    needs: [scope, adapters, build, browser, evaluator, preview]
+    if: always() && needs.scope.outputs.suite != 'docs'
     name: ${{ matrix.engine }}
     strategy:
       fail-fast: false
@@ -241,5 +285,5 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require the build, the evaluator, the preview and every browser job
-        run: test "${{ needs.build.result }}" = success && test "${{ needs.browser.result }}" = success && test "${{ needs.evaluator.result }}" = success && test "${{ needs.preview.result }}" = success
+      - name: Require the adapters, build, evaluator, preview and every browser job
+        run: test "${{ needs.adapters.result }}" = success && test "${{ needs.build.result }}" = success && test "${{ needs.browser.result }}" = success && test "${{ needs.evaluator.result }}" = success && test "${{ needs.preview.result }}" = success
