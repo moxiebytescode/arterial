@@ -147,11 +147,11 @@ A desktop signer has the privileges of the application itself, including access 
 Use the existing GitHub Pages feed for desktop files alongside conversation updates. Build the page from reviewed sources. This first example has no Tor configuration.
 
 ```sh
-feed=https://moxiebytescode.github.io/arterial/updates/
+feed=https://sustanza.github.io/arterial/updates/
 web/bundle native updates "$feed" scene.pub.pem desktop desktop.pub.pem
 ```
 
-To use the latest stable GitHub Release in `moxiebytescode/arterial` instead, replace `"$feed"` with `github` throughout the build and handoff commands. Each page uses only its selected source. Switching sources changes the host script and requires distributing a new page.
+To use the latest stable GitHub Release in `sustanza/arterial` instead, replace `"$feed"` with `github` throughout the build and handoff commands. Each page uses only its selected source. Switching sources changes the host script and requires distributing a new page.
 
 A Standard profile checks four seconds after opening and then every six hours when automatic updates are on. **Settings → Updates → Check for updates** also checks the conversation scene. With automatic updates off, choose **Update desktop** to apply the offer. GitHub Releases discovery is limited to once a minute and backs off on rate limits. A Standard check can reveal the IP address, time, browser origin and requested public filenames to the server. It sends no profile data, cookie, token or referrer.
 
@@ -159,7 +159,7 @@ A Standard profile checks four seconds after opening and then every six hours wh
 
 **Settings → Updates → Check for updates** uses HTTPS through the active community’s embedded Tor client. The client verifies TLS certificates, the desktop signature, revision, sizes and hashes. No separate service is needed.
 
-- **GitHub Pages** uses exactly `https://moxiebytescode.github.io/arterial/updates/` with `desktop.txt`, `desktop.wasm` and `desktop.assets`. A redirect fails the check.
+- **GitHub Pages** uses exactly `https://sustanza.github.io/arterial/updates/` with `desktop.txt`, `desktop.wasm` and `desktop.assets`. A redirect fails the check.
 - **GitHub Releases** uses the fixed repository API. An asset redirect selects the matching filename under the release’s raw tag. The client ignores the redirect destination.
 - Other HTTPS folders support only local desktop files for Tor profiles.
 
@@ -205,7 +205,7 @@ The host verifies both files before staging either. It commits both changes in o
 For a Tor-enabled page use the same network file and signing pins for the distributed page and the page you sign for updates. A page built for the older onion service needs a fresh build to switch transports.
 
 ```sh
-feed=https://moxiebytescode.github.io/arterial/updates/
+feed=https://sustanza.github.io/arterial/updates/
 web/native/preview updates "$feed" scene.pub.pem desktop desktop.pub.pem client.conf desktop.html
 web/native/check-handoff desktop.html client.conf public updates "$feed" scene.pub.pem desktop desktop.pub.pem
 ```
@@ -227,7 +227,7 @@ Add the three files together under `updates/` on the `gh-pages` branch. Keep `up
 
 #### Publish to GitHub Releases instead
 
-For builds using `github`, attach the individual files to a draft release. Include the independently signed scene files if needed. Use the draft’s **numeric release ID** to create a local, parentless tag in the publishing checkout. For example, run `web/release-mirror 123456 public-files`. Inspect the tree with `git ls-tree arterial-assets-123456`. Push just that tag to the release repository, compare the raw bytes at `raw.githubusercontent.com/moxiebytescode/arterial/refs/tags/arterial-assets-123456/` with the draft assets and then publish the stable release. Neither tool pushes or publishes anything. Use a fresh release ID and tag for each release.
+For builds using `github`, attach the individual files to a draft release. Include the independently signed scene files if needed. Use the draft’s **numeric release ID** to create a local, parentless tag in the publishing checkout. For example, run `web/release-mirror 123456 public-files`. Inspect the tree with `git ls-tree arterial-assets-123456`. Push just that tag to the release repository, compare the raw bytes at `raw.githubusercontent.com/sustanza/arterial/refs/tags/arterial-assets-123456/` with the draft assets and then publish the stable release. Neither tool pushes or publishes anything. Use a fresh release ID and tag for each release.
 
 ## Run the proof
 

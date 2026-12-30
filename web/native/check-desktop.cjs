@@ -219,8 +219,8 @@ async function check() {
   late = false;
   home.tor = true;
   site.url = "github";
-  const api = "https://api.github.com/repos/moxiebytescode/arterial/releases/";
-  const raw = "https://raw.githubusercontent.com/moxiebytescode/arterial/refs/tags/arterial-assets-17/";
+  const api = "https://api.github.com/repos/sustanza/arterial/releases/";
+  const raw = "https://raw.githubusercontent.com/sustanza/arterial/refs/tags/arterial-assets-17/";
   const assets = [...publicFiles].map(([name,data],i) => ({name,id:i+1,state:"uploaded",size:data.length,url:"https://invalid.example/"}));
   const latest = {id:17,draft:false,prerelease:false,assets};
   let listings = 0, redirect = false, status = 200, fallback = [];
@@ -337,7 +337,7 @@ async function check() {
   reject = "throw";
   await github("automatic","activation",all);
   reject = false;
-  const pages = "https://moxiebytescode.github.io/arterial/updates/";
+  const pages = "https://sustanza.github.io/arterial/updates/";
   site.url = pages;
   line.client = {async readRelease(url,most,signal) {
     calls.push(url);

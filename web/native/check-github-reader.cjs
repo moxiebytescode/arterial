@@ -4,9 +4,9 @@ const assert = require("node:assert/strict");
 const {readFileSync} = require("node:fs");
 const source = readFileSync("web/static/tor.js","utf8");
 const utf8 = new TextEncoder(), text = new TextDecoder();
-const api = "https://api.github.com/repos/moxiebytescode/arterial/releases/";
-const raw = "https://raw.githubusercontent.com/moxiebytescode/arterial/refs/tags/arterial-assets-";
-const pages = "https://moxiebytescode.github.io/arterial/updates/";
+const api = "https://api.github.com/repos/sustanza/arterial/releases/";
+const raw = "https://raw.githubusercontent.com/sustanza/arterial/refs/tags/arterial-assets-";
+const pages = "https://sustanza.github.io/arterial/updates/";
 const site = {url:"github",desktopKey:"desktop"};
 let timeout, closed = 0, next = 0n, request;
 const reader = Function("$","releaseSite","utf8","random","setTimeout","clearTimeout",

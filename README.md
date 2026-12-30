@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://moxiebytescode.github.io/arterial/">Open the alpha</a> ·
+  <a href="https://sustanza.github.io/arterial/">Open the alpha</a> ·
   <a href="#run-arterial">Run Arterial</a> ·
   <a href="docs/blood-apps.md">Write an app</a> ·
   <a href="#how-peers-connect">Connect peers</a> ·
@@ -14,18 +14,19 @@
 </p>
 
 **Arterial is an experimental browser OS written in [Blood](https://github.com/anomalyco/blood).**
+It is a personal hobby project by [@sustanza](https://github.com/sustanza).
 The **full Blood desktop** is now the default build on `main`.
-[Get v0.2.0-alpha.1](https://github.com/moxiebytescode/arterial/releases/tag/v0.2.0-alpha.1) or [read what changed](docs/releases/v0.2.0-alpha.1.md) since
-[the first alpha](https://github.com/moxiebytescode/arterial/releases/tag/v0.1.0-alpha.1).
+[Get v0.2.0-alpha.1](https://github.com/sustanza/arterial/releases/tag/v0.2.0-alpha.1) or [read what changed](docs/releases/v0.2.0-alpha.1.md) since
+[the first alpha](https://github.com/sustanza/arterial/releases/tag/v0.1.0-alpha.1).
 
-The desktop builds into one HTML file. On the [hosted alpha](https://moxiebytescode.github.io/arterial/),
+The desktop builds into one HTML file. On the [hosted alpha](https://sustanza.github.io/arterial/),
 a tab can run a temporary Tor onion service to introduce two peers, then
 shut down that service once they connect directly over WebRTC.
 Each unlocked tab keeps a mailbox and helps deliver messages for a small, invite-only community.
 
 <p align="center">
-  <a href="https://moxiebytescode.github.io/arterial/inside-arterial.mp4"><img src="assets/reel.png" width="800" alt="Play Inside Arterial, a 58-second tour of the browser OS"></a><br>
-  <a href="https://moxiebytescode.github.io/arterial/inside-arterial.mp4">Watch Inside Arterial</a> · 58 seconds · <a href="https://github.com/moxiebytescode/arterial/releases/download/v0.2.0-alpha.1/arterial.mp4">4K edition</a>
+  <a href="https://sustanza.github.io/arterial/inside-arterial.mp4"><img src="assets/reel.png" width="800" alt="Play Inside Arterial, a 58-second tour of the browser OS"></a><br>
+  <a href="https://sustanza.github.io/arterial/inside-arterial.mp4">Watch Inside Arterial</a> · 58 seconds · <a href="https://github.com/sustanza/arterial/releases/download/v0.2.0-alpha.1/arterial.mp4">4K edition</a>
 </p>
 
 ## Inside the desktop
@@ -80,7 +81,7 @@ See the [open design questions](docs/decisions.md) for more on key recovery, mob
 > [!NOTE]
 > The encryption and Tor client are unaudited. Use test identities and data, keep invites and backups private, and assume no security or anonymity.
 
-**To try it with a friend**, open the [hosted alpha](https://moxiebytescode.github.io/arterial/),
+**To try it with a friend**, open the [hosted alpha](https://sustanza.github.io/arterial/),
 create a Standard community and choose **Chat → + Invite → Invite a friend**.
 Send the private link and keep your tab unlocked. The link lasts 15 minutes.
 Compare all three words over a channel you already trust before approving.

@@ -87,15 +87,15 @@ function torReleaseReader(ask) {
   let active;
   function bound(url) {
     if (!releaseSite?.desktopKey || typeof url !== "string" || url.length > 256) return 0;
-    const pages = "https://moxiebytescode.github.io/arterial/updates/";
+    const pages = "https://sustanza.github.io/arterial/updates/";
     if (releaseSite.url === pages) {
       if (url === pages+"desktop.txt") return 2048;
       return url === pages+"desktop.wasm" || url === pages+"desktop.assets" ? 64 << 20 : 0;
     }
     if (releaseSite.url !== "github") return 0;
-    if (url === "https://api.github.com/repos/moxiebytescode/arterial/releases/latest") return 1 << 20;
-    const asset = /^https:\/\/api\.github\.com\/repos\/moxiebytescode\/arterial\/releases\/assets\/([1-9][0-9]*)$/;
-    const raw = /^https:\/\/raw\.githubusercontent\.com\/moxiebytescode\/arterial\/refs\/tags\/arterial-assets-([1-9][0-9]*)\/desktop\.(txt|wasm|assets)$/;
+    if (url === "https://api.github.com/repos/sustanza/arterial/releases/latest") return 1 << 20;
+    const asset = /^https:\/\/api\.github\.com\/repos\/sustanza\/arterial\/releases\/assets\/([1-9][0-9]*)$/;
+    const raw = /^https:\/\/raw\.githubusercontent\.com\/sustanza\/arterial\/refs\/tags\/arterial-assets-([1-9][0-9]*)\/desktop\.(txt|wasm|assets)$/;
     const match = asset.exec(url) || raw.exec(url);
     if (!match || !Number.isSafeInteger(Number(match[1]))) return 0;
     return match[2] === "txt" ? 2048 : 64 << 20;

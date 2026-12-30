@@ -1,6 +1,6 @@
 # Inside Arterial
 
-[The 4K release asset](https://github.com/moxiebytescode/arterial/releases/download/v0.2.0-alpha.1/arterial.mp4) contains the finished 58-second film and its stereo mix. The README poster opens the [browser edition](https://moxiebytescode.github.io/arterial/inside-arterial.mp4) on GitHub Pages. Keep `inside-arterial.mp4` at the root of `gh-pages` when publishing the desktop. The full 4K master stays on the release.
+[The 4K release asset](https://github.com/sustanza/arterial/releases/download/v0.2.0-alpha.1/arterial.mp4) contains the finished 58-second film and its stereo mix. The README poster opens the [browser edition](https://sustanza.github.io/arterial/inside-arterial.mp4) on GitHub Pages. Keep `inside-arterial.mp4` at the root of `gh-pages` when publishing the desktop. The full 4K master stays on the release.
 
 Run these commands from the repository root. The render scripts use `uv` and fetch the fonts on first use. Headless Ubuntu needs `libegl1` and `libgl1`.
 
@@ -16,7 +16,7 @@ To render the 4K picture and reuse the published mix with the same timing, run t
 
 ```sh
 uv run film/render.py film/picture.mp4
-curl -fL https://github.com/moxiebytescode/arterial/releases/download/v0.2.0-alpha.1/arterial.mp4 -o film/published.mp4
+curl -fL https://github.com/sustanza/arterial/releases/download/v0.2.0-alpha.1/arterial.mp4 -o film/published.mp4
 ffmpeg -i film/picture.mp4 -i film/published.mp4 -map 0:v:0 -map 1:a:0 -c copy -movflags +faststart film/remux.mp4
 ```
 

@@ -6,8 +6,8 @@ if (typeof document === "undefined") {
   globalThis.crypto ??= (await import("node:crypto")).webcrypto;
   Uint8Array.fromBase64 ??= s => new Uint8Array(Buffer.from(s,"base64"));
 }
-const api = "https://api.github.com/repos/moxiebytescode/arterial/releases/";
-const raw = "https://raw.githubusercontent.com/moxiebytescode/arterial/refs/tags/arterial-assets-17/";
+const api = "https://api.github.com/repos/sustanza/arterial/releases/";
+const raw = "https://raw.githubusercontent.com/sustanza/arterial/refs/tags/arterial-assets-17/";
 const good = {id:17,draft:false,prerelease:false,assets:[{name:"scenes.txt",id:71,size:3,state:"uploaded",url:"https://invalid.example/x"}]};
 const assert = (ok,why) => { if (!ok) throw Error(why); };
 async function refused(work) {

@@ -64,14 +64,14 @@ Object.assign(env,{
   },
 });
 
-const desktopPages = "https://moxiebytescode.github.io/arterial/updates/";
+const desktopPages = "https://sustanza.github.io/arterial/updates/";
 function torDesktopSource() {
   const source = releaseSite?.url;
   return source === desktopPages || source === "github" ? source : null;
 }
 
-const releasesAPI = "https://api.github.com/repos/moxiebytescode/arterial/releases/";
-const releasesMirror = "https://raw.githubusercontent.com/moxiebytescode/arterial/refs/tags/arterial-assets-";
+const releasesAPI = "https://api.github.com/repos/sustanza/arterial/releases/";
+const releasesMirror = "https://raw.githubusercontent.com/sustanza/arterial/refs/tags/arterial-assets-";
 let nextDiscovery = 0, retryGitHub = 0;
 
 function requireStandard() {
