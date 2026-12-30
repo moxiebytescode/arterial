@@ -15,7 +15,7 @@
 
 **Arterial is an experimental browser OS written in [Blood](https://github.com/anomalyco/blood).**
 The **full Blood desktop** is now the default build on `main`.
-[Read the v0.2.0-alpha.1 release notes](docs/releases/v0.2.0-alpha.1.md) for changes since
+[Get v0.2.0-alpha.1](https://github.com/moxiebytescode/arterial/releases/tag/v0.2.0-alpha.1) or [read what changed](docs/releases/v0.2.0-alpha.1.md) since
 [the first alpha](https://github.com/moxiebytescode/arterial/releases/tag/v0.1.0-alpha.1).
 
 The desktop builds into one HTML file. On the [hosted alpha](https://moxiebytescode.github.io/arterial/),
@@ -25,7 +25,7 @@ Each unlocked tab keeps a mailbox and helps deliver messages for a small, invite
 
 <p align="center">
   <a href="https://moxiebytescode.github.io/arterial/inside-arterial.mp4"><img src="assets/reel.png" width="800" alt="Play Inside Arterial, a 58-second tour of the browser OS"></a><br>
-  <a href="https://moxiebytescode.github.io/arterial/inside-arterial.mp4">Watch Inside Arterial</a> · 58 seconds
+  <a href="https://moxiebytescode.github.io/arterial/inside-arterial.mp4">Watch Inside Arterial</a> · 58 seconds · <a href="https://github.com/moxiebytescode/arterial/releases/download/v0.2.0-alpha.1/arterial.mp4">4K edition</a>
 </p>
 
 ## Inside the desktop
