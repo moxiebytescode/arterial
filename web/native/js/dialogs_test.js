@@ -217,6 +217,16 @@ test("a direct connection reports itself, and after its end nothing more is said
   assert.equal(e.heard.length,count);
 });
 
+test("a browser that reports a channel open twice ends no connection and tells nothing twice", () => {
+  const d = device(), {e,pc,dc,other} = connect(d);
+  dc.onopen();
+  assert.equal(pc.closed,undefined);
+  assert.deepEqual(e.heard.map(x => x.what),["link-active","link-open"]);
+  other.send(JSON.stringify({id:"i".repeat(36),reply:false,length:1,rev:1,hop:0}));
+  other.send(new Uint8Array([7]));
+  assert.deepEqual([...d.got[0].bytes],[7]);
+});
+
 test("two members have nothing to compare, and one may start over as often as it likes", () => {
   const d = device();
   d.links.order({act:"link-reach",run:1,slot:2},errand().answer);

@@ -241,6 +241,8 @@ function directLinks(page) {
     }
     // Any change to the set of connections ends the relay.
     dc.onopen = () => {
+      // Chrome can report one channel open twice. The second time the introduction is over, and would close it.
+      if (links.has(send)) return;
       if (!allowed || page.stopped()) return dc.close();
       connected?.();
       links.add(send);
