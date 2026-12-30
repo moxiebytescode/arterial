@@ -4,8 +4,8 @@ namespace arterial.e2e.input
 
 priv const JS: str = "web/native/input/js"
 
-/// One change to a copy of the page, and the step that must notice it.
-struct Fault { name: str, step: str, file: str, old: str, new: str }
+/// One change to a copy of the page, the step that must notice it, and what that has to say.
+struct Fault { name: str, step: str, file: str, old: str, new: str, caught: str = "" }
 
 fn faults() -> Vec<Fault> {
     [
@@ -20,8 +20,10 @@ fn faults() -> Vec<Fault> {
         Fault { name: "a password in the open", step: "secret", file: "native.js", old: "put(b, 'type', shown ? 'text' : 'password')", new: "put(b, 'type', 'text')" }
         Fault { name: "bullets that become the password", step: "secret", file: "native.js", old: "if (stale) { stale = false; b.value = '' }", new: "" }
         Fault { name: "a password left in memory", step: "secret", file: "window.js", old: ".fill(0)", new: "" }
-        Fault { name: "a finger that only drags", step: "touch", file: "native.js", old: "if (!frame || frame.scrolled === pan.seen)", new: "if (true)" }
-        Fault { name: "a finger that never drags", step: "touch", file: "native.js", old: "if (!frame || frame.scrolled === pan.seen)", new: "if (!frame)" }
+        Fault { name: "a finger that only drags", step: "touch", file: "native.js", old: "if (send()?.dragged)", new: "if (true)", caught: "a list that follows the finger" }
+        Fault { name: "a finger that never drags", step: "touch", file: "native.js", old: "if (send()?.dragged)", new: "if (false)", caught: "a drag by a finger" }
+        Fault { name: "a finger that cannot scroll once nothing did", step: "hand", file: "native.js", old: "pan.scrolls ||= !!pan.text || frame?.scrolled !== pan.seen", new: "pan.scrolls ||= !!pan.text || frame?.scrolled !== pan.seen; if (!pan.scrolls) { pan.mode = 'drag'; return }", caught: "the pane is in the wrong place" }
+        Fault { name: "a finger that moves and presses", step: "hand", file: "native.js", old: "pan.seen = send(EV_CANCEL)?.scrolled", new: "pan.seen = send()?.scrolled", caught: "the presses are wrong" }
         Fault { name: "Tab that Blood does not hear of", step: "reach", file: "host.js", old: "action(focus, id)", new: "0" }
         Fault { name: "a field over the window in front", step: "cover", file: "native.js", old: "b.style.clipPath = clip", new: "" }
         Fault { name: "a closed menu that says nothing", step: "states", file: "host.js", old: "b.setAttribute('aria-expanded', 'false')", new: "b.removeAttribute('aria-expanded')" }
@@ -105,7 +107,10 @@ fn things(first: u64) -> str {
     "list ${std.text.join(rows, ", ")}"
 }
 
-const STEPS: [str; 17] = ["edit", "enter", "held", "tour", "compose", "secret", "touch", "reach", "cover", "states", "dialog", "long", "size", "focus", "groups", "answers", "rows"]
+const STEPS: [str; 18] = ["edit", "enter", "held", "tour", "compose", "secret", "touch", "hand", "reach", "cover", "states", "dialog", "long", "size", "focus", "groups", "answers", "rows"]
+
+/// The name of a case without that of its type.
+fn bare(of: str) -> str { of.split(".")[1].clone() }
 
 fn step(mut b: arterial.e2e.Browser, name: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
     match name {
@@ -219,7 +224,25 @@ fn step(mut b: arterial.e2e.Browser, name: str) needs { std.sys.Clock } fails { 
             must(mut b, "a list that follows the finger", "line(3) < 0 || line(3) < $from - 10")?
             let (px, py) = place(mut b, "button", "Pad")?
             arterial.e2e.native.swipe(mut b, (px, py), (px - 40, py))?
-            must(mut b, "a drag by a finger", "/pulled -[34][0-9] /.test(told())")?
+            must(mut b, "a drag by a finger", "/pulled -[34][0-9] 0 /.test(told())")?
+        }
+        // Every way of up to two movements, compared with the model in input_swipe.blood.
+        "hand" => {
+            let step: i64 = 12
+            for (under, start, ways) in arterial.e2e.input_gate.gestures() {
+                let at = [std.num.parse_i64(n) ?? -1 for n in b.text("hand.ready('${bare("$under")}','${bare("$start")}')")?.split(" ")]
+                let path = arterial.e2e.input_gate.path((at[0], at[1]), ways, step)
+                arterial.e2e.native.trace(mut b, path, 0, 70, 2)?
+                let want = arterial.e2e.input_gate.held(under, start, ways)
+                let (x, y) = path[path.len() - 1]
+                let went = (want.place - arterial.e2e.input_gate.held(under, start, []).place) * step
+                let all = "$went, ${if want.pressed { "1" } else { "0" }}, ${if want.dragged { "${x - at[0]} ${y - at[1]}" } else { "none" }}"
+                let got = b.text("hand.did()")?
+                if got != all {
+                    let why = if got.split(", ")[1] != all.split(", ")[1] { "the presses are wrong" } else if want.dragged || !got.ends_with("none") { "the drag is wrong" } else { "the pane is in the wrong place" }
+                    fail arterial.e2e.Problem { what: "${b.name}: $why after $ways on $under, $start: scrolled, pressed and dragged $got and not $all" }
+                }
+            }
         }
         // Tab goes through a pane that shows three of its eight buttons, and shows each one that it comes to.
         "reach" => {
@@ -416,7 +439,7 @@ fn run(mut b: arterial.e2e.Browser, adapter: str, wasm: str, dir: str, part: str
         std.sys.Fs.write("$dir/broken.html", std.bytes.of_str(page(adapter, wasm, .Some(f.clone()))?))?
         visit(mut b, "$dir/broken.html")?
         let found = try { step(mut b, f.step)?; "" } catch { arterial.e2e.Problem { what } => what }
-        if found == "" { missed += 1; std.sys.Stdio.eprintln("MISSED ${f.name}") } else { std.sys.Stdio.eprintln("ok   ${b.name}: caught ${f.name}: ${found.split("\n")[0]}") }
+        if found == "" || !found.contains(f.caught) { missed += 1; std.sys.Stdio.eprintln("MISSED ${f.name}: $found") } else { std.sys.Stdio.eprintln("ok   ${b.name}: caught ${f.name}: ${found.split("\n")[0]}") }
     }
     if missed > 0 { fail arterial.e2e.Problem { what: "${b.name}: $missed faults went unnoticed" } }
     let _ = cases.done()?

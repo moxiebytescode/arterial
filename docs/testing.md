@@ -109,7 +109,7 @@ blood=.toolchain/blood-0.0.24/blood
   reloads. A copy with a slow disk must pass too. Its windows also stay a pixel short of their size for 700 ms while they
   open. Leaving the page before the write has ended can lose the last move,
   and leaving with an arrow key down can lose the whole run of repeats. The profile then opens with the place before it,
-  and the check accepts only those two. Not covered: touch dragging,
+  and the check accepts only those two. A finger drags windows only in `page-desk`. Not covered:
   placement after a switch of community, and all six apps in one model.
 - **Blood apps** in `web/apps_tests.blood`. Two models, each replayed on the real shell with answers written by hand as
   `runtime/ABI.md` has them. They run neither the evaluator nor a browser.
@@ -240,6 +240,58 @@ blood=.toolchain/blood-0.0.24/blood
   phone and desktop have both approved.
   Ten copies of the page with one rule taken out must each fail at their own step: another introducer, a broker when Tor breaks down, Tor
   that stays, a public STUN server, an inviter, a guest, a desktop and a phone whose page each agrees by itself, a 15-minute link shown while nobody can find its address, and a guest who keeps Tor after one.
+
+- **A field above a phone's keyboard** in `e2e/native_steady.blood`. The model says which part of the page can be seen with the
+  keyboard down, up, or up with the page moved under it, on a phone upright and on its side, and when the bar and dock give
+  way. Meanwhile the composer gains and loses the focus, and controls before it come, go and change places. A focused composer
+  must be inside the visible part once the page is drawn, must not move without something happening, and must never be
+  taken out of the page. Broken copies keep the surface as high as the page, leave the bar and dock to a timer, or insert
+  the composer again. The part `page-steady-walk` takes every action in every state on the real page. It also runs the page's own
+  rule for the order of its controls on every change of up to three controls around the focused one.
+  `page-steady` and `page-steady-bare`, which has no `moveBefore`, watch the composer, a dialog and the gate frame by frame:
+  in view after 200 ms, then still for 2 seconds. Three broken pages must each fail for their own reason.
+  `web/native/gate_try_tests.blood` follows a password while it is tried: its field stays, takes what is typed, and
+  never offers the profiles of an earlier password. After a refusal the next letter begins another password. Broken copies
+  cover the form, drop letters, offer the wrong profiles or add to the refused password.
+  `web/native/gate_place_tests.blood` puts the gate at the top above a keyboard, so that a refusal does not move the field, and
+  `web/native/input/reach_tests.blood` scrolls a field back into view when the surface gets smaller.
+  **No software keyboard and no physical iPhone was used.** The checks set `visualViewport` themselves in Chrome and
+  Firefox. They reproduce the defects found in the page, and say nothing about what Safari does on its own.
+
+- **A finger on a form that scrolls** in `e2e/input_swipe.blood`. The model has every start (blank, a button, a field of one line,
+  an area), every place of the area's text and of the pane around it (no room, top, middle, end), and a tap, a swipe either
+  way or one that goes sideways first. It proves that at most one of the two scrolls, that one does if either has room that way, that the text goes before the
+  pane, and that a swipe never focuses a field while a tap does. Broken copies leave out fields, let the pane go first, scroll both, or
+  focus as the finger comes down. `web/native/input/check` with `TARGETS=gate` tries all 112 touches on the Join form in Chrome and Firefox
+  and compares each with the model. At 390 × 640 it swipes from every field of the Create form there and back, looks where a tap puts
+  the caret, and reaches the last control from fields above a simulated keyboard. Six broken pages must each fail at
+  their own step. The one whose short swipe still counts as a tap runs only in Chrome, because Firefox's simulated finger does not tap then.
+  A form is always two pixels higher than its window, also with room to spare. The check does not count that as scrolling.
+  **No physical iPhone was used.** What Safari does with a finger that rests on text or drags the ends of a selection is unknown.
+
+- **A finger that changes its direction** in the same file. The model *Hand* follows one touch on a blank place, a button or a
+  handle, in a pane without room or at its top, middle or end, through any number of movements: within a tap, sideways, up and down.
+  It proves that a touch that moved never presses while a tap does, that whatever nothing took scrolls as soon as there is room
+  that way, also after movements that scrolled nothing, and that a handle drags from its first movement and never scrolls. It
+  assumes that the finger stays over the same pane. Broken copies lock the touch once a movement scrolls nothing, press after a
+  movement, ignore taps, or scroll at a handle. The step `hand` of `web/native/input/check` makes all 187 touches of up to two
+  movements on the stand in Chrome and Firefox and compares how far the pane went, what was pressed and where the drag ended.
+  Copies of the page with the lock, and with a press after a movement, must each fail for that. At the gate the step
+  `turns` swipes sideways or down and then up on the Create form, and leaves **Generate password** unpressed under a finger that moved.
+  In `page-desk` a finger moves a window by its title and widens it by its edge. The model of the phone's list of communities in
+  `web/native/desktop_rooms_tests.blood` also has a finger that goes up or down on a community. It must not
+  open it, and a broken copy does.
+  There is no slider in the page. **No physical phone was used.**
+
+- **Leaving a request for a passkey** in `web/native/key_wait_tests.blood`. The model has a first and a second request, saving,
+  open, Cancel, a new try and answers that come late. It proves that only the current attempt saves or opens, and that
+  every wait for a passkey can be left at once. That a wait ends is proved only if the person presses Cancel. The model is replayed on the drawn
+  gate at Create, Join, Link a device and Unlock, and on Unlock keys, with a browser that ignores being told to give up.
+  Models without Cancel, that take a late answer, or whose Cancel waits for the browser each fail for their own reason, and so do
+  copies of the page's state that do the same, empty the form or stay silent. `web/native/js/passkey_test.js` checks the two
+  requests, their signal and the ten seconds. `e2e/gate_leave.blood`, part of `e2e/gate-check`, does all of it in Chrome on the
+  real page, and compares the saved profiles before and after. Its answers are made in the page. **Safari with Touch ID is
+  untested**: these checks show that the wait is never a dead end, and nothing about why a browser would not answer.
 
 - **Friend links on the native desktop** in `e2e/native_tor.blood`. Run `web/check tor "canvasmeet canvastor"` with the private
   Snowflake fixture. Chrome and Firefox each open two profiles. The model tracks what each person sees, who has approved,
@@ -776,7 +828,7 @@ It also runs the real `check-signed-generation` and `paint-check`. Each candidat
 exactly what it does when all five share one edited copy, as they do in `./check`, and the pictures of the three
 pieces have to be together the pictures of the whole check. A page that is wrong in one picture fails.
 `e2e/input_workers_tests.blood` does the same for the fields: every browser and target runs its steps and each of the
-two shares of its broken copies once, one browser or target alone runs none of the other's, and one that was asked for
+two shares of its broken copies once, the gate also its fingers, one browser or target alone runs none of the other's, and one that was asked for
 by name and is missing fails. `e2e/share_tests.blood` shows that the shares take every case exactly once.
 
 The organization runs 60 jobs at once, and one pull request takes most of them. After a merge, main therefore
@@ -850,11 +902,13 @@ the draft. Only that job can write to the repository. It has no checkout.
 - Two physical computers in one community.
 - Delivery speed. The earlier measurements used the native node, which has been removed.
 - A browser with a visible window, and any browser other than Chrome and Firefox. Safari is one.
+- A phone's software keyboard, and Safari on a physical iPhone. The keyboard checks only change the visual viewport, and
+  every finger is simulated.
 - Simultaneous traffic in more than two Tor communities in one tab over a real network.
 - In Firefox: passkeys, the list of communities on a 360-pixel page, and the `interop` check.
 - macOS and Linux arm64. The launcher pins their compilers, but nobody has run them.
 - Sustained load for hours, many members, and slow or lossy real networks.
-- A real hardware security key. All key checks use simulated ones.
+- A real hardware security key, and Safari with Touch ID. All key checks use simulated ones.
 - Failing disks, and a power loss while IndexedDB writes. A write that the browser refuses is covered.
 - The screens for a removed member and for a workspace with no route, in Chrome.
 - Screen readers.

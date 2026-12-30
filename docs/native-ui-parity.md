@@ -126,7 +126,7 @@ Each row is one part of `web/check` on the HTML page. The Blood models and the c
 | --- | --- | --- |
 | `tabs` | `page` (create), `page-directory` (invite by code, join, unlock again after a reload), `gate_canvas` `password` and `camera` | Two tabs that want one profile, the choice among several profiles, a moving QR code read from the picture |
 | `keyless` | `gate_canvas` `startup`, for a page that cannot start | A page that stops later, and an expired session |
-| `passkeys` | `gate_canvas` `key`, and `entrance-check`, which opens a profile with a passkey. Chrome only, with a virtual key | A backup key added and used from **Unlock keys**. `entrance-check` only opens that dialog |
+| `passkeys` | `gate_canvas` `key`, and `entrance-check`, which opens a profile with a passkey. Chrome only, with a virtual key. `gate_canvas` `leave-…` cancels each request and tries again, with made-up answers | A backup key used to unlock, or removed, in **Unlock keys** |
 | `rooms` | `page-chat` (a refused room), `page-text`, `page-enter`, `page-follow`, `page-side` | A room that is really made, private rooms and their members, offers, polls and votes, links, catch-up, the history in Pulse |
 | `admins` | `page-directory`: listing, making and undoing an admin, thinking again | An admin who invites, removal and what the removed person sees, an admin in three tabs |
 | `drafts` | `page-updates` keeps a draft in each of two rooms over an update | Drafts over a reload, and across communities |
@@ -170,7 +170,7 @@ Read in `ui.web` at `41b020d` (v0.0.24). “Done” means that the named check p
 | A disabled button drawn as a plain box is not in the mirror | Every disabled button | Look | The platform saw **Stop** and **Reset** in the mirror while they are off. No check on the page asserts it |
 | Lines were broken by code point, inside flags and families of emoji | Messages, names | Look | No check on the page has emoji |
 | Arrows, Home, End and Delete, held keys, Ctrl, Alt and Meta are dropped | Windows, menus, editor | Input | `input` has them for fields and rows. Not checked for windows |
-| No scrolling by touch | Phones | Input | Done in `input` with a simulated finger. Not checked on the page |
+| No scrolling by touch | Phones | Input | Done with a simulated finger, in `input` and at the gate in `input_gate`, also from fields. Not checked on an iPhone |
 | A closed menu gets no `aria-expanded="false"` | Menus, disclosures | Look, input | `look` and `desktop.blood` send bit 64. Done. `page-menu` reads it on the page |
 | No selecting or copying of drawn text | Messages, codes, fingerprints | None yet | Open |
 
@@ -279,9 +279,11 @@ These parts open the page that `web/native/bundle` made, as in `PAGE=build/nativ
 | `page-invite` | Reject a blank name, invite by Enter, read the private code, pause the QR display, press Next and find a volunteer ticket |
 | `page-add` | Open Add a community, type an invalid invite, create a second community and check its name |
 | `page-phone` | At 390 × 844, check six button heights of at least 44 points and tap to open and close device linking. This uses a desktop browser |
+| `page-steady`, `page-steady-bare` | At 390 × 844 with a smaller and shifted visual viewport: the invite dialog, the first and second message, a pan, a pinch, the keyboard down, the phone on its side, the long Create form and refused passwords. After 200 ms the field is inside the visible part, and for 2 seconds it does not move, lose the keyboard or leave the page. `-bare` runs the same page without `moveBefore`. Faults: `-tall`, a surface as high as the page, `-late`, a bar and dock that only a timer refreshes, and `-torn`, controls that are inserted again. See [testing](testing.md) |
+| `page-steady-walk` | Every action in every state of the keyboard model, with the surface, the bar, the focus and the place of the composer compared after each. Then 2,401 changes of the controls around the focused one, on real elements without `moveBefore`. Fault: a count of the elements that are there |
 | `page-evaluator` | [blood-apps.md](blood-apps.md) |
 
-The five dialog checks, the group `canvasdialogs`, run in Chrome and Firefox. The page checks never fall back to the small page. `page-text` still makes its invite through the old dialog behind the canvas. The editor of an app’s source needs `keeps_source` as soon as its pane is on the page.
+The five dialog checks, the group `canvasdialogs`, and the keyboard checks, the group `canvassteady`, run in Chrome and Firefox. No software keyboard and no iPhone was used. The page checks never fall back to the small page. `page-text` still makes its invite through the old dialog behind the canvas. The editor of an app’s source needs `keeps_source` as soon as its pane is on the page.
 
 [`e2e/native/parts`](../e2e/native/parts) puts every part in one group, and `e2e/native_parts_tests.blood` fails if one is missing, twice or unknown. `e2e/native-run` runs a part or a group in one browser.
 

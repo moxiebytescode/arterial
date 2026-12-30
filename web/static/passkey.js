@@ -11,7 +11,14 @@ async function supportsPasskeys() {
 
 // Asks for a key and returns its credential {id, material}. `create` registers a new one, which none of the
 // authenticators holding a credential in `exclude` may do. `backup` is a second key of an open profile.
-async function askKey(create, backup = false, exclude = []) {
+// A browser may never say how its prompt ended. `signal` takes the request back, though not every browser then ends it.
+// `tell` hears "Again" when a second request begins, and "Slow" when one has gone unanswered for a while.
+const KEY_SLOW_MS = 10000;
+async function askKey(create, backup = false, exclude = [], {signal, tell} = {}) {
+  let clock;
+  const quiet = () => clearTimeout(clock);
+  const watch = () => { quiet(); if (tell) clock = setTimeout(tell,KEY_SLOW_MS,"Slow"); };
+  signal?.addEventListener("abort",quiet);
   const extensions = {prf:{eval:{first:utf8.encode("Arterial local encryption v1/" + location.origin)}}};
   const request = {userVerification:"required", timeout:60000, extensions};
   const refuse = name => {
@@ -20,10 +27,12 @@ async function askKey(create, backup = false, exclude = []) {
   };
   try {
     let registration;
+    signal?.throwIfAborted();
+    watch();
     if (create) {
       const user = random(32);
       const label = "Arterial " + user.subarray(0,4).toHex();
-      registration = await navigator.credentials.create({publicKey:{
+      registration = await navigator.credentials.create({signal,publicKey:{
         rp:{name:"Arterial"}, user:{id:user,name:label,displayName:label},
         challenge:random(32), timeout:60000, attestation:"none",
         pubKeyCredParams:[{type:"public-key",alg:-7},{type:"public-key",alg:-257}],
@@ -36,8 +45,13 @@ async function askKey(create, backup = false, exclude = []) {
       request.allowCredentials = [{type:"public-key",id:registration.rawId}];
     }
     // Some authenticators can only evaluate PRF on a subsequent assertion.
-    const credential = registration?.getClientExtensionResults().prf?.results?.first ? registration :
-      await navigator.credentials.get({publicKey:{...request,challenge:random(32)}});
+    let credential = registration;
+    if (!registration?.getClientExtensionResults().prf?.results?.first) {
+      // Whoever left is not asked again.
+      signal?.throwIfAborted();
+      if (registration) { tell?.("Again"); watch(); }
+      credential = await navigator.credentials.get({signal,publicKey:{...request,challenge:random(32)}});
+    }
     if (!credential || (registration && credential.id !== registration.id)) throw Error("Use the key you just added.");
     const auth = credential === registration ? credential.response.getAuthenticatorData() : credential.response.authenticatorData;
     const secret = new Uint8Array(credential.getClientExtensionResults().prf?.results?.first ?? 0);
@@ -48,7 +62,7 @@ async function askKey(create, backup = false, exclude = []) {
     } finally { secret.fill(0); }
   } catch (error) {
     throw error instanceof DOMException ? refuse(error.name) : error;
-  }
+  } finally { quiet(); }
 }
 
 // Every key profile saved here, with the credential IDs in its record. A profile that never had a second key

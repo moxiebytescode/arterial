@@ -8,7 +8,7 @@ const STATE = 200, DRESS = 201, PIECE = 202, CLOSE = 203
 const AREA = 1, SECRET = 2, SHOWN = 4, LONG_LINES = 8, ASLEEP = 16
 const RADIO = 12, IMAGE = 13
 const GROUPS = { [ROLE.list]: 'list', [ROLE.listItem]: 'listitem', [ROLE.group]: 'radiogroup' }
-const EV_SCROLL = 6, EV_KEY = 7, EV_CANCEL = 12, EV_KEY_UP = 18
+const EV_MOVE = 3, EV_SCROLL = 6, EV_KEY = 7, EV_CANCEL = 12, EV_KEY_UP = 18
 const PRECISE = 0x400000, REPEAT = 16
 const BULLET = '•'
 // A flag of a button that opens something, also while that is closed. The same as in web/native/look.
@@ -30,9 +30,9 @@ export function prepare(frame) {
   const controls = []
   const open = []
   let last = null
-  frame.used = false
+  frame.used = frame.dragged = false
   for (const c of frame.controls) {
-    if (c.role === STATE) { frame.scrolled = c.posInSet; frame.used = c.setSize === 1; continue }
+    if (c.role === STATE) { frame.scrolled = c.posInSet; frame.used = !!(c.setSize & 1); frame.dragged = !!(c.setSize & 2); continue }
     if (c.role === DRESS) {
       const v = c.posInSet
       last.dress = { kind: v & 255, face: (v >> 8) & 255, size: (v >>> 16) / 16, ink: c.setSize, pad: c.rect }
@@ -54,6 +54,22 @@ export function prepare(frame) {
   }
   frame.controls = controls
   return frame
+}
+
+// Where each element belongs, asked for one control after another, in the order of reading. The answer is the element that
+// has to follow it. The one with the keyboard stays, and the others go around it: taking it out of the page would close
+// the keyboard of a phone. What is about to go counts as gone.
+export function order(controls, nodes) {
+  const live = new Set(controls.map(c => nodes.get(c.id)))
+  const last = new Map()
+  return (host, b) => {
+    const before = last.get(host)
+    if (b.parentNode === host || !b.isComposing?.()) last.set(host, b)
+    if (b === document.activeElement && b.parentNode === host) return b
+    let next = before ? before.nextSibling : host.firstChild
+    while (next && !live.has(next)) next = next.nextSibling
+    return next
+  }
 }
 
 export const matches = (b, c) => b.dataset.kind === kindOf(c)
@@ -113,7 +129,7 @@ function dress(b, c) {
       })
       if (area) Object.assign(s, {
         lineHeight: `${line}px`, overflow: 'auto', overflowWrap: 'break-word', tabSize: '4', scrollbarWidth: 'thin',
-        touchAction: 'pan-x pan-y', whiteSpace: d.kind & LONG_LINES ? 'pre' : 'pre-wrap',
+        touchAction: 'none', whiteSpace: d.kind & LONG_LINES ? 'pre' : 'pre-wrap',
       })
     }
   }
@@ -314,31 +330,67 @@ function keys(surface, send, listen) {
 }
 
 const SLACK = 8
+// After this many milliseconds a finger that rests on text selects some.
+const HOLD = 500
 
-// A finger that moves scrolls what lies under it. If nothing there scrolls, it drags, like a mouse.
+// Whether an area has more text that way: further down or to the right for numbers above 0.
+function hasMore(b, x, y) {
+  const can = (d, at, room) => d < 0 ? at > 0 : d > 0 && at < room - 1
+  return b.tagName === 'TEXTAREA' && (can(y, b.scrollTop, b.scrollHeight - b.clientHeight) || can(x, b.scrollLeft, b.scrollWidth - b.clientWidth))
+}
+
+// A finger that moves drags what Blood says it took hold of, like a mouse. Anywhere else it no longer presses anything,
+// and scrolls what lies under it whenever that has more that way: the text of an area, or the pane. Hearing of a press
+// gives a field the keyboard, so on a field the press waits until the finger is lifted without having moved.
 function touch(surface, send, listen) {
-  let pan = null, coast = 0
+  let pan = null, coast = 0, swiped = false
   const before = surface.style.touchAction
   surface.style.touchAction = 'none'
-  const scroll = (phase, dx, dy) => send(EV_SCROLL, PRECISE | phase, Math.round(dx * 16), Math.round(dy * 16))
+  // `text` is the area that scrolls, if one does. Safari scrolls it only by whole pixels, so the rest is kept for later.
+  const scroll = (phase, dx, dy, text) => {
+    if (!text) return send(EV_SCROLL, PRECISE | phase, Math.round(dx * 16), Math.round(dy * 16))
+    const x = Math.trunc(text.x -= dx), y = Math.trunc(text.y -= dy)
+    text.x -= x; text.y -= y
+    text.area.scrollBy(x, y)
+    return { scrolled: `${text.area.scrollLeft} ${text.area.scrollTop}` }
+  }
   const stop = () => { if (coast) cancelAnimationFrame(coast); coast = 0 }
   const mine = e => pan && e.pointerId === pan.id
   listen(surface, 'pointerdown', e => {
+    if (pan?.mode === 'tap') return
     stop()
-    if (e.pointerType !== 'touch' || !e.isPrimary || isField(e.target)) return
-    pan = { id: e.pointerId, x: e.clientX, y: e.clientY, at: e.timeStamp, mode: 'wait', vx: 0, vy: 0, seen: surface.scrolled }
+    if (e.pointerType !== 'touch' || !e.isPrimary) return
+    const press = isField(e.target) ? e : null
+    if (press) e.stopImmediatePropagation()
+    swiped = false
+    pan = { press, id: e.pointerId, x: e.clientX, y: e.clientY, at: e.timeStamp, mode: 'wait', vx: 0, vy: 0 }
   }, { capture: true })
   listen(surface, 'pointermove', e => {
     if (!mine(e) || pan.mode === 'drag') return
     const dx = e.clientX - pan.x, dy = e.clientY - pan.y
-    e.stopImmediatePropagation()
-    if (pan.mode === 'wait') {
-      if (Math.hypot(dx, dy) < SLACK) return
-      const frame = scroll(2 << 16, dx, dy)
-      if (!frame || frame.scrolled === pan.seen) { pan.mode = 'drag'; return }
+    const field = pan.press?.target
+    const begins = pan.mode === 'wait'
+    if (begins && Math.hypot(dx, dy) >= SLACK) {
+      if (field && field === document.activeElement && e.timeStamp - pan.at > HOLD) { e.stopImmediatePropagation(); pan = null; return }
+      if (send()?.dragged) { pan.mode = 'drag'; return }
       pan.mode = 'pan'
-      send(EV_CANCEL)
-    } else scroll(3 << 16, dx, dy)
+      if (field) {
+        swiped = true
+        // Blood scrolls what is under the pointer, and has not heard of this one.
+        const box = surface.getBoundingClientRect()
+        send(EV_MOVE, 0, Math.round((pan.x - box.x) * 16), Math.round((pan.y - box.y) * 16))
+      }
+      pan.seen = send(EV_CANCEL)?.scrolled
+    }
+    e.stopImmediatePropagation()
+    if (pan.mode === 'wait') return
+    // What scrolls first goes on until the finger is lifted.
+    if (field && !pan.scrolls) {
+      const across = Math.abs(dx) > Math.abs(dy)
+      if (hasMore(field, across ? -dx : 0, across ? 0 : -dy)) pan.text = { area: field, x: 0, y: 0 }
+    }
+    const frame = scroll((begins ? 2 : 3) << 16, dx, dy, pan.text)
+    pan.scrolls ||= !!pan.text || frame?.scrolled !== pan.seen
     const ms = Math.max(1, e.timeStamp - pan.at)
     pan.vx = pan.vx * 0.4 + dx / ms * 0.6
     pan.vy = pan.vy * 0.4 + dy / ms * 0.6
@@ -347,9 +399,14 @@ function touch(surface, send, listen) {
   const end = e => {
     if (!mine(e)) return
     const p = pan
+    if (p.press && p.mode === 'wait' && e.type === 'pointerup') {
+      // A new event, because Firefox does not send one again that was stopped.
+      p.mode = 'tap'
+      p.press.target.dispatchEvent(new PointerEvent('pointerdown', p.press))
+    }
     pan = null
     if (p.mode !== 'pan') return
-    let seen = scroll(5 << 16, 0, 0)?.scrolled
+    let seen = scroll(5 << 16, 0, 0, p.text)?.scrolled
     // A finger that rested before it was lifted throws nothing.
     if (e.type === 'pointercancel' || e.timeStamp - p.at > 60) return
     let last = performance.now()
@@ -357,7 +414,7 @@ function touch(surface, send, listen) {
       const ms = Math.max(1, now - last)
       last = now
       const fade = Math.exp(-ms / 325)
-      const frame = scroll(3 << 19, p.vx * ms, p.vy * ms)
+      const frame = scroll(3 << 19, p.vx * ms, p.vy * ms, p.text)
       p.vx *= fade; p.vy *= fade
       if (!frame || frame.scrolled === seen || Math.hypot(p.vx, p.vy) < 0.02) { coast = 0; return }
       seen = frame.scrolled
@@ -367,22 +424,20 @@ function touch(surface, send, listen) {
   }
   listen(surface, 'pointerup', end, { capture: true })
   listen(surface, 'pointercancel', end, { capture: true })
+  // A browser may take a short swipe for a tap, and would focus the field.
+  listen(surface, 'touchend', e => { if (swiped && e.cancelable) e.preventDefault() }, { passive: false })
   return () => { stop(); surface.style.touchAction = before }
 }
 
 // An area scrolls before what is around it does.
 function wheel(surface, listen) {
   listen(surface, 'wheel', e => {
-    const b = e.target
-    if (b.tagName !== 'TEXTAREA') return
-    const can = (d, at, room) => d < 0 ? at > 0 : d > 0 && at < room - 1
-    if (can(e.deltaY, b.scrollTop, b.scrollHeight - b.clientHeight) || can(e.deltaX, b.scrollLeft, b.scrollWidth - b.clientWidth)) e.stopImmediatePropagation()
+    if (hasMore(e.target, e.deltaX, e.deltaY)) e.stopImmediatePropagation()
   }, { capture: true, passive: true })
 }
 
 export function listenTo(surface, send, listen, cleanups) {
-  const tell = (...a) => { const f = send(...a); if (f) surface.scrolled = f.scrolled; return f }
-  keys(surface, tell, listen)
-  cleanups.push(touch(surface, tell, listen))
+  keys(surface, send, listen)
+  cleanups.push(touch(surface, send, listen))
   wheel(surface, listen)
 }

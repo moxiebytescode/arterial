@@ -14,6 +14,8 @@ pub fn GateMode.word(m: GateMode) -> str { match m { .Create => "new", .Join => 
 pub enum GateCover {
     Form
     Waiting { title: str, detail: str }
+    /// The browser asks for a passkey. This is the only wait that a person can leave.
+    Key { title: str, wait: KeyWait }
     /// The profile is saved and open, and Tor is not there yet.
     Tor { detail: str, stage: str, retry: bool, seconds: u64 }
     /// The profile is open. The desktop is next.
@@ -105,6 +107,8 @@ pub enum GateOrder {
     /// Forget the invite or link, and the profile of another device if one came.
     Forget
     Enter(GateEntry)
+    /// Take back the request for a passkey. Nobody waits for the browser to do it.
+    GiveUp
     /// Draw a password.
     Draw
     /// `id` comes back with the answer.
@@ -155,6 +159,8 @@ pub enum GateMsg {
     Scan
     Unseal
     CancelUnseal
+    /// Cancel, while the browser asks for a passkey.
+    LeaveKey
     About
     Help(str)
     RetryTor
@@ -186,8 +192,9 @@ pub enum GateNews {
     Scanning { on: bool, words: str }
     /// The profiles that the password opens.
     Found(Vec<GateProfile>)
-    /// The step under way, inside an entry.
+    /// The step under way, inside an entry. A passkey is there by then, and nobody can leave any more.
     Step(str)
+    Key(KeyStep)
     Failed(str)
     /// The profile is saved and open. `tor` says that it still waits for Tor.
     Opened { tor: bool }
@@ -386,7 +393,7 @@ priv fn Gate.press(mut g: Gate, same_key: bool, id: str) {
     }
     g.end_scan()
     g.entering = .Some(entry.clone())
-    g.cover = .Waiting { title: entry.title(), detail: if key { "Waiting for your passkey…" } else if fresh { "Preparing your keys…" } else { "Checking your profile…" } }
+    g.cover = if key { .Key { title: entry.title(), wait: KeyWait {} } } else { .Waiting { title: entry.title(), detail: if fresh { "Preparing your keys…" } else { "Checking your profile…" } } }
     g.order(.Enter(entry))
 }
 
@@ -444,6 +451,10 @@ priv fn Gate.missing(g: Gate) -> GateSpot {
     if g.generated && !g.kept && !g.pass.value().is_empty() { .Kept } else { .Pass }
 }
 
+/// A password is being tried on the profiles here. The form stays, because taking the field away would close the keyboard
+/// of a phone. What is typed meanwhile is for the next try.
+pub fn Gate.trying(g: Gate) -> bool { g.entering is .Some(e) && !e.fresh && e.key is .No }
+
 /// What a person did. Covered by anything, the form does not listen.
 pub fn Gate.update(mut g: Gate, move m: GateMsg) {
     match g.cover {
@@ -456,7 +467,12 @@ pub fn Gate.update(mut g: Gate, move m: GateMsg) {
             }
             return
         }
-        .Waiting { .. } | .Open => return
+        .Waiting { .. } => if !(g.trying() && m is .Pass(_)) { return }
+        .Key { .. } => {
+            if m is .LeaveKey { g.leave_key() }
+            return
+        }
+        .Open => return
     }
     if g.meet is .Some(with) {
         match m {
@@ -516,8 +532,17 @@ pub fn Gate.update(mut g: Gate, move m: GateMsg) {
             g.helped = match topic { "Privacy" => .Some(.Privacy), "Invites" => .Some(.Invites), _ => .Some(.Profiles) }
             g.also(.Help(topic))
         }
-        .RetryTor | .Continue => {}
+        .RetryTor | .Continue | .LeaveKey => {}
     }
+}
+
+/// Back to the form at once. The order takes the place of the entry, so what the browser still says of it goes nowhere.
+priv fn Gate.leave_key(mut g: Gate) {
+    let makes = g.entering is .Some(e) && e.key is .Make
+    g.order(.GiveUp)
+    g.back(key_left(makes))
+    g.spot = .Some(.Go)
+    g.take_next()
 }
 
 /// What the page did, or found out. None of it opens a key prompt: that takes a person.
@@ -533,7 +558,7 @@ pub fn Gate.tell(mut g: Gate, move n: GateNews) {
         }
         .Pasted(text) => {
             // The form still shows the invite that is being saved, and may come back with it.
-            if g.cover is .Waiting { .. } { g.next = text } else if g.cover is .Form { g.paste(text) }
+            if g.cover is .Waiting { .. } | .Key { .. } { g.next = text } else if g.cover is .Form { g.paste(text) }
         }
         .Received(text) => if g.reading() {
             // What this came from is done. Forgetting it would cut off the receipt.
@@ -605,6 +630,7 @@ pub fn Gate.tell(mut g: Gate, move n: GateNews) {
             g.hint = if done { "Copied to clipboard. Save it in your password manager." } else { "Use your browser’s Copy command." }
         }
         .Scanning { on, words } => if g.cover is .Form { g.scanning = on; g.scan_note = words }
+        .Key(step) => if g.cover is .Key { title, wait } { g.cover = .Key { title: title.clone(), wait: wait.after(step) } }
         .Step(detail) => if g.entering is .Some(e) { g.cover = .Waiting { title: e.title(), detail } }
         .Failed(words) => if g.entering.is_some() {
             g.back(words)
@@ -624,9 +650,10 @@ pub fn Gate.tell(mut g: Gate, move n: GateNews) {
                     g.order(.Enter(known))
                 }
                 .Choose => {
+                    // They belong to the password that was tried.
+                    let same = g.pass.value() == e.password
                     g.back("")
-                    g.found = profiles
-                    g.spot = .Some(.Choice)
+                    if same { g.found = profiles; g.spot = .Some(.Choice) }
                     g.take_next()
                 }
             }
@@ -669,6 +696,8 @@ priv fn Gate.take_next(mut g: Gate) {
 
 /// To the form as it was, with the reason.
 priv fn Gate.back(mut g: Gate, words: str) {
+    // The form stayed, and with it the letters of the password that was tried. What was typed since then stays.
+    if g.trying() && g.entering is .Some(e) && g.pass.value() == e.password { g.pass.restart() }
     g.entering = .None
     g.cover = .Form
     g.problem = words.clone()

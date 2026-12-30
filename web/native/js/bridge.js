@@ -383,6 +383,13 @@ openNativeBanner = (home,id) => {
   setInterval(nativeSecond,1000);
   // A mouse or a finger came. The fields change their size with it.
   matchMedia("(pointer: coarse)").addEventListener("change",nativeFacts);
+  // The keyboard of a phone came or went, which `fitPhone` has just measured. The bar and the dock make room for it in
+  // the same picture. A second later the field would move again.
+  for (const type of ["resize","scroll"]) window.visualViewport?.addEventListener(type,nativeFacts);
+  mobileView.addEventListener("change",nativeFacts);
+  addEventListener("focusin",nativeFacts);
+  // On the way to another field nothing has the focus for a moment. That is no news.
+  addEventListener("focusout",event => { if (!event.relatedTarget) nativeFacts(); });
   // `ui` exports a callback for windows of the computer, and that brings these along. On a canvas nothing calls them. If
   // something does, the page has to stop, because no window is there.
   for (const name of ["a11y_update","font_metrics","gpu_fence","measure_text","present_frame","set_ime_cursor","set_overlay_hits","toggle_fullscreen"])

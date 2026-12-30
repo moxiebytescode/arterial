@@ -10,7 +10,8 @@
 //   ticket()                                 The profile for another device, as bytes, or nothing.
 //   preview(code)                            {community, name}. Throws words for the person.
 //   add(tag, text, name)                     Promise. `tag` is create or accept.
-//   addKey(), removeKey()                    Promises of how many keys open the profile now.
+//   addKey(signal, tell), removeKey()        Promises of how many keys open the profile now. `tell` hears the steps of `askKey`,
+//                                            and "Saving" once the key is there. After that `signal` changes nothing.
 //   transport(session,tor,seed,remote,factor,open,receive)   `pairTransport` for the member's side. Without Tor it
 //                                            gives the session `shown()` and `direct()`.
 //   box(secret,scope,side,signal,hear,failed,{reach})        `signalBox`.
@@ -24,7 +25,7 @@ function dialogOrders(page) {
   // announced.
   const wordsOf = error => error?.name === "Error" && error.message || "That did not work. Try again.";
   const meetings = new Map(), lives = new Map();
-  let beat;
+  let beat, keyRequest;
 
   // One meeting with a friend or a device. `answer` stays open until it ends.
   function meet(order, answer) {
@@ -164,7 +165,11 @@ function dialogOrders(page) {
     "meet-covered"(order, answer) { meetings.get(order.run)?.covered(order); answer({what:"said"}); },
     "meet-stop"(order, answer) { meetings.get(order.run)?.stop(order.on); answer({what:"said"}); },
     // The browser asks for a key only during the press.
-    "key-add": (_order, answer) => settle(() => page.addKey(),answer,slot => ({what:"keys",slot})),
+    "key-add"(_order, answer) {
+      keyRequest = new AbortController();
+      settle(() => page.addKey(keyRequest.signal,step => answer.more({what:"key-" + step.toLowerCase()})),answer,slot => ({what:"keys",slot}));
+    },
+    "key-leave"(_order, answer) { keyRequest?.abort(); answer({what:"said"}); },
     "key-remove": (_order, answer) => settle(() => page.removeKey(),answer,slot => ({what:"keys",slot})),
     "add-look"(order, answer) {
       try {

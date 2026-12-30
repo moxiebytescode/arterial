@@ -36,6 +36,25 @@ test("a clipboard and a key prompt are asked for before the press is over", asyn
   assert.deepEqual(b.heard,[{what:"keys",slot:2,run:4}]);
 });
 
+test("a request for a key says how far it is, is taken back at once, and its number tells it from the next", async () => {
+  const asked = [], act = dialogOrders({addKey: (signal,tell) => new Promise((ok,no) => asked.push({signal,tell,ok,no}))});
+  const a = errand(), b = errand(), c = errand();
+  act({act:"key-add",run:4},a.answer);
+  asked[0].tell("Slow");
+  asked[0].tell("Again");
+  act({act:"key-leave",run:4},b.answer);
+  assert.ok(asked[0].signal.aborted);
+  assert.deepEqual(b.heard,[{what:"said",run:4}]);
+  act({act:"key-add",run:5},c.answer);
+  assert.ok(!asked[1].signal.aborted);
+  asked[1].tell("Saving");
+  asked[1].ok(2);
+  asked[0].ok(2);
+  await rest();
+  assert.deepEqual(a.heard,[{what:"key-slow",run:4},{what:"key-again",run:4},{what:"keys",slot:2,run:4}]);
+  assert.deepEqual(c.heard,[{what:"key-saving",run:5},{what:"keys",slot:2,run:5}]);
+});
+
 test("a refusal reaches the person in words, and an order that nobody knows does nothing", async () => {
   const act = dialogOrders({addMember: () => { throw Error("That name is taken."); }});
   const a = errand(), b = errand();
