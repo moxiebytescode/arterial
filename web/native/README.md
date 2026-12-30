@@ -41,7 +41,7 @@ Browser calls resume only after the decision. A trusted release can still fail o
 After `web/native/check-preview build/native-test.html`, run `web/native/check-generation build/native-test.html`
 with `CHROME` set. It compiles a changed desktop and an incompatible one in temporary files.
 `web/native/check-signed-generation build/native-test.html` is the signed half, and `web/native/check-pieces` runs both.
-`CASES` picks its candidates, of `same`, `numeric`, `refresh` and `summary`.
+`CASES` picks its candidates, of `same`, `numeric`, `refresh`, `summary` and `unsupported`.
 The signed Connections test opens a second member in another tab. The candidate adds a connection
 summary to the running dialog and a field to the desktop. The test requires a new memory, then checks
 the moved Chat window, the Apps draft, the earlier message and delivery in both directions. It repeats
@@ -286,7 +286,8 @@ before them and how many there are. Then a screen reader says "3 of 40", and Tab
 the keyboard was scrolled away. Answers are the browser's own radio buttons: one stop for Tab, and arrows between them.
 `lists_tests.blood` compares the panes with the shell, `input/groups_tests.blood` has the model of what is read, and
 `e2e/input_rows.blood` that of the lost row. `web/native/input/check` runs all of it in browsers. Each has broken copies.
-The input check runs one worker per browser and target (standalone fields or the desktop gate).
+The input check runs one worker per browser, target (standalone fields or the desktop gate) and part: the steps, and
+each of two shares of the broken copies. `BROWSERS` picks `chrome`, `firefox` or both.
 Each worker runs its normal steps and broken copies in separate profiles. The parent waits for
 every worker and fails if any phase fails. The scheduler test in `e2e/input_workers_tests.blood`
 checks the full set of calls with each phase failing in turn.
@@ -330,7 +331,8 @@ The numbers are in `message.blood`: composer 1, source editor 2, picture 3, came
   `drawing_tests.blood` checks the choice against a finite model and catches trusting the first layer alone.
   `check-drawing` checks the guards in builds and handoffs. `CHROME=... web/native/js/paint-check [PAGE]`
   counts pixels in Chat on both paths, destroys a working device and simulates repeated copies. Skipping
-  the trial in the simulation must make the words disappear.
+  the trial in the simulation must make the words disappear. `PARTS` picks what it looks at, of `words`, `fresh`,
+  `first` and `broken`.
 - A browser may refuse the fonts of the page. It then draws in its own, and `nativeNarrow` in `bridge.js` makes that as
   narrow as `Type.pitch` counts, or titles lose their ends. WebKit refused the three files of `web/fonts` until they were
   packed again with fontTools, with the same letters and widths. The ellipsis can still come from a wider font,
