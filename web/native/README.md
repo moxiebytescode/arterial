@@ -40,6 +40,7 @@ Browser calls resume only after the decision. A trusted release can still fail o
 
 After `web/native/check-preview build/native-test.html`, run `web/native/check-generation build/native-test.html`
 with `CHROME` set. It compiles a changed desktop and an incompatible one in temporary files.
+`web/native/check-signed-generation build/native-test.html` is the signed half, and `web/native/check-pieces` runs both.
 The signed Connections test opens a second member in another tab. The candidate adds a connection
 summary to the running dialog and a field to the desktop. The test requires a new memory, then checks
 the moved Chat window, the Apps draft, the earlier message and delivery in both directions. It repeats
