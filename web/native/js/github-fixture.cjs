@@ -5,11 +5,11 @@ const {readFileSync,writeFileSync} = require("node:fs");
 const {join} = require("node:path");
 const {createServer} = require("node:https");
 
-const pages = "moxiebytescode.github.io";
+const pages = "sustanza.github.io";
 const api = "api.github.com";
 const raw = "raw.githubusercontent.com";
-const releases = "/repos/moxiebytescode/arterial/releases/";
-const tag = "/moxiebytescode/arterial/refs/tags/arterial-assets-17/";
+const releases = "/repos/sustanza/arterial/releases/";
+const tag = "/sustanza/arterial/refs/tags/arterial-assets-17/";
 const names = ["desktop.txt","desktop.wasm","desktop.assets"];
 
 // Compile only the starting provider with the test root and private exit.

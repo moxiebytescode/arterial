@@ -118,7 +118,7 @@ async function check() {
         releaseSite.url = "https://offline.example/";
         mirrorReads.length = 0;
       };
-      releaseSite.url = input ? "https://moxiebytescode.github.io/arterial/updates/" : "github";
+      releaseSite.url = input ? "https://sustanza.github.io/arterial/updates/" : "github";
       torLine.up = false;
       if (input) {
         torLine.client.readRelease = async url => {

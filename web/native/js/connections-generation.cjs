@@ -94,7 +94,7 @@ checkDesktopUpdate = async (...args) => {
       globalThis.requests = [];
       const delivered = new Promise(resolve => globalThis.deliver = resolve);
       globalThis.fetch = async url => {
-        const prefix = "https://api.github.com/repos/moxiebytescode/arterial/releases/";
+        const prefix = "https://api.github.com/repos/sustanza/arterial/releases/";
         if (!url.startsWith(prefix)) throw Error("offline");
         const name = url.slice(prefix.length);
         requests.push(name);

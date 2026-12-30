@@ -127,9 +127,9 @@ async function test(ada,bo) {
   await exchange(ada,bo,"before rotation");
 
   await compose(ada,"send while reconnecting");
-  const api = "https://api.github.com/repos/moxiebytescode/arterial/releases/";
-  const raw = "https://raw.githubusercontent.com/moxiebytescode/arterial/refs/tags/arterial-assets-17/";
-  const pages = "https://moxiebytescode.github.io/arterial/updates/";
+  const api = "https://api.github.com/repos/sustanza/arterial/releases/";
+  const raw = "https://raw.githubusercontent.com/sustanza/arterial/refs/tags/arterial-assets-17/";
+  const pages = "https://sustanza.github.io/arterial/updates/";
   const folder = process.argv[4] === pages;
   const discovery = folder ? [pages+"desktop.txt"] : [api+"latest",api+"assets/71"];
   const parts = folder ? [pages+"desktop.txt",pages+"desktop.wasm",pages+"desktop.assets"] :
