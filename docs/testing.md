@@ -746,13 +746,15 @@ so there is no comparable full-suite baseline. Public Tor was outside this run.
 
 **Native preview** builds a desktop with a synthetic network, and the programs that drive it, once. Each piece of
 [`check-pieces`](../web/native/check-pieces) then tests those same files on a runner of its own: scripts and
-desktop releases, painting, the shared fields, the gate, Wasm migration and signed updates. Only the two migration
-pieces compile, and the others take their programs from [`prebuilt`](../web/native/prebuilt), which refuses a program
+desktop releases, painting, the shared fields, the gate, Wasm migration and each candidate of a signed update. Only
+the migration and candidate pieces compile, and the others take their programs from [`prebuilt`](../web/native/prebuilt), which refuses a program
 or flags that it did not build. Both browser gates require every piece, and require that the pieces tested the same
 page as the [native browser scenarios](native-ui-parity.md), by SHA-256.
 The model in `e2e/native_pieces_tests.blood` runs the real scripts beside stand-ins. It requires every check in
 exactly one piece, the same checks in the full local run, and a failed run when any one check fails. It rejects a
 report with a lost check, a hidden failure, a check in the wrong piece or a program handed out with other flags.
+It also runs the real `check-signed-generation`, and requires each candidate alone to compile and try exactly what
+it does when all four share one edited copy, as they do in `./check`.
 
 The evaluator in every page is Blood's own compiler as one Wasm module. The jobs that build a page restore it from
 a cache named after its sources, the pinned compiler and the runner image, and `runtime/build` compares the module
