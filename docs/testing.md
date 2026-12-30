@@ -728,6 +728,10 @@ The existing nine community mixups and three address faults still have to be cau
   all wait for the same 350 MB. Once Chrome answered only after about 41 seconds. So the first answer of a browser may take 90 seconds and every
   later one 30. Fewer browsers at once would not start sooner. `e2e/browser_tests.blood` runs the driver on a clock of its
   own, with a script in place of the browser. A late first answer must count, and one after the limit or a late second one must not.
+- **A browser may draw late.** With little processor time it draws about once a second. A page hears of a new window height
+  only then, and the canvas may show where the keyboard is only then. So after a new size, and before and after Tab, a check
+  that looks once first waits for a whole drawn frame. The copy of Chat that forgets drafts also draws late, and so does the
+  practice page of `hands` once. Neither may count as a fault.
 
 ### Measuring test execution
 
