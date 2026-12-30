@@ -21,8 +21,9 @@ pub fn run(browser: str, page: str, dir: str, share: arterial.e2e.share.Share) n
     let write = "durable = durable.then(async () => transaction(open.id"
     let slow = "durable = durable.then(() => new Promise(r => setTimeout(r,150))).then(async () => transaction(open.id"
     if cases.mine() {
-        let late = walk(mut b, arterial.e2e.rules.swap(source, write, slow)?, dir, "slow")?
-        if late != "" { fail arterial.e2e.Problem { what: "windows, on a slow disk: $late" } }
+        let copy = arterial.e2e.rules.swap(arterial.e2e.rules.swap(source, write, slow)?, queue, "$queue $LATE")?
+        let late = walk(mut b, copy, dir, "slow")?
+        if late != "" { fail arterial.e2e.Problem { what: "windows, on a slow disk and drawn late: $late" } }
     }
     let paint = "function paint(pane, html) {"
     for (name, old, new, step) in [
@@ -66,6 +67,13 @@ pub fn run(browser: str, page: str, dir: str, share: arterial.e2e.share.Share) n
     if cases.mine() { reopen(browser, source, "$dir/reopen")? }
     std.sys.Stdio.eprintln("ok   ${cases.done()?} cases: windows move, size, stack, minimize, close and come back from a phone and a reload")
 }
+
+/// A browser that draws late. A window that opens stays just short of its size for 700 ms: it already seems to be in its
+/// place, and a pixel is missing from its width.
+const LATE: str = r#"document.addEventListener("animationstart", ({target,animationName}) => {
+  if (animationName !== "open-window") return;
+  for (const a of target.getAnimations()) if (a.effect.getTiming().duration < 1000) { a.pause(); a.currentTime = 102; setTimeout(() => a.finish(),700); }
+});"#
 
 /// Short names for the page's side of each question.
 const EYES: str = r#"
@@ -131,6 +139,7 @@ fn walk(mut b: arterial.e2e.Browser, source: str, dir: str, name: str) -> str
 
     b.click("#nav-Files")?
     if !holds(mut b, "win('Files').checkVisibility() && front()==='Files' && focused('#titlebar')")? { return "Files opens in front" }
+    stands(mut b)?
     pull(mut b, "mid('Files')", "[2,2]")?
     if !holds(mut b, "box('Files')[0]===0 && box('Files')[1]===0")? { return "the left and top edges stop it" }
     pull(mut b, "mid('Files')", "[1270,790]")?
@@ -306,22 +315,35 @@ fn unlock(mut b: arterial.e2e.Browser, name: str, first: bool) needs { std.sys.C
     let _ = b.eval(EYES)?
 }
 
+/// Whether a window is opening. Until its animation ends it is drawn smaller than it is, and it ends only when the browser
+/// draws, which one with little processor time does late. The walk itself holds an opening for minutes. That one does not count.
+const OPENING: str = "document.getAnimations().some(a => a.animationName==='open-window' && a.effect.getTiming().duration<1000)"
+
+/// Whether `js` comes true within two seconds, not counting the time in which a window opens.
 fn holds(mut b: arterial.e2e.Browser, js: str) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
-    for _ in 0..40 {
-        if b.eval("Boolean($js)")?.as_bool() ?? false { return true }
+    let left = 40u64
+    for _ in 0..600 {
+        let seen = b.text("($js) ? 'yes' : $OPENING ? 'opening' : 'no'")?
+        if seen == "yes" { return true }
+        if seen == "no" { left -= 1 }
+        if left == 0 { return false }
         b.idle(50)?
     }
     false
 }
 
+/// Before a window is measured. A size taken while it opens can be a pixel short, and then nothing ever matches it.
+fn stands(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } { b.wait_for("the windows to stand still", "!$OPENING")? }
+
 fn point(mut b: arterial.e2e.Browser, js: str) -> (u64, u64) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
     (b.count("($js)[0]")?, b.count("($js)[1]")?)
 }
 
-/// Presses at one point, moves in two steps and lets go at the other. Both are found before anything moves.
+/// Presses at one point, moves in two steps and lets go at the other. Both are found before anything moves, and at the same
+/// moment: the title of a window that opens moves by itself.
 fn pull(mut b: arterial.e2e.Browser, from: str, to: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
-    let (x, y) = point(mut b, from)?
-    let (x2, y2) = point(mut b, to)?
+    let ends = [n.parse_u64() ?? 0 for n in b.text("[...$from,...$to].join()")?.split(",")]
+    let (x, y, x2, y2) = (ends[0], ends[1], ends[2], ends[3])
     let (xm, ym) = ((x + x2) / 2, (y + y2) / 2)
     if b.firefox {
         mouse(mut b, "{\"type\":\"pointerMove\",\"x\":$x,\"y\":$y},{\"type\":\"pointerDown\",\"button\":0},{\"type\":\"pointerMove\",\"x\":$xm,\"y\":$ym},{\"type\":\"pointerMove\",\"x\":$x2,\"y\":$y2},{\"type\":\"pointerUp\",\"button\":0}")?
