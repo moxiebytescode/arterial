@@ -1,0 +1,177 @@
+/// Directory on the canvas with two people in two tabs. Ada made the community and Grace is a member. The rule below is
+/// theirs, not the page's. After every step both look at their own picture, and both must see what the rule says.
+namespace arterial.e2e.native_directory
+
+/// Whether Grace is listed, and whether she is an admin.
+@derive(Copy, Eq, Hash, Show)
+struct Standing { listed: bool, admin: bool }
+@derive(Copy, Eq, Hash, Show)
+enum Step { List, Unlist, Appoint, Dismiss }
+
+fn Standing.may(s: Standing) -> Vec<Step> { [if s.listed { .Unlist } else { .List }, if s.admin { .Dismiss } else { .Appoint }] }
+fn Standing.after(s: Standing, step: Step) -> Option<Standing> {
+    if !s.may().contains(step) { return .None }
+    .Some(match step {
+        .List => Standing { listed: true, ..s }
+        .Unlist => Standing { listed: false, ..s }
+        .Appoint => Standing { admin: true, ..s }
+        .Dismiss => Standing { admin: false, ..s }
+    })
+}
+
+@derive(Copy)
+struct Rule {}
+impl verify.Named<Step> for Rule { fn action_name(_m: Self, a: Step) -> str { "$a" } }
+impl verify.Model<Standing, Step> for Rule {
+    fn init(_m: Self, mut out: Vec<Standing>) { out.push(Standing { listed: false, admin: false }) }
+    fn actions(_m: Self, s: Standing, mut out: Vec<Step>) { for a in s.may() { out.push(a) } }
+    fn step(_m: Self, s: Standing, a: Step) -> Option<Standing> { s.after(a) }
+}
+
+/// Once around the four states, and once back.
+const WALK: [Step; 8] = [.List, .Appoint, .Unlist, .Dismiss, .Appoint, .List, .Dismiss, .Unlist]
+
+test "the walk takes every step from every state" {
+    let spec = verify.spec<Rule, Standing, Step>(Rule {})
+    let space = spec.explore(.{ name: "the directory of two" })
+    assert space.states_len() == 4 && space.generated_edges() == 8
+    let s = Standing { listed: false, admin: false }
+    let taken: Vec<(Standing, Step)> = []
+    for step in WALK {
+        assert !taken.contains((s, step))
+        taken.push((s, step))
+        let .Some(next) = s.after(step) else { assert false; return }
+        s = next
+    }
+    assert s == Standing { listed: false, admin: false }
+    assert taken.len() == 8
+}
+
+/// What the buttons in Ada's window say about Grace.
+priv fn ada_sees(mut b: arterial.e2e.Browser) -> Standing needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let names = arterial.e2e.native.controls(mut b)?.map({ c => c.name.clone() })
+    if names.contains("Make admin Grace") == names.contains("Remove admin Grace") { fail arterial.e2e.Problem { what: "Ada has both buttons for an admin, or neither" } }
+    Standing { listed: names.contains("Message Grace"), admin: names.contains("Remove admin Grace") }
+}
+/// What Grace reads about herself, and which buttons she has. Only an admin invites, and she never appoints.
+priv fn grace_sees(mut b: arterial.e2e.Browser) -> Standing needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let names = arterial.e2e.native.controls(mut b)?.map({ c => c.name.clone() })
+    if names.any({ n => n.starts_with("Make admin") || n.starts_with("Remove admin") }) { fail arterial.e2e.Problem { what: "Grace can choose admins" } }
+    let listed = names.contains("Remove my listing")
+    let words = if listed { "You are listed" } else { "You are not listed" }
+    if !arterial.e2e.native.reads(mut b, words)? { fail arterial.e2e.Problem { what: "Grace’s button and “$words” disagree" } }
+    Standing { listed, admin: names.contains("Invite someone") }
+}
+
+/// Waits, without touching the page, until both see it.
+priv fn both(mut b: arterial.e2e.Browser, ada: arterial.e2e.native_people.Person, grace: arterial.e2e.native_people.Person, want: Standing, when: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    for p in [ada.clone(), grace.clone()] {
+        arterial.e2e.native_people.turn(mut b, p)?
+        let last = "nothing"
+        let until = std.sys.Clock.now() + 15_000_000_000
+        loop {
+            let seen = try { if p.name == "Ada" { ada_sees(mut b)? } else { grace_sees(mut b)? } }
+            match seen {
+                .Ok(s) => { if s == want { break }; last = "$s" }
+                .Err(arterial.e2e.Problem { what }) => last = what
+            }
+            if std.sys.Clock.now() >= until { fail arterial.e2e.Problem { what: "${b.name}: after $when ${p.name} should see $want, and sees $last" } }
+            b.idle(150)?
+        }
+    }
+}
+
+/// Ada presses the button for an admin, reads the question and answers it.
+priv fn answer(mut b: arterial.e2e.Browser, make: bool, yes: bool) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let (label, question) = if make { ("Make admin", "Make Grace an admin") } else { ("Remove admin", "Remove Grace as an admin") }
+    arterial.e2e.native.click(mut b, "$label Grace", label)?
+    arterial.e2e.native.wait_text(mut b, question)?
+    if yes { arterial.e2e.native.click(mut b, label, label.upper())? } else { arterial.e2e.native.click(mut b, "Cancel", "Cancel")? }
+    let until = std.sys.Clock.now() + 10_000_000_000
+    while arterial.e2e.native.shows(mut b, question)? {
+        if std.sys.Clock.now() >= until { fail arterial.e2e.Problem { what: "${b.name}: “$question” does not go away" } }
+        b.idle(100)?
+    }
+}
+
+/// Copies that must be caught: one whose canvas does not hear what another tab did, and one whose names for a screen
+/// reader say the opposite of the words on the buttons.
+pub const FAULTS: [(str, str); 2] = [("deaf", "after Step.List Ada should see"), ("twisted", "Ada should see Standing { listed: true, admin: false }, and sees Standing { listed: true, admin: true }")]
+
+/// The page that `run` opens for a fault, or the page itself.
+pub fn copy_of(source: str, fault: str) -> str fails { arterial.e2e.Problem } {
+    if fault != "deaf" { return source.clone() }
+    arterial.e2e.rules.swap(arterial.e2e.rules.any_script(source)?, "if (stopped || !nativeUi.frames) return;\n    call(\"app_native_changed\"", "if (stopped || !nativeUi.frames || globalThis.deaf) return;\n    call(\"app_native_changed\"")?
+}
+
+const TWIST: str = r##"{ const other = s => s.startsWith("Make admin") ? s.replace("Make","Remove") : s.startsWith("Remove admin") ? s.replace("Remove","Make") : null;
+    const set = Element.prototype.setAttribute, twist = e => { const n = other(e.getAttribute?.("aria-label") ?? ""); if (n && e.getAttribute("aria-label") !== e.twisted) set.call(e,"aria-label",e.twisted = n); };
+    const all = () => document.querySelectorAll("#access button, #access-overlay button").forEach(twist);
+    new MutationObserver(all).observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:["aria-label"]}); all(); } 0"##
+
+/// Walks the rule. Without a fault everything must hold.
+pub fn run(mut b: arterial.e2e.Browser, url: str, fault: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let ada = arterial.e2e.native_people.create(mut b, url, "Arterial lab", "Ada")?
+    arterial.e2e.native.click(mut b, "Directory", "Directory")?
+    if !arterial.e2e.native.reads(mut b, "Nobody else is listed yet.")? { arterial.e2e.native.wait_text(mut b, "Nobody else is listed yet.")? }
+    let code = arterial.e2e.native_people.invite(mut b, "Grace")?
+    let grace = arterial.e2e.native_people.join(mut b, url, code, "Grace")?
+    arterial.e2e.native.click(mut b, "Directory", "Directory")?
+    let s = Standing { listed: false, admin: false }
+    both(mut b, ada, grace, s, "Grace came")?
+    arterial.e2e.native_people.turn(mut b, ada)?
+    if fault == "deaf" { let _ = b.eval("globalThis.deaf = true; 0")? }
+    if fault == "twisted" { let _ = b.eval(TWIST)? }
+    for n in 0..WALK.len() {
+        let step = WALK[n]
+        match step {
+            .List | .Unlist => {
+                arterial.e2e.native_people.turn(mut b, grace)?
+                if step is .List { arterial.e2e.native.click(mut b, "List me", "LIST ME")? } else { arterial.e2e.native.click(mut b, "Remove my listing", "Remove my listing")? }
+            }
+            .Appoint | .Dismiss => {
+                arterial.e2e.native_people.turn(mut b, ada)?
+                // The first time she thinks again, and nothing may change.
+                if n < 4 {
+                    answer(mut b, step is .Appoint, false)?
+                    b.idle(500)?
+                    both(mut b, ada, grace, s, "cancelling $step")?
+                    arterial.e2e.native_people.turn(mut b, ada)?
+                }
+                answer(mut b, step is .Appoint, true)?
+            }
+        }
+        s = s.after(step) ?? fail arterial.e2e.Problem { what: "the walk leaves the rule at $step" }
+        both(mut b, ada, grace, s, "$step")?
+        if n == 1 {
+            // Listed and an admin. Neither is lost when the tabs close.
+            for p in [grace.clone(), ada.clone()] {
+                arterial.e2e.native_people.leave(mut b, p)?
+                arterial.e2e.native_people.back(mut b, url, p)?
+                if arterial.e2e.native.control(mut b, "button", "Directory window")?.is_none() { arterial.e2e.native.click(mut b, "Directory", "Directory")? }
+            }
+            both(mut b, ada, grace, s, "both came back")?
+        }
+    }
+    for p in [ada.clone(), grace.clone()] {
+        arterial.e2e.native_people.turn(mut b, p)?
+        arterial.e2e.native.sound(mut b)?
+    }
+    if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "${b.name}: the page reported an error: ${b.errors[0]}" } }
+}
+
+/// One part of `e2e/native-check`: the page itself, or `page-directory-FAULT`, a copy that must be caught in its place.
+pub fn judge(mut b: arterial.e2e.Browser, dir: str, part: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let url = "file://$dir/page.html"
+    if part == PART { run(mut b, url, "")?; return "two people list themselves, appoint, think again and come back, and both see the same" }
+    for (fault, caught) in FAULTS {
+        if part != "$PART-$fault" { continue }
+        std.sys.Fs.write("$dir/page.html", std.bytes.of_str(copy_of(std.text.from_utf8_lossy(std.sys.Fs.read("$dir/page.html")?), fault)?))?
+        let what = try { run(mut b, url, fault)?; "" } catch { arterial.e2e.Problem { what } => what, _ => ? }
+        if what.is_empty() { fail arterial.e2e.Problem { what: "the $fault copy got through" } }
+        if !what.contains(caught) { fail arterial.e2e.Problem { what: "the $fault copy failed elsewhere: $what" } }
+        return "the $fault copy is caught"
+    }
+    fail arterial.e2e.Problem { what: "no part $part" }
+}
+pub const PART: str = "page-directory"

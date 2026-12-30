@@ -86,11 +86,11 @@ priv struct Job {
 
 }
 
-@derive(Copy)
+@derive(Copy, bind.Pack)
 priv struct Pending { job: Job, target: Option<RoomRef> = .None, attempts: u64 = 0, due_ms: u64 = 0 }
 
 /// What a request in flight was for.
-@derive(Copy, Eq)
+@derive(Copy, Eq, bind.Pack)
 priv enum Purpose {
     Join
     Publish(bool)
@@ -101,12 +101,13 @@ priv enum Purpose {
     Permit { build: Key, room: Option<Id> }
 }
 
-@derive(Copy)
+@derive(Copy, bind.Pack)
 priv struct Flight { tag: u64, purpose: Purpose }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 pub enum Link { Connecting, Online, Offline, NoRoute, Removed }
 
+@derive(bind.Pack)
 pub struct Client {
     pub device: Option<Device> = .None
     pub others: Vec<Device> = []
@@ -121,6 +122,8 @@ pub struct Client {
     pub me: Identity
     pub invite: Invite
     pub joined: bool
+    /// Let in before, on this or an earlier day, and not refused since. It opens what is saved here, and nothing else.
+    pub kept: bool = false
     pub listed: bool
     pub link: Link
     /// Everyone listed in the directory, apart from this member.
@@ -182,8 +185,9 @@ pub fn Client.open(routes: Routes) -> Option<Client> needs { port.Store } fails 
     }
     uploads.sort_by { a, b => a.job.order.cmp(b.job.order) }
     let next_order = if items.len() == 0 { 0 } else { items[items.len() - 1].order + 1 }
+    let joined = port.Store.get("joined")?.is_some() && port.Store.get("refused")?.is_none()
     .Some(Client {
-        me: Identity.from_seed(invite.seed), invite, joined: port.Store.get("joined")?.is_some(), listed: false,
+        me: Identity.from_seed(invite.seed), invite, joined, kept: joined, listed: false,
         link: .Connecting, people: [], cards, items, acts, routes, uploads, flights: [], next_tag: 1, next_order,
         misses: 0, quiet_until_ms: 0, next_poll_ms: 0, next_people_ms: 0,
     })
@@ -211,6 +215,9 @@ priv fn Client.remember(mut c: Client, card: Entry) -> bool needs { port.Store }
     }
     true
 }
+
+/// Whether this member may read what is saved on this device. Only `joined` lets anything reach the community.
+pub fn Client.reads(c: Client) -> bool { c.joined || c.kept }
 
 pub fn Client.queued(c: Client) -> u64 { c.uploads.len() }
 
@@ -356,14 +363,24 @@ pub fn Client.reply(mut c: Client, tag: u64, bytes: [u8])
     needs { port.Store, port.Clock, port.Sealer, port.Transport } fails { port.Unavailable } {
     let answer = try { unpack<Answer>(bytes)? } catch { std.Malformed { .. } => return c.lost(tag) }
     let .Some(purpose) = c.land(tag) else { return }
+    // What was still on its way when the community refused this member changes nothing. A new session may ask again.
+    if c.link is .Removed { return }
     c.misses = 0
     c.quiet_until_ms = 0
     c.link = if answer is .Refused(.Denied) { .Removed } else { .Online }
+    if c.link is .Removed {
+        c.joined = false
+        c.kept = false
+        // Saved, so that opening the profile again without a connection does not bring the messages back.
+        port.Store.put("refused", b"1")?
+    }
     match answer {
         .Joined { listed } => {
             c.joined = true
             c.listed = listed
             port.Store.put("joined", b"1")?
+            port.Store.remove("refused")?
+            c.kept = true
         }
         .Other(other) => c.meet(other)?
         .Done => c.done(purpose)?

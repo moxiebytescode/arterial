@@ -53,7 +53,8 @@ pub enum Outcome {
 pub fn Shell.handle(mut s: Shell, event: Event) -> Outcome
     needs { arterial.port.Store, arterial.port.Clock, arterial.port.Entropy, arterial.port.Sealer, arterial.port.Transport }
     fails { arterial.port.Unavailable } {
-    if !s.is_joined() && (event is .Act { .. } | .Compose(_)) { return .Nothing }
+    if event is .Compose(_) && !s.is_joined() { return .Nothing }
+    if event is .Act { name, arg } && !s.may_do(name, arg) { return .Nothing }
     if event is .Prepared { .. } && (!s.is_joined() || (s.client is .Some(c) && c.link is .Removed)) {
         s.notice = "You no longer have access to this community. The file wasn’t saved or sent."
         return .Nothing
@@ -123,9 +124,13 @@ priv fn Shell.compose(mut s: Shell, mut c: arterial.Client, peer: arterial.Id, t
 priv fn Shell.act(mut s: Shell, mut c: arterial.Client, name: str, arg: str) -> Outcome
     needs { arterial.port.Store, arterial.port.Clock, arterial.port.Transport, arterial.port.Entropy, arterial.port.Sealer } fails { arterial.port.Unavailable } {
     let before = s.desk
+    if name.starts_with("apps-") {
+        s.workshop.act(name, arg)
+        return .Nothing
+    }
     if name.starts_with("files-") {
         let result = s.file_action(c, name, arg)?
-        if before != s.desk { arterial.port.Store.put("desk", arterial.pack(s.desk))? }
+        s.save_desk(before)?
         return result
     }
     let outcome = if name.starts_with("alert") { s.alert_action(c, name, arg)? } else { Outcome.Nothing }
@@ -136,18 +141,13 @@ priv fn Shell.act(mut s: Shell, mut c: arterial.Client, name: str, arg: str) -> 
             _ => s.show(.Chat)
         }
         "talk" => if (try arterial.Id.from_hex(arg)).ok() is .Some(peer) { s.talk_to(.Some(peer)) }
-        "home" => s.front = .Desktop
-        "window" => {
-            if arg == "resize" { s.desk.change("resize") }
-            else {
-                if arg == "close" && s.front is .Utility(_) { s.desk.change("close") }
-                s.front = .Desktop
-            }
-        }
+        "home" => s.go_home()
+        "window" => s.window_action(arg)
         "dock" => {
+            if arg == "close" && Program.named(s.desk.tool.label()) is .Some(app) { s.put_away(app, true) }
             s.desk.change(arg)
             if arg == "close" { s.front = .Desktop }
-            else if arg == s.desk.tool.label() { s.front = .Utility(s.desk.tool) }
+            else if arg == s.desk.tool.label() && Program.named(arg) is .Some(app) { s.bring(app) }
         }
         "poll-open" => if s.peer is .Some(room) && c.room(room).is_some() && can_send(c, room) {
             s.asking = true
@@ -189,8 +189,36 @@ priv fn Shell.act(mut s: Shell, mut c: arterial.Client, name: str, arg: str) -> 
         _ => {}
     }
     if !(s.front is .Utility(.Files)) { s.explorer.picking = .None }
-    if before != s.desk { arterial.port.Store.put("desk", arterial.pack(s.desk))? }
+    s.save_desk(before)?
     outcome
+}
+
+priv fn Shell.save_desk(mut s: Shell, before: Desk) needs { arterial.port.Store } fails { arterial.port.Unavailable } {
+    if before != s.desk { arterial.port.Store.put("desk", arterial.pack(s.desk))? }
+    s.save_windows()?
+}
+
+/// Saves where the windows are, if that changed.
+pub fn Shell.save_windows(mut s: Shell) needs { arterial.port.Store } fails { arterial.port.Unavailable } {
+    let now = s.screen.keep()
+    if now == s.kept { return }
+    arterial.port.Store.put("windows", arterial.pack(now))?
+    s.kept = now
+}
+
+/// A button of a title bar. `arg` is the action and, for a window behind the others, its app.
+priv fn Shell.window_action(mut s: Shell, arg: str) {
+    let words = arg.split(" ")
+    let .Some(app) = (if words.len() > 1 { Program.named(words[1]) } else { s.front.program() }) else { return }
+    if !(s.screen.showing(app) is .Open) { return }
+    match words[0] {
+        "front" => if s.front.program() != .Some(app) { s.bring(app) }
+        // The choice also counts for the apps that have not been open yet.
+        "resize" => s.desk.wide = s.screen.resize(app)
+        "minimize" => s.put_away(app, false)
+        "close" => s.put_away(app, true)
+        _ => {}
+    }
 }
 
 /// Shared folders include people who joined after publication. A queued entry

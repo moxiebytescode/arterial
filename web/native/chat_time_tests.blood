@@ -1,0 +1,96 @@
+/// A wall clock that somebody watches, against the times beside messages. `Watching` counts quarters of an hour on the
+/// clock's face and moves the hand by itself when the clocks change. It knows nothing of UTC. `Stamped` has UTC and the
+/// offset at each moment. The changes were taken from the time zone database.
+namespace arterial.native
+
+struct Shift {
+    zone: str, month: str, year: u64
+    /// Midnight of the day before the change in UTC, that day of the month, and the days in the month.
+    start: u64, day: u64, days: u64
+    /// The change in UTC, and the offsets before and after it.
+    at: u64, before: i64, after: i64
+    /// The minute at which the hand jumps, and to where.
+    from: u64, to: u64
+    /// When somebody reads the messages, in UTC, and what day it is there.
+    now: u64, today: u64, this_month: str
+}
+fn Shift.offset(w: Shift, ms: u64) -> i64 { if ms < w.at { w.before } else { w.after } }
+fn shifts() -> Vec<Shift> {
+    [
+        Shift { zone: "New York, spring", month: "Mar", year: 2026, start: 1_772_859_600_000, day: 7, days: 31, at: 1_772_953_200_000, before: -18000, after: -14400, from: 120, to: 180, now: 1_773_030_600_000, today: 9, this_month: "Mar" }
+        Shift { zone: "New York, autumn", month: "Oct", year: 2026, start: 1_793_419_200_000, day: 31, days: 31, at: 1_793_512_800_000, before: -14400, after: -18000, from: 120, to: 60, now: 1_793_593_800_000, today: 1, this_month: "Nov" }
+        Shift { zone: "Lord Howe, half an hour", month: "Apr", year: 2026, start: 1_775_221_200_000, day: 4, days: 30, at: 1_775_314_800_000, before: 39600, after: 37800, from: 120, to: 90, now: 1_775_394_900_000, today: 5, this_month: "Apr" }
+        Shift { zone: "Berlin, spring", month: "Mar", year: 2026, start: 1_774_652_400_000, day: 28, days: 31, at: 1_774_746_000_000, before: 3600, after: 7200, from: 120, to: 180, now: 1_774_823_400_000, today: 30, this_month: "Mar" }
+    ]
+}
+
+/// `midnights` since the start, and the minute on the face.
+@derive(Copy, Eq, Hash, Show)
+struct Face { midnights: u64, minute: u64, changed: bool }
+fn face_two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+struct Watching { w: Shift }
+fn Watching.reads(m: Watching, f: Face) -> str {
+    let day = m.w.day + f.midnights
+    let month = m.w.month.clone()
+    if day > m.w.days { day -= m.w.days; month = m.w.this_month.clone() }
+    let clock = "${face_two(f.minute / 60)}:${face_two(f.minute % 60)}"
+    if day == m.w.today && month == m.w.this_month { clock } else { "$month $day, ${m.w.year}, $clock" }
+}
+@derive(Eq, Hash, Show)
+struct Read { face: Face, says: str }
+impl verify.Named<str> for Watching { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<Read, str> for Watching {
+    fn init(m: Self, mut out: Vec<Read>) { let f = Face { midnights: 0, minute: 0, changed: false }; out.push(Read { face: f, says: m.reads(f) }) }
+    fn actions(_m: Self, r: Read, mut out: Vec<str>) { if r.face.midnights < 3 { out.push("a quarter passes") } }
+    fn step(m: Self, r: Read, _a: str) -> Option<Read> {
+        let f = r.face
+        f.minute += 15
+        if f.minute == m.w.from && f.midnights == 1 && !f.changed { f.minute = m.w.to; f.changed = true }
+        if f.minute == 1440 { f.minute = 0; f.midnights += 1 }
+        .Some(Read { face: f, says: m.reads(f) })
+    }
+}
+
+struct Stamped { w: Shift, at: u64, broken: str }
+impl verify.Sut<Read, str> for Stamped {
+    fn reset(mut s: Self) { s.at = s.w.start }
+    fn apply(mut s: Self, _a: str) fails { verify.Refused } { s.at += 900_000 }
+    fn observe(s: Self) -> Read {
+        let (at, now) = match if s.at == s.w.start { "" } else { s.broken } {
+            // As it was: one offset for everything.
+            "one offset" => (s.w.offset(s.w.now), s.w.offset(s.w.now))
+            "today as in the message" => (s.w.offset(s.at), s.w.offset(s.at))
+            _ => (s.w.offset(s.at), s.w.offset(s.w.now))
+        }
+        // The place on the face is only for the model. What counts is what is written.
+        let f = Face { midnights: 0, minute: 0, changed: s.at >= s.w.at }
+        let local = (s.at - s.w.start) / 60000 + (if f.changed && s.w.after > s.w.before { ((s.w.after - s.w.before) / 60).to_u64() } else { 0 }) - (if f.changed && s.w.after < s.w.before { ((s.w.before - s.w.after) / 60).to_u64() } else { 0 })
+        f.midnights = local / 1440
+        f.minute = local % 1440
+        Read { face: f, says: when_text(s.at, at, s.w.now, now) }
+    }
+}
+
+test "a message keeps the hour it was written at, on both sides of a clock change and of midnight" {
+    for w in shifts() {
+        let spec = verify.spec<Watching, Read, str>(Watching { w: w.clone() })
+        // The last state is the end of the third day.
+        let space = spec.explore(.{ name: "watching" })
+        let s = Stamped { w: w.clone(), at: 0, broken: "" }
+        spec.try_conform(space, mut s, .{ name: "watching" }).assert_proved()
+        for fault in ["one offset", "today as in the message"] {
+            s.broken = fault.clone()
+            verify.breaks("$fault in ${w.zone}", spec.try_conform(space, mut s, .{ name: "watching" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+        }
+    }
+}
+
+test "leap days, years and offsets of half an hour are right, and no time is too large" {
+    let now: u64 = 1_800_000_000_000
+    assert when_text(now, 0, now, 0) == "08:00" && when_text(now, -30600, now, -30600) == "23:30"
+    assert when_text(1_709_164_800_000, 0, now, 0) == "Feb 29, 2024, 00:00"
+    assert when_text(1_704_067_140_000, 0, now, 0) == "Dec 31, 2023, 23:59" && when_text(1_704_067_140_000, 3600, now, 0) == "Jan 1, 2024, 00:59"
+    assert when_text(0, -3600, now, 0) == "Dec 31, 1969, 23:00"
+    // The sender's clock can say anything.
+    assert when_text(18446744073709551615, 0, now, 0).contains("2262")
+}

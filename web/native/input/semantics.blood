@@ -1,0 +1,289 @@
+/// What the page needs to know of a frame besides what `ui.web` tells it: text for screen readers, how each field
+/// looks, which part of a field another window hides, and whether a key or a touch did anything.
+///
+/// It goes into the list of controls, so neither the wire nor `ui.web` changes. Roles from 200 on are no controls.
+/// `js/native.js` takes them out again before the list reaches the adapter.
+namespace arterial.native.input
+
+/// First in every list. `pos_in_set` changes when something scrolls, `set_size` is 1 if the last key was used.
+pub const STATE: u8 = 200
+/// Follows its field, whose own `pos_in_set` is the revision of its text. `pos_in_set` is the kind, the face and 16 times the size, `set_size` the colour as RGBA.
+/// The rectangle is the padding left, top and right, and the height of a line.
+pub const DRESS: u8 = 201
+/// A visible part of the field, if it is not visible as a whole. No two overlap. One without a size: nothing is.
+pub const PIECE: u8 = 202
+/// Ends the list, row or question that began last. Those have the roles of `ui`: `List`, `ListItem` and `Group`.
+pub const CLOSE: u8 = 203
+
+/// Added to the kind of a field that lies behind a dialog. The page keeps what it had for it.
+const ASLEEP: u32 = 16
+
+fn mark(role: u8, id: ui.Id, at: ui.Rect, a: u32, b: u32, overlay: bool) -> ui.engine.A11yNode {
+    ui.engine.A11yNode {
+        id: id.bits, parent: 0, x: at.x, y: at.y, w: at.w, h: at.h, label_at: 0, label_len: 0, value_at: 0, value_len: 0
+        pos_in_set: a, set_size: b, role, flags: if overlay { ui.web.CTRL_OVERLAY } else { 0 }, reserved: 0, pad: 0
+    }
+}
+
+fn byte(x: f32) -> u32 { (ui.clamp01(x) * 255.0 + 0.5).to_u32() }
+fn rgba(c: ui.Color) -> u32 { byte(c.r) << 24 | byte(c.g) << 16 | byte(c.b) << 8 | byte(c.a) }
+
+/// Leaves out of each piece what `by` covers: at most the parts above, below, left and right of it remain.
+fn without(from: Vec<ui.Rect>, by: ui.Rect) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    for r in from {
+        let c = ui.engine.clip_to(by, r)
+        if !(c.w > 0.0 && c.h > 0.0) { out.push(r); continue }
+        let (right, foot) = (c.x + c.w, c.y + c.h)
+        for part in [
+            ui.Rect.new(r.x, r.y, r.w, c.y - r.y), ui.Rect.new(r.x, foot, r.w, r.y + r.h - foot)
+            ui.Rect.new(r.x, c.y, c.x - r.x, c.h), ui.Rect.new(right, c.y, r.x + r.w - right, c.h)
+        ] { if part.w > 0.0 && part.h > 0.0 { out.push(part) } }
+    }
+    out
+}
+
+/// Another number after any scroll area has moved.
+fn scrolled<Msg>(s: ui.web.Surface<Msg>) -> u32 {
+    let n: u64 = 2166136261
+    for a in s.win.eph.scroll {
+        n = (n ^ (a.id.bits & 4294967295)).wrapping_mul(16777619) & 4294967295
+        n = (n ^ std.f32.to_bits(a.y.at(s.win.now_ns).x).to_u64()).wrapping_mul(16777619) & 4294967295
+    }
+    n.to_u32()
+}
+
+/// Whether a control around this node already says its text.
+fn spoken<Msg>(s: ui.web.Surface<Msg>, of: ui.engine.Sem) -> bool {
+    let up = of.parent
+    for _ in 0..64 {
+        let .Some(p) = s.win.a11y.node(up) else { return false }
+        if p.role is .Button | .Switch | .RadioButton | .TextField | .Image { return true }
+        up = p.parent
+    }
+    false
+}
+
+/// Whether a node is in a part that scrolls.
+fn scrolls(d: ui.engine.Decl, i: u64) -> bool {
+    let up = d.parent[i]
+    while up != ui.NO_NODE { if d.kind[up.to_u64()] is .Scroll { return true }; up = d.parent[up.to_u64()] }
+    false
+}
+/// The part of the surface that `i` is scrolled out of, or nothing if it is not scrolling that hides it. A pane may
+/// itself be scrolled out of another one, which leaves nothing at all of the inner one to go by.
+fn out_of(d: ui.engine.Decl, clips: Vec<ui.Rect>, shown: Vec<ui.Rect>, i: u64) -> Option<ui.Rect> {
+    if !scrolls(d, i) || !(shown[i].w > 0.0 && shown[i].h > 0.0) { return .None }
+    if clips[i].w > 0.0 && clips[i].h > 0.0 {
+        let at = ui.engine.clip_to(clips[i], shown[i])
+        return if at.w > 0.0 && at.h > 0.0 { .None } else { .Some(clips[i]) }
+    }
+    let up = d.parent[i]
+    while up != ui.NO_NODE {
+        let j = up.to_u64()
+        if clips[j].w > 0.0 && clips[j].h > 0.0 {
+            return if d.kind[j] is .Scroll && shown[j].w > 0.0 && shown[j].h > 0.0 { .Some(clips[j]) } else { .None }
+        }
+        up = d.parent[j]
+    }
+    .None
+}
+
+/// Where the page puts something of which nothing is visible: at the edge behind which it lies. Farther out, the
+/// browser would move the whole surface to show it.
+fn beside(clip: ui.Rect, r: ui.Rect) -> ui.Rect {
+    let x = std.num.max<f32>(clip.x, std.num.min<f32>(r.x, clip.x + clip.w - r.w))
+    let y = std.num.max<f32>(clip.y, std.num.min<f32>(r.y, clip.y + clip.h - r.h))
+    ui.Rect.new(x, y, std.num.min<f32>(r.w, clip.w), std.num.min<f32>(r.h, clip.h))
+}
+
+/// Scrolls whatever is around a node until all of it is visible, or its top if it is too tall.
+fn reveal<Msg>(mut s: ui.web.Surface<Msg>, id: ui.Id) -> bool {
+    let .Some(node) = s.win.slab.v.decl.find(id) else { return false }
+    let at = s.win.slab.laid.target[node.to_u64()]
+    let y = at.y
+    let moved = false
+    let up = s.win.slab.v.decl.parent[node.to_u64()]
+    while up != ui.NO_NODE {
+        let i = up.to_u64()
+        if s.win.slab.v.decl.kind[i] is .Scroll {
+            let box = s.win.slab.laid.target[i]
+            let high = ui.engine.scroll_viewport_h(s.win.slab.v.decl, i, box)
+            let limit = ui.nonneg_f32(ui.engine.content_h_laid(s.win.slab.v.decl, i, s.win.slab.laid.target) - high)
+            let pane = s.win.slab.v.decl.id[i]
+            let from = s.win.eph.scroll_at(pane, s.win.now_ns).x
+            // Room for the outline, if there is any.
+            let room = std.num.min<f32>(8.0, 0.5 * ui.nonneg_f32(high - at.h))
+            let top = y - (box.y + 0.5 * ui.nonneg_f32(box.h - high)) - room
+            let bottom = top + at.h + 2.0 * room
+            let to = if at.h >= high || top < from { top } else if bottom > from + high { bottom - high } else { from }
+            if to != from && s.win.eph.scroll_by(pane, to - from, limit, s.win.now_ns) { moved = true }
+            y -= s.win.eph.scroll_at(pane, s.win.now_ns).x
+        }
+        up = s.win.slab.v.decl.parent[i]
+    }
+    moved
+}
+
+/// Call with every event of the page before its step. If true, draw a step without an event first: `ui` lets nobody
+/// focus or press what is not on the screen, and this has just scrolled it there.
+pub fn before<Msg>(mut s: ui.web.Surface<Msg>, kind: u32, mods: u32, a: i32, b: i32) -> bool {
+    if kind != ui.engine.EV_A11Y_ACTION || !(mods == ui.engine.A11Y_ACT_FOCUS || mods == ui.engine.A11Y_ACT_PRESS) { return false }
+    let id = ui.Id { bits: (a.to_i64() & 4294967295).to_u64() | (b.to_i64() & 4294967295).to_u64() << 32 }
+    let moved = reveal(mut s, id)
+    if moved { s.win.invalidate() }
+    moved
+}
+
+/// Whether a node paints a ground of its own. A shield that only takes presses does not, and hides nothing.
+fn painted(s: ui.Style) -> bool {
+    (if s.bg is .Some(c) { c.a > 0.0 } else { false }) || s.gradient is .Some(_) || s.frost > 0.0 || !(s.glass is .Flat)
+}
+
+/// A list, row or question whose end is still to come. `at` is where it stands in `out`, and `kind` one of the flags in
+/// groups.blood.
+struct Open { end: u64, at: u64, kind: u8, first: u64, count: u64, rows: Vec<u64> }
+
+/// Begins what `sem` marks, if that is a box with one of the flags of groups.blood.
+fn begin<Msg>(s: ui.web.Surface<Msg>, sem: ui.engine.Sem, at: ui.Rect, end: u64, open: Vec<Open>, mut out: Vec<ui.engine.A11yNode>) -> Option<Open> {
+    if !(sem.role is .Group | .Grid | .ScrollView) { return .None }
+    let kind = sem.flags & (LIST | ITEM | RADIOS)
+    // A row outside any list would be one of nothing.
+    if kind == 0 || kind == ITEM && !(open.len() > 0 && open[open.len() - 1].kind == LIST) { return .None }
+    let role: ui.engine.Role = if kind == LIST { .List } else if kind == ITEM { .ListItem } else { .Group }
+    let node = mark(role.raw(), sem.id, at, 0, 0, false)
+    let o = Open { end, at: out.len(), kind, first: 0, count: 0, rows: [] }
+    let from = sem.value_at
+    if kind == LIST {
+        let said = std.text.from_utf8_lossy(s.win.a11y.curr.name_bytes()[from.to_u64()..(from + sem.value_len).to_u64()])
+        let parts = said.split(" ")
+        if parts.len() > 2 {
+            o.first = std.num.parse_u64(parts[0]) ?? 0
+            o.count = std.num.parse_u64(parts[1]) ?? 0
+            from += (parts[0].len() + parts[1].len() + 2).to_u32()
+        }
+    }
+    node.label_at = from
+    node.label_len = sem.value_at + sem.value_len - from
+    out.push(node)
+    .Some(o)
+}
+
+/// Ends what ends before node `i`. What has nothing in it to read or press is taken out again.
+fn finish(mut open: Vec<Open>, mut out: Vec<ui.engine.A11yNode>, i: u64) {
+    while open.len() > 0 && open[open.len() - 1].end <= i {
+        let last = open.len() - 1
+        let (at, kind, first, rows) = (open[last].at, open[last].kind, open[last].first, open[last].rows.clone())
+        let all = std.num.max<u64>(open[last].count, first + rows.len())
+        open.truncate(last)
+        if out.len() == at + 1 { out.truncate(at); continue }
+        // A list without rows may still have words that say so.
+        if kind == LIST && rows.is_empty() { let _ = out.try_remove(at); continue }
+        let over = out[at + 1].flags & ui.web.CTRL_OVERLAY
+        out[at].flags = over
+        for n in 0..rows.len() { out[rows[n]].pos_in_set = (first + n + 1).to_u32(); out[rows[n]].set_size = all.to_u32() }
+        if kind == ITEM { open[last - 1].rows.push(at) }
+        out.push(mark(CLOSE, ui.Id { bits: out[at].id }, ui.Rect.zero(), 0, 0, over != 0))
+    }
+}
+
+/// Call after every step, before `write_header`.
+pub fn semantics<Msg>(mut s: ui.web.Surface<Msg>, mut h: ui.web.FrameHeader) {
+    if h.quit { return }
+    let had = std.mem.replace(mut s.controls, [])
+    let d = s.win.slab.v.decl
+    let shown = s.win.slab.shown
+    let out: Vec<ui.engine.A11yNode> = [mark(STATE, ui.Id.none(), ui.Rect.zero(), scrolled(s), if s.win.key_handled { 1 } else { 0 }, false)]
+    let next: u64 = 0
+    let f: u64 = 0
+    let count = std.num.min<u64>(d.len(), std.num.min<u64>(shown.presented.len(), shown.style.len()))
+    // Whatever may lie in front of a field: a window, the menu, a notice, a tip. Nodes are in the order of drawing.
+    let grounds: Vec<u64> = []
+    if s.win.slab.v.fields.len() > 0 { for i in 0..count { if shown.alpha[i] > 0.0 && painted(shown.style[i]) { grounds.push(i) } } }
+    let open: Vec<Open> = []
+    for i in 0..count {
+        finish(mut open, mut out, i)
+        let id = d.id[i]
+        let is_control = next < had.len() && had[next].id == id.bits
+        while f < s.win.slab.v.fields.len() && s.win.slab.v.fields[f].node.to_u64() < i { f += 1 }
+        let is_field = f < s.win.slab.v.fields.len() && s.win.slab.v.fields[f].node.to_u64() == i
+        if !is_field {
+            if is_control { out.push(had[next]); next += 1; continue }
+            let .Some(sem) = s.win.a11y.node(id) else { continue }
+            if shown.alpha[i] > 0.0 {
+                let at = if out_of(d, shown.clip, shown.presented, i) is .Some(edge) { beside(edge, shown.presented[i]) } else { ui.engine.clip_to(shown.clip[i], shown.presented[i]) }
+                if begin(s, sem, at, d.end[i].to_u64(), open, mut out) is .Some(o) { open.push(o); continue }
+            }
+            let words = sem.role is .Heading | .Label | .Image
+            if words && (sem.label_len == 0 || spoken(s, sem)) { continue }
+            if !words && !(sem.role is .Button | .Switch | .RadioButton) { continue }
+            let at = ui.engine.clip_to(shown.clip[i], shown.presented[i])
+            let pane = out_of(d, shown.clip, shown.presented, i)
+            // `ui.web` left it out. If it only has to be scrolled to, it can be reached all the same.
+            if !words && (pane is .None || !(shown.alpha[i] > 0.0)) { continue }
+            if pane is .Some(edge) { at = beside(edge, shown.presented[i]) }
+            let node = sem.to_abi(sem.label_at, sem.value_at)
+            node.x = at.x
+            node.y = at.y
+            node.w = at.w
+            node.h = at.h
+            node.flags = (if words { 0 } else { node.flags }) | (if shown.style[i].overlay { ui.web.CTRL_OVERLAY } else { 0 })
+            node.set_size = 0
+            node.pos_in_set = 0
+            out.push(node)
+            continue
+        }
+        let field = s.win.slab.v.fields[f]
+        let whole = shown.presented[i]
+        let seen = ui.engine.clip_to(shown.clip[i], whole)
+        let kind = field.top_inset.to_u32()
+        let over = shown.style[i].overlay
+        let hidden = false
+        if out_of(d, shown.clip, shown.presented, i) is .Some(edge) { hidden = true; whole = beside(edge, whole) }
+        if !is_control && hidden && shown.alpha[i] > 0.0 && s.win.a11y.node(id) is .Some(sem) {
+            let c = sem.to_abi(sem.label_at, sem.value_at)
+            c.x = whole.x
+            c.y = whole.y
+            c.w = whole.w
+            c.h = whole.h
+            c.pos_in_set = (field.text_rev & 4294967295).to_u32()
+            out.push(c)
+        } else if is_control {
+            let c = had[next]
+            next += 1
+            c.x = whole.x
+            c.y = whole.y
+            c.w = whole.w
+            c.h = whole.h
+            c.pos_in_set = (field.text_rev & 4294967295).to_u32()
+            out.push(c)
+        } else {
+            if !(shown.alpha[i] > 0.0) || !(seen.w > 0.0 && seen.h > 0.0) { continue }
+            out.push(mark(ui.engine.Role.TextField.raw(), id, whole, 0, 0, over))
+            kind = kind | ASLEEP
+        }
+        let st = shown.style[i]
+        let font = d.font[i]
+        let size = if font.size_pt > 0.0 { font.size_pt } else { 13.0 * font.scale }
+        let ink = st.color ?? ui.Color { r: 0.94, g: 0.94, b: 0.95, a: 1.0 }
+        let line = if font.line_height > 0.0 { font.line_height } else { size * 1.5 }
+        out.push(mark(DRESS, id, ui.Rect.new(st.pad.left, st.pad.top, st.pad.right, line),
+            kind | font.face.to_u32() << 8 | (size * 16.0 + 0.5).to_u32() << 16, rgba(ink), over))
+        // A field stands on the page above the canvas, so it has to leave out whatever is painted in front of it. The
+        // canvas of dialogs is in front of the page, so what is on it needs no hole, except in a field of a dialog.
+        let pieces: Vec<ui.Rect> = []
+        if seen.w > 0.0 && seen.h > 0.0 { pieces.push(seen) }
+        for g in grounds {
+            if g >= d.end[i].to_u64() && shown.style[g].overlay == over && !pieces.is_empty() {
+                pieces = without(pieces, ui.engine.clip_to(shown.clip[g], shown.presented[g]))
+            }
+        }
+        if pieces.len() == 1 && pieces[0] == whole { continue }
+        if pieces.is_empty() { pieces.push(ui.Rect.zero()) }
+        for r in pieces { out.push(mark(PIECE, id, r, 0, 0, over)) }
+    }
+    finish(mut open, mut out, d.len())
+    while next < had.len() { out.push(had[next]); next += 1 }
+    h.controls = out.len().to_u32()
+    s.controls = move out
+}

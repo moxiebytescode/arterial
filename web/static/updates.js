@@ -2,6 +2,7 @@
 // A release is a Wasm module that imports nothing. It sees only the bytes lent to it here and answers with bytes,
 // so it can reach neither the profile, the keys, the network nor the page.
 const running = new Map();
+let desktopOptOut = 0, cancelDesktopAutomatic;
 let slots = 0, viewAnswer;
 
 // Throws if the module is no release. Nothing of it is on screen before Blood says so.
@@ -43,6 +44,19 @@ Object.assign(env,{
   host_view_take: (slot, form, state, n) => Number(!!viewCall(slot,"view_take",form,view(state,n))),
   host_view_answer: (out, n) => view(out,n).set(viewAnswer),
   host_view_stop: slot => { running.delete(slot); },
+  host_desktop_fetch(code) {
+    // Invalidate even a queued automatic check if the preference changes.
+    if (code === 8) {
+      desktopOptOut++;
+      cancelDesktopAutomatic?.();
+      return;
+    }
+    const consent = desktopOptOut;
+    const tor = code >= 4, home = front, session = vault;
+    const line = tor && torDesktopSource() ? torLine : null;
+    const intent = ["discover","manual","automatic","import"][tor ? code - 4 : code];
+    queueMicrotask(() => bringDesktop(intent,tor,consent,home,session,line).catch(crash));
+  },
   host_view_fetch(attempt, name, n, size) {
     const file = string(name,n);
     // Never re-enter Wasm from an import.
@@ -50,12 +64,43 @@ Object.assign(env,{
   },
 });
 
-// A file of the website, or an error. The request has no cookie and no referrer, and may not be sent on elsewhere.
-async function websiteFile(name, most) {
-  const answer = await fetch(releaseSite.url + name,{
-    cache:"no-store", credentials:"omit", redirect:"error", referrerPolicy:"no-referrer", signal:AbortSignal.timeout(60000)
+const desktopPages = "https://moxiebytescode.github.io/arterial/updates/";
+function torDesktopSource() {
+  const source = releaseSite?.url;
+  return source === desktopPages || source === "github" ? source : null;
+}
+
+const releasesAPI = "https://api.github.com/repos/moxiebytescode/arterial/releases/";
+const releasesMirror = "https://raw.githubusercontent.com/moxiebytescode/arterial/refs/tags/arterial-assets-";
+let nextDiscovery = 0, retryGitHub = 0;
+
+function requireStandard() {
+  if (!releaseSite || front?.tor !== false) throw Error("Updates are unavailable for this profile");
+}
+
+async function releaseRequest(url,asset = false) {
+  requireStandard();
+  const api = url.startsWith(releasesAPI);
+  if (api && Date.now() < retryGitHub) throw Error("GitHub rate limit");
+  const answer = await fetch(url,{
+    cache:"no-store", credentials:"omit", referrerPolicy:"no-referrer", signal:AbortSignal.timeout(60000),
+    redirect:asset ? "manual" : "error", headers:{Accept:asset ? "application/octet-stream" : "*/*"}
   });
-  if (!answer.ok) throw Error("The website answered " + answer.status);
+  // A browser hides Location. Never follow it, even if another host is also in this page's connect-src.
+  if (asset && answer.type === "opaqueredirect") return null;
+  if (api && (answer.status === 403 || answer.status === 429 || answer.headers.get("X-RateLimit-Remaining") === "0")) {
+    const seconds = Number(answer.headers.get("Retry-After")) || 60;
+    const reset = Number(answer.headers.get("X-RateLimit-Reset")) || 0;
+    retryGitHub = Math.max(retryGitHub,Date.now()+seconds*1000,reset*1000);
+  }
+  if (answer.status !== 200) {
+    await answer.body?.cancel();
+    throw Error("The update server answered " + answer.status);
+  }
+  return answer;
+}
+
+async function boundedRelease(answer,most) {
   const parts = [];
   let size = 0;
   for (const reader = answer.body.getReader();;) {
@@ -67,22 +112,93 @@ async function websiteFile(name, most) {
   }
 }
 
+// A check pins one release for all its files, including later manual installation.
+// Never accept a URL, path or tag from the server. The callers still verify every signature and digest.
+async function openRelease() {
+  requireStandard();
+  const checked = read => async (name,most) => {
+    if (typeof name !== "string" || !/^[a-zA-Z0-9_-]+\.[a-zA-Z0-9]+$/.test(name) ||
+        !Number.isSafeInteger(most) || most < 1 || most > 1 << 26) throw Error("Invalid update request");
+    return read(name,most);
+  };
+  if (releaseSite.url !== "github") return checked(async (name,most) =>
+    boundedRelease(await releaseRequest(releaseSite.url + name),most));
+  if (Date.now() < nextDiscovery) throw Error("Please wait a minute before checking again");
+  nextDiscovery = Date.now() + 60000;
+  const bytes = await boundedRelease(await releaseRequest(releasesAPI + "latest"),1 << 20);
+  const read = githubRelease(bytes);
+  return checked((name,most) => read(name,most,async (url,limit,asset) => {
+    const answer = await releaseRequest(url,asset);
+    return answer && boundedRelease(answer,limit);
+  }));
+}
+
+// One stable listing per check. The transport belongs to the current profile,
+// including when an earlier signed offer is accepted with a fresh abort signal.
+function githubRelease(bytes) {
+  const latest = JSON.parse(text.decode(bytes));
+  const positive = n => Number.isSafeInteger(n) && n > 0;
+  if (!positive(latest.id) || latest.draft !== false || latest.prerelease !== false || !Array.isArray(latest.assets))
+    throw Error("No stable release");
+  return async (name,most,request) => {
+    const matches = latest.assets.filter(a => a.name === name), [file] = matches;
+    if (matches.length !== 1 || file.state !== "uploaded" || !positive(file.id) || !positive(file.size) || file.size > most)
+      throw Error("Missing or invalid release asset");
+    // GitHub's asset endpoint can return bytes or redirect to a CDN without CORS.
+    const direct = await request(releasesAPI + "assets/" + file.id,file.size,true);
+    const bytes = direct ?? await request(releasesMirror + latest.id + "/" + name,file.size,false);
+    if (bytes.length !== file.size) throw Error("Incomplete release asset");
+    if (file.digest != null) {
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256",bytes));
+      const hex = Array.from(digest,b => b.toString(16).padStart(2,"0")).join("");
+      if (file.digest !== "sha256:" + hex) throw Error("Wrong release asset");
+    }
+    return bytes;
+  };
+}
+
 // The list is `signature BASE64`, a line break, and the text that the signature is for.
-async function signedText(bytes) {
+async function signedText(bytes,publicKey = releaseSite.key) {
   const end = bytes.indexOf(10), body = bytes.subarray(end + 1), first = text.decode(bytes.subarray(0,Math.max(end,0)));
   if (!first.startsWith("signature ")) return null;
-  const key = await crypto.subtle.importKey("spki",Uint8Array.fromBase64(releaseSite.key),"Ed25519",false,["verify"]);
+  const key = await crypto.subtle.importKey("spki",Uint8Array.fromBase64(publicKey),"Ed25519",false,["verify"]);
   return await crypto.subtle.verify("Ed25519",key,Uint8Array.fromBase64(first.slice(10)),body) ? body : null;
 }
 
+// Each list pins one reader. A failed discovery must never apply an earlier desktop offer.
+let desktopFile, sceneFile;
+async function bringDesktop(intent,tor,consent,home,session,line) {
+  let result = {status:"failed"};
+  try {
+    if (session !== vault || home !== front || (tor && torDesktopSource() && line !== torLine))
+      throw Error("Community changed");
+    if (tor) {
+      if (front?.tor === true && releaseSite?.desktopKey) result = await checkDesktopUpdate(null,intent,consent);
+    } else {
+      requireStandard();
+      if (desktopFile && releaseSite.desktopKey) result = await checkDesktopUpdate(desktopFile,intent,consent);
+    }
+  } catch (error) { console.warn(error); }
+  if (session === vault) call("app_desktop_heard",tab,utf8.encode(result.status),result.release ?? 0,result.target ?? 0);
+}
+
 async function bringUpdate(attempt, name, most) {
-  // Blood asks nothing for a Tor profile. Neither does this.
+  // Conversation releases are Standard only.
   if (!releaseSite || front?.tor) return;
   const none = new Uint8Array();
-  const bytes = await websiteFile(name || "releases.txt",name ? most : most + 128).catch(error => { console.warn(error); return none; });
-  if (!name) {
+  // Blood names the list of this kind of page. The signature comes before the text that it measures.
+  const listed = name.endsWith(".txt");
+  let websiteFile = sceneFile, bytes = none;
+  try {
+    if (listed) {
+      desktopFile = null;
+      websiteFile = desktopFile = await openRelease();
+    }
+    bytes = await websiteFile(name,listed ? most + 128 : most);
+  } catch (error) { console.warn(error); }
+  if (listed) {
     const signed = bytes.length ? await signedText(bytes).catch(() => null) : null;
-    call("app_update_heard",tab,attempt,signed ? 2 : bytes.length ? 1 : 0,signed ?? none);
+    if (call("app_update_heard",tab,attempt,signed ? 2 : bytes.length ? 1 : 0,signed ?? none)) sceneFile = websiteFile;
     return;
   }
   let slot = 0;

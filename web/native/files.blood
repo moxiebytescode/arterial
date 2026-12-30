@@ -1,0 +1,289 @@
+/// Files on the canvas: the places, a folder as icons or a list, and beside it the file or folder that is selected.
+/// `arterial.web.FilesView` says what there is. Only how it looks is decided here.
+namespace arterial.native
+
+/// Below this the window holds one thing at a time: the folder, or what is selected in it.
+const FILES_NARROW: f32 = 690.0
+/// Below this the side columns give up some of their width.
+priv const FILES_CLOSE: f32 = 930.0
+priv const TILE: f32 = 126.0
+/// How far beyond the open window the entries of a folder are drawn, so that a step of scrolling or Tab finds them.
+priv const AHEAD: f32 = 300.0
+
+/// The scroll place of the open folder, if the pane is drawn right under `under`. The loop looks up its offset in the
+/// scene before each frame and gives it to `files` as `scrolled`.
+pub fn files_scroll(s: arterial.web.Shell, under: ui.Id) -> ui.Id { under.child("files").child("work").child("browser").child("in-${s.explorer.dir}") }
+
+/// The first and last row, exclusive, of `rows` that a window of height `view` needs. A folder that became shorter still
+/// has the old offset for one frame.
+fn rows_near(rows: u64, tall: f32, scrolled: f32, view: f32) -> (u64, u64) {
+    let from = std.f32.max(0.0, std.f32.min(scrolled, rows.to_f32() * tall - view))
+    let first = std.f32.floor(std.f32.max(0.0, from - AHEAD) / tall).to_u64()
+    (first, std.num.min(rows, std.f32.floor((from + view + AHEAD) / tall).to_u64() + 1))
+}
+
+priv fn files_act(p: arterial.web.Press) -> Msg { .Act { name: p.act.clone(), arg: p.arg.clone() } }
+
+/// The drawing for a name that `FilesView` uses.
+fn drawing(name: str) -> arterial.native.look.Icon {
+    match name {
+        "Files" => .Files, "photo" => .Photo, "pdf" => .Pdf, "archive" => .Archive, "personal" => .Personal, "recent" => .Recent
+        "shared" => .Shared, "received" => .Received, "rooms" => .Rooms, "grid" => .Grid, "list" => .List, _ => .Document
+    }
+}
+
+/// `size` is the inside of the window. `when` is `arterial.web.FileDetail.at` in the member's own calendar and clock.
+/// `phone` is `look.is_phone` for the page. `scrolled` is the offset at `files_scroll`. Only the entries near it are drawn, since a folder can hold hundreds.
+pub fn files(s: arterial.web.Shell, mut v: ui.View<Msg>, size: ui.Size, when: str = "", scrolled: f32 = 0.0, phone: bool = false) {
+    let .Some(f) = s.files_view() else { return }
+    let narrow = size.w < FILES_NARROW
+    let open = f.detail.is_some() || f.editor.is_some()
+    let ground = v.style(ui.Style { bg: .Some(arterial.native.look.Paint.Panel.color()), clip_children: true })
+    v.col("files", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, style: ground }) { mut v =>
+        if !f.picking.is_empty() { picking_bar(mut v, f, size.w) }
+        file_tools(mut v, f, size.w, narrow, phone)
+        if !f.error.is_empty() {
+            v.col("error", ui.Box { pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+                arterial.native.look.status(mut v, "words", f.error, .Error, size.w - 32.0)
+            }
+        }
+        v.row("work", ui.Box { h: .Fill }) { mut v =>
+            let side: f32 = if narrow { 0.0 } else if size.w < FILES_CLOSE { 160.0 } else { 186.0 }
+            let panel: f32 = if !open { 0.0 } else if narrow { size.w } else if size.w < FILES_CLOSE { 254.0 } else { 292.0 }
+            if side > 0.0 { file_places(mut v, f, side) }
+            if !narrow || !open {
+                v.col("browser", ui.Box { w: .Fixed { pt: size.w - side - panel }, h: .Fill }) { mut v => browser(mut v, f, size.w - side - panel, narrow, "in-${s.explorer.dir}", scrolled, size.h) }
+            }
+            if open { inspector(mut v, f, panel, when, narrow, phone) }
+        }
+        // Escape steps back one thing at a time. Another app may be in front.
+        if s.front is .Utility(.Files) {
+            if f.editor.is_some() { v.key(.Escape, ui.Mods {}, .Act { name: "files-edit", arg: "" }) }
+            else if f.detail.is_some() { v.key(.Escape, ui.Mods {}, .Act { name: "files-select", arg: "" }) }
+            else if !f.picking.is_empty() { v.key(.Escape, ui.Mods {}, .Act { name: "files-cancel", arg: "" }) }
+        }
+    }
+}
+
+priv fn seam<Msg>(mut v: ui.View<Msg>, key: str, upright: bool) {
+    let ink = v.style(ui.Style { bg: .Some(arterial.native.look.Paint.Line.color()) })
+    let thin: ui.Sizing = .Fixed { pt: 1.0 }
+    v.rect(key, if upright { ui.Box { w: thin, h: .Fill, style: ink } } else { ui.Box { w: .Fill, h: thin, style: ink } })
+    v.decorative()
+}
+
+priv fn picking_bar(mut v: ui.View<Msg>, f: arterial.web.FilesView, width: f32) {
+    let side = v.style(ui.Style { bg: .Some(arterial.native.look.Paint.Side.color()), pad: ui.Insets.xy(16.0, 11.0) })
+    v.row("picking", ui.Box { align: .Center, justify: .SpaceBetween, style: side }) { mut v =>
+        let words = arterial.native.look.fitted("Attach a file to ${f.picking}", .Strong, width - 130.0)
+        arterial.native.look.words(mut v, "words", words, .Strong, .Ink)
+        arterial.native.look.button(mut v, "cancel", "Cancel", arterial.native.look.Press { small: true }, Msg.Act { name: "files-cancel", arg: "" })
+    }
+    seam(mut v, "picking-line", false)
+}
+
+priv fn file_tools(mut v: ui.View<Msg>, f: arterial.web.FilesView, width: f32, narrow: bool, phone: bool) {
+    let pad: f32 = if narrow { 8.0 } else { 16.0 }
+    if narrow {
+        v.col("tools", ui.Box { gap: 6.0, pad: ui.Insets.xy(pad, 8.0) }) { mut v =>
+            file_search(mut v, f, width - 2.0 * pad, phone)
+            v.row("buttons", ui.Box { gap: 6.0 }) { mut v => tool_buttons(mut v, f, true) }
+        }
+    } else {
+        v.row("tools", ui.Box { gap: 8.0, align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(pad, 11.0) }) { mut v =>
+            file_search(mut v, f, std.f32.min(width * 0.36, 320.0), phone)
+            v.row("buttons", ui.Box { w: .Hug, gap: 8.0 }) { mut v => tool_buttons(mut v, f, false) }
+        }
+    }
+    seam(mut v, "tools-line", false)
+}
+
+priv fn file_search(mut v: ui.View<Msg>, f: arterial.web.FilesView, width: f32, phone: bool) {
+    let high: f32 = if phone { 44.0 } else { 38.0 }
+    v.stack("search", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: high } }) { mut v =>
+        let look = v.style(ui.Style { pad: ui.Insets { left: 36.0, top: 9.0, right: 10.0, bottom: 9.0 }, ..arterial.native.look.field_on(.Body, phone) })
+        v.field("field", "Search files", f.query, ui.FieldSpec { h: .Fixed { pt: high }, style: look }) { move t => Msg.Act { name: "files-search", arg: move t } }
+        // The page does not draw the label of a field, so an empty one gets its words here.
+        v.row("mark", ui.Box { h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            v.decorative()
+            arterial.native.look.icon(mut v, "icon", .Search, 16.0, .Soft)
+            if f.query.is_empty() { arterial.native.look.words(mut v, "hint", "Search files", .Body, .Soft); v.decorative() }
+        }
+    }
+}
+
+priv fn tool_buttons(mut v: ui.View<Msg>, f: arterial.web.FilesView, narrow: bool) {
+    if f.local {
+        arterial.native.look.button(mut v, "new", "New folder", arterial.native.look.Press { small: true, icon: if narrow { .None } else { .Some(.NewFolder) } }, Msg.Act { name: "files-edit", arg: "new" })
+    }
+    arterial.native.look.button(mut v, "encrypted", "Open encrypted", arterial.native.look.Press { small: true, spoken: "Open encrypted, an .arterial copy" }, Msg.Act { name: "pick-encrypted", arg: f.parent.clone() })
+    arterial.native.look.button(mut v, "import", "Import", arterial.native.look.Press { small: true, role: .Stamp, icon: if narrow { .None } else { .Some(.Import) } }, Msg.Act { name: "pick-import", arg: f.parent.clone() })
+}
+
+priv fn file_places(mut v: ui.View<Msg>, f: arterial.web.FilesView, width: f32) {
+    let side = v.style(ui.Style { bg: .Some(arterial.native.look.Paint.Side.color()), pad: ui.Insets.xy(10.0, 16.0) })
+    v.col("places", ui.Box { w: .Fixed { pt: width }, h: .Fill, gap: 5.0, style: side }) { mut v =>
+        for p in f.spots {
+            arterial.native.look.button(mut v, p.key, p.label, arterial.native.look.Press { role: .Quiet, choice: true, chosen: p.here, start: true, fill: true, icon: .Some(drawing(p.icon)) }, Msg.Act { name: "files-dir", arg: p.key.clone() })
+        }
+        v.spacer("room", .Fill, .Fill)
+        v.row("private", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            arterial.native.look.icon(mut v, "icon", .Lock, 14.0, .Soft)
+            arterial.native.look.para(mut v, "words", "Encrypted in this profile", .Tiny, .Soft, width - 40.0)
+        }
+    }
+}
+
+priv fn browser(mut v: ui.View<Msg>, f: arterial.web.FilesView, width: f32, narrow: bool, place: str, scrolled: f32, view: f32) {
+    let pad: f32 = if narrow { 10.0 } else { 16.0 }
+    if narrow {
+        // Five names do not fit across a phone, so the row moves sideways by wrapping.
+        v.grid("places", ui.Box { gap: 4.0, pad: ui.Insets.xy(8.0, 6.0) }, [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
+            for p in f.spots {
+                arterial.native.look.button(mut v, p.key, p.label, arterial.native.look.Press { role: .Quiet, small: true, choice: true, chosen: p.here, fill: true }, Msg.Act { name: "files-dir", arg: p.key.clone() })
+            }
+        }
+    }
+    v.row("bar", ui.Box { align: .Center, justify: .SpaceBetween, pad: ui.Insets.xy(pad, if narrow { 5.0 } else { 10.0 }) }) { mut v =>
+        crumbs(mut v, f, width - 2.0 * pad - 84.0)
+        v.row("views", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+            for (name, label) in [("grid", "Grid view"), ("list", "List view")] {
+                arterial.native.look.icon_button(mut v, name, label, drawing(name), 32.0, arterial.native.look.Press { role: .Quiet, choice: true, chosen: f.grid == (name == "grid") }, Msg.Act { name: "files-view", arg: name.clone() })
+            }
+        }
+    }
+    if !f.note.is_empty() {
+        v.col("note", ui.Box { pad: ui.Insets.xy(pad, 4.0) }) { mut v => arterial.native.look.para(mut v, "words", f.note, .Small, .Soft, width - 2.0 * pad) }
+    }
+    // A folder has a scroll place of its own.
+    if f.empty is .Some(n) { nothing(mut v, n, f, width) } else {
+        v.scroll(place, ui.Box { h: .Fill, pad: ui.Insets { left: pad, top: 6.0, right: pad, bottom: 18.0 } }) { mut v =>
+            let inner = width - 2.0 * pad
+            let across = if f.grid { std.num.max(1, std.f32.floor((inner + 8.0) / (TILE + 8.0)).to_u64()) } else { 1 }
+            let wide = (inner - 8.0 * (across - 1).to_f32()) / across.to_f32()
+            // Every row is equally high, so that the place of one follows from its number.
+            let high: f32 = if !f.grid { 56.0 } else if f.lines.any({ l => !l.origin.is_empty() }) { 144.0 } else { 126.0 }
+            let step = if f.grid { high + 8.0 } else { high }
+            let rows = (f.lines.len() + across - 1) / across
+            let (first, end) = rows_near(rows, step, scrolled, view)
+            v.col("items", ui.Box {}) { mut v =>
+                v.spacer("above", .Fixed { pt: inner }, .Fixed { pt: first.to_f32() * step })
+                // Not a box for each row: an entry keeps its focus when it moves to another one.
+                let shown = f.lines[first * across..std.num.min(end * across, f.lines.len())]
+                // Before the entries that are left out, so that a screen reader still says which of how many each is.
+                let before = first * across
+                if f.grid {
+                    v.grid("shown", ui.Box { gap: 8.0 }, Vec.filled<ui.GridTrack>(across, .Fixed { pt: wide })) { mut v => arterial.native.input.list(mut v, "Files", before, f.lines.len()); for line in shown { tile(mut v, line, wide, high) } }
+                } else {
+                    v.col("shown", ui.Box {}) { mut v => arterial.native.input.list(mut v, "Files", before, f.lines.len()); for line in shown { file_line(mut v, line, inner) } }
+                }
+                v.spacer("below", .Fixed { pt: inner }, .Fixed { pt: (rows - end).to_f32() * step + step - high })
+            }
+        }
+    }
+    seam(mut v, "foot-line", false)
+    v.row("foot", ui.Box { justify: .SpaceBetween, pad: ui.Insets.xy(pad, 10.0) }) { mut v =>
+        arterial.native.look.words(mut v, "count", f.count, .Tiny, .Soft)
+        arterial.native.look.words(mut v, "limit", "Up to ${arterial.web.size_text(arterial.web.max_file())} per file", .Tiny, .Soft)
+    }
+}
+
+/// The way from the place to the open folder. A long one keeps its ends, since each step back shows more of it.
+priv fn crumbs(mut v: ui.View<Msg>, f: arterial.web.FilesView, width: f32) {
+    let n = f.path.len()
+    let shown: Vec<u64> = []
+    for i in 0..n { if i == 0 || i + 2 >= n { shown.push(i) } }
+    let each = width / shown.len().to_f32() - 16.0
+    v.row("crumbs", ui.Box { w: .Fixed { pt: width }, align: .Center }) { mut v =>
+        for i in shown {
+            let (key, name) = f.path[i].clone()
+            if i > 0 { v.row_at("gap", i, ui.Box { w: .Fixed { pt: 16.0 }, justify: .Center }) { mut v =>
+                v.decorative()
+                arterial.native.look.words(mut v, "arrow", if i > 1 && n > 3 && i + 2 == n { "…" } else { "›" }, .Body, .Soft)
+            } }
+            let last = i + 1 == n
+            arterial.native.look.button(mut v, key, name, arterial.native.look.Press { role: .Quiet, small: true, width: each, chosen: last, spoken: if last { "Current folder: $name" } else { "Go up to $name" } }, Msg.Act { name: "files-dir", arg: key.clone() })
+        }
+    }
+}
+
+/// Contents in the middle of a scroll place as wide as `width`, or from its top if it is too low for them. `ui` ignores
+/// `align` and `justify` on a scroll place, and shares the height that is left among the parts that fill it.
+priv fn middle(mut v: ui.View<Msg>, key: str, width: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.scroll(key, ui.Box { h: .Fill }) { mut v =>
+        v.spacer("above", .Fixed { pt: 0.0 }, .Fill)
+        v.row("across", ui.Box { w: .Fixed { pt: width }, justify: .Center }) { mut v => body(mut v) }
+        v.spacer("below", .Fixed { pt: 0.0 }, .Fill)
+    }
+}
+
+priv fn nothing(mut v: ui.View<Msg>, n: arterial.web.Notice, f: arterial.web.FilesView, width: f32) {
+    let across = std.f32.min(width - 32.0, 300.0)
+    middle(mut v, "nothing", width) { mut v =>
+        v.col("inside", ui.Box { w: .Fixed { pt: across }, gap: 10.0, align: .Center, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
+            arterial.native.look.icon(mut v, "icon", .Files, 72.0, .Soft)
+            arterial.native.look.words(mut v, "title", n.title, .Heading, .Ink)
+            v.describe_heading()
+            if !n.words.is_empty() {
+                // `para` begins each line at the left.
+                let lines = arterial.native.look.broken(n.words, std.f32.floor(across / arterial.native.look.Type.Body.width("x")).to_u64())
+                v.col("words", ui.Box { align: .Center }) { mut v =>
+                    for i in 0..lines.len() { arterial.native.look.words(mut v, "line$i", lines[i], .Body, .Soft) }
+                }
+            }
+            if f.local && f.query.trim().is_empty() {
+                arterial.native.look.button(mut v, "first", "Import a file", arterial.native.look.Press { role: .Stamp }, Msg.Act { name: "pick-import", arg: f.parent.clone() })
+            }
+        }
+    }
+}
+
+/// The surface of an entry. Its whole box is the button, and the name on it is the whole name.
+priv fn entry(mut v: ui.View<Msg>, line: arterial.web.FileLine) {
+    let style = v.style(ui.Style {
+        font: ui.Font.sized(0.0, 0), corners: .Sharp
+        bg: .Some(if line.selected { arterial.native.look.Paint.Mine.color() } else { ui.Color.clear() })
+        hover_bg: .Some((if line.selected { arterial.native.look.Paint.Mine } else { arterial.native.look.Paint.Hover }).color())
+        border_w: if line.selected { 1.0 } else { 0.0 }, border: .Some(arterial.native.look.Paint.Accent.color())
+    })
+    let told = if line.origin.is_empty() { line.note.clone() } else { "${line.origin}, ${line.note}" }
+    v.button_box("action", "${line.name}, $told", .Fill, .Fill, style, .Act { name: if line.folder { "files-dir" } else { "files-select" }, arg: line.key.clone() })
+    if line.selected { v.describe(ui.SELECTED, "") }
+}
+
+priv fn manage(mut v: ui.View<Msg>, line: arterial.web.FileLine) {
+    arterial.native.look.icon_button(mut v, "manage", "Manage ${line.name}", .More, 32.0, arterial.native.look.Press { role: .Quiet }, Msg.Act { name: "files-select", arg: line.key.clone() })
+}
+
+priv fn tile(mut v: ui.View<Msg>, line: arterial.web.FileLine, width: f32, high: f32) {
+    v.stack(line.key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: high } }) { mut v =>
+        arterial.native.input.item(mut v)
+        entry(mut v, line)
+        v.col("face", ui.Box { h: .Fill, align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0, 15.0) }) { mut v =>
+            v.decorative()
+            arterial.native.look.icon(mut v, "icon", drawing(line.icon), 54.0, .Ink)
+            for (key, text, type, ink) in [("name", line.name.clone(), arterial.native.look.Type.Small, arterial.native.look.Paint.Ink), ("origin", line.origin.clone(), .Tiny, .Soft), ("note", line.note.clone(), .Tiny, .Soft)] {
+                if !text.is_empty() { arterial.native.look.words(mut v, key, arterial.native.look.fitted(text, type, width - 16.0), type, ink) }
+            }
+        }
+        if line.manage { v.row("corner", ui.Box { justify: .End, pad: ui.Insets.all(2.0) }) { mut v => manage(mut v, line) } }
+    }
+}
+
+priv fn file_line(mut v: ui.View<Msg>, line: arterial.web.FileLine, width: f32) {
+    v.stack(line.key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: 56.0 } }) { mut v =>
+        arterial.native.input.item(mut v)
+        entry(mut v, line)
+        let room = width - 54.0 - 44.0 - 100.0
+        v.row("face", ui.Box { h: .Fill, align: .Center, gap: 12.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 44.0, bottom: 0.0 } }) { mut v =>
+            v.decorative()
+            arterial.native.look.icon(mut v, "icon", drawing(line.icon), 32.0, .Ink)
+            v.col("label", ui.Box { w: .Fill }) { mut v =>
+                arterial.native.look.words(mut v, "name", arterial.native.look.fitted(line.name, .Small, room), .Small, .Ink)
+                if !line.origin.is_empty() { arterial.native.look.words(mut v, "origin", arterial.native.look.fitted(line.origin, .Tiny, room), .Tiny, .Soft) }
+            }
+            arterial.native.look.words(mut v, "note", line.note, .Tiny, .Soft)
+        }
+        if line.manage { v.row("corner", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(2.0, 0.0) }) { mut v => manage(mut v, line) } }
+    }
+}

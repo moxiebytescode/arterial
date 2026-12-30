@@ -1,0 +1,390 @@
+/// Files as a person meets it: every step presses a control that is on the canvas, found by what a screen reader says.
+namespace arterial.native
+
+layer arterial.port.Store.Shelf(handle: u64): arterial.port.Store {
+    fn get(key: str) -> Option<Vec<u8>> { std.hot.with_box<Map<str, Vec<u8>>, Option<Vec<u8>>>(handle, { m => m.lookup(key) }) }
+    fn put(key: str, value: [u8]) { std.hot.with_box_mut<Map<str, Vec<u8>>, ()>(handle, { mut m => m.insert(key.clone(), std.slice.to_vec(value)) }) }
+    fn remove(key: str) { std.hot.with_box_mut<Map<str, Vec<u8>>, ()>(handle, { mut m => { let _ = m.shift_remove(key) } }) }
+    fn keys(prefix: str) -> Vec<str> { std.hot.with_box<Map<str, Vec<u8>>, Vec<str>>(handle, { m => m.keys().filter({ k => k.starts_with(prefix) }) }) }
+}
+layer arterial.port.Entropy.Steps(handle: u64): arterial.port.Entropy {
+    fn key() -> arterial.Key { arterial.Key { raw: std.crypto.sha256("${std.hot.with_box_mut<u64, u64>(handle, { mut n => { n += 1; n } })}") } }
+}
+layer arterial.port.Clock.Noon: arterial.port.Clock { fn now_ms() -> u64 { 1_800_000_000_000 } }
+layer arterial.port.Transport.Nowhere: arterial.port.Transport { fn send(_tag: u64, _lane: arterial.port.Lane, _route: arterial.Route, move _frame: Vec<u8>) {} }
+
+@derive(Copy, Eq)
+enum Pane { Files, Directory }
+@derive(Copy, Eq, Show)
+enum PaneSlip { None, EscapeClosesAll, StaleDraft, ForgetsErrors, LateScroll }
+
+/// One window with a pane in it, over a real `Shell`.
+struct FilesGlass {
+    shell: arterial.web.Shell, scene: ui.Scene<Msg>, window: ui.Window, pane: Pane, size: ui.Size
+    out: Vec<Msg> = [], last: arterial.web.Outcome = .Nothing
+    store: u64, entropy: u64, slip: PaneSlip = .None, scrolled: f32 = 0.0
+}
+
+fn person_key(n: str) -> arterial.Key { arterial.Key { raw: std.crypto.sha256(n) } }
+fn person_card(name: str) -> arterial.Entry { arterial.Entry.certify(arterial.Identity.from_seed(person_key(name)), name, person_key("workspace")) }
+
+/// `me`, joined, with everyone in `members` on the board and the first two rooms open to them all.
+fn FilesGlass.open(me: str, members: [str], pane: Pane, w: f32, h: f32) -> Option<FilesGlass> {
+    let store = std.hot.box_new<Map<str, Vec<u8>>>(Map.new())
+    let entropy = std.hot.box_new<u64>(0)
+    let invite = arterial.Invite { workspace: arterial.Key { raw: std.crypto.ed25519_public(person_key("workspace").raw) }, workspace_name: "Test workspace", policy: .Standard, name: me.clone(), seed: person_key(me) }
+    let shell = (try { provide { arterial.port.Store.Shelf(store) } { arterial.web.Shell.start(invite.to_text())? } }).ok()?
+    let g = FilesGlass { shell, scene: ui.Scene.open<Msg>(256, w, h), window: ui.Window.headless(.Dark), pane, size: ui.Size { w, h }, store, entropy }
+    g.event(.Tick)
+    g.event(.Reply { tag: 1, bytes: arterial.pack(arterial.Answer.Joined { listed: false }) })
+    g.event(.Reply { tag: 2, bytes: arterial.pack(arterial.Answer.People([person_card(m) for m in members if m != me])) })
+    if std.mem.replace(mut g.shell.client, .None) is .Some(c) {
+        c.board = .Some(arterial.Board { members: [person_card(m) for m in members], rooms: [arterial.Room { id: person_key("general").to_id(), name: "general", private_room: false, epochs: [(1u32 << members.len().to_u32()) - 1] }] })
+        g.shell.client = .Some(c)
+    }
+    if pane is .Files { g.act("dock", "Files") } else { g.act("show", "directory") }
+    g.paint()
+    .Some(g)
+}
+
+fn FilesGlass.event(mut g: FilesGlass, e: arterial.web.Event) {
+    provide { arterial.port.Store.Shelf(g.store), arterial.port.Clock.Noon, arterial.port.Entropy.Steps(g.entropy), arterial.port.Transport.Nowhere, arterial.port.Sealer.Experimental(arterial.Key { raw: [42; 32] }) } {
+        let .Ok(out) = try g.shell.handle(e) else { assert false; return }
+        g.last = out
+    }
+}
+fn FilesGlass.act(mut g: FilesGlass, name: str, arg: str) { g.event(.Act { name: name.clone(), arg: arg.clone() }) }
+
+fn files_glass_draw(g: FilesGlass, mut v: ui.View<Msg>) {
+    match g.pane { .Files => files(g.shell, mut v, g.size, "29 Dec, 14:30", g.scrolled), .Directory => directory(g.shell, mut v, g.size, true) }
+}
+fn files_glass_on(mut g: FilesGlass, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> { g.out.push(move m); c }
+
+fn FilesGlass.paint(mut g: FilesGlass) {
+    let now = g.scene.scroll_of(files_scroll(g.shell, ui.Id.root()))
+    // One step late is what a loop does that looks up the offset after drawing.
+    if !(g.slip is .LateScroll) { g.scrolled = now }
+    g.scene.invalidate()
+    let scene = std.mem.replace(mut g.scene, ui.Scene.open<Msg>(1, 1.0, 1.0))
+    let window = std.mem.replace(mut g.window, ui.Window.headless(.Dark))
+    let _ = scene.step_with(g, mut window, ui.OutlineText {}, files_glass_draw)
+    g.scene = move scene
+    g.window = move window
+    g.scrolled = now
+}
+/// What the loop does with a step: all messages in order, then a new frame.
+fn FilesGlass.give(mut g: FilesGlass, i: ui.Input) {
+    let scene = std.mem.replace(mut g.scene, ui.Scene.open<Msg>(1, 1.0, 1.0))
+    scene.input_with(mut g, i, files_glass_draw, files_glass_on)
+    g.scene = move scene
+    let sent = std.mem.replace(mut g.out, [])
+    for m in sent {
+        let .Act { name: named, arg: given } = m else { continue }
+        let (name, arg) = (named.clone(), given.clone())
+        if g.slip is .StaleDraft && name == "files-draft" { continue }
+        if !name.starts_with("pick-") && name != "invite" && name != "saved-invites" && name != "appoint" && name != "copy" { g.act(name, arg) }
+        if g.slip is .EscapeClosesAll && i is .Key { key: .Escape, .. } { g.act("files-select", "") }
+        if g.slip is .ForgetsErrors { g.shell.explorer.error = "" }
+        g.out.push(Msg.Act { name, arg })
+    }
+    g.paint()
+}
+
+/// What a screen reader says for every control. A drawing over a control is not among them.
+fn FilesGlass.spoken(g: FilesGlass) -> Vec<(str, ui.Id)> {
+    let out: Vec<(str, ui.Id)> = []
+    for id in g.scene.slab.v.decl.id { if g.scene.a11y.node(id) is .Some(n) && n.role is .Button | .TextField { out.push((g.scene.a11y.speak(id), id)) } }
+    out
+}
+fn FilesGlass.find(g: FilesGlass, name: str) -> Option<ui.Id> {
+    let hits = g.spoken().filter({ c => c.0.starts_with("$name, ") })
+    if hits.len() != 1 { return .None }
+    .Some(hits[0].1)
+}
+fn FilesGlass.press(mut g: FilesGlass, name: str) -> bool {
+    let .Some(id) = g.find(name) else { return false }
+    g.out = []
+    g.give(.Activate { id })
+    g.out.len() == 1
+}
+/// Replaces the text of a field, as the browser's own field reports it.
+fn FilesGlass.type(mut g: FilesGlass, name: str, text: str) {
+    let .Some(id) = g.find(name) else { assert false; return }
+    g.give(.Focus { id })
+    g.give(.Key { key: .Char { ch: 'a' }, mods: ui.Mods { cmd: true } })
+    g.give(.Commit { text: text.clone() })
+}
+fn FilesGlass.drawn(g: FilesGlass) -> str {
+    let out = ""
+    let bytes = g.scene.slab.v.decl.bytes.view_of()
+    for r in g.window.core.fb.runs { if r.size_milli > 0 { out.push(std.text.from_utf8_lossy(bytes[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()])); out.push("\n") } }
+    out
+}
+
+fn FilesGlass.bring_in(mut g: FilesGlass, name: str, bytes: [u8]) {
+    let handle = g.entropy
+    let .Some(c) = g.shell.client else { assert false; return }
+    let id = person_key("file $name").to_id()
+    let copy = provide { arterial.port.Entropy.Steps(handle) } { arterial.web.CopyFile.new(c.me.id, arterial.File { id, name: name.clone(), root: person_key("root"), size: bytes.len }) }
+    if bytes.len > 0 { let _ = copy.append(bytes) }
+    let _ = copy.finish()
+    g.event(.Prepared { target: .Folder(g.shell.explorer.dir.clone()), copy, reveal: false })
+    g.paint()
+}
+
+// The promise. One folder and one file, and what a person can press at each moment. It knows labels, not messages.
+@derive(Copy, Eq, Hash, Show)
+priv enum Chosen { Nothing, TheFile, TheFolder }
+@derive(Copy, Eq, Hash, Show)
+priv enum FileForm { None, New, Rename, Move, Delete }
+@derive(Copy, Eq, Hash, Show)
+priv enum Kept { Outside, Inside, Gone }
+@derive(Copy, Eq, Hash, Show)
+priv struct Drawer { narrow: bool, inside: bool, file: Kept, renamed: bool, chosen: Chosen, form: FileForm, refused: bool }
+
+priv fn Drawer.offers(s: Drawer) -> Vec<str> {
+    let out: Vec<str> = ["Escape"]
+    // A narrow window shows the folder or what is chosen in it, never both.
+    if !s.narrow || (s.chosen is .Nothing && s.form is .None) {
+        out.push("My Files")
+        if !s.inside { out.push("Work"); out.push("Manage Work") }
+        if (s.file is .Outside && !s.inside) || (s.file is .Inside && s.inside) { out.push(if s.renamed { "final.txt" } else { "draft.txt" }) }
+    }
+    out.push("New folder")
+    if !(s.chosen is .Nothing) && s.form is .None { for a in ["Rename", "Move", "Delete"] { out.push(a.clone()) } }
+    match s.form {
+        .None => {}
+        // The only folder has nowhere to go, so nothing confirms that.
+        .Move => if s.chosen is .TheFile { out.push("Move here") }
+        .New => out.push("Create folder")
+        .Rename => out.push("Save")
+        .Delete => out.push("Delete")
+    }
+    if !(s.form is .None) { out.push("Cancel") }
+    if !(s.chosen is .Nothing) || !(s.form is .None) { out.push("Close details") }
+    out
+}
+
+@derive(Copy)
+priv struct Drawers {}
+impl verify.Named<str> for Drawers { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<Drawer, str> for Drawers {
+    fn init(_m: Self, mut out: Vec<Drawer>) { { out.push(Drawer { narrow: false, inside: false, file: .Outside, renamed: false, chosen: .Nothing, form: .None, refused: false }) } }
+    fn actions(m: Self, s: Drawer, mut out: Vec<str>) { for a in s.offers() { if m.step(s, a).is_some() { out.push(a.clone()) } } }
+    fn step(_m: Self, s: Drawer, a: str) -> Option<Drawer> {
+        let n = Drawer { refused: false, ..s }
+        match a {
+            "Escape" => if !(s.form is .None) { n.form = .None } else if !(s.chosen is .Nothing) { n.chosen = .Nothing } else { n.refused = s.refused }
+            "My Files" | "Work" => { n.inside = a == "Work"; n.chosen = .Nothing; n.form = .None }
+            "Manage Work" => { n.chosen = .TheFolder; n.form = .None }
+            "draft.txt" | "final.txt" => { n.chosen = .TheFile; n.form = .None }
+            "New folder" => { n.chosen = .Nothing; n.form = .New }
+            "Rename" => n.form = .Rename
+            "Move" => n.form = .Move
+            "Cancel" => n.form = .None
+            "Close details" => { n.chosen = .Nothing; n.form = .None }
+            // The name that is typed is already in use.
+            "Create folder" => { if s.inside { return .None }; n.refused = true }
+            "Save" => { if s.chosen is .TheFile { n.renamed = true }; n.form = .None }
+            "Move here" => { n.inside = !s.inside; n.file = if s.inside { .Outside } else { .Inside }; n.form = .None }
+            "Delete" => if s.form is .None { n.form = .Delete } else if s.chosen is .TheFolder && s.file is .Inside { n.refused = true }
+                else if s.chosen is .TheFolder { return .None } else { n.file = .Gone; n.renamed = false; n.chosen = .Nothing; n.form = .None }
+            _ => return .None
+        }
+        .Some(n)
+    }
+}
+
+priv struct AtFiles { g: FilesGlass, narrow: bool, slip: PaneSlip }
+priv fn filled(w: f32) -> Option<FilesGlass> {
+    let g = FilesGlass.open("Ada", ["Ada", "Grace"], .Files, w, 900.0)?
+    g.act("files-edit", "new")
+    g.act("files-confirm", "Work")
+    g.act("files-dir", "my")
+    g.bring_in("draft.txt", b"hello")
+    .Some(g)
+}
+
+priv const LABELS: [str; 17] = ["My Files", "Work", "Manage Work", "draft.txt", "final.txt", "New folder", "Rename", "Move", "Delete", "Save", "Move here", "Create folder", "Cancel", "Close details", "Share in Chat", "Search files", "Import"]
+
+impl verify.Sut<Drawer, str> for AtFiles {
+    fn reset(mut t: Self) {
+        let .Some(g) = filled(if t.narrow { 400.0 } else { 1000.0 }) else { assert false; return }
+        g.slip = t.slip
+        t.g = move g
+    }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        if a == "Escape" { t.g.give(.Key { key: .Escape }); return }
+        if a == "Save" { t.g.type("New name", if t.g.shell.explorer.selected == t.file() { "final.txt" } else { "Work" }) }
+        if a == "Create folder" { t.g.type("Name of the new folder", "Work") }
+        assert t.g.press(a)
+    }
+    fn observe(t: Self) -> Drawer {
+        let x = t.g.shell.explorer
+        let file = x.entries.find({ f => !f.folder })
+        let s = Drawer {
+            narrow: t.narrow, inside: x.dir != "my", renamed: file is .Some(f) && f.name == "final.txt", refused: !x.error.is_empty()
+            file: if file is .Some(f) { if f.parent == "my" { .Outside } else { .Inside } } else { .Gone }
+            chosen: if x.selected.is_empty() { .Nothing } else if file is .Some(f) && f.key == x.selected { .TheFile } else { .TheFolder }
+            form: match x.edit { "" => .None, "new" => .New, "rename" => .Rename, "move" => .Move, _ => .Delete }
+        }
+        // The canvas has to offer exactly what the promise says, and say so if something was refused.
+        let want = s.offers()
+        for label in LABELS {
+            if label == "Share in Chat" || label == "Search files" || label == "Import" { continue }
+            if t.g.find(label).is_some() != want.contains(label) { return Drawer { file: .Gone, renamed: true, refused: true, ..s } }
+        }
+        let told = t.g.drawn()
+        if s.refused != (told.contains("already in use") || told.contains("contents first")) { return Drawer { file: .Gone, renamed: true, refused: true, ..s } }
+        s
+    }
+}
+fn AtFiles.file(t: AtFiles) -> str { if t.g.shell.explorer.entries.find({ f => !f.folder }) is .Some(f) { f.key.clone() } else { "none" } }
+
+priv fn at_files(narrow: bool, slip: PaneSlip) -> Option<AtFiles> { .Some(AtFiles { g: filled(if narrow { 400.0 } else { 1000.0 })?, narrow, slip }) }
+
+@derive(Copy)
+priv struct OneWidth { narrow: bool }
+impl verify.Named<str> for OneWidth { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<Drawer, str> for OneWidth {
+    fn init(m: Self, mut out: Vec<Drawer>) { out.push(Drawer { narrow: m.narrow, inside: false, file: .Outside, renamed: false, chosen: .Nothing, form: .None, refused: false }) }
+    fn actions(m: Self, s: Drawer, mut out: Vec<str>) { Drawers {}.actions(s, mut out) }
+    fn step(m: Self, s: Drawer, a: str) -> Option<Drawer> { Drawers {}.step(s, a) }
+}
+
+priv fn check_files(narrow: bool) needs { std.test.Asserts } {
+    let spec = verify.spec<OneWidth, Drawer, str>(OneWidth { narrow })
+    let space = spec.explore(.{ name: "a folder on the canvas", deadlock: false })
+    let .Some(t) = at_files(narrow, .None) else { assert false; return }
+    spec.try_conform(space, mut t, .{ name: "a folder on the canvas" }).assert_proved()
+}
+test "a wide Files window offers exactly what can be done, and each press does it" { check_files(false) }
+test "a narrow Files window shows the folder or what is chosen, and each press does it" { check_files(true) }
+test "the check of Files notices a pane that skips a step, keeps an old name or hides a refusal" {
+    let spec = verify.spec<OneWidth, Drawer, str>(OneWidth { narrow: false })
+    let space = spec.explore(.{ name: "a folder on the canvas", deadlock: false })
+    for (what, slip) in [("Escape closes two things", PaneSlip.EscapeClosesAll), ("the typed name is lost", .StaleDraft), ("a refusal is not shown", .ForgetsErrors)] {
+        let .Some(t) = at_files(false, slip) else { assert false; return }
+        verify.breaks(what, spec.try_conform(space, mut t, .{ name: "a folder on the canvas" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+// A folder with many files. The promise is an ordinary list that holds all of them: where it stands after each turn of
+// the wheel. The canvas says where it stands by the places of the entries that it did draw.
+priv const MANY: u64 = 130
+priv const TURN: u64 = 1000
+
+@derive(Copy)
+priv struct LongList { end: u64 }
+impl verify.Named<bool> for LongList { fn action_name(_m: Self, down: bool) -> str { if down { "scroll down" } else { "scroll up" } } }
+impl verify.Model<u64, bool> for LongList {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: Self, _s: u64, mut out: Vec<bool>) { out.push(true); out.push(false) }
+    fn step(m: Self, s: u64, down: bool) -> Option<u64> { .Some(if down { std.num.min(m.end, s + TURN) } else if s < TURN { 0 } else { s - TURN }) }
+}
+
+priv struct AtMany { g: FilesGlass, grid: bool, slip: PaneSlip }
+priv fn many(grid: bool) -> Option<FilesGlass> {
+    let g = filled(1000.0)?
+    let one = g.shell.explorer.entries.find({ f => !f.folder })?.clone()
+    g.shell.explorer.entries = []
+    for i in 0..MANY {
+        let f = one.clone()
+        f.key = "file$i"
+        f.name = "n${1000 + i}"
+        g.shell.explorer.entries.push(move f)
+    }
+    g.shell.explorer.grid = grid
+    g.paint()
+    .Some(g)
+}
+priv fn AtMany.frame(t: AtMany) -> ui.Rect { t.g.scene.rect_of(files_scroll(t.g.shell, ui.Id.root())) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+priv fn AtMany.shape(t: AtMany) -> (u64, u64) { if t.grid { (134, 5) } else { (56, 1) } }
+impl verify.Sut<u64, bool> for AtMany {
+    fn reset(mut t: Self) {
+        let .Some(g) = many(t.grid) else { assert false; return }
+        g.slip = t.slip
+        t.g = move g
+    }
+    fn apply(mut t: Self, down: bool) fails { verify.Refused } {
+        let r = t.frame()
+        t.g.give(.Wheel { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0, dy: if down { TURN.to_f32() } else { 0.0 - TURN.to_f32() } })
+    }
+    fn observe(t: Self) -> u64 {
+        let lost: u64 = 999_999
+        let frame = t.frame()
+        let (tall, across) = t.shape()
+        let stands: Option<u64> = .None
+        let (top, bottom, drawn) = (frame.y + frame.h, frame.y, 0u64)
+        for (said, id) in t.g.spoken() {
+            if !said.starts_with("n1") { continue }
+            let .Some(r) = t.g.scene.rect_of(id) else { return lost }
+            let n = std.num.parse_u64(said[1..5]) ?? 0
+            let y = frame.y + 6.0 + ((n - 1000) / across * tall).to_f32() - r.y
+            let near = std.f32.floor(y + 0.5).to_u64()
+            if stands is .Some(old) && old != near { return lost }
+            stands = .Some(near)
+            top = std.f32.min(top, r.y)
+            bottom = std.f32.max(bottom, r.y + r.h)
+            drawn += 1
+        }
+        // Nothing may be missing where somebody looks, and not everything may be drawn.
+        if frame.h == 0.0 || top > frame.y + 6.5 || bottom + 26.5 < frame.y + frame.h || drawn > 80 { return lost }
+        stands ?? lost
+    }
+}
+priv fn at_many(grid: bool, slip: PaneSlip) -> Option<(AtMany, LongList)> {
+    let t = AtMany { g: many(grid)?, grid, slip }
+    let (tall, across) = t.shape()
+    let end = 24 + (MANY + across - 1) / across * tall - std.f32.floor(t.frame().h + 0.5).to_u64()
+    .Some((move t, LongList { end }))
+}
+priv fn check_many(grid: bool) needs { std.test.Asserts } {
+    let .Some((t, m)) = at_many(grid, .None) else { assert false; return }
+    let spec = verify.spec<LongList, u64, bool>(m)
+    let space = spec.explore(.{ name: "a long folder", deadlock: false })
+    spec.try_conform(space, mut t, .{ name: "a long folder" }).assert_proved()
+}
+test "a long list of files scrolls like one that is drawn whole" { check_many(false) }
+test "a long folder of icons scrolls like one that is drawn whole" { check_many(true) }
+test "the check of long folders notices entries that come one step late" {
+    let .Some((t, m)) = at_many(false, .LateScroll) else { assert false; return }
+    let spec = verify.spec<LongList, u64, bool>(m)
+    let space = spec.explore(.{ name: "a long folder", deadlock: false })
+    verify.breaks("the offset of the frame before", spec.try_conform(space, mut t, .{ name: "a long folder" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+// Where the keyboard goes. The names are what somebody would expect to come next, and nothing else in the pane says them.
+priv fn first_focus(g: FilesGlass, before: FilesBefore, act: str) -> str {
+    for id in files_focus(g.shell, before, act, ui.Id.root()) {
+        for (said, at) in g.spoken() { if at == id { return said.split(", ")[0].clone() } }
+    }
+    "nowhere"
+}
+/// Presses `name` and says what has the keyboard afterwards.
+priv fn walked(w: f32, slip: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(g) = filled(w) else { return out }
+    for name in ["draft.txt", "Rename", "Cancel", "Move", "Cancel", "Share in Chat", "Cancel", "Close details", "New folder", "Cancel", "Work", "New folder", "Create folder", "Close details", "Go up to My Files", "draft.txt", "Delete", "Delete", "Manage Work", "Delete", "Cancel"] {
+        let before = files_before(g.shell)
+        if name == "Create folder" { g.type("Name of the new folder", "Deep"); before = files_before(g.shell) }
+        if !g.press(name) { out.push("no $name"); return out }
+        let .Act { name: act, .. } = g.out[0] else { return out }
+        if slip { before = files_before(g.shell) }
+        out.push(first_focus(g, before, act))
+    }
+    out
+}
+test "the keyboard goes to what opened, and back to what opened it" {
+    let want: Vec<str> = [
+        "Share in Chat", "New name", "Rename", "Move to My Files / Work", "Move", "Share with # general", "Share in Chat", "draft.txt"
+        "Name of the new folder", "New folder", "Current folder: Work", "Name of the new folder", "Open folder", "Deep", "Current folder: My Files"
+        "Share in Chat", "Delete", "Current folder: My Files", "Open folder", "Delete", "Delete"
+    ]
+    for w in [400.0f32, 1000.0] {
+        let got = walked(w, false)
+        assert std.text.join(got, " | ") == std.text.join(want, " | ")
+        // A loop that looks only after the step cannot know what was open.
+        assert walked(w, true) != want
+    }
+}

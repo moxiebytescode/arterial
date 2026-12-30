@@ -1,0 +1,799 @@
+/// Chat and Files in windows that a member made small on a wide screen. The screen says nothing about the room an app
+/// has, so each must follow its own window. The model says what can be found and pressed at every size, and one tour
+/// takes each of its steps in the page. Broken style sheets must be caught at their own step.
+namespace arterial.e2e.windows
+
+/// The smallest window there is, a narrow one of ordinary height, and one with room for everything.
+@derive(Copy, Eq, Hash, Show)
+enum Room { Least, Slim, Wide }
+
+const ROOMS: [Room; 3] = [.Least, .Slim, .Wide]
+
+fn Room.size(r: Room) -> (u64, u64) { match r { .Least => (320, 240), .Slim => (320, 520), .Wide => (960, 560) } }
+
+/// `inner` is an open conversation in Chat, and the details of a file in Files.
+@derive(Copy, Eq, Hash, Show)
+struct Shape { files: bool, room: Room, inner: bool }
+
+@derive(Copy, Eq, Hash, Show)
+enum Turn { Size(Room), In, Out }
+
+fn turned(s: Shape, a: Turn) -> Option<Shape> {
+    match a {
+        .Size(room) => if room == s.room { .None } else { .Some(Shape { room, ..s }) }
+        .In => if s.inner { .None } else { .Some(Shape { inner: true, ..s }) }
+        // A wide Chat shows the list beside the conversation and needs no way back.
+        .Out => if !s.inner || (!s.files && s.room is .Wide) { .None } else { .Some(Shape { inner: false, ..s }) }
+    }
+}
+
+/// What a person can see whole and press. Every edge of the window can be held, and none lies over what is inside.
+fn usable(s: Shape) -> str {
+    let wide = s.room is .Wide
+    let inside = if s.files {
+        if !s.inner { "tools places items" } else if wide { "tools places items details" }
+        else if s.room is .Slim { "tools details" } else { "details" }
+    } else if !s.inner { "list" }
+    else if wide { "list heading messages composer" } else { "back heading messages composer" }
+    "edges clear $inside"
+}
+
+@derive(Copy)
+struct SmallWindow { files: bool }
+impl verify.Named<Turn> for SmallWindow { fn action_name(_m: Self, a: Turn) -> str { "$a" } }
+impl verify.Model<Shape, Turn> for SmallWindow {
+    fn init(m: Self, mut out: Vec<Shape>) { out.push(Shape { files: m.files, room: .Wide, inner: true }) }
+    fn actions(_m: Self, s: Shape, mut out: Vec<Turn>) {
+        for room in ROOMS { if room != s.room { out.push(.Size(room)) } }
+        for a in [Turn.In, .Out] { if turned(s, a).is_some() { out.push(a) } }
+    }
+    fn step(_m: Self, s: Shape, a: Turn) -> Option<Shape> { turned(s, a) }
+}
+
+const CHAT_TOUR: [Turn; 19] = [
+    .Size(.Slim), .Size(.Least), .Size(.Slim), .Size(.Wide), .Size(.Least), .Size(.Wide), .Size(.Slim),
+    .Out, .Size(.Least), .Size(.Slim), .In, .Out, .Size(.Wide), .Size(.Slim), .Size(.Least), .Size(.Wide), .Size(.Least), .In, .Out,
+]
+const FILES_TOUR: [Turn; 20] = [
+    .Size(.Slim), .Size(.Least), .Size(.Slim), .Size(.Wide), .Size(.Least), .Size(.Wide), .Out,
+    .Size(.Slim), .In, .Out, .Size(.Least), .Size(.Slim), .Size(.Wide), .Size(.Least), .In, .Out, .Size(.Wide), .In, .Out, .In,
+]
+
+fn tour_of(files: bool) -> Vec<Turn> { if files { [a for a in FILES_TOUR] } else { let t = [a for a in CHAT_TOUR]; t.push(.Size(.Wide)); t.push(.In); t } }
+
+test "the tours of small windows take every step of their model" {
+    for files in [false, true] {
+        let space = verify.spec<SmallWindow, Shape, Turn>(SmallWindow { files }).explore(.{ name: "small windows", deadlock: true })
+        let edges: Vec<(Shape, Turn)> = []
+        let s = Shape { files, room: .Wide, inner: true }
+        for a in tour_of(files) {
+            let next = turned(s, a)
+            assert next.is_some()
+            if !edges.contains((s, a)) { edges.push((s, a)) }
+            s = next ?? s
+        }
+        assert s == Shape { files, room: .Wide, inner: true }
+        assert space.states_len() == 6 && space.generated_edges() == edges.len()
+    }
+}
+
+/// The page's side. `reach` scrolls only what a person can scroll, and then the whole element has to be on top.
+const HANDS: str = r#"
+window.hit = (x,y) => document.elementFromPoint(x,y);
+window.rolls = el => /auto|scroll/.test(getComputedStyle(el).overflowY) && el.checkVisibility() && el.clientHeight>0;
+// Firefox may lay a scrollbar over the end or the foot of something that can still be pressed beside it.
+window.reach = el => {
+    if (!el?.checkVisibility()) return false;
+    let bar=0, foot=0;
+    for (let p=el.parentElement; p && !p.matches('[data-window]'); p=p.parentElement) if (rolls(p)) {
+        if (p.scrollHeight>p.clientHeight && p.offsetWidth-p.clientWidth<2) bar=14;
+        if (p.scrollWidth>p.clientWidth && p.offsetHeight-p.clientHeight<2) foot=14;
+        const r=el.getBoundingClientRect(), q=p.getBoundingClientRect(), right=q.left+p.clientLeft+p.clientWidth, low=q.top+p.clientTop+p.clientHeight;
+        if (r.bottom>low) p.scrollTop+=Math.ceil(r.bottom-low); else if (r.top<q.top) p.scrollTop-=Math.ceil(q.top-r.top);
+        if (r.right>right) p.scrollLeft+=Math.ceil(r.right-right); else if (r.left<q.left) p.scrollLeft-=Math.ceil(q.left-r.left);
+    }
+    const r=el.getBoundingClientRect();
+    return r.width>=16 && r.height>=16 && [[.5,.5],[0,0],[1,0],[0,1],[1,1]].every(([x,y]) => el.contains(hit(r.left+2+x*(r.width-4-bar),r.top+2+y*(r.height-4-foot))));
+};
+// Two lines at most: a label broken into letters is no label.
+window.press = css => { const all=[...document.querySelectorAll(css)].filter(el => el.matches('summary') || !el.closest('details:not([open])')); return all.length>0 && all.every(el => reach(el) && el.getBoundingClientRect().height<=62); };
+window.cut = (el,x,y) => { for (let p=el.parentElement; !p.matches('[data-window]'); p=p.parentElement) if (rolls(p)) { const q=p.getBoundingClientRect(); if (x<q.left+1 || x>q.right-1 || y<q.top+1 || y>q.bottom-1) return true; } return false; };
+window.fits = css => { const el=document.querySelector(css); return el.scrollWidth<=el.clientWidth; };
+window.usable = app => {
+    const w=win(app), r=w.getBoundingClientRect(), found=[], x=(r.left+r.right)/2, y=(r.top+r.bottom)/2;
+    const at={n:[x,r.top+2],s:[x,r.bottom-3],w:[r.left+2,y],e:[r.right-3,y],nw:[r.left+3,r.top+3],ne:[r.right-4,r.top+3],sw:[r.left+3,r.bottom-4],se:[r.right-4,r.bottom-4]};
+    if (Object.entries(at).every(([edge,p]) => hit(...p)?.dataset?.edge===edge)) found.push('edges');
+    // The border of everything that scrolls or takes a press, scrollbars included, where nothing around it cuts it off.
+    const inside=[...w.querySelectorAll('*')].filter(el => rolls(el) || el.matches('.title button, #composer button, #text') && el.checkVisibility());
+    if (inside.every(el => { const q=el.getBoundingClientRect(); return [0,.25,.5,.75,1].every(n => [[q.left+1+n*(q.width-2),q.top+1],[q.left+1+n*(q.width-2),q.bottom-1],[q.left+1,q.top+1+n*(q.height-2)],[q.right-1,q.top+1+n*(q.height-2)]].every(p => cut(el,...p) || !hit(...p)?.matches('i[data-edge]'))); })) found.push('clear');
+    if (app==='Chat') {
+        if (press('.rooms button') && press('#inviteSomeone, .contacts .invite')) found.push('list');
+        if (press('.back')) found.push('back');
+        if (reach(document.querySelector('.room-heading h2'))) found.push('heading');
+        const said=[...document.querySelectorAll('#thread li .text')], list=document.querySelector('#thread');
+        if (said.length && list.checkVisibility() && fits('#thread') && list.clientHeight-list.querySelector('header').offsetHeight>=60 && (list.scrollTop=0, reach(said[0])) && reach(said.at(-1))) found.push('messages');
+        if (press('#choose-file, #poll-open, #send') && reach(document.querySelector('#text')) && document.querySelector('#text').offsetWidth>=200 && document.querySelector('#text').value==='half a thought') found.push('composer');
+    } else {
+        if (reach(document.querySelector('#file-search')) && document.querySelector('#file-search').offsetWidth>=150 && press('.file-toolbar button')) found.push('tools');
+        if (press('.places button') && press('.views button')) found.push('places');
+        const all=[...document.querySelectorAll('.file-items li')];
+        if (all.length>8 && fits('.file-items') && all.every(reach) && all.every(el => el.querySelector('.file-label').offsetWidth>=40)) found.push('items');
+        if (document.querySelector('.inspector h2')?.textContent==='notes.txt' && fits('.inspector') && document.querySelector('.inspector').offsetWidth>=240 && reach(document.querySelector('.inspector h2 bdi')) && press('.inspector button, .inspector summary')) found.push('details');
+    }
+    return found.join(' ');
+};
+0"#
+
+/// Where a tour first found something else than the model says.
+struct Astray { step: str, found: str }
+
+fn see(mut b: arterial.e2e.Browser, files: bool) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.idle(120)?
+    b.text("usable('${if files { "Files" } else { "Chat" }}')")?
+}
+
+/// Pulls the corner until the window has this size. The check of the size leaves a pixel for a bar of odd height.
+fn sized(mut b: arterial.e2e.Browser, app: str, w: u64, h: u64) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let corner = "(r => [Math.round(r.right-4),Math.round(r.bottom-4)])(win('$app').getBoundingClientRect())"
+    pull(mut b, corner, "$corner.map((n,i) => n+[$w,$h][i]-box('$app')[4+i])")?
+    holds(mut b, "Math.abs(box('$app')[4]-$w)<1 && Math.abs(box('$app')[5]-$h)<=1")?
+}
+
+fn turn(mut b: arterial.e2e.Browser, files: bool, a: Turn) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    match a {
+        .Size(room) => {
+            let (w, h) = room.size()
+            if !sized(mut b, if files { "Files" } else { "Chat" }, w, h)? { return "no size" }
+        }
+        .In => b.click(if files { ".entry[title='notes.txt']" } else { ".rooms [data-name=general]" })?
+        .Out => b.click(if files { ".close-file" } else { ".back" })?
+    }
+    see(mut b, files)?
+}
+
+fn named(s: Shape, a: Turn) -> str {
+    match a { .Size(room) => "${s.room} to $room, inner ${s.inner}", .In => "in at ${s.room}", .Out => "out at ${s.room}" }
+}
+
+/// Takes the tour with `css` in the page too. The window starts wide, in the corner, with its inner part open.
+fn small_tour(mut b: arterial.e2e.Browser, files: bool, css: str) -> Option<Astray> needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let app = if files { "Files" } else { "Chat" }
+    arterial.e2e.alerts.style(mut b, "")?
+    b.click(if files { "#nav-Files" } else { "#nav-chat" })?
+    pull(mut b, "mid('$app')", "[2,2]")?
+    if !sized(mut b, app, 960, 560)? { fail arterial.e2e.Problem { what: "$app does not take its first size and is at ${b.text("box('$app').join()")?}" } }
+    if !holds(mut b, if files { "document.querySelector('.inspector')" } else { "document.querySelector('.room-heading')" })? { let _ = turn(mut b, files, .In)? }
+    arterial.e2e.alerts.style(mut b, css)?
+    let s = Shape { files, room: .Wide, inner: true }
+    let found = see(mut b, files)?
+    if found != usable(s) { return .Some(Astray { step: "", found }) }
+    for a in tour_of(files) {
+        let from = s
+        s = turned(s, a) ?? fail arterial.e2e.Problem { what: "$app has no step $a" }
+        found = turn(mut b, files, a)?
+        if found != usable(s) { return .Some(Astray { step: named(from, a), found }) }
+    }
+    .None
+}
+
+/// Something to scroll in both apps. An invited member gives the room a composer.
+fn furnish(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.click("#nav-chat")?
+    b.click("#inviteSomeone")?
+    b.type_into("#guest", "Grace")?
+    b.click("#makeInvite")?
+    b.wait_for("the invite", "document.querySelector('#copyGuest')?.checkVisibility()")?
+    b.click("#closeInvite")?
+    b.click(".rooms [data-name=general]")?
+    for n in 0..12 {
+        b.type_into("#text", "message $n for a small window")?
+        b.click("#send")?
+        b.wait_for("message $n", "document.querySelectorAll('#thread li').length===${n + 1}")?
+    }
+    b.type_into("#text", "half a thought")?
+    b.click("#nav-Files")?
+    for n in 0..10 {
+        b.click("[data-act=files-edit][data-arg=new]")?
+        b.type_into("#file-value", "Folder $n")?
+        b.click("#file-confirm")?
+        b.wait_for("folder $n", "document.querySelector('.entry[title=\"Folder $n\"]') && !document.querySelector('#file-value')")?
+    }
+    let _ = b.eval("(() => { const all=new DataTransfer(), el=document.querySelector('#local-file'); all.items.add(new File(['synthetic'],'notes.txt',{type:'text/plain'})); el.files=all.files; el.dispatchEvent(new Event('change',{bubbles:true})); })()")?
+    b.wait_for("the file", "document.querySelector('.entry[title=\"notes.txt\"]')")?
+}
+
+/// A pull that starts on a scrollbar, a button or a field must not size the window. One on its edge must.
+fn held(mut b: arterial.e2e.Browser, files: bool) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let app = if files { "Files" } else { "Chat" }
+    let _ = turn(mut b, files, .Size(.Slim))?
+    let _ = b.eval("window.before=box('$app').join(); window.bar=(r => [Math.round(r.right-2),Math.round(r.top+r.height*.7)])(document.querySelector('${if files { ".inspector" } else { "#thread" }}').getBoundingClientRect()); 0")?
+    for from in ["bar", "[bar[0],Math.round(win('$app').getBoundingClientRect().bottom-11)]"] {
+        pull(mut b, from, "$from.map(n => n+60)")?
+        b.idle(100)?
+        if !holds(mut b, "box('$app').join()===before")? { return "a press on what is inside sized $app" }
+    }
+    pull(mut b, "(r => [Math.round(r.right-3),Math.round(r.top+200)])(win('$app').getBoundingClientRect())", "(r => [Math.round(r.right+97),Math.round(r.top+200)])(win('$app').getBoundingClientRect())")?
+    if !holds(mut b, "box('$app')[4]===420")? { return "the edge of $app does not size it" }
+    ""
+}
+
+/// The widest window with one column, for Chat and for Files. One pixel more shows everything side by side.
+fn brink(files: bool) -> u64 { if files { 706 } else { 506 } }
+
+fn on_the_brink(mut b: arterial.e2e.Browser, files: bool) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let app = if files { "Files" } else { "Chat" }
+    for (more, room) in [(0u64, Room.Slim), (1u64, Room.Wide)] {
+        // The hand has to go further than it trembles.
+        let _ = turn(mut b, files, .Size(.Wide))?
+        if !sized(mut b, app, brink(files) + more, 520)? { return "$app does not take the size on its brink" }
+        let found = see(mut b, files)?
+        if found != usable(Shape { files, room, inner: true }) { return "$app at ${brink(files) + more} pixels shows “$found”" }
+    }
+    ""
+}
+
+/// A phone has no frame, and nothing on it can be held. The rest is what a slim window shows.
+fn phone_shows(mut b: arterial.e2e.Browser, files: bool) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.click(if files { "#nav-Files" } else { "#nav-chat" })?
+    let app = if files { "Files" } else { "Chat" }
+    let flush = "(w => box('$app').slice(0,4).join()==='0,0,0,0' && [...w.querySelectorAll('main, .inside')].every(el => el.clientWidth===w.clientWidth) && ![...w.querySelectorAll('i[data-edge]')].some(el => el.checkVisibility()))(win('$app'))"
+    if !holds(mut b, flush)? { return "$app has a frame" }
+    see(mut b, files)?
+}
+
+/// Settings is a column of at most 680 pixels in the middle of a maximized window, and of a phone held sideways.
+const COLUMN: str = "(r => r.width<=644 && r.width>=600 && Math.abs((r.left+r.right)/2-(box('Settings')[0]+box('Settings')[4]/2+document.querySelector('#yard').getBoundingClientRect().left))<=8)(document.querySelector('#app-Settings > h2').getBoundingClientRect())"
+
+fn settings_column(mut b: arterial.e2e.Browser) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.click("#nav-Settings")?
+    b.click("#titlebar [data-arg=resize]")?
+    let lost = ""
+    for (w, h) in [(1280u32, 800u32), (780, 380), (720, 800)] {
+        b.resize(w, h)?
+        if !holds(mut b, COLUMN)? { lost = "Settings is no column in the middle at $w pixels" }
+        arterial.e2e.alerts.style(mut b, "#app-Settings { padding-inline: ${if w == 720 { "0" } else { "32px" }} !important; }")?
+        if holds(mut b, COLUMN)? { lost = "a Settings page across the whole window at $w pixels was missed" }
+        arterial.e2e.alerts.style(mut b, "")?
+    }
+    // Not maximized on a short screen: everything in it can be scrolled to.
+    b.resize(1280, 800)?
+    b.click("#titlebar [data-arg=resize]")?
+    b.resize(780, 380)?
+    b.idle(120)?
+    let whole = "(document.querySelector('#app-Settings').scrollTop=0, fits('#app-Settings')) && [...document.querySelectorAll('#app-Settings :is(h2,h3,summary,button,select,input)')].filter(el => el.checkVisibility()).length>0 && [...document.querySelectorAll('#app-Settings :is(h2,h3,summary,button,select,input)')].filter(el => el.checkVisibility()).every(reach)"
+    if !holds(mut b, whole)? { lost = "Settings has something out of reach at 780 by 380" }
+    arterial.e2e.alerts.style(mut b, "#app-Settings { overflow: hidden !important; }")?
+    if holds(mut b, whole)? { lost = "Settings that cannot scroll was missed" }
+    arterial.e2e.alerts.style(mut b, "")?
+    b.resize(1280, 800)?
+    b.click("#titlebar [data-arg=close]")?
+    b.click("#nav-Files")?
+    lost
+}
+
+/// Style sheets with one rule broken: which app shows it first, after which step, and what is left there.
+const SMALL_FAULTS: [(str, str, bool, str, str); 8] = [
+    ("the screen decides", "[data-window] { container-type: normal !important; }", false, "Room.Wide to Room.Slim, inner true", "edges clear list")
+    ("a low Chat as roomy as a high one", "#thread header { padding-block: 14px !important; } #composer form { padding-block: 12px 16px !important; }", false, "Room.Slim to Room.Least, inner true", "edges clear back heading composer")
+    ("the width alone decides in Files", "[data-window] { container-type: inline-size !important; }", true, "Room.Slim to Room.Least, inner true", "edges clear tools details")
+    ("no frame", "[data-window] { padding: 0 !important; }", false, "", "edges list heading messages composer")
+    ("square corners", "i[data-edge] { clip-path: none !important; }", false, "", "edges list heading messages composer")
+    ("no edges", "i[data-edge] { display: none !important; }", false, "", "clear list heading messages composer")
+    ("no way back", ".back { display: none !important; }", false, "Room.Wide to Room.Slim, inner true", "edges clear heading messages composer")
+    ("places beside the files", "[data-window=Files] .places { flex-direction: column !important; flex: 0 0 186px !important; }", true, "Room.Wide to Room.Slim, inner false", "edges clear tools places")
+]
+
+/// Ends as it began: a wide screen, with Files in front.
+pub fn compact_windows(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.resize(1280, 800)?
+    let _ = b.eval(HANDS)?
+    furnish(mut b)?
+    for files in [false, true] {
+        let app = if files { "Files" } else { "Chat" }
+        if small_tour(mut b, files, "")? is .Some(w) { fail arterial.e2e.Problem { what: "small windows: $app after “${w.step}” shows “${w.found}”" } }
+        let lost = on_the_brink(mut b, files)?
+        if lost == "" { lost = held(mut b, files)? }
+        if lost != "" { fail arterial.e2e.Problem { what: "small windows: $lost" } }
+        b.resize(400, 800)?
+        for (css, want) in [("", usable(Shape { files, room: .Slim, inner: true }).replace("edges ", "")), ("[data-window] { padding: 0 8px 8px !important; }", "$app has a frame")] {
+            arterial.e2e.alerts.style(mut b, css)?
+            let shown = phone_shows(mut b, files)?
+            if shown != want { fail arterial.e2e.Problem { what: "$app on a phone: expected “$want”, got “$shown”" } }
+        }
+        arterial.e2e.alerts.style(mut b, "")?
+        b.resize(1280, 800)?
+    }
+    let missed = settings_column(mut b)?
+    let unwritten = writing(mut b)?
+    if unwritten != "" { fail arterial.e2e.Problem { what: "writing in a small window: $unwritten" } }
+    // The hand itself notices a window without a frame.
+    let _ = small_tour(mut b, false, "")?
+    arterial.e2e.alerts.style(mut b, SMALL_FAULTS[3].1)?
+    let lost = held(mut b, false)?
+    if lost != "a press on what is inside sized Chat" { missed.push("\nno frame under the hand: got “$lost”") }
+    for (name, css, files, step, left) in SMALL_FAULTS {
+        let got = small_tour(mut b, files, css)?
+        let (at, found) = if got is .Some(w) { (w.step.clone(), w.found.clone()) } else { ("", "nothing wrong") }
+        // With container queries disabled, Chrome can also place content under
+        // a resize edge. Require the same missing thread at the same step.
+        let overlapped = name == "the screen decides" && found == "edges list"
+        if at != step || (found != left && !overlapped) { missed.push("\n$name: expected “$left” after “$step”, got “$found” after “$at”") }
+    }
+    arterial.e2e.alerts.style(mut b, "")?
+    if missed != "" { fail arterial.e2e.Problem { what: "broken style sheets:$missed" } }
+}
+
+/// A short screen with a mouse, where the bar, the dock and a heading leave a conversation little height. Ada has two
+/// communities, and Grace's tab has one, so nothing beside its desktop. Both take the same tour. In Club Ada has a file offer from Grace in a direct conversation, and messages in #general.
+@derive(Copy, Eq, Hash, Show)
+enum Sky { Tall, Short, Low }
+
+const SKIES: [Sky; 3] = [.Tall, .Short, .Low]
+
+fn Sky.size(s: Sky) -> (u32, u32) { match s { .Tall => (1280, 800), .Short => (780, 420), .Low => (780, 380) } }
+
+/// `offer` is the conversation with the offer, and otherwise #general is on screen.
+@derive(Copy, Eq, Hash, Show)
+struct Talk { sky: Sky, full: bool, offer: bool }
+
+@derive(Copy, Eq, Hash, Show)
+enum Reach { Sky(Sky), Resize, Lead, Room }
+
+fn reached(s: Talk, a: Reach) -> Option<Talk> {
+    match a {
+        .Sky(sky) => if sky == s.sky { .None } else { .Some(Talk { sky, ..s }) }
+        .Resize => .Some(Talk { full: !s.full, ..s })
+        .Lead => .Some(Talk { offer: true, ..s })
+        .Room => if s.offer { .Some(Talk { offer: false, ..s }) } else { .None }
+    }
+}
+
+/// The same at every size, the newest message whole and below the heading.
+fn at_hand(s: Talk) -> str { if s.offer { "heading newest field accept decline" } else { "heading newest field" } }
+
+const REACHES: [Reach; 6] = [.Sky(.Tall), .Sky(.Short), .Sky(.Low), .Resize, .Lead, .Room]
+
+@derive(Copy)
+struct ShortScreen {}
+impl verify.Named<Reach> for ShortScreen { fn action_name(_m: Self, a: Reach) -> str { "$a" } }
+impl verify.Model<Talk, Reach> for ShortScreen {
+    fn init(_m: Self, mut out: Vec<Talk>) { out.push(Talk { sky: .Tall, full: false, offer: true }) }
+    fn actions(_m: Self, s: Talk, mut out: Vec<Reach>) { for a in REACHES { if reached(s, a).is_some() { out.push(a) } } }
+    fn step(_m: Self, s: Talk, a: Reach) -> Option<Talk> { reached(s, a) }
+}
+
+/// Steps that take each edge at least once: one not taken yet wherever there is one, and else the next in turn.
+fn route<S: Clone + Eq, A: Clone + Eq>(start: S, all: Vec<A>, edges: u64, step: (S, A) -> Option<S>) -> Vec<A> {
+    let steps: Vec<A> = []
+    let taken: Vec<(S, A)> = []
+    let s = start.clone()
+    while taken.len() < edges && steps.len() < 400 {
+        let next: Option<A> = .None
+        for a in all { if next.is_none() && step(s, a).is_some() && !taken.any({ t => t.0 == s && t.1 == a }) { next = .Some(a.clone()) } }
+        for i in 0..all.len() {
+            let a = all[(steps.len() + i) % all.len()]
+            if next.is_none() && step(s, a).is_some() { next = .Some(a.clone()) }
+        }
+        let .Some(a) = next else { break }
+        if !taken.any({ t => t.0 == s && t.1 == a }) { taken.push((s.clone(), a.clone())) }
+        steps.push(a.clone())
+        if step(s, a) is .Some(to) { s = to.clone() }
+    }
+    steps
+}
+
+/// How many different edges the steps take.
+priv fn covered<S: Clone + Eq, A: Clone + Eq>(start: S, steps: Vec<A>, step: (S, A) -> Option<S>) -> u64 {
+    let taken: Vec<(S, A)> = []
+    let s = start.clone()
+    for a in steps {
+        let next = step(s, a)
+        assert next.is_some()
+        if !taken.any({ t => t.0 == s && t.1 == a }) { taken.push((s.clone(), a.clone())) }
+        if next is .Some(to) { s = to.clone() }
+    }
+    taken.len()
+}
+
+fn short_tour() -> Vec<Reach> { route(Talk { sky: .Tall, full: false, offer: true }, [a for a in REACHES], SHORT_EDGES, { s, a => reached(s, a) }) }
+
+/// Two other sizes, maximizing, the notification and, from the offer, the room.
+const SHORT_EDGES: u64 = 54
+
+test "the tour of a short screen takes every step of its model" {
+    let space = verify.spec<ShortScreen, Talk, Reach>(ShortScreen {}).explore(.{ name: "short screen", deadlock: true })
+    assert space.states_len() == 12 && space.generated_edges() == SHORT_EDGES
+    assert covered(Talk { sky: .Tall, full: false, offer: true }, short_tour(), { s, a => reached(s, a) }) == SHORT_EDGES
+}
+
+/// Nothing is scrolled here: the page has to bring what it shows into view by itself.
+const NEAR: str = r#"
+window.whole = el => {
+    if (!el?.checkVisibility()) return false;
+    const r=el.getBoundingClientRect();
+    return r.width>=16 && r.height>=16 && [[.5,.5],[0,0],[1,0],[0,1],[1,1]].every(([x,y]) => el.contains(document.elementFromPoint(r.left+2+x*(r.width-4),r.top+2+y*(r.height-4))));
+};
+window.near = () => {
+    const found=[], last=[...document.querySelectorAll('#thread li')].at(-1);
+    if (whole(document.querySelector('#thread header h2'))) found.push('heading');
+    if (last && [...last.querySelectorAll('.text, .file')].every(whole)) found.push('newest');
+    if (whole(document.querySelector('#text')) && document.querySelector('#text').offsetWidth>=160 && whole(document.querySelector('#send'))) found.push('field');
+    if (whole(last?.querySelector('[data-act=files-take]'))) found.push('accept');
+    if (whole(last?.querySelector('[data-act=files-decline]'))) found.push('decline');
+    return found.join(' ');
+};
+0"#
+
+struct Hidden { at: Talk, step: str, found: str }
+
+fn short_walk(mut b: arterial.e2e.Browser, css: str) -> Option<Hidden> needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let s = Talk { sky: .Tall, full: false, offer: true }
+    arterial.e2e.alerts.style(mut b, "")?
+    let _ = b.eval("document.querySelector('#titlebar [data-act=window][data-wide=true]')?.click(); 0")?
+    b.resize(1280, 800)?
+    arterial.e2e.alerts.style(mut b, css)?
+    let steps: Vec<Reach> = [.Lead]
+    for a in short_tour() { steps.push(a) }
+    for a in steps {
+        match a {
+            .Sky(sky) => { let (w, h) = sky.size(); b.resize(w, h)? }
+            .Resize => b.click("#titlebar [data-act=window][data-wide]")?
+            .Lead => { b.click("#openAlerts")?; b.click("[data-alert^=ask-] .open")? }
+            .Room => {
+                let _ = b.eval("(el => { if (el?.checkVisibility()) el.click(); })(document.querySelector('.back')); 0")?
+                b.wait_for("the list of rooms", "document.querySelector('.rooms [data-name=general]').checkVisibility()", 5_000)?
+                b.click(".rooms [data-name=general]")?
+            }
+        }
+        b.idle(150)?
+        s = reached(s, a) ?? fail arterial.e2e.Problem { what: "a short screen has no step $a" }
+        let found = b.text("near()")?
+        if found != at_hand(s) { return .Some(Hidden { at: s, step: "$a", found }) }
+    }
+    .None
+}
+
+/// Style sheets that waste the height of a short screen, with the size and the step that shows it and what is left.
+const SHORT_FAULTS: [(str, str, str, str); 3] = [
+    ("the height counts for nothing", "[data-window] { container-type: inline-size !important; }", "Reach.Sky { 0: Sky.Short } at Sky.Short", "heading field")
+    ("a composer of two rows", "#composer form { display: block !important; }", "Reach.Sky { 0: Sky.Low } at Sky.Low", "heading field accept decline")
+    ("a heading over the messages", "#thread header { padding-bottom: 60px !important; }", "Reach.Sky { 0: Sky.Short } at Sky.Short", "heading field accept decline")
+]
+
+/// Without a list of communities Chat shows its two parts side by side, and a card is less wide.
+const LONE_FAULTS: [(str, str, str, str); 1] = [
+    ("a long name above its answers", "#thread .file { flex-wrap: wrap !important; }", "Reach.Sky { 0: Sky.Low } at Sky.Low", "heading field accept decline")
+]
+
+/// Ada offers Grace a file, and Grace has no other community. The tab of Grace stays in front.
+pub fn lone_windows(mut b: arterial.e2e.Browser, ada: str, grace: str, dir: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    b.switch_tab(ada)
+    b.click("#nav-chat")?
+    b.click("[data-testid=contact]")?
+    std.sys.Fs.make_dir_all("$dir/long")?
+    std.sys.Fs.write("$dir/long/holiday-photos-2026.zip", std.bytes.of_str("synthetic"))?
+    b.choose_file("#file", "$dir/long/holiday-photos-2026.zip")?
+    b.type_into("#text", "please look")?
+    b.click("#send")?
+    b.wait_for("the offer sent", "document.querySelector('#thread .mine:last-child')?.innerText.includes('holiday')")?
+    b.switch_tab(grace)
+    // Firefox does not lay out a tab behind another one after a resize.
+    b.foreground()?
+    b.wait_for("the offer for Grace", "document.querySelector('[data-alert^=ask-]')?.textContent.includes('holiday')")?
+    if !holds(mut b, "!document.querySelector('#communities').children.length")? { fail arterial.e2e.Problem { what: "Grace has a list of communities" } }
+    short_checks(mut b, [f.clone() for f in LONE_FAULTS])?
+}
+
+/// Ada's tab shows the offer in Club, as its notification left it. It ends the same way.
+pub fn short_windows(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } { short_checks(mut b, [f.clone() for f in SHORT_FAULTS])? }
+
+fn short_checks(mut b: arterial.e2e.Browser, faults: Vec<(str, str, str, str)>) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.eval(NEAR)?
+    let missed = ""
+    if short_walk(mut b, "")? is .Some(h) { missed.push("\n${h.at} after ${h.step} shows “${h.found}”") }
+    for (name, css, step, left) in faults {
+        let got = short_walk(mut b, css)?
+        let (at, found) = if got is .Some(h) { ("${h.step} at ${h.at.sky}", h.found.clone()) } else { ("", "nothing wrong") }
+        if at != step || found != left { missed.push("\n$name: expected “$left” after “$step”, got “$found” after “$at”") }
+    }
+    arterial.e2e.alerts.style(mut b, "")?
+    let _ = b.eval("document.querySelector('#titlebar [data-act=window][data-wide=true]')?.click(); 0")?
+    b.resize(1280, 800)?
+    b.click("#openAlerts")?
+    b.click("[data-alert^=ask-] .open")?
+    if missed != "" { fail arterial.e2e.Problem { what: "short windows:$missed" } }
+}
+
+/// What someone writes in Chat: a message, one with a file picked, or a poll. The model says what is there at each size.
+@derive(Copy, Eq, Hash, Show)
+enum Frame { Least, Low, Wide }
+
+fn Frame.size(f: Frame) -> (u64, u64) { match f { .Least => (320, 240), .Low => (700, 240), .Wide => (960, 560) } }
+
+@derive(Copy, Eq, Hash, Show)
+enum Part { Plain, Picked, Asking }
+
+@derive(Copy, Eq, Hash, Show)
+struct Desk { frame: Frame, part: Part }
+
+@derive(Copy, Eq, Hash, Show)
+enum Pen { Frame(Frame), Pick, Drop, Ask, Cancel }
+
+const PENS: [Pen; 7] = [.Frame(.Least), .Frame(.Low), .Frame(.Wide), .Pick, .Drop, .Ask, .Cancel]
+const DESK: Desk = Desk { frame: .Wide, part: .Plain }
+const DESK_EDGES: u64 = 30
+
+fn penned(s: Desk, a: Pen) -> Option<Desk> {
+    match a {
+        .Frame(frame) => if frame == s.frame { .None } else { .Some(Desk { frame, ..s }) }
+        .Pick => if s.part is .Plain { .Some(Desk { part: .Picked, ..s }) } else { .None }
+        .Drop => if s.part is .Picked { .Some(Desk { part: .Plain, ..s }) } else { .None }
+        .Ask => if s.part is .Plain { .Some(Desk { part: .Asking, ..s }) } else { .None }
+        .Cancel => if s.part is .Asking { .Some(Desk { part: .Plain, ..s }) } else { .None }
+    }
+}
+
+/// In the smallest window Poll gives its place to the file until that is sent or removed.
+fn at_desk(s: Desk) -> str {
+    match s.part {
+        .Plain => "room field attach poll send"
+        .Picked => if s.frame is .Least { "room field attach send name remove everyone" } else { "room field attach poll send name remove everyone" }
+        .Asking => "question answers add cancel ask"
+    }
+}
+
+@derive(Copy)
+struct Writing {}
+impl verify.Named<Pen> for Writing { fn action_name(_m: Self, a: Pen) -> str { "$a" } }
+impl verify.Model<Desk, Pen> for Writing {
+    fn init(_m: Self, mut out: Vec<Desk>) { out.push(DESK) }
+    fn actions(_m: Self, s: Desk, mut out: Vec<Pen>) { for a in PENS { if penned(s, a).is_some() { out.push(a) } } }
+    fn step(_m: Self, s: Desk, a: Pen) -> Option<Desk> { penned(s, a) }
+}
+
+fn pen_tour() -> Vec<Pen> { route(DESK, [a for a in PENS], DESK_EDGES, { s, a => penned(s, a) }) }
+
+test "the tour of writing takes every step of its model" {
+    let space = verify.spec<Writing, Desk, Pen>(Writing {}).explore(.{ name: "writing in a small window", deadlock: true })
+    assert space.states_len() == 9 && space.generated_edges() == DESK_EDGES
+    assert covered(DESK, pen_tour(), { s, a => penned(s, a) }) == DESK_EDGES
+}
+
+/// Send, Remove and the file's name have to be there without scrolling. The rest may be scrolled to.
+const DESKTOP: str = r#"
+window.sees = el => {
+    if (!el?.checkVisibility()) return false;
+    const r=el.getBoundingClientRect();
+    return [[.5,.5],[0,0],[1,0],[0,1],[1,1]].every(([x,y]) => el.contains(hit(r.left+2+x*(r.width-4),r.top+2+y*(r.height-4))));
+};
+window.roomy = () => { const list=document.querySelector('#thread'); return list.clientHeight-list.querySelector('header').offsetHeight>=60; };
+window.written = () => {
+    const at = css => document.querySelector(css), found=[], pane=at('#composer');
+    if (at('#asking .ask')) {
+        if (reach(at('#question'))) found.push('question');
+        if ([...document.querySelectorAll('#asking .answer')].length>1 && press('#asking .answer')) found.push('answers');
+        for (const [name,css] of [['add','#add-answer'],['cancel','#poll-close'],['ask','#ask']]) if (reach(at(css))) found.push(name);
+        return found.join(' ');
+    }
+    pane.scrollTop=0;
+    const send=sees(at('#send')), name=sees(at('#picked')) && at('#picked').textContent.includes('rather'), remove=sees(at('#remove-file'));
+    if (roomy()) found.push('room');
+    if (reach(at('#text')) && at('#text').offsetWidth>=140) found.push('field');
+    if (reach(at('#choose-file'))) found.push('attach');
+    if (reach(at('#poll-open'))) found.push('poll');
+    if (send) found.push('send');
+    if (name) found.push('name');
+    if (remove) found.push('remove');
+    if (reach(at('#ask-all'))) found.push('everyone');
+    pane.scrollTop=0;
+    return found.join(' ');
+};
+0"#
+
+fn pen(mut b: arterial.e2e.Browser, a: Pen) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    match a {
+        .Frame(frame) => {
+            let (w, h) = frame.size()
+            if !sized(mut b, "Chat", w, h)? { fail arterial.e2e.Problem { what: "Chat does not take the size of $frame" } }
+        }
+        .Pick => { let _ = b.eval("(() => { const all=new DataTransfer(), el=document.querySelector('#file'); all.items.add(new File(['synthetic'],'a rather long name for a file.txt',{type:'text/plain'})); el.files=all.files; el.dispatchEvent(new Event('change',{bubbles:true})); })()")? }
+        .Drop => b.click("#remove-file")?
+        .Ask => b.click("#poll-open")?
+        .Cancel => b.click("#poll-close")?
+    }
+    b.idle(100)?
+}
+
+fn pen_walk(mut b: arterial.e2e.Browser, css: str) -> Option<Astray> needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    arterial.e2e.alerts.style(mut b, "")?
+    let _ = b.eval("for (const id of ['remove-file','poll-close']) { const el=document.getElementById(id); if (el?.checkVisibility()) el.click(); } 0")?
+    pen(mut b, .Frame(.Wide))?
+    arterial.e2e.alerts.style(mut b, css)?
+    let s = DESK
+    for a in pen_tour() {
+        pen(mut b, a)?
+        s = penned(s, a) ?? fail arterial.e2e.Problem { what: "writing has no step $a" }
+        let found = b.text("written()")?
+        if found != at_desk(s) { return .Some(Astray { step: "$a, ${s.part} at ${s.frame}", found }) }
+    }
+    .None
+}
+
+const PEN_FAULTS: [(str, str, str, str); 3] = [
+    ("Poll on a line of its own", "#composer .tools:has(#remove-file:not([hidden])) #poll-open { display: block !important; flex: 0 0 100% !important; }", "Pen.Frame { 0: Frame.Least }, Part.Picked at Frame.Least", "room field attach send name everyone")
+    ("a composer as high as it likes", "#composer { max-height: none !important; }", "Pen.Frame { 0: Frame.Least }, Part.Picked at Frame.Least", "field attach send name remove everyone")
+    ("a poll that cannot scroll", "#asking .ask { overflow: hidden !important; }", "Pen.Frame { 0: Frame.Least }, Part.Asking at Frame.Least", "question")
+]
+
+/// Chat is in front of the others at the end, in its first size.
+fn writing(mut b: arterial.e2e.Browser) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.eval(DESKTOP)?
+    b.click("#nav-chat")?
+    pull(mut b, "mid('Chat')", "[2,2]")?
+    let _ = b.eval("if (!document.querySelector('.room-heading')) document.querySelector('.rooms [data-name=general]').click(); 0")?
+    let missed = ""
+    if pen_walk(mut b, "")? is .Some(w) { missed.push("\nafter “${w.step}” there is “${w.found}”") }
+    for (name, css, step, left) in PEN_FAULTS {
+        let got = pen_walk(mut b, css)?
+        let (at, found) = if got is .Some(w) { (w.step.clone(), w.found.clone()) } else { ("", "nothing wrong") }
+        if at != step || found != left { missed.push("\n$name: expected “$left” after “$step”, got “$found” after “$at”") }
+    }
+    arterial.e2e.alerts.style(mut b, "")?
+    let _ = b.eval("for (const id of ['remove-file','poll-close']) { const el=document.getElementById(id); if (el?.checkVisibility()) el.click(); } 0")?
+    pen(mut b, .Frame(.Wide))?
+    if !b.firefox { missed.push(sideways(mut b)?) }
+    missed
+}
+
+/// A phone held sideways has its own rules, and has to offer the same. Only Chrome can pretend to be one.
+fn sideways(mut b: arterial.e2e.Browser) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.call("Emulation.setTouchEmulationEnabled", r#"{"enabled":true}"#)?
+    let _ = b.call("Emulation.setDeviceMetricsOverride", r#"{"width":844,"height":390,"deviceScaleFactor":1,"mobile":true}"#)?
+    b.idle(200)?
+    let missed = if holds(mut b, "matchMedia('(pointer: coarse) and (max-height: 500px)').matches")? { "" } else { "\nno phone held sideways" }
+    let s = Desk { frame: .Low, part: .Plain }
+    for a in [Pen.Pick, .Drop, .Ask, .Cancel] {
+        pen(mut b, a)?
+        s = penned(s, a) ?? s
+        let found = b.text("written()")?
+        if found != at_desk(s) { missed.push("\nsideways after “$a” there is “$found”") }
+    }
+    let _ = b.call("Emulation.setTouchEmulationEnabled", r#"{"enabled":false}"#)?
+    b.resize(1280, 800)?
+    missed
+}
+
+/// The buttons that show one kind of message, in a heading that may also have Members. They come with release 3, and
+/// every repaint draws them again, so whatever a person scrolled there is lost.
+@derive(Copy, Eq, Hash, Show)
+enum Kind { All, Files, Polls, Links }
+
+fn Kind.id(k: Kind) -> str { match k { .All => "all", .Files => "files", .Polls => "polls", .Links => "links" } }
+
+@derive(Copy, Eq, Hash, Show)
+struct Sieve { frame: Frame, only: Kind }
+
+@derive(Copy, Eq, Hash, Show)
+enum Sift { Frame(Frame), Only(Kind) }
+
+const SIFTS: [Sift; 7] = [.Frame(.Least), .Frame(.Low), .Frame(.Wide), .Only(.All), .Only(.Files), .Only(.Polls), .Only(.Links)]
+const SIEVE: Sieve = Sieve { frame: .Wide, only: .All }
+const SIEVE_EDGES: u64 = 60
+
+fn sifted(s: Sieve, a: Sift) -> Option<Sieve> {
+    match a {
+        .Frame(frame) => if frame == s.frame { .None } else { .Some(Sieve { frame, ..s }) }
+        .Only(only) => if only == s.only { .None } else { .Some(Sieve { only, ..s }) }
+    }
+}
+
+/// All four are in view with the pressed one among them, and how many there are once some are hidden.
+fn in_view(s: Sieve, private: bool) -> str { "${s.only.id()} of all files polls links${if s.only is .All { "" } else { " count" }}${if private { " members" } else { "" }} heading room send" }
+
+@derive(Copy)
+struct Filters {}
+impl verify.Named<Sift> for Filters { fn action_name(_m: Self, a: Sift) -> str { "$a" } }
+impl verify.Model<Sieve, Sift> for Filters {
+    fn init(_m: Self, mut out: Vec<Sieve>) { out.push(SIEVE) }
+    fn actions(_m: Self, s: Sieve, mut out: Vec<Sift>) { for a in SIFTS { if sifted(s, a).is_some() { out.push(a) } } }
+    fn step(_m: Self, s: Sieve, a: Sift) -> Option<Sieve> { sifted(s, a) }
+}
+
+fn sift_tour() -> Vec<Sift> { route(SIEVE, [a for a in SIFTS], SIEVE_EDGES, { s, a => sifted(s, a) }) }
+
+test "the tour of the filters takes every step of its model" {
+    let space = verify.spec<Filters, Sieve, Sift>(Filters {}).explore(.{ name: "filters in a small window", deadlock: true })
+    assert space.states_len() == 12 && space.generated_edges() == SIEVE_EDGES
+    assert covered(SIEVE, sift_tour(), { s, a => sifted(s, a) }) == SIEVE_EDGES
+}
+
+const CHOSEN: str = r#"
+window.chosen = () => {
+    const all=[...document.querySelectorAll('.view-choice button')], found=[], kind=el => el.dataset.arg.split('/').at(-1);
+    found.push(all.filter(el => el.getAttribute('aria-pressed')==='true').map(kind).join('+'),'of',...all.filter(sees).map(kind));
+    if (sees(document.querySelector('.view-choice span'))) found.push('count');
+    if (sees(document.querySelector('#roomAccess'))) found.push('members');
+    if (sees(document.querySelector('.room-heading h2'))) found.push('heading');
+    if (roomy()) found.push('room');
+    if (sees(document.querySelector('#send'))) found.push('send');
+    return found.join(' ');
+};
+0"#
+
+fn sift(mut b: arterial.e2e.Browser, a: Sift) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    match a {
+        .Frame(frame) => pen(mut b, .Frame(frame))?
+        .Only(only) => { b.click(".view-choice [data-arg$='/${only.id()}']")?; b.idle(60)? }
+    }
+}
+
+fn sift_walk(mut b: arterial.e2e.Browser, private: bool, css: str) -> Option<Astray> needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    arterial.e2e.alerts.style(mut b, "")?
+    sift(mut b, .Frame(.Wide))?
+    sift(mut b, .Only(.All))?
+    arterial.e2e.alerts.style(mut b, css)?
+    let s = SIEVE
+    for a in sift_tour() {
+        sift(mut b, a)?
+        s = sifted(s, a) ?? fail arterial.e2e.Problem { what: "the filters have no step $a" }
+        let found = b.text("chosen()")?
+        if found != in_view(s, private) { return .Some(Astray { step: "$a, ${s.only} at ${s.frame}", found }) }
+    }
+    .None
+}
+
+/// Whether the room is private, the style, the step that shows it, and what is left.
+const SIFT_FAULTS: [(str, bool, str, str, str); 3] = [
+    ("choices cut off", false, "#thread .view-choice { flex: 0 0 90px !important; overflow: hidden !important; } #thread .view-choice button { font-size: 14px !important; padding-inline: 12px !important; }", "Sift.Frame { 0: Frame.Least }, Kind.All at Frame.Least", "all of all heading room send")
+    ("a count that breaks", false, "#thread .view-choice span { white-space: normal !important; overflow-wrap: anywhere !important; flex: 0 0 1ch !important; }", "Sift.Frame { 0: Frame.Least }, Kind.Files at Frame.Least", "files of all files polls links count heading send")
+    ("a heading as high as usual", true, "#thread header { padding-block: 7px !important; row-gap: 10px !important; }", "Sift.Frame { 0: Frame.Least }, Kind.All at Frame.Least", "all of all files polls links members heading send")
+]
+
+/// #general is open in a page with release 3, and shows files only. It ends the same way.
+pub fn filter_windows(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.resize(1280, 800)?
+    let _ = b.eval(EYES)?
+    let _ = b.eval(HANDS)?
+    let _ = b.eval(DESKTOP)?
+    let _ = b.eval(CHOSEN)?
+    let _ = b.eval("window.first=box('Chat'); 0")?
+    pull(mut b, "mid('Chat')", "[2,2]")?
+    let missed = ""
+    for private in [false, true] {
+        if private {
+            pen(mut b, .Frame(.Wide))?
+            b.click("#newRoom")?
+            b.type_into("#roomTitle", "design")?
+            b.click("#roomPrivate")?
+            let _ = b.eval("for (const el of document.querySelectorAll('#roomMembers input:not(:checked):not(:disabled)')) el.click(); 0")?
+            b.click("#roomSave")?
+            b.wait_for("the private room", "document.querySelector('.rooms [data-name=design]')")?
+            b.click(".rooms [data-name=design]")?
+            // The room is there before it is saved, and until then the dialog keeps the focus.
+            b.wait_for("Members in its heading", "!document.querySelector('#roomEditor').open && document.querySelector('#roomAccess') && document.querySelector('#composer form')?.dataset.peer===document.querySelector('#thread ol').dataset.peer")?
+            b.idle(200)?
+            b.type_into("#text", "see https://example.org/")?
+            b.wait_for("the words there", "document.querySelector('#text').value.startsWith('see')")?
+            b.click("#send")?
+            b.wait_for("the choices there", "document.querySelector('.view-choice')")?
+        }
+        if sift_walk(mut b, private, "")? is .Some(w) { missed.push("\nprivate $private: after “${w.step}” there is “${w.found}”") }
+        for (name, there, css, step, left) in SIFT_FAULTS {
+            if there != private { continue }
+            let got = sift_walk(mut b, private, css)?
+            let (at, found) = if got is .Some(w) { (w.step.clone(), w.found.clone()) } else { ("", "nothing wrong") }
+            if at != step || found != left { missed.push("\n$name: expected “$left” after “$step”, got “$found” after “$at”") }
+        }
+    }
+    arterial.e2e.alerts.style(mut b, "")?
+    pen(mut b, .Frame(.Wide))?
+    b.click(".rooms [data-name=general]")?
+    b.wait_for("the first room", "document.querySelector('.room-heading').innerText.includes('general')")?
+    b.click(".view-choice [data-arg$='/files']")?
+    let _ = b.eval("document.querySelector('#text').kept=true; 0")?
+    let (w, h) = point(mut b, "first.slice(4)")?
+    if !sized(mut b, "Chat", w, h)? { fail arterial.e2e.Problem { what: "Chat does not take its first size again" } }
+    let (x, y) = point(mut b, "first")?
+    pull(mut b, "mid('Chat')", "mid('Chat').map((n,i) => n+[$x,$y][i]-box('Chat')[i])")?
+    if missed != "" { fail arterial.e2e.Problem { what: "filters in a small window:$missed" } }
+}

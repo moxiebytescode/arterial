@@ -1,0 +1,201 @@
+/// Direct connections of one member: what may be asked of the page, and when it reconnects by itself.
+namespace arterial.native
+
+@derive(Copy, Eq, Hash, Show)
+priv enum WireReach { None, Trying, On }
+/// What left for the page in this step.
+@derive(Copy, Eq, Hash, Show)
+priv enum WireSent { Nothing, Reach, Again, OfferNear, OfferFar, Answer, End, Remember, Forget }
+@derive(Copy, Eq, Hash, Show)
+priv struct Wire { consent: bool, internet: bool, reach: WireReach, remembered: bool, tries: u32, rested: bool, sent: WireSent }
+@derive(Copy, Eq, Show)
+priv enum WireDeed { Consent, NoConsent, Internet, NoInternet, Find, Offer, Apply, ApplyNothing, Remember, Forget, Reached, Failed, Dropped, StaleReached, Saved, Wait, Switch, Button, Gate, StaleGate }
+
+@derive(Copy)
+priv struct WireRules { onion: bool }
+/// Reconnecting starts at once, and after the first, second and third failure a while later. Then it stops.
+priv fn wire_redial(s: Wire) -> Wire {
+    if !s.remembered || !(s.reach is .None) || s.tries > 3 || !s.rested { return s }
+    Wire { consent: true, internet: true, reach: .Trying, sent: .Again, ..s }
+}
+priv fn wire_missed(s: Wire) -> Wire { if s.remembered { Wire { reach: .None, tries: std.num.min(s.tries + 1, 4), rested: false, ..s } } else { Wire { reach: .None, ..s } } }
+priv fn wire_cut(s: Wire) -> Wire { Wire { consent: false, internet: false, reach: .None, remembered: false, tries: 0, rested: true, sent: .End } }
+
+impl verify.Named<WireDeed> for WireRules { fn action_name(_m: Self, a: WireDeed) -> str { "$a" } }
+impl verify.Model<Wire, WireDeed> for WireRules {
+    fn init(_m: Self, mut out: Vec<Wire>) { out.push(Wire { consent: false, internet: false, reach: .None, remembered: false, tries: 0, rested: true, sent: .Nothing }) }
+    fn actions(_m: Self, _s: Wire, mut out: Vec<WireDeed>) {
+        for a in [WireDeed.Consent, .NoConsent, .Internet, .NoInternet, .Find, .Offer, .Apply, .ApplyNothing, .Remember, .Forget, .Reached, .Failed, .Dropped, .StaleReached, .Saved, .Wait, .Switch, .Button, .Gate, .StaleGate] { out.push(a) }
+    }
+    fn check(m: Self, s: Wire, mut broken: Vec<verify.FailureId>) {
+        if m.onion && !(s.sent is .Nothing) { broken.push(verify.FailureId.invariant("a Tor community shares an address", .Custom("broken"))) }
+        if !(s.reach is .None) && !s.consent { broken.push(verify.FailureId.invariant("connected without the tick", .Custom("broken"))) }
+    }
+    fn step(m: Self, before: Wire, a: WireDeed) -> Option<Wire> {
+        let s = Wire { sent: .Nothing, ..before }
+        // In a Tor community none of this exists.
+        if m.onion { return .Some(s) }
+        let dial = if s.reach is .None { Wire { reach: .Trying, sent: .Reach, ..s } } else { s }
+        .Some(match a {
+            .Consent => Wire { consent: true, ..s }
+            .Internet => Wire { internet: true, ..s }
+            .NoConsent | .NoInternet => wire_cut(s)
+            .Find => if s.consent && s.internet { dial } else { s }
+            // The words on this button, and those at the gate, say what both ticks do.
+            .Button | .Gate => Wire { consent: true, internet: true, ..dial }
+            .Offer => if s.consent { Wire { sent: if s.internet { .OfferFar } else { .OfferNear }, ..s } } else { s }
+            .Apply => if s.consent { Wire { sent: .Answer, ..s } } else { s }
+            .ApplyNothing | .StaleReached | .StaleGate => s
+            // The page confirms at once.
+            .Remember => if s.reach is .On && s.consent && s.internet { Wire { remembered: true, tries: 0, rested: true, sent: .Remember, ..s } } else { s }
+            .Forget => Wire { remembered: false, tries: 0, rested: true, reach: if s.remembered && s.reach is .Trying { .None } else { s.reach }, sent: .Forget, ..s }
+            .Reached => if s.consent { Wire { reach: .On, tries: if s.remembered { 0 } else { s.tries }, rested: s.remembered || s.rested, ..s } } else { s }
+            .Failed => if s.reach is .Trying { wire_missed(s) } else { s }
+            .Dropped => if s.reach is .On { wire_missed(s) } else { s }
+            // The profile was opened and has a member saved.
+            .Saved => wire_redial(Wire { remembered: true, tries: 0, rested: true, ..s })
+            .Wait => wire_redial(Wire { rested: true, ..s })
+            .Switch => wire_redial(Wire { reach: if s.reach is .Trying { .None } else { s.reach }, ..s })
+        })
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum WireSlip { None, NoTick, Mixed, Restless, AnyDial }
+priv struct WireDesk { onion: bool, slip: WireSlip, d: Dialogs, now: Moment, watch: u32, run: u32, old: u32, sent: WireSent }
+priv fn wire_desk(onion: bool, slip: WireSlip) -> WireDesk {
+    let t = WireDesk { onion, slip, d: Dialogs {}, now: Moment {}, watch: 0, run: 0, old: 0, sent: .Nothing }
+    t.restart()
+    t
+}
+priv fn WireDesk.place(t: WireDesk) -> DialogPlace { let p = place_of(t.onion); if t.onion { p.introducing = standard_words() }; p }
+priv fn WireDesk.restart(mut t: WireDesk) {
+    t.d = Dialogs {}
+    t.now = Moment { mono: 5, wall: 1_000_000 }
+    t.watch = 0
+    t.run = 0
+    t.old = 0
+    t.d.show(t.place(), t.now)
+    t.drain()
+    t.sent = .Nothing
+}
+priv fn WireDesk.press(mut t: WireDesk, name: str, arg: str = "") {
+    if !(t.d.page is .Links) { t.d.act("${DIALOG}links", "", t.now) }
+    t.d.act("$DIALOG$name", arg, t.now)
+}
+priv fn WireDesk.news(mut t: WireDesk, what: str, run: u32, on: bool = false, slot: u32 = 2) {
+    t.d.tell(DialogNews { what: what.clone(), run, slot, on }, t.now)
+}
+priv fn WireDesk.drain(mut t: WireDesk) {
+    for ask in t.d.decisions() {
+        let .Also(o) = ask else { continue }
+        let sent: WireSent = match o.act {
+            "link-watch" => { t.watch = o.run; .Nothing }
+            "link-reach" => if o.on { .Again } else { .Reach }
+            "link-offer" => if o.slot == 2 { .OfferFar } else { .OfferNear }
+            "link-apply" => .Answer
+            "link-end" => .End
+            "link-remember" => .Remember
+            "link-forget" => .Forget
+            _ => .Nothing
+        }
+        if !(sent is .Nothing) {
+            if o.run != t.run { t.old = t.run; t.run = o.run }
+            t.sent = sent
+        }
+        if sent is .Remember { t.news("link-remembered", t.run) }
+        if o.act == "link-end" { t.old = o.run; t.run = 0 }
+    }
+}
+impl verify.Sut<Wire, WireDeed> for WireDesk {
+    fn reset(mut t: Self) { t.restart() }
+    fn apply(mut t: Self, a: WireDeed) fails { verify.Refused } {
+        t.sent = .Nothing
+        match a {
+            .Consent => t.press("link-consent", "true")
+            .NoConsent => t.press("link-consent", "false")
+            .Internet => t.press("link-internet", "true")
+            .NoInternet => t.press("link-internet", "false")
+            .Find => { if t.slip is .NoTick { t.d.links.consent = true; t.d.links.internet = true }; t.press("link-find") }
+            .Button => t.d.dial(2)
+            .Gate => t.news("link-dial", t.watch)
+            // Only the line that the page opened for the whole community may bring it.
+            .StaleGate => { let run = if t.slip is .AnyDial { t.watch } else { t.d.links.run }; t.news("link-dial", run) }
+            .Offer => t.press("link-offer")
+            .Apply => { t.press("link-incoming", "an offer"); t.press("link-apply"); t.d.links.incoming = "" }
+            .ApplyNothing => t.press("link-apply")
+            .Remember => t.press("link-remember")
+            .Forget => t.press("link-forget")
+            // The page only knows runs that it was given.
+            .Reached => { let run = t.d.links.run; t.news("link-active", run, true) }
+            .Failed => { let run = t.d.links.run; t.news("link-failed", run) }
+            .Dropped => { let run = t.d.links.run; t.news("link-active", run) }
+            .StaleReached => { let run = if t.slip is .Mixed { t.d.links.run } else { t.old }; t.news("link-active", run, true) }
+            .Saved => t.news("link-remembered", t.watch)
+            .Wait => { if !(t.slip is .Restless) { t.now.mono += 30_000 }; t.d.tick(t.now) }
+            .Switch => { t.d.hide(t.now); t.d.show(t.place(), t.now) }
+        }
+        t.drain()
+    }
+    fn observe(t: Self) -> Wire {
+        let l = t.d.links
+        let reach: WireReach = if l.active.contains(2) { .On } else if l.trying.contains(2) { .Trying } else { .None }
+        Wire { consent: l.consent, internet: l.internet, reach, remembered: l.remembered == 2, tries: std.num.min(l.tries, 4), rested: l.tries == 0 || t.now.since(l.failed) >= 30_000, sent: t.sent }
+    }
+}
+priv fn wire_proof(onion: bool, slip: WireSlip) -> verify.Proof<WireDeed> needs { std.test.Asserts } {
+    let spec = verify.spec<WireRules, Wire, WireDeed>(WireRules { onion })
+    let space = spec.explore(.{ name: "direct connections", deadlock: false })
+    let t = wire_desk(onion, slip)
+    spec.try_conform(space, mut t, .{ name: "direct connections" })
+}
+
+test "addresses are shared only after the ticks, and never in a Tor community" {
+    for onion in [false, true] { wire_proof(onion, .None).assert_proved() }
+}
+
+test "the connections model notices a missing tick, an answer from before a disconnect, a call that nobody chose and a clock that stands still" {
+    for slip in [WireSlip.NoTick, .Mixed, .Restless, .AnyDial] {
+        verify.breaks("$slip", wire_proof(false, slip), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "a lock ends direct connections and keeps the member to reconnect to" {
+    let t = wire_desk(false, .None)
+    t.news("link-remembered", t.watch)
+    t.drain()
+    let run = t.d.links.run
+    t.news("link-active", run, true)
+    t.d.lock(t.now)
+    let last = DialogOrder { act: "" }
+    for ask in t.d.decisions() { if ask is .Also(o) { last = o.clone() } }
+    assert last.act == "link-end" && last.on && last.run == run
+    assert t.d.links.remembered == 2 && t.d.links.active.is_empty() && !t.d.links.consent
+}
+
+test "a relay needs exactly the connections that its words name, and any change ends it" {
+    let t = wire_desk(false, .None)
+    t.press("link-consent", "true")
+    let run = t.d.links.run
+    for (count, name, mode) in [(1u32, "link-use", 1u32), (2, "link-run", 2)] {
+        t.news("link-open", run, false, 3 - count)
+        t.press(name)
+        assert t.d.links.relay == 0
+        t.news("link-open", run, false, count)
+        t.press(name)
+        assert t.d.links.relay == mode
+        t.news("link-open", run, false, count)
+        assert t.d.links.relay == mode
+        t.news("link-open", run, false, 0)
+        assert t.d.links.relay == 0
+    }
+}
+
+test "listings that cannot be verified stay in the field and are not saved" {
+    let t = wire_desk(true, .None)
+    t.press("link-lines", "nonsense  more")
+    let _ = t.d.decisions()
+    t.press("link-import")
+    assert t.d.links.lines == "nonsense more" && t.d.links.lines_said == "0 verified. Check the remaining lines."
+    assert t.d.links.listed.is_empty() && t.d.decisions().is_empty()
+}

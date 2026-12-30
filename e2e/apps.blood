@@ -1,0 +1,666 @@
+/// The editor for Blood apps, in a real browser. The programs are written while the check runs, so the page cannot know
+/// them. The model says what each step leaves in the editor and on the screen, and the page takes every one of its steps.
+namespace arterial.e2e.apps
+
+/// `apps` is the tour, `faults` the copies that it must catch, and `programs` real programs. They share no profile and
+/// no file, so `web/check` runs them at the same time.
+pub fn run(browser: str, page: str, dir: str, part: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let source = arterial.e2e.rules.any_script(std.text.from_utf8_lossy(std.sys.Fs.read(page)?))?
+    let b = arterial.e2e.Browser.start(browser, "$dir/profile", "Apps")?
+    defer b.quit()
+    if part == "programs" { programs(mut b, browser, source, dir)?; return }
+    if part == "faults" { faults(mut b, source, dir)?; return }
+    let lost = walk(mut b, source, dir, "whole")?
+    if lost != "" { fail arterial.e2e.Problem { what: "apps: $lost. ${b.text("document.querySelector('[data-window=Apps]')?.innerText ?? 'no window'")?}" } }
+    if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "a page reported an error: ${b.errors[0]}" } }
+    std.sys.Stdio.eprintln("ok   apps written in the page run, lay themselves out, fail, stop and close as the model says")
+}
+
+fn faults(mut b: arterial.e2e.Browser, source: str, dir: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    let paint = "function paint(pane, html) {"
+    let timer = "guest.timer = setTimeout(() => guestDone(guest,GUEST_LATE),GUEST_RUN_MS);"
+    for (name, old, new, step) in [
+        ("undead", "  guest.worker?.terminate();", "", "Stop ends the worker")
+        ("patient", timer.clone(), "", "Expire")
+        ("forgetful", "size = evaluator_run(at,source.length,data.state,", "size = evaluator_run(at,source.length,0n,", "64 bits are kept")
+        ("raw", paint.clone(), "$paint if (html.includes('data-ui=')) html = html.replaceAll('&lt;','<');", "text stays text")
+        ("flat", paint.clone(), "$paint html = html.replaceAll(\"data-ui='row'\",\"data-ui='row' style='display:grid'\");", "Run")
+        ("chatty", timer, "$timer fetch('http://127.0.0.1:9/').catch(() => {});", "nothing is requested")
+        ("hoarder", "act(action, arg);\n  if (action === \"files-edit\"", "act(action, arg === \"close\" ? \"minimize\" : arg);\n  if (action === \"files-edit\"", "Close empties the window")
+    ] {
+        let got = walk(mut b, arterial.e2e.rules.swap(source, old, new)?, dir, name)?
+        if got != step { fail arterial.e2e.Problem { what: "the copy $name should fail at “$step” and got “$got”" } }
+    }
+    // Leaving ends every worker as well. That must not hide a Lock that forgets them.
+    let clean = "    endGuests();\n    document.body.replaceChildren();"
+    let left = lock_only(mut b, arterial.e2e.rules.swap(source, clean, "    document.body.replaceChildren();")?, dir, "unlocked")?
+    if left != "Lock ends the worker" { fail arterial.e2e.Problem { what: "the copy unlocked should fail at “Lock ends the worker” and got “$left”" } }
+    std.sys.Stdio.eprintln("ok   eight broken copies are caught")
+}
+
+fn programs(mut b: arterial.e2e.Browser, browser: str, source: str, dir: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    let paint = "function paint(pane, html) {"
+    let wrong = details(mut b, source, dir, "details")?
+    if wrong != "" { fail arterial.e2e.Problem { what: "apps: $wrong. ${b.text("document.querySelector('[data-window=Apps]')?.innerText ?? 'no window'")?}" } }
+    for (name, old, new, step) in [
+        ("jumpy", paint.clone(), "$paint if (PANES[pane]==='app-stage') queueMicrotask(() => { for (let e=$('app-view'); e; e=e.parentElement) e.scrollTop=0; });", "a button below the fold stays under the hand at 1000")
+        // Measuring alone takes the stage to its top. In a narrow window something else scrolls.
+        ("unmoved", "    el.parentElement.scrollTop += el.getBoundingClientRect().top - el.parentElement.getBoundingClientRect().top;\n", "    el.getBoundingClientRect();\n", "Run shows the start of a tall app at 360")
+        // Only Firefox keeps the place of a closed window.
+        ("stuck", "  if (el.id === \"app-stage\" && opened) el.parentElement.scrollTop = 0;\n", "", if b.firefox { "Apps opens at the editor in a low window" } else { "" })
+        ("cut", paint, "$paint html = html.replace(\"id='app-source'\",\"id='app-source' maxlength='65536'\");", "a long paste of letters stays whole")
+        ("idling", "host_guest_stop: at => endGuest(at)", "host_guest_stop: at => { if (guests.get(at)?.job) endGuest(at); }", "Close ends the worker of an app that failed")
+        ("lost", "land(\"#nav-\" + ({Chat:\"chat\",Directory:\"directory\"}[before] ?? before),\"#nav-chat\");", "land(\"#nav-chat\");", "Close gives the focus to the launcher")
+    ] {
+        let got = details(mut b, arterial.e2e.rules.swap(source, old, new)?, dir, name)?
+        if got != step { fail arterial.e2e.Problem { what: "the copy $name should fail at “$step” and got “$got”" } }
+    }
+    if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "a page reported an error: ${b.errors[0]}" } }
+    std.sys.Stdio.eprintln("ok   the examples and the documented app run, long words fit, a pressed button stays where it was, and the broken copies are caught")
+    // Two communities in one tab. In the copy they share what the editor keeps.
+    let shared = arterial.e2e.rules.swap(source, "function paint(pane, html) {", "function paint(pane, html) { html = html.replace(/data-draft='[^']*\\/apps\\//,\"data-draft='apps/\");")?
+    for (name, html, step) in [("apart", source.clone(), ""), ("mixed", shared, "Club starts with its own text")] {
+        let c = arterial.e2e.Browser.start(browser, "$dir/$name", "Apps $name")?
+        defer c.quit()
+        let got = apart(mut c, html, dir, name)?
+        if got != step { fail arterial.e2e.Problem { what: "two communities, copy $name: expected “$step” and got “$got”" } }
+    }
+    std.sys.Stdio.eprintln("ok   each community has its own text and its own app, and a copy that shares the text is caught")
+}
+
+/// Two programs that lay themselves out differently, and one with a type error.
+@derive(Copy, Eq, Hash, Show)
+enum Source { Log, Board, Broken }
+
+@derive(Copy, Eq, Hash, Show)
+enum Phase { Idle, Running, Ready, Error, Stopped }
+
+/// `draft` is what the editor says and `ran` what the last Run took from it. `shown` counts the presses in the output,
+/// if there is any. `held` counts them in the answer that is still awaited.
+@derive(Copy, Eq, Hash, Show)
+struct Bench { open: bool, draft: Source, ran: Option<Source>, phase: Phase, shown: Option<u64>, held: Option<u64> }
+
+/// `RunLate` and `PressLate` start a call whose answer waits for `Answer`. `Fault` is a press that ends in an overflow.
+@derive(Copy, Eq, Show)
+enum Step { Write(Source), Run, RunLate, Press, PressLate, Fault, Answer, Expire, Stop, Reset, Hide, Close, Open }
+
+const STEPS: [Step; 15] = [.Write(.Log), .Write(.Board), .Write(.Broken), .Run, .RunLate, .Press, .PressLate, .Fault, .Answer, .Expire, .Stop, .Reset, .Hide, .Close, .Open]
+const START: Bench = Bench { open: true, draft: .Log, ran: .None, phase: .Idle, shown: .None, held: .None }
+/// Two presses show that the second one starts from what the first one returned.
+const MOST_PRESSES: u64 = 2
+
+@derive(Copy)
+struct Editor {}
+impl verify.Named<Step> for Editor { fn action_name(_m: Self, a: Step) -> str { "$a" } }
+impl verify.Model<Bench, Step> for Editor {
+    fn init(_m: Self, mut out: Vec<Bench>) { out.push(START) }
+    fn actions(_m: Self, s: Bench, mut out: Vec<Step>) { for a in STEPS { if after(s, a).is_some() { out.push(a) } } }
+    fn step(_m: Self, s: Bench, a: Step) -> Option<Bench> { after(s, a) }
+}
+
+/// A program from its beginning. One that fails there leaves no output.
+fn begun(s: Bench, source: Source) -> Bench {
+    let good = source is .Log || source is .Board
+    Bench { ran: .Some(source), phase: if good { .Ready } else { .Error }, shown: if good { .Some(0) } else { .None }, held: .None, ..s }
+}
+
+fn after(s: Bench, a: Step) -> Option<Bench> {
+    if a is .Open { return if s.open { .None } else { .Some(Bench { open: true, ..s }) } }
+    if !s.open { return .None }
+    let busy = s.phase is .Running
+    match a {
+        // Only Run looks at the draft. Whatever is on the screen stays, even while an answer is awaited.
+        .Write(source) => if source == s.draft { .None } else { .Some(Bench { draft: source, ..s }) }
+        .Run => if busy { .None } else { .Some(begun(s, s.draft)) }
+        .RunLate => if busy || s.draft != .Log { .None } else { .Some(Bench { ran: .Some(s.draft), phase: .Running, shown: .None, held: .Some(0), ..s }) }
+        // After a press that failed, the buttons of the last good output still work.
+        .Press | .PressLate => {
+            let .Some(n) = s.shown else { return .None }
+            if busy || n >= MOST_PRESSES { return .None }
+            .Some(if a is .Press { Bench { phase: .Ready, shown: .Some(n + 1), ..s } } else { Bench { phase: .Running, held: .Some(n + 1), ..s } })
+        }
+        .Fault => if busy || s.shown.is_none() { .None } else { .Some(Bench { phase: .Error, ..s }) }
+        .Answer => if busy { .Some(Bench { phase: .Ready, shown: s.held, held: .None, ..s }) } else { .None }
+        .Expire => if busy { .Some(Bench { phase: .Error, held: .None, ..s }) } else { .None }
+        .Stop => if busy || s.shown.is_some() { .Some(Bench { phase: .Stopped, shown: .None, held: .None, ..s }) } else { .None }
+        // Reset starts what ran last again, not the draft.
+        .Reset => if busy { .None } else if s.ran is .Some(source) { .Some(begun(s, source)) } else { .None }
+        .Hide => .Some(s)
+        // Closing ends the app. The draft is the person's own work and stays.
+        .Close => .Some(Bench { open: false, ran: .None, phase: .Idle, shown: .None, held: .None, ..s })
+        .Open => .None
+    }
+}
+
+/// Every step of the model once, by the shortest way to one not taken yet.
+fn tour() -> Vec<(Bench, Step)> {
+    let taken: Vec<(Bench, Step)> = []
+    let way: Vec<(Bench, Step)> = []
+    let s = START
+    loop {
+        // Breadth first. `from` is the place in `seen` that each state was reached from.
+        let seen: Vec<Bench> = [s]
+        let from: Vec<(u64, Step)> = [(0, .Run)]
+        let at = 0u64
+        let found: Option<(u64, Step)> = .None
+        while at < seen.len() && found.is_none() {
+            for a in STEPS {
+                let .Some(next) = after(seen[at], a) else { continue }
+                if !taken.contains((seen[at], a)) { found = .Some((at, a)); break }
+                if !seen.contains(next) { seen.push(next); from.push((at, a)) }
+            }
+            at += 1
+        }
+        let .Some((last, fresh)) = found else { return way }
+        let path: Vec<(Bench, Step)> = [(seen[last], fresh)]
+        let k = last
+        while k != 0 {
+            let (before, a) = from[k]
+            path.push((seen[before], a))
+            k = before
+        }
+        for i in 0..path.len() { way.push(path[path.len() - 1 - i]) }
+        taken.push((seen[last], fresh))
+        s = after(seen[last], fresh) ?? s
+    }
+}
+
+test "the tour of the app editor takes every step of its model" {
+    let space = verify.spec<Editor, Bench, Step>(Editor {}).explore(.{ name: "app editor", deadlock: true })
+    let taken: Vec<(Bench, Step)> = []
+    let s = START
+    let way = tour()
+    for (at, a) in way {
+        assert at == s
+        if !taken.contains((s, a)) { taken.push((s, a)) }
+        let next = after(s, a)
+        assert next.is_some()
+        s = next ?? s
+    }
+    assert taken.len() == space.generated_edges()
+    assert space.states_len() == 69
+    assert way.len() < 1_100
+}
+
+/// `mark` is made while the check runs, so no page can have been built with these programs.
+fn code(source: Source, mark: str) -> str {
+    match source {
+        .Log => r#"fn app(state: u64, event: u64) -> u64 {
+    let count = state
+    if event == 1u64 { count += 1u64 }
+    if event == 9u64 { count = 18446744073709551615u64 + event }
+    ui.heading("Log MARK")
+    ui.row()
+    ui.number(count)
+    ui.text("pages")
+    ui.end()
+    ui.row()
+    ui.button("Add", 1u64)
+    ui.button("Break", 9u64)
+    ui.end()
+    count
+}"#.replace("MARK", mark)
+        // Another order, groups inside groups, other steps, and helpers that draw.
+        .Board => r#"fn tile(name: str, value: u64) {
+    ui.col()
+    ui.text(name)
+    ui.number(value)
+    ui.end()
+}
+fn keys() {
+    ui.button("Break", 9u64)
+    ui.button("Seven", 1u64)
+}
+fn app(state: u64, event: u64) -> u64 {
+    let points = if event == 1u64 { state + 7u64 } else { state }
+    if event == 9u64 { points = 18446744073709551615u64 + event }
+    ui.row()
+    tile("points", points)
+    ui.col()
+    keys()
+    ui.end()
+    ui.end()
+    ui.heading("Board MARK")
+    points
+}"#.replace("MARK", mark)
+        .Broken => r#"fn app(state: u64, event: u64) -> u64 {
+    ui.heading("Broken MARK")
+    let count: u64 = "MARK"
+    count
+}"#.replace("MARK", mark)
+    }
+}
+
+/// What the program draws after `n` presses, as `tree` below writes it.
+fn drawn(source: Source, n: u64, mark: str) -> str {
+    match source {
+        .Log => "heading(Log $mark)row(number($n)text(pages))row(button(Add)button(Break))"
+        .Board => "row(col(text(points)number(${n * 7}))col(button(Break)button(Seven)))heading(Board $mark)"
+        .Broken => ""
+    }
+}
+
+/// Counts the workers. While `quick`, the first answer of the app comes again before the browser can draw. While `late`, an
+/// answer is kept back, and the time limit of that call fires by hand. `lined` says whether rows run to the right and
+/// columns down.
+const TOOLS: str = r#"(() => {
+    window.living = new Set(); window.late = false; window.real = false; window.quick = false; window.begun = null; window.kept = null; window.limits = new Map(); window.breaches = [];
+    addEventListener('securitypolicyviolation', event => breaches.push(event.violatedDirective + ' ' + event.blockedURI));
+    window.Worker = class extends Worker {
+        constructor(...args) {
+            super(...args); living.add(this);
+            this.addEventListener('message', ({data}) => { if (this.begins && data instanceof Uint8Array) begun = data; });
+        }
+        terminate() { living.delete(this); super.terminate(); }
+        postMessage(data, ...rest) {
+            this.begins = data?.event === 0n;
+            if (quick && this.begins) { const answer = begun.slice(); queueMicrotask(() => this.onmessage({data:answer})); }
+            else if (late && data?.id !== undefined) kept = () => { if (living.has(this)) super.postMessage(data,...rest); };
+            else super.postMessage(data,...rest);
+        }
+    };
+    const start = setTimeout.bind(window), end = clearTimeout.bind(window);
+    window.setTimeout = (then, ms, ...rest) => {
+        if (!late || real || ms !== 5000) return start(then,ms,...rest);
+        const id = start(() => {},ms); limits.set(id,then); return id;
+    };
+    window.clearTimeout = id => { limits.delete(id); end(id); };
+    window.answer = () => { const go = kept; kept = null; late = false; go(); };
+    window.expire = () => { const all = [...limits.values()]; limits.clear(); kept = null; late = false; for (const then of all) then(); };
+    window.at = css => document.querySelector(css);
+    window.parts = el => [...el.children].flatMap(x => x.dataset.ui ? [x] : parts(x));
+    window.group = x => ['row','col'].includes(x.dataset.ui);
+    window.tree = el => el ? parts(el).map(x => x.dataset.ui + '(' + (group(x) ? tree(x) : x.textContent) + ')').join('') : '';
+    window.lined = (el, across = el.dataset.ui === 'row') => {
+        const all = parts(el), r = all.map(x => x.getBoundingClientRect());
+        return r.every((a,i) => a.width>0 && a.height>0 && (!i || (across ? a.left>=r[i-1].right && a.top<r[i-1].bottom : a.top>=r[i-1].bottom))) && all.filter(group).every(x => lined(x));
+    };
+    // The next page cannot ask this one, so it leaves word when Lock has emptied it. Leaving ends the workers as well, but only later.
+    sessionStorage.removeItem('leftAlive');
+    new MutationObserver(() => { if (!document.body.childElementCount) sessionStorage.setItem('leftAlive',living.size); }).observe(document.body,{childList:true});
+    window.phase = () => at('#app-status')?.dataset.state;
+    window.can = id => Boolean(at(id)) && !at(id).disabled;
+})(); 0"#
+
+/// The page as the model says it must be. Whoever has nothing to run has no worker either.
+fn right(s: Bench, mark: str) -> str {
+    let still = if s.phase is .Idle || s.phase is .Stopped { "living.size===0" } else { "living.size<=1" }
+    if !s.open { return "!at('#app-source') && !at('#app-view') && !at('[data-window=Apps]').textContent.includes('$mark') && living.size===0" }
+    let state = match s.phase { .Idle => "idle", .Running => "running", .Ready => "ready", .Error => "error", .Stopped => "stopped" }
+    let words = if s.phase is .Error { "at('#app-diagnostics').textContent.trim()!==''" } else { "!at('#app-diagnostics')?.textContent.trim()" }
+    // Whether a new run leaves the old output up until its answer comes is the page's own choice.
+    let screen = if s.held is .Some(0) { "true" } else if s.shown is .Some(n) && s.ran is .Some(source) {
+        "tree(at('#app-view'))===${arterial.e2e.quote(drawn(source, n, mark))} && lined(at('#app-view'),false)"
+    } else { "tree(at('#app-view'))===''" }
+    let ends = "can('#app-stop')===${s.phase is .Running || s.shown.is_some()}"
+    let again = if s.phase is .Running { "true" } else { "can('#app-reset')===${s.ran.is_some()}" }
+    let waits = if s.phase is .Running { "kept!==null" } else { "kept===null" }
+    "phase()==='$state' && at('#app-source').value===${arterial.e2e.quote(code(s.draft, mark))} && $words && $screen && $ends && $again && $waits && $still"
+}
+
+/// The first run also unpacks the evaluator.
+fn settles(mut b: arterial.e2e.Browser, js: str) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    for _ in 0..5 { if arterial.e2e.windows.holds(mut b, js)? { return true } }
+    false
+}
+
+/// Replaces what the editor says, through the browser's own text input.
+fn write(mut b: arterial.e2e.Browser, text: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.eval("at('#app-source').focus(); at('#app-source').select(); 0")?
+    b.type_into("#app-source", text)?
+}
+
+fn take(mut b: arterial.e2e.Browser, a: Step, mark: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    match a {
+        .Write(source) => write(mut b, code(source, mark))?
+        .Run => b.click("#app-run")?
+        .RunLate => { let _ = b.eval("late=true; 0")?; b.click("#app-run")? }
+        .Press => b.click("#app-view [data-event='1']")?
+        .PressLate => {
+            let _ = b.eval("late=true; 0")?
+            b.click("#app-view [data-event='1']")?
+            // Pressed again while the answer is awaited. It must not count.
+            let _ = b.eval("at(\"#app-view [data-event='1']\")?.click(); 0")?
+        }
+        .Fault => b.click("#app-view [data-event='9']")?
+        .Answer => { let _ = b.eval("answer(); 0")? }
+        .Expire => { let _ = b.eval("expire(); 0")? }
+        .Stop => { b.click("#app-stop")?; let _ = b.eval("kept=null; late=false; limits.clear(); 0")? }
+        .Reset => b.click("#app-reset")?
+        .Hide => { b.click("#titlebar [data-arg=minimize]")?; b.click("#nav-Apps")? }
+        .Close => { b.click("#titlebar [data-arg=close]")?; let _ = b.eval("kept=null; late=false; limits.clear(); 0")? }
+        .Open => b.click("#nav-Apps")?
+    }
+}
+
+/// A step's name without what it carries.
+fn named(a: Step) -> str { if a is .Write(_) { "Write" } else { "$a".replace("Step.", "") } }
+
+/// Runs `text` and says whether `js` comes true.
+fn tries(mut b: arterial.e2e.Browser, text: str, js: str) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    write(mut b, text)?
+    b.click("#app-run")?
+    settles(mut b, js)?
+}
+
+/// Whether the page asked for nothing but its own worker since the request number `asked`, and was refused nothing.
+fn quiet(mut b: arterial.e2e.Browser, asked: u64) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let silent = b.eval("breaches.length===0")?.as_bool() ?? false
+    silent && !b.requested[asked..].any({ u => !u.starts_with("blob:") && !u.starts_with("data:") })
+}
+
+/// Locks while an app is on the screen. What is left of it, or nothing.
+fn locks(mut b: arterial.e2e.Browser, mark: str) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    if !settles(mut b, "phase()==='ready' && living.size===1")? { return "a worker is there to end" }
+    b.click("#lock")?
+    // The page reloads itself here, and `wait_for` asks again when that interrupts it.
+    b.wait_for("a locked page without a trace", "!window.living && document.querySelector('#gate') && !document.body.textContent.includes('$mark') && ![...document.querySelectorAll('textarea')].some(t => t.value.includes('$mark'))")?
+    if b.text("String(sessionStorage.getItem('leftAlive'))")? != "0" { return "Lock ends the worker" }
+    ""
+}
+
+/// Only Lock, on a page of its own.
+fn lock_only(mut b: arterial.e2e.Browser, source: str, dir: str, name: str) -> str
+    needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    std.sys.Fs.write("$dir/$name.html", std.bytes.of_str(source))?
+    arterial.e2e.windows.enter(mut b, "file://$dir/$name.html", name, true)?
+    let _ = b.eval(TOOLS)?
+    b.click("#nav-Apps")?
+    if !tries(mut b, code(.Log, "77001"), "phase()==='ready'")? { return "an app before Lock" }
+    locks(mut b, "77001")?
+}
+
+/// The first step that did not come true, or nothing.
+fn walk(mut b: arterial.e2e.Browser, source: str, dir: str, name: str) -> str
+    needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let url = "file://$dir/$name.html"
+    std.sys.Fs.write("$dir/$name.html", std.bytes.of_str(source))?
+    let mark = "${std.sys.Clock.now() / 1000 % 1_000_000_007}"
+    b.visit("about:blank")?
+    b.resize(1280, 800)?
+    arterial.e2e.windows.enter(mut b, url, name, true)?
+    let _ = b.eval(TOOLS)?
+    let asked = b.requested.len()
+    b.click("#nav-Apps")?
+    if !settles(mut b, "phase()==='idle' && at('#app-source')")? { return "Apps opens" }
+    write(mut b, code(.Log, mark))?
+    if !settles(mut b, right(START, mark))? { return "the first draft" }
+
+    // Whatever markup an app or a mistake contains, it is shown and never obeyed.
+    let bad = "<img src=x onerror='window.pwned=1'></div><b data-act='lock'>&amp;"
+    let texts = r#"fn app(state: u64, event: u64) -> u64 {
+    ui.text("BAD")
+    ui.button("BAD", 1u64)
+    state
+}"#.replace("BAD", bad)
+    let shown = arterial.e2e.quote("text($bad)button($bad)")
+    let clean = "!at('#app-stage img, #app-stage b[data-act], #app-Apps img') && !window.pwned"
+    if !tries(mut b, texts, "phase()==='ready' && tree(at('#app-view'))===$shown && $clean")? { return "text stays text" }
+    if !tries(mut b, "fn app(state: u64, event: u64) -> u64 { let x: u64 = \"$bad\"; x }", "phase()==='error' && $clean")? { return "a mistake stays text" }
+
+    // Both numbers are 64 bits wide all the way through the page.
+    let wide = "fn app(state: u64, event: u64) -> u64 {\n    ui.number(state)\n    ui.number(event)\n    ui.button(\"Most\", 18446744073709551615u64)\n    if event == 0u64 { 9007199254740993u64 } else { event - 1u64 }\n}"
+    if !tries(mut b, wide, "tree(at('#app-view'))==='number(0)number(0)button(Most)'")? { return "a wide number at the start" }
+    for state in ["9007199254740993", "18446744073709551614"] {
+        b.click("#app-view [data-event='18446744073709551615']")?
+        if !settles(mut b, "tree(at('#app-view'))==='number($state)number(18446744073709551615)button(Most)'")? { return "64 bits are kept" }
+    }
+
+    // A real loop without an end meets the limit on steps, and the next Run is as good as new.
+    if !tries(mut b, "fn app(state: u64, event: u64) -> u64 {\n    let n = state\n    while n != 2u64 { n = n ^ 1u64 }\n    n\n}", "phase()==='error' && at('#app-diagnostics').textContent.includes('steps') && !tree(at('#app-view'))")? { return "an endless app is ended" }
+    if !tries(mut b, code(.Log, mark), "phase()==='ready'")? { return "an app after an endless one" }
+    if !quiet(mut b, asked)? { return "nothing is requested" }
+    b.click("#app-stop")?
+    if !settles(mut b, "phase()==='stopped' && living.size===0")? { return "Stop ends the worker" }
+    b.click("#titlebar [data-arg=close]")?
+    if !settles(mut b, "!at('#app-source') && !at('#app-view')")? { return "Close empties the window" }
+    b.click("#nav-Apps")?
+
+    let s = START
+    for (_, a) in tour() {
+        let next = after(s, a) ?? fail arterial.e2e.Problem { what: "the tour of apps leaves its model" }
+        take(mut b, a, mark)?
+        if !settles(mut b, right(next, mark))? {
+            std.sys.Fs.write("$dir/$name.txt", std.bytes.of_str("$a after $s\n${right(next, mark)}\n"))?
+            return named(a)
+        }
+        s = next
+    }
+
+    // Once more in real time: nothing but the clock ends this call.
+    if !s.open { b.click("#nav-Apps")? }
+    if s.phase is .Running { b.click("#app-stop")? }
+    write(mut b, code(.Board, mark))?
+    let _ = b.eval("kept=null; late=true; real=true; 0")?
+    b.click("#app-run")?
+    if !settles(mut b, "phase()==='error' && at('#app-diagnostics').textContent.includes('time') && living.size===0")? { return "the time limit" }
+    let _ = b.eval("kept=null; late=false; 0")?
+    b.click("#app-run")?
+    if !settles(mut b, "phase()==='ready' && tree(at('#app-view')).includes('Board $mark')")? { return "an app after the time limit" }
+
+    if !quiet(mut b, asked)? { return "nothing is requested" }
+
+    // On a phone the editor and the controls take turns or stack, but each can be reached.
+    b.resize(390, 780)?
+    for control in ["#app-source", "#app-run", "#app-view [data-event='1']"] {
+        if !settles(mut b, "(e => { if (!e) return false; e.scrollIntoView({block:'nearest'}); const r=e.getBoundingClientRect(); return r.left>=0 && r.right<=innerWidth && e.contains(document.elementFromPoint(r.left+r.width/2,r.top+Math.min(r.height/2,20))); })(at(${arterial.e2e.quote(control)}))")? { return "a phone reaches $control" }
+    }
+    b.resize(1280, 800)?
+
+    let left = locks(mut b, mark)?
+    if left != "" { return left }
+    b.wait_for("the locked page", "document.body?.dataset.ready==='yes'")?
+    arterial.e2e.windows.unlock(mut b, name, false)?
+    b.click("#nav-Apps")?
+    if !settles(mut b, "document.querySelector('#app-status')?.dataset.state==='idle' && !document.querySelector('#app-source').value.includes('$mark')")? { return "a new session starts afresh" }
+    ""
+}
+
+/// The program that docs/blood-apps.md shows first, as it stands there.
+fn documented() -> str needs { std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let parts = std.text.from_utf8_lossy(std.sys.Fs.read("docs/blood-apps.md")?).split("```blood\n")
+    if parts.len() != 2 { fail arterial.e2e.Problem { what: "docs/blood-apps.md should show one app" } }
+    parts[1].split("```")[0].clone()
+}
+
+test "the browser check finds the documented app" {
+    let text = provide { std.sys.Host } { documented()? }
+    assert text.starts_with("fn app(state: u64, event: u64) -> u64 {") && text.trim().ends_with("}")
+}
+
+const COUNTER_KEYS: str = "row(button(Add 1)button(Add 5)button(Clear))"
+const SCORE_KEYS: str = "button(New game)"
+
+fn score(leader: str, home: u64, away: u64) -> str {
+    "heading($leader)row(col(text(Home)number($home)button(Home scores))col(text(Away)number($away)button(Away scores)))$SCORE_KEYS"
+}
+
+/// Presses the buttons in turn and compares the whole output after each. The first entry is the start.
+fn plays(mut b: arterial.e2e.Browser, frames: Vec<(u64, str)>) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.click("#app-run")?
+    for i in 0..frames.len() {
+        let (event, want) = frames[i].clone()
+        if i > 0 { b.click("#app-view [data-event='$event']")? }
+        if !settles(mut b, "phase()==='ready' && tree(at('#app-view'))===${arterial.e2e.quote(want)}")? { return "frame ${i + 1}: $want" }
+    }
+    ""
+}
+
+/// Everything in the output lies inside it, and no word runs out of its own box.
+const FITS: str = "(view => { const v=view.getBoundingClientRect(); return view.scrollWidth<=view.clientWidth && [...view.querySelectorAll('[data-ui]')].every(x => { const r=x.getBoundingClientRect(); return r.width>0 && r.left>=v.left && r.right<=v.right+1 && x.scrollWidth<=x.clientWidth+1; }); })(at('#app-view'))"
+
+fn examples(mut b: arterial.e2e.Browser) -> str needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    // As they ship: the texts are read from the editor and nothing is typed. An example that is new here needs a line here.
+    let samples: Vec<(str, Vec<(u64, str)>)> = [
+        ("mine", [(0, "heading(Hello)text(Change this text, then press Run.)")])
+        ("counter", [
+            (0, "heading(Reading log)row(number(0)text(pages today))$COUNTER_KEYS"), (2, "heading(Reading log)row(number(5)text(pages today))$COUNTER_KEYS")
+            (1, "heading(Reading log)row(number(6)text(pages today))$COUNTER_KEYS"), (2, "heading(Reading log)row(number(11)text(pages today))${COUNTER_KEYS}text(Daily goal reached!)")
+            (3, "heading(Reading log)row(number(0)text(pages today))$COUNTER_KEYS")
+        ])
+        ("steps", [
+            (0, "row(text(Steps left)number(3))heading(Pick a topic)button(Next)"), (1, "row(text(Steps left)number(2))heading(Write a draft)button(Next)")
+            (1, "row(text(Steps left)number(1))heading(Share your work)button(Next)"), (1, "heading(All done)button(Start again)")
+            (2, "row(text(Steps left)number(3))heading(Pick a topic)button(Next)")
+        ])
+        ("score", [(0, score("Level", 0, 0)), (1, score("Home leads", 1, 0)), (2, score("Level", 1, 1)), (2, score("Away leads", 1, 2)), (3, score("Level", 0, 0))])
+    ]
+    let keys = b.text("[...document.querySelectorAll('[data-act=apps-example]')].map(x => x.dataset.arg).join(' ')")?
+    if keys != "mine counter steps score" { return "every example is checked: $keys" }
+    for (key, frames) in samples {
+        b.click("[data-act=apps-example][data-arg=$key]")?
+        if !settles(mut b, "at('[data-arg=$key][aria-current]')")? { return "the example $key opens" }
+        let missed = plays(mut b, frames)?
+        if missed != "" { return "the example $key, $missed" }
+    }
+    write(mut b, documented()?)?
+    let cups = "text(today))button(Add a cup)button(Clear)"
+    let missed = plays(mut b, [(0, "heading(Cups of water)row(number(0)$cups"), (1, "heading(Cups of water)row(number(1)$cups"), (1, "heading(Cups of water)row(number(2)$cups"), (2, "heading(Cups of water)row(number(0)$cups")])?
+    if missed != "" { return "the documented app, $missed" }
+
+    // An app that stops itself is told apart from an evaluator that breaks, and it can go on.
+    if !tries(mut b, code(.Log, "stopped"), "phase()==='ready'")? { return "an app that can stop itself" }
+    b.click("#app-view [data-event='9']")?
+    if !settles(mut b, "phase()==='error' && at('#app-diagnostics').textContent.includes('Your app') && !at('#app-diagnostics').textContent.includes('evaluator') && tree(at('#app-view')).startsWith('heading(Log stopped)')")? { return "an overflow is the app's own" }
+    b.click("#app-view [data-event='1']")?
+    if !settles(mut b, "phase()==='ready' && tree(at('#app-view')).includes('number(1)')")? { return "an app goes on after an overflow" }
+
+    // Many statements in a row. Each one adds a branch, and the module must not run out of stack on them.
+    let many = "    for i in 0..1 {}\n".repeat(150)
+    if !tries(mut b, "fn app(state: u64, event: u64) -> u64 {\n$many    ui.text(\"done\")\n    state\n}", "phase()==='ready' && tree(at('#app-view'))==='text(done)'")? { return "an app of 150 loops" }
+    ""
+}
+
+/// What the walk leaves out. The first thing that is wrong, or nothing.
+fn details(mut b: arterial.e2e.Browser, source: str, dir: str, name: str) -> str
+    needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let url = "file://$dir/$name.html"
+    std.sys.Fs.write("$dir/$name.html", std.bytes.of_str(source))?
+    b.visit("about:blank")?
+    b.resize(1000, 700)?
+    arterial.e2e.windows.enter(mut b, url, name, true)?
+    let _ = b.eval(TOOLS)?
+    b.click("#nav-Apps")?
+
+    // The broken copies differ in none of this.
+    if name == "details" {
+        let missed = examples(mut b)?
+        if missed != "" { return missed }
+    }
+
+    // Four hundred letters without a place to break, inside two groups.
+    let long = "W".repeat(400)
+    if !tries(mut b, "fn app(state: u64, event: u64) -> u64 { ui.row(); ui.col(); ui.heading(\"$long\"); ui.text(\"$long\"); ui.button(\"$long\", 1u64); ui.end(); ui.end(); state }", "phase()==='ready' && tree(at('#app-view'))==='row(col(heading($long)text($long)button($long)))'")? { return "an app with long words" }
+    for width in [1000u32, 360] {
+        b.resize(width, 700)?
+        if !settles(mut b, FITS)? { return "long words fit at $width" }
+        let _ = b.eval("window.bad=document.createElement('style'); bad.textContent='#app-view * { overflow-wrap:normal!important; word-break:normal!important; }'; document.head.append(bad); 0")?
+        let missed = b.eval(FITS)?.as_bool() ?? true
+        let _ = b.eval("bad.remove(); 0")?
+        if missed { return "words that do not break are noticed at $width" }
+    }
+
+    // Each frame is drawn anew. The button that was pressed must not move away, and it keeps the focus.
+    let lines = "    ui.text(\"line\")\n".repeat(50)
+    let tall = "fn app(state: u64, event: u64) -> u64 {\n    let n = state + event\n$lines    ui.number(n)\n    ui.button(\"More\", 1u64)\n$lines    n\n}"
+    for width in [1000u32, 360] {
+        b.resize(width, 700)?
+        if !tries(mut b, tall, "phase()==='ready' && at('#app-view [data-ui=number]')?.textContent==='0'")? { return "a tall app" }
+        let button = "at(\"#app-view [data-event='1']\")"
+        let _ = b.eval("$button.scrollIntoView({block:'center'}); $button.focus({preventScroll:true}); window.stood=$button.getBoundingClientRect().top; window.first=at('#app-view [data-ui]').getBoundingClientRect().top; 0")?
+        if !settles(mut b, "first<0 && stood>0 && stood<innerHeight")? { return "the tall app scrolls at $width" }
+        for n in 1..3 {
+            b.click("#app-view [data-event='1']")?
+            if !settles(mut b, "phase()==='ready' && at('#app-view [data-ui=number]').textContent==='$n' && Math.abs($button.getBoundingClientRect().top-stood)<=2 && document.activeElement===$button")? { return "a button below the fold stays under the hand at $width" }
+        }
+        // Starting over shows the start, just under the controls. On a phone the editor above scrolls along with it.
+        for (control, what) in [("#app-run", "Run"), ("#app-reset", "Reset")] {
+            let _ = b.eval("$button.scrollIntoView({block:'center'}); window.first=at('#app-view [data-ui]').getBoundingClientRect().top; 0")?
+            if !settles(mut b, "first<0")? { return "the tall app scrolls before $what at $width" }
+            // Once the browser has drawn the empty stage, the place is lost anyway. An app that answers sooner needs the page's rule.
+            let _ = b.eval("quick=true; 0")?
+            b.click(control)?
+            let _ = b.eval("quick=false; 0")?
+            if !settles(mut b, "phase()==='ready' && at('#app-view [data-ui=number]').textContent==='0' && ((top,under) => top>=under-1 && top<innerHeight)(at('#app-view [data-ui]').getBoundingClientRect().top,at('.stage-head').getBoundingClientRect().bottom)")? { return "$what shows the start of a tall app at $width" }
+            b.click("#app-view [data-event='1']")?
+            if !settles(mut b, "phase()==='ready' && at('#app-view [data-ui=number]').textContent==='1'")? { return "a press after $what at $width" }
+        }
+    }
+    // Closed far down in a low window, where the editor and the output scroll together, Apps opens at the editor again.
+    b.resize(1000, 330)?
+    let _ = b.eval("at(\"#app-view [data-event='1']\").scrollIntoView({block:'center'}); 0")?
+    if !settles(mut b, "at('#app-source').getBoundingClientRect().bottom<0")? { return "a low window scrolls past the editor" }
+    b.click("#titlebar [data-arg=close]")?
+    b.click("#nav-Apps")?
+    if !settles(mut b, "phase()==='idle' && at('#app-source').contains((r => document.elementFromPoint(r.left+r.width/2,r.top+20))(at('#app-source').getBoundingClientRect()))")? { return "Apps opens at the editor in a low window" }
+    b.resize(1000, 700)?
+
+    // The limit counts bytes. Nothing that was pasted is cut off without a word.
+    for (what, text) in [("letters", "x".repeat(70_000)), ("signs of three bytes", "€".repeat(30_000))] {
+        write(mut b, text)?
+        if !settles(mut b, "at('#app-source').value.length===${if what == "letters" { 70_000u64 } else { 30_000 }}")? { return "a long paste of $what stays whole" }
+        b.click("#app-run")?
+        if !settles(mut b, "phase()==='error' && at('#app-diagnostics').textContent.includes('too long') && !tree(at('#app-view'))")? { return "a long paste of $what is refused in words" }
+    }
+
+    // After a start that failed there is no output to stop, and the worker waits. Closing must end it all the same.
+    if !tries(mut b, code(.Broken, name), "phase()==='error' && !tree(at('#app-view')) && at('#app-diagnostics').textContent.trim()")? { return "a start that fails" }
+    b.click("#titlebar [data-arg=close]")?
+    if !settles(mut b, "!at('#app-view') && living.size===0")? { return "Close ends the worker of an app that failed" }
+    if !settles(mut b, "document.activeElement.matches('#nav-Apps')")? { return "Close gives the focus to the launcher" }
+    ""
+}
+
+fn shows(source: Source, n: u64, mark: str) -> str {
+    "phase()==='ready' && tree(at('#app-view'))===${arterial.e2e.quote(drawn(source, n, mark))} && at('#app-source').value===${arterial.e2e.quote(code(source, mark))}"
+}
+
+/// Ada has Lab and Club in one tab, and writes an app in each. The first thing that is wrong, or nothing.
+fn apart(mut b: arterial.e2e.Browser, source: str, dir: str, name: str) -> str
+    needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let url = "file://$dir/$name.html"
+    std.sys.Fs.write("$dir/$name.html", std.bytes.of_str(source))?
+    b.visit("about:blank")?
+    b.resize(1280, 800)?
+    let _ = arterial.e2e.communities.two(mut b, url, url)?
+    let _ = b.eval(TOOLS)?
+    arterial.e2e.communities.show(mut b, "Lab")?
+    b.click("#nav-Apps")?
+    if !tries(mut b, code(.Log, "of Lab"), shows(.Log, 0, "of Lab"))? { return "an app in Lab" }
+    b.click("#app-view [data-event='1']")?
+    if !settles(mut b, shows(.Log, 1, "of Lab"))? { return "a press in Lab" }
+
+    arterial.e2e.communities.show(mut b, "Club")?
+    b.click("#nav-Apps")?
+    if !settles(mut b, "phase()==='idle' && !tree(at('#app-view'))")? { return "Club starts without an app" }
+    if !settles(mut b, "at('#app-source').value.includes('fn app') && !at('#app-source').value.includes('of Lab')")? { return "Club starts with its own text" }
+    if !tries(mut b, code(.Board, "of Club"), shows(.Board, 0, "of Club"))? { return "an app in Club" }
+
+    // Each goes on where it was left, with its own state.
+    arterial.e2e.communities.show(mut b, "Lab")?
+    b.click("#nav-Apps")?
+    if !settles(mut b, shows(.Log, 1, "of Lab"))? { return "Lab keeps its app and its text" }
+    b.click("#app-view [data-event='1']")?
+    if !settles(mut b, shows(.Log, 2, "of Lab"))? { return "Lab goes on from its own state" }
+    b.click("#titlebar [data-arg=close]")?
+    arterial.e2e.communities.show(mut b, "Club")?
+    b.click("#nav-Apps")?
+    b.click("#app-view [data-event='1']")?
+    if !settles(mut b, shows(.Board, 1, "of Club"))? { return "closing Apps in Lab leaves the app in Club" }
+
+    // Neither outlives the session.
+    b.click("#lock")?
+    b.wait_for("a locked page", "document.querySelector('#gate')")?
+    arterial.e2e.communities.unlock(mut b, url)?
+    let _ = b.eval(TOOLS)?
+    for community in ["Lab", "Club"] {
+        arterial.e2e.communities.show(mut b, community)?
+        b.click("#nav-Apps")?
+        if !settles(mut b, "phase()==='idle' && at('#app-source').value.includes('fn app') && !/of (Lab|Club)/.test(at('#app-source').value)")? { return "$community starts afresh after Lock" }
+    }
+    ""
+}

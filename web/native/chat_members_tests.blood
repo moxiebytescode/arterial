@@ -1,0 +1,135 @@
+/// Members, from the button of the signed view to the room editor. A press means the conversation that was drawn, and
+/// counts only for somebody who manages it when it arrives.
+namespace arterial.native
+
+@derive(Copy, Eq, Hash, Show)
+enum Talked { General, Lab, Den, Grace }
+@derive(Copy, Eq, Hash, Show)
+struct Offered { at: Talked, manages: bool }
+/// `drawn` is what the last picture showed. `editor` is the room whose members are ticked, with Dee in the lab only.
+@derive(Copy, Eq, Hash, Show)
+struct Reach { now: Offered, drawn: Offered, editor: Option<(Talked, bool)> }
+
+@derive(Copy)
+struct Membering {}
+impl verify.Named<str> for Membering { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<Reach, str> for Membering {
+    fn init(_m: Self, mut out: Vec<Reach>) {
+        let first = Offered { at: .General, manages: true }
+        out.push(Reach { now: first, drawn: first, editor: .None })
+    }
+    fn actions(_m: Self, x: Reach, mut out: Vec<str>) {
+        if x.editor.is_some() { out.push("close"); return }
+        for a in ["general", "lab", "den", "Grace", "rights", "draw", "press"] { out.push(a.clone()) }
+    }
+    fn step(_m: Self, x: Reach, a: str) -> Option<Reach> {
+        let n = x
+        match a {
+            "general" => n.now.at = .General
+            "lab" => n.now.at = .Lab
+            "den" => n.now.at = .Den
+            "Grace" => n.now.at = .Grace
+            "rights" => n.now.manages = !x.now.manages
+            "draw" => n.drawn = x.now
+            "press" => if x.drawn.manages && x.now.manages {
+                match x.drawn.at { .Lab => n.editor = .Some((.Lab, true)), .Den => n.editor = .Some((.Den, false)), _ => {} }
+            }
+            _ => n.editor = .None
+        }
+        .Some(n)
+    }
+}
+
+struct Doorway { first: ChatPage, p: ChatPage, drawn: Offered, broken: str }
+fn Doorway.now(d: Doorway) -> Offered {
+    let at: Talked = if d.p.s.peer == .Some(place("lab")) { .Lab } else if d.p.s.peer == .Some(place("den")) { .Den } else if d.p.s.peer == .Some(card("Grace").id) { .Grace } else { .General }
+    let manages = if d.p.s.client is .Some(c) { d.p.s.manages(c) } else { false }
+    Offered { at, manages }
+}
+fn Doorway.draw(mut d: Doorway) {
+    d.p.t.show(d.p.s.conversation(1), .None, 0, { _ => 0 })
+    d.drawn = d.now()
+}
+impl verify.Sut<Reach, str> for Doorway {
+    fn reset(mut d: Self) {
+        d.p = d.first.again()
+        d.p.press("talk", place("general").hex())
+        d.draw()
+    }
+    fn apply(mut d: Self, a: str) fails { verify.Refused } {
+        match a {
+            "general" => d.p.press("talk", place("general").hex())
+            "lab" => d.p.press("talk", place("lab").hex())
+            "den" => d.p.press("talk", place("den").hex())
+            "Grace" => d.p.press("talk", card("Grace").id.hex())
+            // A paired device cannot change rooms.
+            "rights" => d.p.s.linked = !d.p.s.linked
+            "draw" => d.draw()
+            "press" => {
+                if d.broken == "room on screen" { d.p.t.show(d.p.s.conversation(1), .None, 0, { _ => 0 }) }
+                let linked = d.p.s.linked
+                if d.broken == "old rights" { d.p.s.linked = false }
+                d.p.press("chat-do", "members\u{1f}")
+                if d.broken == "any room" && d.p.t.editor is .Room(r) { d.p.t.editor = .Room(RoomEditor { room: place("lab").hex(), ..r.clone() }) }
+                d.p.s.linked = linked
+            }
+            _ => d.p.press("chat-close")
+        }
+    }
+    fn observe(d: Self) -> Reach {
+        let editor: Option<(Talked, bool)> = .None
+        if d.p.t.editor is .Room(r) { editor = .Some((if r.room == place("lab").hex() { .Lab } else if r.room == place("den").hex() { .Den } else { .General }, (r.ticks & 4) != 0)) }
+        Reach { now: d.now(), drawn: d.drawn, editor }
+    }
+}
+
+/// Two private rooms: Grace and Dee are in the lab, and only Grace in the den.
+fn two_rooms(who: str) -> ChatPage fails { arterial.port.Unavailable, std.Malformed } {
+    let p = ChatPage.open(who)?
+    let .Some(c) = std.mem.replace(mut p.s.client, .None) else { assert false; return p }
+    if c.board is .Some(b) {
+        let board = b.clone()
+        board.rooms[1].epochs = [7]
+        board.rooms.push(arterial.Room { id: place("den"), name: "den", private_room: true, epochs: [3] })
+        c.board = .Some(board)
+    }
+    p.s.client = .Some(c)
+    p
+}
+
+test "Members opens the editor of the private room that was drawn, and only for somebody who still manages it" {
+    let spec = verify.spec<Membering, Reach, str>(Membering {})
+    let space = spec.explore(.{ name: "members", deadlock: true })
+    let d = Doorway { first: two_rooms("Ada")?, p: two_rooms("Ada")?, drawn: Offered { at: .General, manages: true }, broken: "" }
+    spec.try_conform(space, mut d, .{ name: "members" }).assert_proved()
+    for fault in ["room on screen", "old rights", "any room"] {
+        d.broken = fault.clone()
+        verify.breaks(fault, spec.try_conform(space, mut d, .{ name: "members" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "the Members button is there in private rooms for who manages them, and a room that is gone opens nothing" {
+    let g = Glass.open(two_rooms("Ada")?, 900.0, 640.0)
+    for (name, there) in [("Room general", false), ("Private room lab", true), ("Private room den", true), ("Grace", false)] {
+        assert g.press(name) && g.has("Members") == there
+    }
+    let m = Glass.open(two_rooms("Grace")?, 900.0, 640.0)
+    assert m.press("Private room lab") && !m.has("Members")
+    m.p.press("chat-do", "members\u{1f}")
+    assert m.p.t.editor is .Closed
+    // An admin whom the creator appointed manages rooms too.
+    m.p.s.admins = [card("Grace").id]
+    m.look()
+    assert m.has("Members") && m.press("Members") && m.says("Manage room members")
+    let p = two_rooms("Ada")?
+    p.press("talk", place("den").hex())
+    p.t.show(p.s.conversation(1), .None, 0, { _ => 0 })
+    if p.s.client is .Some(c) && c.board is .Some(b) {
+        let (client, board) = (c.clone(), b.clone())
+        board.rooms.retain({ r => r.name != "den" })
+        client.board = .Some(board)
+        p.s.client = .Some(client)
+    }
+    p.press("chat-do", "members\u{1f}")
+    assert p.t.editor is .Closed
+}

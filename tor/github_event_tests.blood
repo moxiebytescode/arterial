@@ -1,0 +1,49 @@
+namespace tor
+
+/// One active exit stream, one peer stream, one hosted service with the
+/// same numeric address as the exit. Only exit traffic belongs to TLS.
+@derive(Copy, Eq, Show)
+enum Channel { Open, Payload, End, Lost, Credit, Peer, Address, Link, Cancelled }
+
+@derive(Copy)
+struct Isolation {}
+
+impl verify.Named<Channel> for Isolation { fn action_name(_m: Self, a: Channel) -> str { "$a" } }
+impl verify.Model<bool, Channel> for Isolation {
+    fn init(_m: Self, mut out: Vec<bool>) { out.push(false) }
+    fn actions(_m: Self, _s: bool, mut out: Vec<Channel>) {
+        for a in [Channel.Open, .Payload, .End, .Lost, .Credit, .Peer, .Address, .Link, .Cancelled] { out.push(a) }
+    }
+    fn step(_m: Self, _s: bool, a: Channel) -> Option<bool> {
+        .Some(a is .Open | .Payload | .End | .Lost | .Credit)
+    }
+}
+
+struct Dispatch { routed: bool = false, confuse: bool = false }
+impl verify.Sut<bool, Channel> for Dispatch {
+    fn reset(mut d: Self) { d.routed = false }
+    fn apply(mut d: Self, a: Channel) fails { verify.Refused } {
+        let event: Event = match a {
+            .Open => .Connected(7)
+            .Payload | .Cancelled => .Data { conn: 7, bytes: [1] }
+            .End => .Closed(7)
+            .Lost => .Failed { conn: 7, why: "" }
+            .Credit => .Pending { conn: 7, bytes: 2, given: 3 }
+            .Peer => .Data { conn: 8, bytes: [2] }
+            .Address => .Found { address: 7, found: true }
+            .Link => .Failed { conn: 0, why: "" }
+        }
+        d.routed = event.on_github_stream(if a is .Cancelled | .Link { 0 } else { 7 }) || (d.confuse && a is .Address)
+    }
+    fn observe(d: Self) -> bool { d.routed }
+}
+
+test "only live GitHub exit traffic reaches the TLS exchange" {
+    let spec = verify.spec<Isolation, bool, Channel>(Isolation {})
+    let space = spec.explore(.{ name: "exit isolation", deadlock: true })
+    assert space.generated_edges() == 18
+    let s = Dispatch {}
+    spec.try_conform(space, mut s, .{ name: "dispatch" }).assert_proved()
+    s.confuse = true
+    verify.breaks("mistook an address for a stream", spec.try_conform(space, mut s, .{ name: "dispatch" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}

@@ -1,0 +1,58 @@
+namespace arterial.native
+
+/// Every signature holds. Only the sizes are those of the real provider.
+priv layer DeskKeys(): arterial.mailbox.Quantum {
+    fn public_key(seed: [u8]) -> Option<Vec<u8>> { .Some(Vec.filled<u8>(1952, seed[0])) }
+    fn sign(seed: [u8], message: [u8], coins: [u8]) -> Option<Vec<u8>> { .Some(Vec.filled<u8>(3309, 1)) }
+    fn verifies(key: [u8], message: [u8], signature: [u8]) -> bool { true }
+    fn kem_key(secret: [u8]) -> Option<Vec<u8>> { .Some(Vec.filled<u8>(1184, secret[0])) }
+    fn encap(key: [u8], coins: [u8]) -> Option<(Vec<u8>, Vec<u8>)> { .Some((Vec.filled<u8>(1088, 1), Vec.filled<u8>(32, 2))) }
+    fn decap(secret: [u8], ciphertext: [u8]) -> Option<Vec<u8>> { .Some(Vec.filled<u8>(32, 2)) }
+}
+priv layer DeskDraws(count: u64): arterial.port.Entropy {
+    fn key() -> arterial.Key {
+        let n = std.hot.with_box_mut<u64, u64>(count, { mut c => c += 1; c })
+        arterial.Key { raw: std.crypto.sha256(std.bytes.of_str("$n")) }
+    }
+}
+
+priv fn desk_profile() -> Vec<u8> {
+    let count = std.hot.box_new<u64>(0)
+    let made = provide { DeskKeys(), DeskDraws(count) } { (try arterial.mailbox.found("The Lab", "Ada", [])).ok() }
+    let _ = std.hot.box_into_inner<u64>(count)
+    if made is .Some(c) { c.member.for_device() ?? [] } else { [] }
+}
+priv fn GateDesk.asks(mut d: GateDesk, order: GateOrder) -> Option<GateNews> { provide { DeskKeys() } { d.answer(order, [], Vec.filled<u8>(32, 4)) } }
+
+test "the code of another device opens with its key only, and is forgotten with it" {
+    let profile = desk_profile()
+    assert !profile.is_empty()
+    let key = Vec.filled<u8>(16, 0xab)
+    let out = std.bytes.Bytes.new()
+    assert (try std.crypto.aes_gcm_seal(key, Vec.filled<u8>(12, 6), std.bytes.of_str("art-device-1."), profile, mut out)).is_ok()
+    let sealed = Vec.filled<u8>(12, 6)
+    sealed.append_move(out.into_vec())
+    let code = "art-device-1.${std.enc.base64_str(sealed, .Standard)}"
+    let d = GateDesk {}
+    assert d.asks(.Unseal("abab")) == .Some(.Shut)
+    assert d.asks(.Inspect(code.clone())) == .Some(.Locked)
+    for wrong in ["", "abab", "zz", "00".repeat(16)] { assert d.asks(.Unseal(wrong.clone())) == .Some(.Shut) && d.device().is_empty() }
+    let typed = "abab abab-abab abab ABAB abab abab abab"
+    assert d.asks(.Unseal(typed.clone())) == .Some(.Invited(GateInvite { community: "The Lab", name: "Ada", device: true })) && d.device() == profile
+    // The code is gone, so its key opens nothing any more.
+    assert d.asks(.Unseal(typed.clone())) == .Some(.Shut) && d.device() == profile
+    // The browser hears of it too, because it may be talking to somebody.
+    assert d.asks(.Forget).is_none() && d.device().is_empty()
+    assert d.asks(.Inspect(code.clone())) == .Some(.Locked) && d.asks(.Inspect("arterial-rooms-1.x")) is .Some(.Uninvited(_)) && d.asks(.Unseal(typed.clone())) == .Some(.Shut)
+    assert d.asks(.Inspect("art-device-1.AA!")) == .Some(.Uninvited("Paste the complete encrypted device code."))
+}
+
+test "an invite is read here, and a password is drawn here" {
+    let d = GateDesk {}
+    let .Some(.Drawn(password)) = d.asks(.Draw) else { assert false; return }
+    assert password.len == 43
+    // The creator's own profile is no invite, so nobody can join as the creator.
+    let own = std.text.from_utf8_lossy(desk_profile())
+    assert d.asks(.Inspect(own)) is .Some(.Uninvited(_)) && d.asks(.Inspect("arterial-tor-1.")) is .Some(.Uninvited(_))
+    for browser in [GateOrder.Start, .Copy { text: "x", id: 1 }, .Scan, .RetryTor] { assert d.asks(browser).is_none() }
+}

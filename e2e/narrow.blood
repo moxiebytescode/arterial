@@ -1,0 +1,278 @@
+/// On a phone Chat shows the conversations or the open one, and Back leads from one to the other. A wide window shows
+/// both. A draft and a filter outlive every change of size and every way back. Then a browser notification leads to
+/// a message that the same filter hides, in a community that is not on screen, and brings Chat in front of Settings.
+/// web/notices_tests.blood holds the model of the second part.
+namespace arterial.e2e.updates
+
+/// The two in the middle are the last sizes on each side of the phone rule.
+@derive(Copy, Eq, Hash, Show)
+enum Width { Wide, Edge, Phone, Small }
+
+fn Width.size(w: Width) -> (u32, u32) {
+    match w { .Wide => (1280, 800), .Edge => (721, 800), .Phone => (720, 800), .Small => (360, 640) }
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum Step { To(Width), Back, Choose }
+
+/// `open` means that a room is chosen.
+@derive(Copy, Eq, Hash, Show)
+struct Place { width: Width, open: bool }
+
+const WIDTHS: [Width; 4] = [.Wide, .Edge, .Phone, .Small]
+
+fn moved(s: Place, a: Step) -> Option<Place> {
+    match a {
+        .To(w) => if w == s.width { .None } else { .Some(Place { width: w, open: s.open }) }
+        .Back => if s.open && (s.width is .Phone || s.width is .Small) { .Some(Place { width: s.width, open: false }) } else { .None }
+        .Choose => if s.open { .None } else { .Some(Place { width: s.width, open: true }) }
+    }
+}
+
+@derive(Copy)
+struct ChatLayout {}
+impl verify.Named<Step> for ChatLayout { fn action_name(_m: Self, a: Step) -> str { "$a" } }
+impl verify.Model<Place, Step> for ChatLayout {
+    fn init(_m: Self, mut out: Vec<Place>) { out.push(Place { width: .Wide, open: true }) }
+    fn actions(_m: Self, s: Place, mut out: Vec<Step>) {
+        for w in WIDTHS { if w != s.width { out.push(.To(w)) } }
+        for a in [Step.Back, .Choose] { if moved(s, a).is_some() { out.push(a) } }
+    }
+    fn step(_m: Self, s: Place, a: Step) -> Option<Place> { moved(s, a) }
+}
+
+/// Every change of size with a room open and without one, Back at both phone sizes, and a choice at all four.
+const TOUR: [Step; 38] = [
+    .To(.Edge), .To(.Wide), .To(.Phone), .To(.Wide), .To(.Small), .To(.Edge),
+    .To(.Phone), .To(.Edge), .To(.Small), .To(.Phone), .To(.Small), .To(.Wide),
+    .To(.Phone), .Back,
+    .To(.Wide), .To(.Phone), .To(.Edge), .To(.Phone), .To(.Small), .To(.Wide),
+    .To(.Edge), .To(.Wide), .To(.Small), .To(.Edge), .To(.Small), .To(.Phone),
+    .Choose, .To(.Small), .Back, .Choose, .Back, .To(.Wide), .Choose,
+    .To(.Phone), .Back, .To(.Edge), .Choose, .To(.Wide),
+]
+
+test "the tour of Chat takes every step between the list and the conversation" {
+    let space = verify.spec<ChatLayout, Place, Step>(ChatLayout {}).explore(.{ name: "chat layout", deadlock: true })
+    let edges: Vec<(Place, Step)> = []
+    let s = Place { width: .Wide, open: true }
+    for a in TOUR {
+        let next = moved(s, a)
+        assert next.is_some()
+        if !edges.contains((s, a)) { edges.push((s, a)) }
+        s = next ?? s
+    }
+    assert s == Place { width: .Wide, open: true }
+    assert space.states_len() == 8 && space.generated_edges() == edges.len()
+}
+
+/// What a person finds in Chat: only what is inside the window with nothing on top of it. `Chat` is its window.
+const FOUND: str = r#"(() => {
+    const seen = css => VISIBLE(document.querySelector(css));
+    const found = [];
+    if (FRONT==='Chat' && VISIBLE(document.querySelector('[data-window=Chat]') ?? document.querySelector('#desktop'))) found.push('Chat');
+    if (seen('.rooms [data-name=general]')) found.push('list');
+    if (seen('#chat')) found.push('conversation');
+    if (document.querySelector('.room-heading')?.innerText.includes('general') && seen('.room-heading')) found.push('general');
+    if (seen('#back')) found.push('back');
+    if (seen('#text') && document.querySelector('#text').value==='half a thought') found.push('draft');
+    if (seen(".view-choice [data-arg$='/links']") && document.querySelector(".view-choice [data-arg$='/links']").getAttribute('aria-pressed')==='true' &&
+        document.querySelectorAll('#thread li').length===1) found.push('filter');
+    return found.join(' ');
+})()"#
+
+fn expected(s: Place) -> str {
+    let phone = s.width is .Phone || s.width is .Small
+    if phone { return if s.open { "Chat conversation general back draft filter" } else { "Chat list" } }
+    if s.open { "Chat list conversation general draft filter" } else { "Chat list conversation" }
+}
+
+/// Where the tour first found something else than the model says.
+struct Wrong { at: Place, step: str, found: str }
+
+fn look(mut b: arterial.e2e.Browser) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.text(FOUND.replace("VISIBLE", arterial.e2e.alerts.VISIBLE).replace("FRONT", arterial.e2e.alerts.FRONT))?
+}
+
+/// Does one step and says what is there then. Back has the focus when it is pressed, and then something else that is
+/// visible must have it.
+fn walked(mut b: arterial.e2e.Browser, a: Step) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    match a {
+        .To(width) => { let (w, h) = width.size(); b.resize(w, h)? }
+        .Back => {
+            let _ = b.eval("document.querySelector('#back')?.focus(); 0")?
+            b.click("#back")?
+            b.idle(50)?
+            if !(b.eval("document.activeElement!==document.body && document.activeElement.checkVisibility({visibilityProperty:true})")?.as_bool() ?? false) { return "${look(mut b)?}, no focus" }
+        }
+        .Choose => b.click(".rooms [data-name=general]")?
+    }
+    look(mut b)?
+}
+
+/// Takes the tour while the page has `css` too. #general is open in a wide window with a draft and the filter.
+fn tour(mut b: arterial.e2e.Browser, css: str) -> Option<Wrong> needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.foreground()?
+    let s = Place { width: .Wide, open: true }
+    let (w, h) = s.width.size()
+    b.resize(w, h)?
+    arterial.e2e.alerts.style(mut b, css)?
+    let found = look(mut b)?
+    if found != expected(s) { return .Some(Wrong { at: s, step: "", found }) }
+    for a in TOUR {
+        s = moved(s, a) ?? fail arterial.e2e.Problem { what: "Chat has no step $a" }
+        found = walked(mut b, a)?
+        if found != expected(s) { return .Some(Wrong { at: s, step: "$a", found }) }
+    }
+    .None
+}
+
+/// Faults of the stylesheet, the step of the tour that shows each, and what is left to find then.
+const LAYOUT_FAULTS: [(str, str, Step, str); 4] = [
+    ("both panes hidden", "@media (max-width: 720px) { #people, #chat { display: none !important; } }", .To(.Phone), "Chat")
+    ("the phone rule one pixel too wide", "@media (max-width: 721px) { main:has(.picked) #people { display: none; } }", .To(.Edge), "Chat conversation general draft filter")
+    ("no way back", "#back { display: none !important; }", .To(.Phone), "Chat conversation general draft filter")
+    ("nowhere for the focus", "@media (max-width: 720px) { #titlebar { visibility: hidden; } }", .Back, "Chat list, no focus")
+]
+
+/// The tour must stop at the step and with the finding that belong to the fault. Then the same place, at the same
+/// size, is right without the fault, wrong with it and right again.
+fn layout_faults(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    for (name, css, step, left) in LAYOUT_FAULTS {
+        let .Some(w) = tour(mut b, css)? else { fail arterial.e2e.Problem { what: "the tour missed $name" } }
+        if w.step != "$step" || w.found != left { fail arterial.e2e.Problem { what: "$name: expected '$left' after $step, found '${w.found}' after ${w.step}" } }
+        for (now, want) in [("", expected(w.at)), (css.clone(), left.clone()), ("", expected(w.at))] {
+            arterial.e2e.alerts.style(mut b, now)?
+            // What Back did to the focus shows only when it is pressed.
+            if step is .Back { let _ = walked(mut b, .Choose)? }
+            let found = if step is .Back { walked(mut b, .Back)? } else { look(mut b)? }
+            if found != want { fail arterial.e2e.Problem { what: "$name, ${if now.is_empty() { "without" } else { "with" }} the fault at the same size: expected '$want', found '$found'" } }
+        }
+        if !w.at.open { let _ = walked(mut b, .Choose)? }
+    }
+    b.resize(1280, 800)?
+}
+
+/// Where a notification led: the community on screen, and what of its room #general a person finds.
+fn arrived(words: str) -> str {
+    r#"(() => {
+        const found = [document.querySelector('[data-testid=join-status]').textContent];
+        if (FRONT==='Chat') found.push('Chat');
+        if (document.querySelector('.room-heading')?.innerText.includes('general')) found.push('general');
+        if (VISIBLE(LINE)) found.push('message');
+        for (const el of document.querySelectorAll('.view-choice [aria-pressed=true]')) found.push(el.dataset.arg.split('/').at(-1));
+        if (document.querySelector('#text')?.value==='half a thought') found.push('draft');
+        if (document.activeElement.id==='text') found.push('field');
+        return found.join(' ');
+    })()"#.replace("LINE", arterial.e2e.alerts.line(words)).replace("VISIBLE", arterial.e2e.alerts.VISIBLE).replace("FRONT", arterial.e2e.alerts.FRONT)
+}
+const SHOWN: str = "Club Chat general message all draft field"
+
+/// Ada turns notifications on in Club, whose #general shows only links.
+fn listens(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.eval(arterial.e2e.alerts.BROWSER)?
+    settings(mut b)?
+    b.click("#outside")?
+    b.wait_for("notifications of Club", "document.querySelector('#outside').textContent.startsWith('Turn off')")?
+}
+
+/// Settings covers Chat in Club, and Ada reads Lab. A message without a link comes to Club, and she chooses its
+/// notification, which is number `n`. Returns what she finds.
+fn hidden_notice(mut b: arterial.e2e.Browser, tabs: arterial.e2e.communities.Tabs, width: Width, n: u64) -> str
+    needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let words = "Grace tells Ada $n"
+    let (w, h) = width.size()
+    b.foreground()?
+    b.resize(w, h)?
+    b.click("#nav-chat")?
+    b.click(".view-choice [data-arg$='/links']")?
+    settings(mut b)?
+    arterial.e2e.communities.show(mut b, "Lab")?
+    b.click("#nav-chat")?
+    b.click(".rooms [data-name=general]")?
+    let _ = b.eval(arterial.e2e.alerts.LEAVE)?
+    arterial.e2e.communities.sends(mut b, tabs.club, words, "", "")?
+    b.switch_tab(tabs.ada)
+    b.foreground()?
+    b.wait_for("a notification while Lab is on screen", "made.length===${n + 1} && !made[$n].closed && document.querySelector('[data-testid=join-status]').textContent==='Lab' && !document.querySelector('#thread').innerText.includes('$words')")?
+    let _ = b.eval("made[$n].onclick(new Event('click',{cancelable:true})); 0")?
+    // Both the page and its broken copy get this far. What they show is read once, not waited for.
+    b.wait_for("its room in Club", "here && made[$n].closed && document.querySelector('[data-testid=join-status]').textContent==='Club' && document.activeElement.id==='text'")?
+    b.idle(300)?
+    b.text(arrived(words))?
+}
+
+/// Presses `css` where a notification just led, and says what is there then.
+fn then(mut b: arterial.e2e.Browser, css: str, n: u64) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.click(css)?
+    b.idle(300)?
+    b.text(arrived("Grace tells Ada $n"))?
+}
+
+fn same(what: str, found: str, want: str) fails { arterial.e2e.Problem } {
+    if found != want { fail arterial.e2e.Problem { what: "$what: expected '$want', found '$found'" } }
+}
+
+/// Ada has Lab and Club in release 3 of the page at `url`. In Club she reads only links and has begun a message.
+fn begun(mut b: arterial.e2e.Browser, dir: str, url: str) -> arterial.e2e.communities.Tabs
+    needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    offer(dir, "three")?
+    let tabs = arterial.e2e.communities.two(mut b, url, url)?
+    settings(mut b)?
+    b.wait_for("release 3", "$NOW===3", 12_000)?
+    arterial.e2e.communities.sends(mut b, tabs.club, "nothing to follow", "", "")?
+    arterial.e2e.communities.sends(mut b, tabs.club, "see https://example.org/", "", "")?
+    b.switch_tab(tabs.ada)
+    chat(mut b)?
+    b.wait_for("both messages", "document.querySelectorAll('#thread li').length===2")?
+    b.click(".view-choice [data-arg$='/links']")?
+    b.wait_for("only the link", "document.querySelectorAll('#thread li').length===1 && !document.querySelector('#thread').innerText.includes('nothing to follow')")?
+    b.type_into("#text", "half a thought")?
+    tabs
+}
+
+/// Each size at which a notification is chosen.
+const NOTICE_SIZES: [Width; 2] = [.Wide, .Small]
+
+fn chat_on_phones(mut b: arterial.e2e.Browser, source: str, dir: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    let tabs = begun(mut b, dir, "${SITE}kept.html")?
+    if tour(mut b, "")? is .Some(w) { fail arterial.e2e.Problem { what: "Chat after '${w.step}': expected '${expected(w.at)}', found '${w.found}'" } }
+    layout_faults(mut b)?
+    std.sys.Stdio.eprintln("ok   Chat keeps a draft, a filter and the focus over Back and every change between 1280, 721, 720 and 360 pixels, and the same tour catches four broken layouts")
+    listens(mut b)?
+    for n in 0..NOTICE_SIZES.len() {
+        let size = NOTICE_SIZES[n]
+        same("a notification at $size", hidden_notice(mut b, tabs, size, n)?, SHOWN)?
+        // The room is as it was, but Settings lies over it.
+        same("Settings over Chat at $size", then(mut b, "#nav-Settings", n)?, "Club general all draft")?
+        same("Chat in front again at $size", then(mut b, "#nav-chat", n)?, "Club Chat general message all draft")?
+        // Its title alone does not count. Here Chat has the focus, and something else lies over it.
+        arterial.e2e.alerts.style(mut b, "body::after { content: ''; position: fixed; inset: 0; z-index: 99; }")?
+        same("Chat under something else at $size", b.text(arrived("Grace tells Ada $n"))?, "Club Chat general all draft")?
+        arterial.e2e.alerts.style(mut b, "")?
+        same("Chat uncovered at $size", b.text(arrived("Grace tells Ada $n"))?, "Club Chat general message all draft")?
+    }
+    std.sys.Stdio.eprintln("ok   a browser notification shows its message in another community, in front of Settings, although a filter hid it, and keeps the draft, at 1280 and 360 pixels")
+
+    let broken = arterial.e2e.rules.swap(edited(source)?, "  keepDrafts(el);\n  const thread =", "  const thread =")?
+    std.sys.Fs.write("$dir/forgets.html", std.bytes.of_str(broken))?
+    let _ = begun(mut b, dir, "${SITE}forgets.html")?
+    let .Some(lost) = tour(mut b, "")? else { fail arterial.e2e.Problem { what: "the tour missed a copy that forgets drafts" } }
+    same("the copy that forgets drafts, after ${lost.step}", lost.found, "Chat conversation general back filter")?
+    same("where it forgets", lost.step, "${Step.Choose}")?
+
+    // This copy does not hear that a notification led to a conversation.
+    let deaf = arterial.e2e.rules.swap(edited(source)?, "    act(\"alert-open\",id);\n", "    window.deaf = true; act(\"alert-open\",id); window.deaf = false;\n")?
+    deaf = arterial.e2e.rules.swap(deaf, "host_view_act: (slot, at, arg, n) => ", "host_view_act: (slot, at, arg, n) => window.deaf ? 1 : ")?
+    std.sys.Fs.write("$dir/deaf.html", std.bytes.of_str(deaf))?
+    tabs = begun(mut b, dir, "${SITE}deaf.html")?
+    listens(mut b)?
+    for n in 0..NOTICE_SIZES.len() {
+        let size = NOTICE_SIZES[n]
+        same("the copy that keeps the filter, at $size", hidden_notice(mut b, tabs, size, n)?, "Club Chat general links draft field")?
+        // The message did come. Only the filter hid it.
+        same("without the filter at $size", then(mut b, ".view-choice [data-arg$='/all']", n)?, "Club Chat general message all draft field")?
+    }
+    std.sys.Stdio.eprintln("ok   a copy that forgets a draft on the way back is caught, and one that keeps a filter over a notification is caught at both sizes")
+}

@@ -1,0 +1,60 @@
+/// A page has one script, with its hash in the policy, and may fetch nothing. So each upstream module becomes a scope of
+/// its own in that script, and the few lines that load files or belong to another page are replaced.
+namespace arterial.native.adapter
+
+/// Text that has to be in `module` exactly once. A new version of `ui.web` that says it another way stops the build.
+pub struct Change { pub module: str, pub old: str, pub new: str }
+
+@derive(Eq)
+pub struct Misfit { pub why: str }
+
+pub fn change(module: str, source: str, changes: [Change]) -> str fails { Misfit } {
+    let text = source.clone()
+    for c in changes {
+        if c.module != module { continue }
+        let parts = text.split(c.old)
+        if parts.len() != 2 { fail Misfit { why: "$module has ${parts.len() - 1} of: ${c.old}" } }
+        text = "${parts[0]}${c.new}${parts[1]}"
+    }
+    text
+}
+
+priv fn word(text: str) -> str {
+    let end = 0u64
+    while end < text.len() && !" (={'./;".contains(text[end..end + 1]) { end += 1 }
+    text[..end].clone()
+}
+
+/// The module as `const native_NAME = (() => { … return { … }; })();`, for scripts after it.
+pub fn enclose(module: str, source: str) -> str fails { Misfit } {
+    let out: Vec<str> = ["const native_$module = (() => {"]
+    let given: Vec<str> = []
+    // The names of an import that has not reached its `from` yet.
+    let taking: Option<str> = .None
+    for line in source.lines() {
+        if taking is .Some(_) || line.starts_with("import ") {
+            let whole = "${taking ?? ""}$line "
+            if !line.contains(" from './") { taking = .Some(whole); continue }
+            taking = .None
+            let at = (try whole.find(" from './")).ok() ?? fail Misfit { why: "$module: $whole" }
+            let names = whole["import ".len()..at].clone()
+            if names.contains(" as ") || !names.starts_with("{") { fail Misfit { why: "$module: $whole" } }
+            out.push("const $names = native_${word(whole[at + " from './".len()..])};")
+            continue
+        }
+        if !line.starts_with("export ") { out.push(line.clone()); continue }
+        let rest = line["export ".len()..]
+        if rest.starts_with("{") && rest.ends_with("}") && !rest.contains(" as ") {
+            given.push(rest[1..rest.len() - 1].trim().clone())
+            continue
+        }
+        let kind = ["const ", "function ", "async function "].to_vec().find({ k => rest.starts_with(k) })
+        let .Some(k) = kind else { fail Misfit { why: "$module: $line" } }
+        given.push(word(rest[k.len()..]))
+        out.push(rest.clone())
+    }
+    if taking is .Some(half) { fail Misfit { why: "$module: $half" } }
+    out.push("return {${std.text.join(given, ", ")}};")
+    out.push("})();")
+    "${std.text.join(out, "\n")}\n"
+}

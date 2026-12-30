@@ -1,0 +1,379 @@
+/// Connections: how this community's tabs reach each other, and direct connections that the person allows. A Tor
+/// community uses Tor for everything, so nothing here can share an address of its members.
+namespace arterial.native
+
+@derive(bind.Pack)
+pub struct Links {
+    /// A new one after each disconnect.
+    pub run: u32 = 0
+    /// Both last until the page closes. Only the person ticks them, here or when they had a member remembered.
+    pub consent: bool = false
+    pub internet: bool = false
+    pub incoming: str = ""
+    pub outgoing: str = ""
+    pub said: str = ""
+    pub partner: u32 = 0
+    /// Members whose device this one tries to reach, and those that it reached, by number.
+    pub trying: Vec<u32> = []
+    pub active: Vec<u32> = []
+    /// Direct connections, also those made by hand.
+    pub open: u32 = 0
+    /// 0 none, 1 through a helper, 2 as a helper.
+    pub relay: u32 = 0
+    pub forwarded: u32 = 0
+    /// The member that this browser reconnects to, or 0. The page saves it with the member's key.
+    pub remembered: u32 = 0
+    /// How often that failed in a row, and when it last did.
+    pub tries: u32 = 0
+    pub failed: Moment = Moment {}
+    pub lines: str = ""
+    pub lines_said: str = ""
+    /// Public listings that the person added, by key.
+    pub listed: Vec<Listed> = []
+    /// The part of the panel that is open.
+    pub part: str = ""
+    /// About the text to copy in that part, and the copy whose answer this waits for, or 0.
+    pub copied: str = ""
+    pub copying: u32 = 0
+}
+
+/// Another text is on screen, or none.
+fn Links.drop_copy(mut l: Links) { l.copied = ""; l.copying = 0 }
+
+@derive(Eq, bind.Pack)
+pub struct Listed { pub key: str, pub name: str }
+
+fn Dialogs.ask_link(mut d: Dialogs, act: str, slot: u32 = 0, text: str = "", on: bool = false) {
+    if d.links.run == 0 { d.links.run = d.new_run() }
+    d.ask(DialogOrder { act: act.clone(), run: d.links.run, slot, text: text.clone(), on })
+}
+
+/// Ends every direct connection and takes both ticks away. The next one is another attempt.
+/// Only a lock lets the page keep the member to reconnect to.
+fn Dialogs.end_links(mut d: Dialogs, keep: bool) {
+    if keep && !d.links.consent { return }
+    d.ask_link("link-end", 0, "", keep)
+    let l = std.mem.replace(mut d.links, Links {})
+    d.links = Links {
+        run: d.new_run(), said: "Disconnected.", partner: l.partner, remembered: if keep { l.remembered } else { 0 }
+        lines: l.lines, lines_said: l.lines_said, listed: l.listed, part: l.part
+    }
+}
+
+/// The community leaves the screen. Attempts and the relay end, and connections stay.
+fn Dialogs.pause_links(mut d: Dialogs) {
+    if d.links.trying.len() > 0 || d.links.relay != 0 { d.ask_link("link-pause") }
+    d.links.trying = []
+    d.links.relay = 0
+}
+
+/// Another member count can make a choice wrong.
+fn Dialogs.check_links(mut d: Dialogs) {
+    let own = d.place.slot
+    if d.links.partner == 0 || d.links.partner == own || d.links.partner.to_u64() > d.place.names.len() { d.links.partner = if own == 1 { 2 } else { 1 } }
+}
+
+/// Connects to member `slot` through the page's introducer. The button's own words ask for both consents.
+fn Dialogs.dial(mut d: Dialogs, slot: u32) {
+    if d.place.onion || d.place.introducing.by.is_empty() { return }
+    d.links.consent = true
+    d.links.internet = true
+    d.reach(slot, false)
+}
+
+/// `again` lets the page check that the member still has the key that it saved.
+fn Dialogs.reach(mut d: Dialogs, slot: u32, again: bool) {
+    let role = arterial.web.introduction(d.place.slot, slot, d.place.names.len().to_u32(), !d.place.onion, d.links.consent && d.links.internet, d.shown)
+    if role == 0 || d.place.introducing.by.is_empty() { d.links.said = "Choose a member and allow both direct and internet connections."; return }
+    if d.links.active.contains(slot) { return }
+    if d.links.trying.contains(slot) { d.links.said = "Already waiting for this member."; return }
+    d.links.trying.push(slot)
+    d.links.said = "Waiting for the other member to connect…"
+    d.ask_link("link-reach", slot, "", again)
+}
+
+/// Dials the remembered member, and after a failure again a few times, always later.
+fn Dialogs.reconnect(mut d: Dialogs) {
+    let other = d.links.remembered
+    if d.place.onion || other == 0 || d.place.introducing.by.is_empty() { return }
+    let wait = arterial.web.reconnect_delay(d.shown, true, true, d.links.active.contains(other) || d.links.trying.contains(other), d.links.tries)
+    if wait == 0 || (d.links.tries > 0 && d.now.since(d.links.failed) < wait) { return }
+    d.links.consent = true
+    d.links.internet = true
+    d.reach(other, true)
+}
+
+fn Dialogs.missed(mut d: Dialogs, slot: u32) {
+    if slot != d.links.remembered { return }
+    d.links.tries += 1
+    d.links.failed = d.now
+}
+
+fn Dialogs.links_act(mut d: Dialogs, what: str, arg: str) {
+    if !(d.page is .Links) { return }
+    if d.links.run == 0 { d.links.run = d.new_run() }
+    let on = arg == "true"
+    match what {
+        "link-part" => { d.links.part = if d.links.part == arg { "" } else { arg.clone() }; d.links.drop_copy(); return }
+        "link-devices" => { d.open_devices(); return }
+        "link-copy-listing" => { if !d.place.listing.is_empty() { let text = d.place.listing.clone(); let run = d.to_clipboard("listing", text); d.links.copying = run }; return }
+        "link-copy-ticket" => { if !d.place.onion && d.place.owner { let text = d.place.ticket.clone(); let run = d.to_clipboard("ticket", text); d.links.copying = run }; return }
+        "link-lines" => { d.links.lines = arg.clone(); d.links.lines_said = ""; return }
+        "link-import" => { d.import_listings(); return }
+        "link-forget-listing" => {
+            if d.links.listed.any({ x => x.key == arg }) {
+                d.links.listed.retain({ x => x.key != arg }); d.links.lines_said = ""
+                d.ask(DialogOrder { act: "listing-forget", run: d.links.run, name: arg.clone() })
+            }
+            return
+        }
+        _ => {}
+    }
+    // From here on everything is about addresses that a Tor community never shares.
+    if d.place.onion { return }
+    let l = d.links.clone()
+    match what {
+        "link-consent" => if on { d.links.consent = true; d.links.said = "" } else { d.end_links(false) }
+        "link-internet" => if on { d.links.internet = true } else { d.end_links(false) }
+        "link-partner" => { let slot = (try std.text.parse_u64(arg)).ok() ?? 0; if slot > 0 && slot <= d.place.names.len() && slot != d.place.slot.to_u64() { d.links.partner = slot.to_u32() } }
+        "link-find" => d.reach(l.partner, false)
+        "link-remember" => if l.active.contains(l.partner) && l.consent && l.internet { d.ask_link("link-remember", l.partner) }
+        "link-forget" => { d.links.trying.retain({ s => s != l.remembered }); d.links.remembered = 0; d.links.tries = 0; d.ask_link("link-forget", l.remembered) }
+        "link-incoming" => d.links.incoming = arg.clone()
+        "link-offer" | "link-apply" => {
+            let route = arterial.web.pair_route(!d.place.onion, l.consent, l.internet, true)
+            if route == 0 { d.links.said = "Confirm address sharing first."; return }
+            if what == "link-apply" && l.incoming.trim().is_empty() { d.links.said = "Paste their offer or answer first."; return }
+            d.links.outgoing = ""; d.links.said = ""
+            d.links.drop_copy()
+            d.ask_link(what, route, if what == "link-apply" { l.incoming.trim() } else { "" })
+        }
+        "link-copy" => if !l.outgoing.is_empty() { let run = d.to_clipboard("outgoing", l.outgoing); d.links.copying = run }
+        "link-use" | "link-run" => {
+            let mode: u32 = if what == "link-use" { 1 } else { 2 }
+            if l.consent && l.relay == 0 && l.open == mode { d.links.relay = mode; d.links.forwarded = 0; d.ask_link("link-relay", mode) }
+        }
+        "link-stop" => if l.relay != 0 { d.links.relay = 0; d.ask_link("link-relay") }
+        "link-end" => d.end_links(false)
+        _ => {}
+    }
+}
+
+/// Blood reads each listing and checks its signature. Only those that hold are kept.
+fn Dialogs.import_listings(mut d: Dialogs) {
+    let tokens: Vec<str> = []
+    for word in d.links.lines.replace("\n", " ").split(" ") { if !word.trim().is_empty() { tokens.push(word.trim()) } }
+    if tokens.len() > 32 { d.links.lines_said = "Add up to 32 listings at a time."; return }
+    let rejected = ""
+    let added: u64 = 0
+    for token in tokens {
+        let .Some(listing) = (try arterial.mailbox.Listing.read(token)).ok() else {
+            rejected.push(if rejected.is_empty() { token } else { " $token" })
+            continue
+        }
+        let key = std.enc.hex_str(listing.workspace.raw)
+        d.links.listed.retain({ x => x.key != key })
+        d.links.listed.push(Listed { key: key.clone(), name: listing.name.clone() })
+        d.ask(DialogOrder { act: "listing-save", run: d.links.run, name: key, text: token.clone() })
+        added += 1
+    }
+    let said = if !rejected.is_empty() { "$added verified. Check the remaining lines." } else if added == 0 { "Paste a listing first." }
+        else if added == 1 { "1 listing verified." } else { "$added listings verified." }
+    d.links.lines = rejected
+    d.links.lines_said = said
+}
+
+fn Dialogs.links_news(mut d: Dialogs, news: DialogNews) {
+    if news.run == 0 { return }
+    // For as long as the community is open.
+    if news.run == d.watch {
+        match news.what {
+            // Saved listings are read again each time.
+            "listing" => if (try arterial.mailbox.Listing.read(news.text)).ok() is .Some(listing) {
+                let key = std.enc.hex_str(listing.workspace.raw)
+                if !d.links.listed.any({ x => x.key == key }) { d.links.listed.push(Listed { key: key.clone(), name: listing.name.clone() }) }
+            }
+            "link-remembered" => if !d.place.onion { d.links.remembered = news.slot; d.links.tries = 0; d.reconnect() }
+            // At the gate the person chose to join and connect to this member, under words that say what is shared.
+            "link-dial" => d.dial(news.slot)
+            _ => {}
+        }
+        return
+    }
+    if news.what == "copied" {
+        if news.run != d.links.copying { return }
+        d.links.copying = 0
+        d.links.copied = if news.on { "Copied." } else { "Select the text and copy it." }
+        return
+    }
+    if news.run != d.links.run { return }
+    match news.what {
+        // The member has another key now.
+        "link-remembered" => { d.links.remembered = news.slot; d.links.tries = 0 }
+        _ => {}
+    }
+    if !d.links.consent { return }
+    match news.what {
+        "link-said" => d.links.said = news.text.clone()
+        "link-mine" => { d.links.outgoing = news.text.clone(); d.links.drop_copy() }
+        "link-applied" => d.links.incoming = ""
+        "link-failed" => if d.links.trying.contains(news.slot) {
+            d.links.trying.retain({ s => s != news.slot })
+            d.links.said = if news.text.is_empty() { "Could not connect. Retry or exchange codes manually." } else { news.text.clone() }
+            d.missed(news.slot)
+        }
+        "link-active" => {
+            let was = d.links.active.contains(news.slot)
+            d.links.active.retain({ s => s != news.slot })
+            if news.on { d.links.trying.retain({ s => s != news.slot }); d.links.active.push(news.slot); if news.slot == d.links.remembered { d.links.tries = 0 } }
+            else if was { d.missed(news.slot) }
+        }
+        // Any change to the set of connections ends the relay.
+        "link-open" => {
+            if d.links.open != news.slot { d.links.relay = 0 }
+            d.links.open = news.slot
+            d.links.said = "${news.slot} direct connection${if news.slot == 1 { "" } else { "s" }}"
+        }
+        "link-forwarded" => d.links.forwarded = news.slot
+        _ => {}
+    }
+}
+
+/// Keep the dialog's focus boundary and stable control paths. Only the body scrolls.
+priv fn links_panel(mut v: ui.View<Msg>, touch: bool, body: |mut ui.View<Msg>, f32| -> ()) {
+    let vp = v.vp()
+    let r = connection_place(vp, vp.w <= 720.0 || touch && vp.h <= 500.0, BAR)
+    let side: f32 = if for_finger(v, touch) { arterial.native.look.FINGER } else { 34.0 }
+    let header = side + 8.0
+    let panel = v.style(ui.Style { overlay: true, blocks_input: true, ..arterial.native.look.raised() })
+    let veil = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.stack("links", ui.Box { w: .Fill, h: .Fill, style: veil }) { mut v =>
+        // Keep the desktop covered through pointer-up so focus returns after the whole press.
+        v.rect("beside", ui.Box { w: .Fill, h: .Fill })
+        v.on_input { move e => match e.kind {
+            .Down { button: _, clicks: _ } => .Take
+            .Up { button: _ } => .Send(dialog_act("${DIALOG}close"))
+            _ => .Pass
+        } }
+        v.decorative()
+        v.col("place", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.col("panel", ui.Box { style: panel, w: .Fixed { pt: r.w }, h: .Hug, max_h: r.h }) { mut v =>
+                v.describe_dialog()
+                v.describe_pane_title("Connections")
+                v.key(.Escape, ui.Mods {}, dialog_act("${DIALOG}close"))
+                v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: header }, align: .Center, gap: 8.0,
+                    pad: ui.Insets { left: 16.0, top: 4.0, right: 4.0, bottom: 4.0 } }) { mut v =>
+                    arterial.native.look.icon(mut v, "icon", .Peers, 28.0, .Ink)
+                    dialog_heading(mut v, "title", "Connections", .Heading, r.w - 64.0 - side)
+                    desk_close(mut v, "Close", side, true, dialog_act("${DIALOG}close"))
+                }
+                v.scroll("body", ui.Box { w: .Fill, h: .Hug, max_h: std.num.max<f32>(1.0, r.h - header),
+                    gap: arterial.native.look.RELATED, pad: ui.Insets { left: 16.0, top: 8.0, right: 16.0, bottom: 16.0 } }) { mut v =>
+                    body(mut v, r.w - 32.0)
+                }
+            }
+        }
+    }
+}
+
+priv fn links_view(d: Dialogs, mut v: ui.View<Msg>) {
+    let l = d.links
+    let p = d.place
+    links_panel(mut v, d.touch) { mut v, wide =>
+        let role = if p.linked { "Linked device" } else if p.owner { "Creator" } else if p.slot > 0 { "Member" } else { "Volunteer" }
+        dialog_say(mut v, "role", "${p.title} · $role", wide, .Strong)
+        dialog_say(mut v, "how", if p.onion { "This community only uses Tor. Members can join from any device that can open this page. Every open tab helps deliver. If nobody else is here, messages wait." }
+            else if p.slot > 0 && !p.rooms { "This is an earlier two-person community. Create a new community to use rooms." }
+            else { "Tabs at the same address in one browser profile connect automatically. Every member’s open tab helps deliver messages." }, wide, .Small, .Soft)
+        side_line(mut v, "line")
+        if p.linkable { dialog_press(mut v, d.touch, "device", "Link a device", .Link, "link-devices") }
+        if !p.onion && p.owner && p.names.len() > 1 {
+            links_part(mut v, d.touch, "backup", "Add a backup mailbox", l)
+            if l.part == "backup" {
+                dialog_say(mut v, "backup-how", "Share this volunteer ticket only with a trusted host. It includes the private member list.", wide, .Small, .Soft)
+                shown_code(mut v, d.touch, "ticket", "Volunteer ticket", p.ticket, wide)
+                dialog_press(mut v, d.touch, "copy-ticket", "Copy ticket", .Plain, "link-copy-ticket")
+                dialog_state(mut v, "ticket-copied", l.copied, wide)
+            }
+        }
+        links_part(mut v, d.touch, "directories", "Community directories", l)
+        if l.part == "directories" { links_directories(d, l, mut v, wide) }
+        if !p.onion {
+            links_part(mut v, d.touch, "pair", "Pair trusted devices", l)
+            if l.part == "pair" { links_direct(d, l, mut v, wide) }
+        }
+    }
+}
+
+/// A line that opens and closes a part of the panel.
+priv fn links_part(mut v: ui.View<Msg>, touch: bool, name: str, label: str, l: Links) {
+    let icon: arterial.native.look.Icon = match name { "directories" => .Directory, "backup" => .Archive, _ => .Link }
+    arterial.native.look.button(mut v, "part-$name", label, arterial.native.look.Press { role: .Quiet, fill: true, start: true,
+        icon: .Some(icon), tall: for_finger(v, touch), expandable: true, expanded: l.part == name, chosen: l.part == name }, dialog_act("${DIALOG}link-part", name))
+}
+
+priv fn links_directories(d: Dialogs, l: Links, mut v: ui.View<Msg>, wide: f32) {
+    if d.place.owner && !d.place.listing.is_empty() {
+        shown_code(mut v, d.touch, "own", "My public listing", d.place.listing, wide)
+        dialog_press(mut v, d.touch, "copy-own", "Copy listing", .Plain, "link-copy-listing")
+        dialog_state(mut v, "own-copied", l.copied, wide)
+    }
+    dialog_say(mut v, "full-key", "Compare the full key with someone you trust before joining. Ask the owner for a private invite.", wide)
+    for x in l.listed {
+        v.col("listed-${x.key}", ui.Box { gap: arterial.native.look.TIGHT }) { mut v =>
+            dialog_say(mut v, "name", x.name, wide, .Strong)
+            dialog_say(mut v, "key", x.key, wide, .Code)
+            arterial.native.look.button(mut v, "forget", "Forget", arterial.native.look.Press { role: .Quiet, tall: for_finger(v, d.touch), spoken: "Forget ${x.name}" }, dialog_act("${DIALOG}link-forget-listing", x.key))
+        }
+    }
+    dialog_entry(mut v, d.touch, "lines", "Add public listings, with a space between them", l.lines, wide, "${DIALOG}link-lines")
+    dialog_press(mut v, d.touch, "import", "Add listings", .Plain, "link-import")
+    dialog_state(mut v, "lines-said", l.lines_said, wide)
+}
+
+/// Standard only. Tor can introduce the devices, but then they connect directly and see each other's address, so
+/// nothing happens before the ticks.
+priv fn links_direct(d: Dialogs, l: Links, mut v: ui.View<Msg>, wide: f32) {
+    let intro = d.place.introducing
+    dialog_say(mut v, "shows", "A direct connection shows your network address to the other device. Pair only with people you trust. Share codes privately and keep both tabs open.", wide)
+    dialog_tick(mut v, "consent", "Allow direct connections for this session", l.consent, wide, "link-consent")
+    dialog_tick(mut v, "internet", "Try across the internet", l.internet, wide, "link-internet")
+    dialog_say(mut v, "internet-note", intro.internet, wide, .Small, .Soft)
+    if !intro.by.is_empty() && d.place.slot > 0 && d.place.rooms && d.place.names.len() > 1 {
+        dialog_say(mut v, "to", "Connect to", wide, .Small, .Soft)
+        v.col("partners", ui.Box { gap: arterial.native.look.TIGHT }) { mut v =>
+            for i in 0..d.place.names.len() {
+                let slot = i.to_u32() + 1
+                if slot != d.place.slot { dialog_option(mut v, d.touch, "p$slot", d.place.names[i], slot == l.partner, dialog_act("${DIALOG}link-partner", "$slot")) }
+            }
+        }
+        dialog_say(mut v, "automatic-note", intro.automatic, wide, .Small, .Soft)
+        dialog_press(mut v, d.touch, "find", "Connect automatically", .Stamp, "link-find")
+        dialog_say(mut v, "remember-note", intro.remember, wide, .Small, .Soft)
+        if l.active.contains(l.partner) { dialog_press(mut v, d.touch, "remember", "Remember selected member", .Plain, "link-remember") }
+        if d.links.remembered > 0 {
+            dialog_state(mut v, "remembered", "Reconnect enabled for ${d.place.name_of(d.links.remembered)}", wide)
+            dialog_press(mut v, d.touch, "forget", "Forget automatic reconnect", .Plain, "link-forget")
+        }
+    }
+    // Between the two ways to connect, so that the answer to either button is in view with it.
+    dialog_state(mut v, "said", l.said, wide)
+    dialog_say(mut v, "by-hand", "One person creates and sends an offer. The other pastes it below, chooses Apply code and sends back the answer. The first person applies that answer.", wide, .Small, .Soft)
+    dialog_press(mut v, d.touch, "offer", "Create offer", .Plain, "link-offer")
+    dialog_entry(mut v, d.touch, "incoming", "Their offer or answer", l.incoming, wide, "${DIALOG}link-incoming")
+    dialog_press(mut v, d.touch, "apply", "Apply code", .Plain, "link-apply")
+    if !l.outgoing.is_empty() {
+        shown_code(mut v, d.touch, "outgoing", "Your code. Send it privately.", l.outgoing, wide)
+        dialog_press(mut v, d.touch, "copy", "Copy my code", .Plain, "link-copy")
+        dialog_state(mut v, "copied", l.copied, wide)
+    }
+    dialog_say(mut v, "relay-how", "When two devices cannot connect directly, pair each with the same trusted helper. Both endpoints choose Use helper. The helper chooses Forward. The helper sees timing, sizes and both IPs. Chat stays encrypted. Large transfers may stall.", wide, .Small, .Soft)
+    if l.relay == 0 {
+        if l.open == 1 { dialog_press(mut v, d.touch, "use", "Use helper", .Plain, "link-use") }
+        if l.open == 2 { dialog_press(mut v, d.touch, "run", "Forward between two devices", .Plain, "link-run") }
+    } else {
+        dialog_state(mut v, "relay", if l.relay == 2 { "Forwarded ${l.forwarded} packets. The limit is 8 MiB and 256 packets each minute." } else { "Using one paired helper" }, wide)
+        dialog_press(mut v, d.touch, "stop", "Stop relay", .Plain, "link-stop")
+    }
+    if l.consent || l.open > 0 { dialog_press(mut v, d.touch, "end", "Disconnect devices", .Danger, "link-end") }
+}

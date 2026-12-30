@@ -1,0 +1,100 @@
+#!/bin/sh
+# Builds the page without a network and a preview with a made-up one on this computer, and shows that broken previews
+# are refused. It contacts nothing. The preview stays in OUT for the browser check.
+#   web/native/check-preview OUT.html
+set -eu
+cd "$(dirname "$0")/../.."
+out=${1:?names the new page}
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+fail() { echo "check-preview: $1" >&2; exit 1; }
+id=0123456789abcdef0123456789abcdef01234567
+# Synthetic 32-byte identity from tor/parser_tests.blood so a real client can start on the in-memory carrier.
+cat >"$dir/test.conf" <<END
+authority $id
+entry 127.0.0.1:9001 BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc
+bridge $id
+broker 127.0.0.1:9002
+stun 127.0.0.1:9003
+END
+sed 's/127\.0\.0\.1:9001/198.51.100.7:443/; s/^broker .*/broker https:\/\/broker.example.org\//; s/127\.0\.0\.1:9003/stun.example.org:3478/' \
+  "$dir/test.conf" >"$dir/public.conf"
+# refused WHY COMMAND...: it must fail, say why and leave no page.
+refused() {
+  why=$1; shift
+  if "$@" >"$dir/log" 2>&1; then return 1; fi
+  grep -q "$why" "$dir/log" || return 1
+  for candidate in "$dir"/new*; do
+    if [ -e "$candidate" ] || [ -L "$candidate" ]; then return 1; fi
+  done
+  return 0
+}
+
+# Exercise the opt-in preview first. Restore the ordinary build inputs below for the generation checks.
+# Only the public halves survive these pipes.
+for role in view desktop; do
+  openssl genpkey -algorithm ed25519 | openssl pkey -pubout >"$dir/$role.pub.pem"
+done
+view=$dir/view.pub.pem desktop=$dir/desktop.pub.pem
+set -- updates github "$view" desktop "$desktop"
+web/native/preview test "$@" "$dir/test.conf" "$dir/updates.html"
+refused "unexpected update" web/native/check-handoff "$dir/updates.html" "$dir/test.conf" ||
+  fail "an update preview passed as a page that never asks for updates"
+refused "unexpected update" web/native/check-handoff "$dir/updates.html" "$dir/test.conf" updates github "$desktop" desktop "$view" ||
+  fail "the preview trusted the other key for each role"
+refused "separate desktop" web/native/preview test updates github "$view" desktop "$view" "$dir/test.conf" "$dir/new.html" ||
+  fail "one key was enough for both roles"
+for edit in 's|/refs/tags/|/|' 's|img-src data:|img-src https: data:|' 's|/releases/|/other/|'; do
+  sed "$edit" "$dir/updates.html" >"$dir/broken.html"
+  refused "connect somewhere else" web/native/check-handoff "$dir/broken.html" "$dir/test.conf" "$@" ||
+    fail "a changed update policy passed"
+done
+
+# The retired operator address must never be accepted as a network or output.
+refused "expected a network" web/bundle native "$@" onion trial.onion "$dir/test.conf" "$dir/new.html" ||
+  fail "obsolete update route passed the bundle"
+refused "expected updates github" web/native/preview test "$@" onion trial.onion "$dir/test.conf" "$dir/new.html" ||
+  fail "obsolete update route passed the preview"
+refused "expected updates github" web/native/check-handoff "$dir/updates.html" "$dir/test.conf" "$@" onion trial.onion ||
+  fail "obsolete update route passed the handoff"
+
+pages=https://moxiebytescode.github.io/arterial/updates/
+web/native/preview test updates "$pages" "$view" desktop "$desktop" "$dir/test.conf" "$dir/pages.html"
+refused "unexpected update" web/native/check-handoff "$dir/pages.html" "$dir/test.conf" "$@" ||
+  fail "a Pages build passed as GitHub Releases"
+refused "expected updates" web/native/preview test updates "${pages}other/" "$view" desktop "$desktop" "$dir/test.conf" "$dir/new.html" ||
+  fail "another Pages path passed"
+
+web/native/bundle >/dev/null
+web/native/check-build
+before=$(cksum <build/native.html)
+if grep -q 'id="network"' build/native.html; then fail "the page without a network has one"; fi
+web/native/preview test "$dir/test.conf" "$out"
+[ "$(cksum <build/native.html)" = "$before" ] || fail "a preview changed the page without a network"
+
+refused "unexpected update" web/native/check-handoff "$out" "$dir/test.conf" "$@" ||
+  fail "a page without updates passed as an update preview"
+check() { web/native/check-handoff "$1" "$dir/${2:-test.conf}"; }
+refused "no Tor client" check build/native.html || fail "a page without a network passed for a preview"
+broken() { # NAME WHY SED: a copy of the preview that must be refused
+  sed "$3" "$out" >"$dir/broken.html"
+  if cmp -s "$out" "$dir/broken.html"; then fail "nothing to break: $1"; fi
+  refused "$2" check "$dir/broken.html" || fail "the preview '$1' was not refused for '$2': $(cat "$dir/log")"
+}
+broken broker "knows an online broker" 's/^const introductionBroker = "";/const introductionBroker = "wss:\/\/broker.example.org\/mqtt";/'
+broken "no network" "has no network" '/id="network"/d'
+broken "no client" "no Tor client" '/id="tor"/d'
+broken policy "connect somewhere else" 's/; connect-src /&wss:\/\/broker.example.org /'
+broken script "run another script" '/^const drawsScenes = true;$/G'
+broken drawing "may draw with WebGPU" '/^      if (!nativeLayers(/d'
+broken old "not the native page" 's/^const drawsScenes = true;/const drawsScenes = false;/'
+sed 's/9003/9004/' "$dir/test.conf" >"$dir/other.conf"
+refused "another network" check "$out" other.conf || fail "a preview with another network passed"
+
+refused "there already" web/native/preview test "$dir/test.conf" build/native.html || fail "a preview may replace the page without a network"
+[ "$(cksum <build/native.html)" = "$before" ] || fail "a refused preview changed the page without a network"
+refused "no network file online" web/native/preview online "$dir/new.html" || fail "a preview may have an online broker"
+refused "not a public network" web/native/preview "$dir/test.conf" "$dir/new.html" || fail "a page to hand out took a test network"
+refused "Only a build with the word public" web/native/preview test "$dir/public.conf" "$dir/new.html" || fail "a test took the public network"
+refused "never build for the public network" env CI=1 web/native/preview "$dir/public.conf" "$dir/new.html" || fail "CI built for the public network"
+echo "check-preview: PASS. A preview offers Standard and Tor, asks no broker, and leaves build/native.html alone."

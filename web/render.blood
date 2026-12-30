@@ -4,21 +4,28 @@ namespace arterial.web
 /// The parts of the page that repaint on their own, so a repaint never touches a half-typed
 /// message. The number is the index into `PANES` in host.js.
 @derive(Copy, Eq, Show)
-pub enum Pane { Status, Nav, People, Thread, Composer, Notice, Announce, Dock, Titlebar, Account, Asking, Bell, Alerts }
+pub enum Pane { Windows, Status, Nav, People, Thread, Composer, Notice, Announce, Inside(Program), Title(Program), Account, Asking, Bell, Alerts, Stage }
 
-pub const PANES: [Pane; 13] = [.Status, .Nav, .People, .Thread, .Composer, .Notice, .Announce, .Dock, .Titlebar, .Account, .Asking, .Bell, .Alerts]
+/// The layout comes first, so that whatever is painted after it is already where it belongs.
+pub const PANES: [Pane; 24] = [
+    .Windows, .Status, .Nav, .People, .Thread, .Composer, .Notice, .Announce, .Inside(.Directory), .Inside(.Files), .Inside(.Pulse), .Inside(.Settings)
+    .Account, .Asking, .Bell, .Alerts, .Title(.Chat), .Title(.Directory), .Title(.Files), .Title(.Pulse), .Title(.Settings)
+    .Title(.Apps), .Inside(.Apps), .Stage
+]
 
 pub fn Shell.render(s: Shell, pane: Pane) -> str {
     let m = arterial.view.Markup.new()
     match pane {
-        .Dock => dock(s, mut m)
+        .Windows => if s.is_joined() { m.raw(s.screen.style(s.front.program())) }
+        .Inside(app) => contents(s, app, mut m)
         .Status => status(s, mut m)
         .Account => account(s, mut m)
         .Asking => asking(s, mut m)
         .Bell => bell(s, mut m)
         .Alerts => drawer(s, mut m)
+        .Stage => staging(s, mut m)
         .Nav => nav(s, mut m)
-        .Titlebar => titlebar(s, mut m)
+        .Title(app) => titlebar(s, app, mut m)
         .People => people(s, mut m)
         .Composer => composer(s, mut m)
         .Notice => notice(s, mut m)
@@ -85,7 +92,7 @@ priv fn nav(s: Shell, mut m: arterial.view.Markup) {
     m.raw("<div class='launchers' data-front='$front'>")
     for (name, purpose) in [
         ("Chat", "Rooms and direct messages"), ("Directory", "Find people and list your profile"),
-        ("Files", "Organize and share files"),
+        ("Files", "Organize and share files"), ("Apps", "Write and run small Blood apps"),
         ("Settings", "Animation, browser notifications, file limit and community key"),
     ] {
         let (action, arg) = match name {
@@ -95,9 +102,13 @@ priv fn nav(s: Shell, mut m: arterial.view.Markup) {
         }
         let id = "nav-$arg"
         let current = if name == front { " aria-current='page'" } else { "" }
-        m.raw("<button id='$id' data-testid='$id' data-act='$action' data-arg='$arg' aria-description='$purpose'$current>")
+        let showing: Showing = if Program.named(name) is .Some(app) { s.screen.showing(app) } else { .Closed }
+        let (open, said) = match showing { .Closed => ("", ""), .Open => (" data-open='open'", " open"), .Minimized => (" data-open='minimized'", " minimized") }
+        m.raw("<button id='$id' data-testid='$id' data-act='$action' data-arg='$arg' aria-description='$purpose'$current$open>")
         icon(mut m, name)
-        m.raw("<span>$name</span>")
+        m.raw("<span>$name")
+        if name != front && !said.is_empty() { m.raw("<span class='sr'>,$said</span>") }
+        m.raw("</span>")
         if name == "Chat" { badge(mut m, s.waiting()) }
         m.raw("</button>")
     }
@@ -108,22 +119,33 @@ pub fn icon(mut m: arterial.view.Markup, name: str) {
     m.raw("<svg class='icon' aria-hidden='true' viewBox='0 0 64 64'><use href='#icon-$name'/></svg>")
 }
 
-priv fn titlebar(s: Shell, mut m: arterial.view.Markup) {
-    if !s.is_joined() || s.front is .Desktop { return }
-    let label = s.front.label()
-    let size = if s.desk.wide { "Restore" } else { "Maximize" }
-    m.raw("<div class='title' data-app='$label' data-wide='${s.desk.wide}'>")
+/// The window in front has the id `titlebar`, which is where the keyboard goes when an app opens. Its buttons need no
+/// name: only those of a window behind it say which app they are for.
+priv fn titlebar(s: Shell, app: Program, mut m: arterial.view.Markup) {
+    if !s.is_joined() || !(s.screen.showing(app) is .Open) { return }
+    let label = app.label()
+    let wide = s.screen.wide(app)
+    let size = if wide { "Restore" } else { "Maximize" }
+    let front = s.front.program() == .Some(app)
+    let whose = if front { "" } else { " $label" }
+    // The arrow keys act on the title, so the keyboard has to reach it wherever a window can move.
+    let free = !wide && !s.screen.phone
+    m.raw("<div class='title'${if front { " id='titlebar'" } else { "" }} tabindex='${if free { "0" } else { "-1" }}' role='group' aria-label='$label window'")
+    if free { m.raw(" data-edge='move' aria-description='Arrow keys move the window. With Shift they change its size.'") }
+    m.raw(" data-app='$label' data-wide='$wide'>")
     icon(mut m, label)
     m.raw("<strong>$label</strong>")
     m.raw("<button data-help='$label' aria-label='$label help' title='$label help'>")
     icon(mut m, "help")
     m.raw("</button>")
     for (arg, title) in [("minimize", "Minimize"), ("resize", size), ("close", "Close")] {
-        m.raw("<button data-act='window' data-arg='$arg' aria-label='$title' title='$title'>")
-        icon(mut m, arg)
+        let state = if arg == "resize" { " data-wide='$wide'" } else { "" }
+        m.raw("<button data-act='window' data-arg='$arg$whose'$state aria-label='$title$whose' title='$title'>")
+        icon(mut m, if arg == "resize" && wide { "restore" } else { arg })
         m.raw("</button>")
     }
     m.raw("</div>")
+    if free { for edge in ["n", "e", "s", "w", "ne", "se", "sw", "nw"] { m.raw("<i data-edge='$edge'></i>") } }
 }
 
 priv fn badge(mut m: arterial.view.Markup, unread: u64) {
@@ -142,7 +164,7 @@ priv fn people(s: Shell, mut m: arterial.view.Markup) {
         return
     }
     if c.link is .Removed {
-        gate(mut m, "You no longer have access", "This community no longer accepts your profile. Messages you already have stay on this device.")
+        no_access(mut m)
         if !c.joined { return }
     }
     if !c.joined {
@@ -161,17 +183,18 @@ priv fn people(s: Shell, mut m: arterial.view.Markup) {
         }
         return
     }
-    match s.app {
-        .Chat => contacts(s, mut m)
-        .Directory => directory(s, c, mut m)
-    }
+    contacts(s, mut m)
+}
+
+pub fn no_access(mut m: arterial.view.Markup) {
+    gate(mut m, "You no longer have access", "This community no longer accepts your profile. Messages you already have stay on this device.")
 }
 
 priv fn gate(mut m: arterial.view.Markup, title: str, words: str) {
     m.raw("<div class='gate'><h1>$title</h1><p>$words</p></div>")
 }
 
-priv fn directory(s: Shell, c: arterial.Client, mut m: arterial.view.Markup) {
+pub fn directory(s: Shell, c: arterial.Client, mut m: arterial.view.Markup) {
     m.raw("<div class='directory'><div class='heading'><h1>Community directory</h1>$INVITE</div>$SAVED_INVITES<p>Find people who chose to share a profile. Joining a community doesn’t list you here.</p><div class='listing'><div><h2>")
     m.raw(if c.listed { "You are listed" } else { "You are not listed" })
     m.raw("</h2><p>")
@@ -286,7 +309,7 @@ priv fn contacts(s: Shell, mut m: arterial.view.Markup) {
 
 priv fn composer(s: Shell, mut m: arterial.view.Markup) {
     let .Some(c) = s.client else { return }
-    if !c.joined || c.link is .Removed || s.app != .Chat { return }
+    if !c.joined || c.link is .Removed { return }
     let .Some(peer) = s.peer else { return }
     let .Some(title) = c.destination(peer) else { return }
     if c.board is .Some(b) && c.room(peer) is .Some(r) &&
@@ -308,33 +331,52 @@ priv fn composer(s: Shell, mut m: arterial.view.Markup) {
     m.raw("<div class='tools'><button type='button' id='choose-file' data-act='files-pick'>Attach a file</button>$poll<input hidden id='file' type='file' data-testid='file' data-max='${max_file()}'><output id='picked' for='file'></output><button hidden id='remove-file' type='button'>Remove</button>$all<button id='send' class='primary' data-testid='send'>Send</button></div></form>")
 }
 
-priv fn notice(s: Shell, mut m: arterial.view.Markup) {
-    if s.gone.len() > 0 {
-        m.raw("<p data-testid='gone'>${s.gone}</p>")
-        return
-    }
-    if s.lost.len() > 0 {
-        m.raw("<div data-testid='lost'>")
-        for words in s.lost {
-            m.raw("<p>")
-            m.text(words)
-            m.raw("</p>")
-        }
-        m.raw("</div><button id='readLost'>Dismiss</button>")
-        return
-    }
-    if s.notice.len() == 0 && s.client is .Some(c) && c.catch_up is .Some(info) {
+/// The one notice on screen. The end of a membership comes before changes that did not count, and those before the rest.
+@derive(Eq)
+pub enum Bulletin {
+    Nothing
+    /// Why the community went on without this member. It stays.
+    Gone(str)
+    Lost(Vec<str>)
+    /// Another device of this member joined in, or this one was away. `devices` counts them all.
+    CaughtUp { words: str, devices: u64 }
+    Said(str)
+}
+
+pub fn Shell.bulletin(s: Shell) -> Bulletin {
+    if s.gone.len() > 0 { return .Gone(s.gone.clone()) }
+    if s.lost.len() > 0 { return .Lost(s.lost.clone()) }
+    if s.notice.len() > 0 { return .Said(s.notice.clone()) }
+    if s.client is .Some(c) && c.catch_up is .Some(info) {
         let words = match info {
             .Started => "Your devices now share new messages. Each keeps its own earlier history. Open each at least once a week. At most three at the same time."
             .Late => "This device was away for a week or more. Some messages may no longer be waiting."
         }
-        m.raw("<p data-testid='catch-up' data-devices='${c.others.len() + 1}'>$words</p><button data-act='caught-up' data-arg=''>Dismiss</button>")
-        return
+        return .CaughtUp { words, devices: c.others.len() + 1 }
     }
-    if s.notice.len() == 0 { return }
-    m.raw("<p data-testid='notice'>")
-    m.text(s.notice)
-    m.raw("</p><button id='dismiss' data-act='dismiss' data-arg=''>Dismiss</button>")
+    .Nothing
+}
+
+priv fn notice(s: Shell, mut m: arterial.view.Markup) {
+    match s.bulletin() {
+        .Nothing => {}
+        .Gone(why) => m.raw("<p data-testid='gone'>$why</p>")
+        .Lost(lines) => {
+            m.raw("<div data-testid='lost'>")
+            for words in lines {
+                m.raw("<p>")
+                m.text(words)
+                m.raw("</p>")
+            }
+            m.raw("</div><button id='readLost'>Dismiss</button>")
+        }
+        .CaughtUp { words, devices } => m.raw("<p data-testid='catch-up' data-devices='$devices'>$words</p><button data-act='caught-up' data-arg=''>Dismiss</button>")
+        .Said(words) => {
+            m.raw("<p data-testid='notice'>")
+            m.text(words)
+            m.raw("</p><button id='dismiss' data-act='dismiss' data-arg=''>Dismiss</button>")
+        }
+    }
 }
 
 fn ready(x: Explorer, item: arterial.Item) -> bool {

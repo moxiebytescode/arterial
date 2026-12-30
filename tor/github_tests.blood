@@ -1,0 +1,139 @@
+namespace tor
+
+@derive(Copy, Eq, Show)
+enum GithubCase {
+    Latest, Asset, Tagged, Pages, WrongFolder, OtherHost, BadId, Inject,
+    Fixed, Chunks, Short, Oversized, Ambiguous, Redirect, Duplicate, Plaintext, Cancelled
+}
+
+@derive(Copy)
+struct GithubPolicy {}
+
+impl verify.Named<GithubCase> for GithubPolicy {
+    fn action_name(_m: Self, a: GithubCase) -> str { "$a" }
+}
+
+impl verify.Model<bool, GithubCase> for GithubPolicy {
+    fn init(_m: Self, mut out: Vec<bool>) { out.push(false) }
+    fn actions(_m: Self, _s: bool, mut out: Vec<GithubCase>) {
+        for a in [
+            GithubCase.Latest, .Asset, .Tagged, .Pages, .WrongFolder, .OtherHost, .BadId, .Inject,
+            .Fixed, .Chunks, .Short, .Oversized, .Ambiguous, .Redirect, .Duplicate, .Plaintext, .Cancelled
+        ] { out.push(a) }
+    }
+    fn step(_m: Self, _s: bool, a: GithubCase) -> Option<bool> {
+        .Some(a is .Latest | .Asset | .Tagged | .Pages | .Fixed | .Chunks)
+    }
+}
+
+fn github_case(a: GithubCase) -> bool {
+    let base = "https://api.github.com/repos/moxiebytescode/arterial/releases/"
+    if a is .Plaintext | .Cancelled {
+        let .Some(g) = Github.new("${base}latest", 3) else { assert false; return false }
+        assert g.start([7;32], 1800000000000)
+        if a is .Cancelled { g.close() }
+        let rejected = g.receive("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc") is .Failed
+        g.close()
+        return !rejected
+    }
+    let url = match a {
+        .Latest => "${base}latest"
+        .Asset => "${base}assets/123"
+        .Tagged => "https://raw.githubusercontent.com/moxiebytescode/arterial/refs/tags/arterial-assets-2/desktop.txt"
+        .Pages => "https://moxiebytescode.github.io/arterial/updates/desktop.assets"
+        .WrongFolder => "https://moxiebytescode.github.io/arterial/updates/../desktop.assets"
+        .OtherHost => "https://api.github.com@other.example/repos/moxiebytescode/arterial/releases/latest"
+        .BadId => "${base}assets/0"
+        .Inject => "${base}assets/1\r\nHost: example.com"
+        _ => ""
+    }
+    if url != "" { return Github.new(url, 3).is_some() }
+    let tail = match a {
+        .Fixed => "Content-Length: 3\r\n\r\nabc"
+        .Chunks => "Transfer-Encoding: chunked\r\n\r\n1\r\na\r\n2\r\nbc\r\n0\r\n\r\n"
+        .Short => "Content-Length: 3\r\n\r\nab"
+        .Oversized => "Content-Length: 4\r\n\r\nabcd"
+        .Ambiguous => "Transfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+        .Duplicate => "Content-Length: 3\r\nContent-Length: 3\r\n\r\nabc"
+        _ => "Location: https://example.org/\r\nContent-Length: 3\r\n\r\nabc"
+    }
+    let code = if a is .Redirect { "302 Found" } else { "200 OK" }
+    let data = std.bytes.of_str("HTTP/1.1 $code\r\n$tail")
+    let reply = GithubReply { most: 3 }
+    for i in 0..data.len() {
+        match reply.feed(data[i..i+1]) {
+            .Waiting => {}
+            .Failed => return false
+            .Done { status, bytes } => return status == 200 && std.text.from_utf8_lossy(bytes) == "abc" && i + 1 == data.len()
+        }
+    }
+    false
+}
+
+struct GithubChecks { ok: bool, bypass: Option<GithubCase> }
+
+impl verify.Sut<bool, GithubCase> for GithubChecks {
+    fn reset(mut t: Self) { t.ok = false }
+    fn apply(mut t: Self, a: GithubCase) fails { verify.Refused } { t.ok = github_case(a) || t.bypass == .Some(a) }
+    fn observe(t: Self) -> bool { t.ok }
+}
+
+test "GitHub only admits release routes and complete bounded responses" {
+    let spec = verify.spec<GithubPolicy, bool, GithubCase>(GithubPolicy {})
+    let space = spec.explore(.{ name: "GitHub", deadlock: true })
+    assert space.generated_edges() == 34
+    let t = GithubChecks { ok: false, bypass: .None }
+    spec.try_conform(space, mut t, .{ name: "GitHub" }).assert_proved()
+    for fault in [GithubCase.OtherHost, .WrongFolder, .Short, .Ambiguous, .Plaintext] {
+        t.bypass = .Some(fault)
+        verify.breaks("admitted invalid exchange", spec.try_conform(space, mut t, .{ name: "GitHub" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "GitHub emits SNI and rejects unauthenticated plaintext" {
+    for url in [
+        "https://moxiebytescode.github.io/arterial/updates/desktop.txt",
+        "https://api.github.com/repos/moxiebytescode/arterial/releases/latest",
+        "https://raw.githubusercontent.com/moxiebytescode/arterial/refs/tags/arterial-assets-1/desktop.wasm"
+    ] {
+        let .Some(g) = Github.new(url, 2048) else { assert false; return }
+        assert !g.start([1;32], 0)
+        assert g.start([2;32], 1800000000000)
+        assert !g.start([2;32], 1800000000000)
+        let hello = std.text.from_utf8_lossy(g.output())
+        assert hello.contains(g.host())
+        assert hello.contains("http/1.1")
+        assert !hello.contains("GET ")
+        assert g.receive("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc") is .Failed
+        g.close()
+        g.close()
+    }
+}
+
+test "GitHub ignores redirect targets and error bodies, rejects malformed frames" {
+    for code in [302u32, 404, 429] {
+        let reply = GithubReply { most: 1 }
+        let data = "HTTP/1.1 $code Status\r\nLocation: https://example.org/\r\nContent-Length: 4\r\n\r\noops"
+        let .Done { status, bytes } = reply.feed(data) else { assert false; return }
+        assert status == code && bytes.is_empty()
+    }
+    for tail in ["Content-Length: 4\r\n\r\n", "Content-Length: 3\r\n\r\nabcx", "Content-Length: 3\n\nabc", "Content-Length : 3\r\n\r\nabc", "Transfer-Encoding: chunked\r\n\r\n4\r\n", "Transfer-Encoding: chunked\r\n\r\n1\r\nax\r\n", "Content-Encoding: gzip\r\n\r\n", "Content-Length: 18446744073709551616\r\n\r\n", "\r\n"] {
+        let reply = GithubReply { most: 3 }
+        assert reply.feed("HTTP/1.1 200 OK\r\n$tail") is .Failed
+    }
+}
+
+test "GitHub exact Pages filenames and limits" {
+    let base = "https://moxiebytescode.github.io/arterial/updates/"
+    for name in ["desktop.txt", "desktop.wasm", "desktop.assets"] {
+        let .Some(g) = Github.new("$base$name", 2048) else { assert false; return }
+        assert g.host() == "moxiebytescode.github.io"
+        assert g.request.starts_with("GET /arterial/updates/$name HTTP/1.1\r\nHost: moxiebytescode.github.io\r\n")
+    }
+    for name in ["", "desktop.html", "desktop.txt?url=x", "desktop.wasm#foo", "%2e%2e/desktop.assets", "x/desktop.txt"] {
+        assert Github.new("$base$name", 1).is_none()
+    }
+    assert Github.new("${base}desktop.txt", 2049).is_none()
+    assert Github.new("${base}desktop.wasm", 67108865).is_none()
+    assert Github.new("${base}desktop.assets", 0).is_none()
+}

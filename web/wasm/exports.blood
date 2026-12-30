@@ -2,7 +2,9 @@
 /// Every export runs to completion before the next: host.js never calls back in from an import.
 namespace arterial.wasm
 
-extern service Host {
+pub extern service Host {
+    /// Stable page ids outlive a Wasm instance. Zero resolves an id, 255 retires it.
+    fn root(kind: u32, handle: u64) -> u64 = "host_root";
     /// The size of a stored value, or -1.
     fn size(key: [u8]) -> i64 = "host_store_size";
     fn read(key: [u8], mut out: [u8]) = "host_store_read";
@@ -18,6 +20,10 @@ extern service Host {
     /// Shows the one browser notification of community `at`, about row `id`. Without an `id` it goes.
     fn banner(at: u64, id: [u8], words: [u8]) = "host_banner";
     fn file(tab: u64, kind: [u8], name: [u8], place: [u8], count: u64, peer: [u8]) = "host_file";
+    /// Runs a member's own app in the worker of community `at`, in place of what runs there. One `app_guest_done` with
+    /// `id` follows, unless another call replaces this one or stops it.
+    fn guest_run(at: u64, id: u64, state: u64, event: u64, source: [u8]) = "host_guest_run";
+    fn guest_stop(at: u64) = "host_guest_stop";
     // The releases of the conversation view, each a Wasm module of its own in a numbered slot. An answer is its
     // length, or -1 if the release gave none or trapped. `view_answer` copies it.
     fn view_about(slot: u32) -> i32 = "host_view_about";
@@ -28,7 +34,8 @@ extern service Host {
     fn view_take(slot: u32, form: u64, state: [u8]) -> bool = "host_view_take";
     fn view_answer(mut out: [u8]) = "host_view_answer";
     fn view_stop(slot: u32) = "host_view_stop";
-    /// Asks for the file `name` of a release, or for the list if that is empty.
+    fn desktop_fetch(intent: u32) = "host_desktop_fetch";
+    /// Asks for the list or one module named by it.
     fn view_fetch(attempt: u64, name: [u8], size: u64) = "host_view_fetch";
 }
 
@@ -88,10 +95,12 @@ layer arterial.port.Transport.Browser(at: u64): arterial.port.Transport needs { 
 }
 
 /// One open community: its workspace and what each pane last showed. `space` starts the names of its entries.
-struct Tab { cursor: u64 = 0, at: u64, space: str, switcher: u64, pairs: Option<Vec<(arterial.Key, arterial.Key)>> = .None, kem: Option<arterial.Key>, shell: arterial.web.Shell, painted: Vec<str> }
+@derive(bind.Pack)
+pub struct Tab { cursor: u64 = 0, at: u64, space: str, switcher: u64, pairs: Option<Vec<(arterial.Key, arterial.Key)>> = .None, kem: Option<arterial.Key>, pub shell: arterial.web.Shell, painted: Vec<str>, updates: Option<arterial.web.Standing> = .None, drawn: Option<(arterial.view.Conversation, Option<arterial.view.Scene>)> = .None }
 
 /// The list of open communities, and how it last looked. `views` draws the conversations of all of them. `noted` is
 /// what the profile has saved about its updates, and `told` the last notice from them.
+@derive(bind.Pack)
 priv struct Switcher { window: arterial.web.Window, views: arterial.web.Views, painted: str = "", noted: str = "", told: str = "" }
 
 priv fn Switcher.paint(mut f: Switcher) needs { Host } {
@@ -104,27 +113,27 @@ priv fn Switcher.paint(mut f: Switcher) needs { Host } {
 }
 
 /// `view` is the slot with the release of the conversation view that this page came with. `updates` is whether the
-/// page was built with a website and a key for later ones. Returns 0 if the release did not start.
+/// page was built with a website and a key for later ones. `scenes` is for a page that draws the conversations by itself:
+/// its releases answer with scenes, and it asks for the list of those. Returns 0 if the release did not start.
 @export("app_switcher")
-pub fn app_switcher(view: u32, updates: bool) -> u64 needs { Host } {
+pub fn app_switcher(view: u32, updates: bool, scenes: bool, github: bool, desktop: bool) -> u64 needs { Host } {
     provide { arterial.web.Modules.Browser } {
-        let .Some(views) = arterial.web.Views.start(view, updates) else { return 0 }
-        std.hot.box_new<Switcher>(Switcher { window: arterial.web.Window {}, views })
+        let .Some(views) = arterial.web.Views.start(view, updates, if scenes { arterial.view.SCENES } else { arterial.view.INTERFACE }) else { return 0 }
+        views.sources(github, desktop)
+        Host.root(1, std.hot.box_new<Switcher>(Switcher { window: arterial.web.Window {}, views }))
     }
 }
 
 /// Saved with the profile, not with one community. Only a page that asks for updates has anything to save.
-priv const UPDATES: str = "updates"
-
 priv fn Switcher.keep(mut f: Switcher) needs { Host } {
     if !f.views.asks() || f.views.note() == f.noted { return }
     f.noted = f.views.note()
-    Host.put(UPDATES, f.noted)
+    Host.put(f.views.kept_as(), f.noted)
 }
 
 priv fn fetch(what: Option<arterial.web.UpdateFetch>) needs { Host } {
     match what {
-        .Some(.List(attempt)) => Host.view_fetch(attempt, "", arterial.web.MOST_LIST)
+        .Some(.List { attempt, name }) => Host.view_fetch(attempt, name, arterial.web.MOST_LIST)
         .Some(.Module { attempt, name, size }) => Host.view_fetch(attempt, name, size)
         .None => {}
     }
@@ -135,43 +144,64 @@ priv fn Tab.model(t: Tab) -> str { std.json.encode(t.shell.conversation(t.at)) }
 
 /// What the page tells the views, apart from the passing of time.
 priv enum Turn {
-    Act(str), Press(str), Heard { attempt: u64, reached: arterial.web.Reached, text: str }, Started { attempt: u64, slot: u32 }
+    Desktop(str, u32, u32), Act(str), Press(str), Heard { attempt: u64, reached: arterial.web.Reached, text: str }, Started { attempt: u64, slot: u32 }
+}
+
+/// Pin the transport before yielding to the host. A profile change must
+/// never turn a queued Tor check into a website request.
+priv fn dispatch_desktop(mut v: arterial.web.Views) needs { Host } {
+    if v.desktop_request() is .Some(intent) {
+        let route: u32 = if v.tor_desktop() { 4 } else { 0 }
+        Host.desktop_fetch(route + match intent { .Discover => 0, .Manual => 1, .Automatic => 2, .Import => 3 })
+    }
 }
 
 /// Saves, fetches and paints what follows from it.
 priv fn turn(tab: u64, what: Turn) needs { Host } {
-    let t = std.hot.box_take<Tab>(tab)
-    let f = std.hot.box_take<Switcher>(t.switcher)
+    let t = std.hot.box_take<Tab>(Host.root(0, tab))
+    let f = std.hot.box_take<Switcher>(Host.root(0, t.switcher))
     let next: Option<arterial.web.UpdateFetch> = provide { arterial.web.Modules.Browser } {
         match what {
+            .Desktop(status, release, target) => { f.views.desktop_answer(status, release, target); .None }
             .Act(arg) => { f.views.act(t.at, arg); .None }
-            .Press(name) => f.views.press(name, Host.now())
+            .Press(name) => {
+                if name == "auto" { Host.desktop_fetch(8) }
+                f.views.press(name, Host.now())
+            }
             .Heard { attempt, reached, text } => f.views.heard(attempt, reached, text)
             .Started { attempt, slot } => f.views.started(attempt, slot, t.model())
         }
     }
+    dispatch_desktop(mut f.views)
     f.keep()
-    std.hot.box_put<Switcher>(t.switcher, move f)
+    std.hot.box_put<Switcher>(Host.root(0, t.switcher), move f)
     fetch(next)
     t.paint()
-    std.hot.box_put<Tab>(tab, move t)
+    std.hot.box_put<Tab>(Host.root(0, tab), move t)
 }
 
-/// The website's answer to a fetch without a name. `reached` is 0 without one, 1 if it was not signed with this
-/// page's key, and 2 if it was.
+@export("app_desktop_heard")
+pub fn app_desktop_heard(tab: u64, status: [u8], release: u32, target: u32) needs { Host } {
+    turn(tab, .Desktop(std.text.from_utf8_lossy(status), release, target))
+}
+
+/// The website's answer to a fetch of a list. `reached` is 0 without one, 1 if it was not signed with this
+/// page's key, and 2 if it was. Pin the corresponding reader only if Blood accepted this list.
 @export("app_update_heard")
-pub fn app_update_heard(tab: u64, attempt: u64, reached: u32, text: [u8]) needs { Host } {
+pub fn app_update_heard(tab: u64, attempt: u64, reached: u32, text: [u8]) -> bool needs { Host } {
     let how: arterial.web.Reached = match reached { 2 => .Signed, 1 => .Unsigned, _ => .Nothing }
     turn(tab, .Heard { attempt, reached: how, text: std.text.from_utf8_lossy(text) })
+    let switcher = std.hot.with_box<Tab, u64>(Host.root(0, tab), { t => t.switcher })
+    std.hot.with_box<Switcher, bool>(Host.root(0, switcher), { f => f.views.list_attempt == attempt })
 }
 
 /// Whether these are the bytes that the signed list names. Only then may the page start them.
 @export("app_update_fits")
 pub fn app_update_fits(tab: u64, attempt: u64, bytes: [u8]) -> bool needs { Host } {
-    let switcher = std.hot.with_box<Tab, u64>(tab, { t => t.switcher })
-    let f = std.hot.box_take<Switcher>(switcher)
+    let switcher = std.hot.with_box<Tab, u64>(Host.root(0, tab), { t => t.switcher })
+    let f = std.hot.box_take<Switcher>(Host.root(0, switcher))
     let good = f.views.fits(attempt, bytes)
-    std.hot.box_put<Switcher>(switcher, move f)
+    std.hot.box_put<Switcher>(Host.root(0, switcher), move f)
     good
 }
 
@@ -181,54 +211,99 @@ pub fn app_update_started(tab: u64, attempt: u64, slot: u32) needs { Host } {
     turn(tab, .Started { attempt, slot })
 }
 
-priv fn in_front(t: Tab) -> bool { std.hot.with_box<Switcher, bool>(t.switcher, { f => f.window.front == t.at }) }
+/// How the updates of the conversation view stand.
+pub fn Tab.standing(t: Tab) -> Option<arterial.web.Standing> needs { Host } { .Some(std.hot.with_box<Switcher, arterial.web.Standing>(Host.root(0, t.switcher), { f => f.views.standing() })) }
+
+/// The open communities.
+pub fn Tab.window(t: Tab) -> arterial.web.Window needs { Host } { std.hot.with_box<Switcher, arterial.web.Window>(Host.root(0, t.switcher), { f => f.window.clone() }) }
+
+/// The open conversation, and what the signed view shows of it.
+pub fn Tab.scene(t: Tab) -> (arterial.view.Conversation, Option<arterial.view.Scene>) needs { Host } {
+    let model = t.shell.conversation(t.at)
+    let f = std.hot.box_take<Switcher>(Host.root(0, t.switcher))
+    let scene = provide { arterial.web.Modules.Browser } { f.views.scene(model) }
+    std.hot.box_put<Switcher>(Host.root(0, t.switcher), move f)
+    (model, scene)
+}
+
+/// What a screen reader should hear of the open conversation, as the signed view words it.
+pub fn Tab.spoken(t: Tab, model: arterial.view.Conversation) -> Option<arterial.view.Spoken> needs { Host } {
+    let f = std.hot.box_take<Switcher>(Host.root(0, t.switcher))
+    let words = provide { arterial.web.Modules.Browser } { f.views.spoken(model) }
+    std.hot.box_put<Switcher>(Host.root(0, t.switcher), move f)
+    words
+}
+
+/// Saves where the windows of this community are.
+pub fn save_windows(tab: u64) needs { Host } {
+    let t = std.hot.box_take<Tab>(Host.root(0, tab))
+    // Unreachable: a failed browser store stops the page in host.js.
+    provide { arterial.port.Store.Browser(t.space.clone()) } { assert (try t.shell.save_windows()).is_ok() }
+    std.hot.box_put<Tab>(Host.root(0, tab), move t)
+}
+
+priv fn in_front(t: Tab) -> bool needs { Host } { std.hot.with_box<Switcher, bool>(Host.root(0, t.switcher), { f => f.window.front == t.at }) }
 
 /// Puts this community on screen. host.js has emptied the panes, so nothing of the one before it stays.
 @export("app_show")
 pub fn app_show(tab: u64) needs { Host } {
-    let t = std.hot.box_take<Tab>(tab)
-    let f = std.hot.box_take<Switcher>(t.switcher)
+    let t = std.hot.box_take<Tab>(Host.root(0, tab))
+    let f = std.hot.box_take<Switcher>(Host.root(0, t.switcher))
     let shown = f.window.show(t.at)
-    std.hot.box_put<Switcher>(t.switcher, move f)
+    std.hot.box_put<Switcher>(Host.root(0, t.switcher), move f)
     if shown {
         t.painted = Vec.filled<str>(arterial.web.PANES.len(), "")
         t.shell.shown = true
         t.shell.mark_seen()
         t.paint()
     }
-    std.hot.box_put<Tab>(tab, move t)
+    std.hot.box_put<Tab>(Host.root(0, tab), move t)
 }
 
 /// Field 15 gets this community's name, marked if another has the same one.
 @export("app_title")
-pub fn app_title(member: u64, switcher: u64) needs { Portal } {
-    let mark = std.hot.with_box<Switcher, str>(switcher, { f => f.window.mark(member) })
+pub fn app_title(member: u64, switcher: u64) needs { Host, Portal } {
+    let mark = std.hot.with_box<Switcher, str>(Host.root(0, switcher), { f => f.window.mark(member) })
     if held(member).roster() is .Some(roster) { Portal.emit(15, "${roster.name}$mark") }
 }
 
 /// Repaints the panes whose markup changed, if this community is on screen, and its line in the list.
 fn Tab.paint(mut t: Tab) needs { Host } {
-    let f = std.hot.box_take<Switcher>(t.switcher)
+    let f = std.hot.box_take<Switcher>(Host.root(0, t.switcher))
     f.window.note(t.at, t.shell.waiting())
     t.shell.mark = f.window.mark(t.at)
     f.paint()
     let shown = f.window.front == t.at
+    // On a page that draws the conversation itself, nothing in the HTML changes with it. The empty pane is painted again
+    // then, so that the page knows.
+    let stirred = false
     // A release can fail while it draws, and that changes what the other panes say.
     let (thread, spoken) = if shown {
         let model = t.model()
         provide { arterial.web.Modules.Browser } {
+            if f.views.scenic() {
+                // Reading them is what finds a release that has stopped. Neither is HTML, so the panes say no word of them.
+                let c = t.shell.conversation(t.at)
+                let _ = f.views.spoken(c)
+                let now: Option<(arterial.view.Conversation, Option<arterial.view.Scene>)> = .Some((c.clone(), f.views.scene(c)))
+                if t.drawn != now { t.drawn = move now; stirred = true }
+            }
             (f.views.draw(arterial.view.THREAD, model), f.views.draw(arterial.view.ANNOUNCE, model))
         }
     } else { ("", "") }
     if shown {
         t.shell.updates = f.views.settings()
-        // It waits behind a notice about something else, and takes the place of its own last one.
-        if t.shell.notice.is_empty() || t.shell.notice == f.told {
+        if f.views.scenic() {
+            // Wake the canvas even if no HTML pane changed, including when Settings is closed.
+            let updates: Option<arterial.web.Standing> = .Some(f.views.standing())
+            if t.updates != updates { t.updates = move updates; stirred = true }
+        } else if t.shell.notice.is_empty() || t.shell.notice == f.told {
+            // The HTML page waits behind another notice. Native reports go through the bell.
             let news = f.views.tell()
             if !news.is_empty() { t.shell.notice = news.clone(); f.told = news }
         }
     }
-    std.hot.box_put<Switcher>(t.switcher, move f)
+    std.hot.box_put<Switcher>(Host.root(0, t.switcher), move f)
     match t.shell.ring() {
         .Same => {}
         .Show(id) => Host.banner(t.at, id, arterial.web.BANNER)
@@ -241,7 +316,7 @@ fn Tab.paint(mut t: Tab) needs { Host } {
             .Announce => spoken.clone()
             pane => t.shell.render(pane)
         }
-        if html != t.painted[i] {
+        if html != t.painted[i] || stirred && arterial.web.PANES[i] is .Thread {
             Host.paint(i.to_u32(), html)
             t.painted[i] = html
         }
@@ -287,39 +362,43 @@ pub fn app_open(member: u64, switcher: u64, invite: [u8], onion: bool, network: 
             let .Ok(key) = try arterial.unpack<arterial.Key>(pair) else { return 0 }
             .Some(key)
         }
-        let f = std.hot.box_take<Switcher>(switcher)
+        let f = std.hot.box_take<Switcher>(Host.root(0, switcher))
         f.window.open(arterial.web.Seat { id: member, key: std.enc.hex_str(roster.workspace.raw), name: roster.name.clone(), me: roster.members[m.slot.to_u64() - 1].name.clone() })
-        // Before the first community says that this is no Tor profile, nothing about updates is read.
+        // Read the profile preference once its update route is known.
         let first = !f.views.asks()
         provide { arterial.web.Modules.Browser } { f.views.opened(member, shell.opened_at, onion) }
         if first && f.views.asks() {
             provide { arterial.port.Store.Browser("") } {
-                if (try arterial.port.Store.get(UPDATES)) is .Ok(.Some(note)) { f.views.remember(note) }
+                if (try arterial.port.Store.get(f.views.kept_as())) is .Ok(.Some(note)) { f.views.remember(note) }
             }
             f.noted = f.views.note()
         }
-        std.hot.box_put<Switcher>(switcher, move f)
+        std.hot.box_put<Switcher>(Host.root(0, switcher), move f)
         let tab = Tab { at: member, space, switcher, kem, shell, painted: Vec.filled<str>(arterial.web.PANES.len(), "") }
         tab.shell.shown = in_front(tab)
         tab.paint()
-        std.hot.box_new<Tab>(tab)
+        Host.root(3, std.hot.box_new<Tab>(tab))
     }
 }
 
 @export("app_tick")
 pub fn app_tick(tab: u64) -> bool needs { Host, Provider } {
     let now = Host.now()
-    let switcher = std.hot.with_box<Tab, u64>(tab, { t => t.switcher })
-    let f = std.hot.box_take<Switcher>(switcher)
+    let switcher = std.hot.with_box<Tab, u64>(Host.root(0, tab), { t => t.switcher })
+    let f = std.hot.box_take<Switcher>(Host.root(0, switcher))
     fetch(f.views.tick(now))
-    std.hot.box_put<Switcher>(switcher, move f)
+    if f.views.tor_desktop() { dispatch_desktop(mut f.views) }
+    std.hot.box_put<Switcher>(Host.root(0, switcher), move f)
     run(tab, .Tick)
 }
 
 @export("app_act")
 pub fn app_act(tab: u64, name: [u8], arg: [u8]) -> bool needs { Host, Provider } {
-    let what = std.text.from_utf8_lossy(name)
-    let which = std.text.from_utf8_lossy(arg)
+    act(tab, std.text.from_utf8_lossy(name), std.text.from_utf8_lossy(arg))
+}
+
+/// What somebody did, by the names that `arterial.web.Shell.handle` knows, or something about the releases of the view.
+pub fn act(tab: u64, move what: str, move which: str) -> bool needs { Host, Provider } {
     if what == "view" { turn(tab, .Act(which)); return false }
     if what.starts_with("update-") { turn(tab, .Press(what["update-".len()..].clone())); return false }
     run(tab, .Act { name: what, arg: which })
@@ -327,8 +406,11 @@ pub fn app_act(tab: u64, name: [u8], arg: [u8]) -> bool needs { Host, Provider }
 
 @export("app_compose")
 pub fn app_compose(tab: u64, text: [u8]) -> bool needs { Host, Provider } {
-    run(tab, .Compose(std.text.from_utf8_lossy(text)))
+    compose(tab, std.text.from_utf8_lossy(text))
 }
+
+/// True if the message was taken.
+pub fn compose(tab: u64, move text: str) -> bool needs { Host, Provider } { run(tab, .Compose(text)) }
 
 @export("app_reply")
 pub fn app_reply(tab: u64, tag: u64, bytes: [u8]) -> bool needs { Host, Provider } {
@@ -342,20 +424,20 @@ pub fn app_lost(tab: u64, tag: u64) -> bool needs { Host, Provider } { run(tab, 
 /// The page came to the front or left it, and what the browser says about notifications.
 @export("app_presence")
 pub fn app_presence(tab: u64, away: bool, permission: [u8]) needs { Host } {
-    let t = std.hot.box_take<Tab>(tab)
+    let t = std.hot.box_take<Tab>(Host.root(0, tab))
     t.shell.shown = in_front(t)
     t.shell.presence(away, std.text.from_utf8_lossy(permission))
     t.paint()
-    std.hot.box_put<Tab>(tab, move t)
+    std.hot.box_put<Tab>(Host.root(0, tab), move t)
 }
 
 /// The browser notification of this community was closed.
 @export("app_banner_shut")
-pub fn app_banner_shut(tab: u64) { std.hot.with_box_mut<Tab, ()>(tab, { mut t => t.shell.outside.shut() }) }
+pub fn app_banner_shut(tab: u64) needs { Host } { std.hot.with_box_mut<Tab, ()>(Host.root(0, tab), { mut t => t.shell.outside.shut() }) }
 
 /// Handles one event and repaints. True only when a message was composed.
 priv fn run(handle: u64, event: arterial.web.Event) -> bool needs { Host, Provider } {
-    let tab = std.hot.box_take<Tab>(handle)
+    let tab = std.hot.box_take<Tab>(Host.root(0, handle))
     tab.shell.shown = in_front(tab)
     if tab.shell.client is .Some(c) && !c.others.is_empty() && tab.pairs is .Some(keys) && !keys.any({ p => p.0 == c.me.box }) {
         let key = provide { arterial.mailbox.Quantum.Browser } { held(tab.at).own_pair() }
@@ -372,12 +454,17 @@ priv fn run(handle: u64, event: arterial.web.Event) -> bool needs { Host, Provid
             arterial.port.Unavailable { .. } => { assert false; arterial.web.Outcome.Nothing }
         }
         if outcome is .Reveal(peer) {
-            let f = std.hot.box_take<Switcher>(tab.switcher)
+            let f = std.hot.box_take<Switcher>(Host.root(0, tab.switcher))
             provide { arterial.web.Modules.Browser } { f.views.reveal(tab.at, peer) }
-            std.hot.box_put<Switcher>(tab.switcher, move f)
+            std.hot.box_put<Switcher>(Host.root(0, tab.switcher), move f)
+        }
+        match tab.shell.workshop.take_order() {
+            .Some(.Run { id, state, event: pressed, source }) => Host.guest_run(tab.at, id, state, pressed, source)
+            .Some(.Stop) => Host.guest_stop(tab.at)
+            .None => {}
         }
         tab.paint()
-        std.hot.box_put<Tab>(handle, move tab)
+        std.hot.box_put<Tab>(Host.root(0, handle), move tab)
         match outcome {
             .Composed => true
             .Erase(place) => { Host.file(handle, "erase", "", place.hex(), 0, ""); false }
@@ -404,7 +491,7 @@ extern service Signed {
     fn check(at: u64, signer: u32, frame: [u8], sign: [u8]) -> bool = "host_signed";
 }
 
-extern service Provider {
+pub extern service Provider {
     fn public_key(seed: [u8], mut key: [u8]) -> bool = "host_pq_public";
     fn sign(seed: [u8], message: [u8], coins: [u8], mut signature: [u8]) -> bool = "host_pq_sign";
     fn verifies(key: [u8], message: [u8], signature: [u8]) -> bool = "host_pq_verify";
@@ -443,9 +530,11 @@ layer arterial.mailbox.Signatures.Browser(at: u64): arterial.mailbox.Signatures 
 }
 
 /// One open `Delivery`. A member keeps its mailbox beside its workspace. A volunteer has only the mailbox.
+@derive(bind.Pack)
 priv struct Post { at: u64, delivery: arterial.mailbox.Delivery, space: str }
 
 /// One of the profile's communities, open in this tab. `space` starts the names of its entries.
+@derive(bind.Pack)
 priv struct Held { space: str, member: arterial.mailbox.Membership }
 
 /// What the page needs to know about it. `place` is its `space`.
@@ -494,7 +583,7 @@ priv fn show(place: str, m: arterial.mailbox.Membership) -> bool needs { Host, P
 /// Field 31 gets the reason.
 priv fn refuse(words: str) needs { Portal } { Portal.emit(31, words) }
 
-priv fn hold(home: arterial.mailbox.Home) -> u64 { std.hot.box_new<Held>(Held { space: home.space.clone(), member: home.entered.member.clone() }) }
+priv fn hold(home: arterial.mailbox.Home) -> u64 needs { Host } { Host.root(2, std.hot.box_new<Held>(Held { space: home.space.clone(), member: home.entered.member.clone() })) }
 
 /// Creates, joins, hosts for or returns to the profile's communities, once all of it has been checked. `action`
 /// is a gate button. `first` and `second` are the two names for `create`, or the pasted text. Field 23 gets a
@@ -555,7 +644,7 @@ priv struct Seen { community: str, name: str, volunteer: bool, onion: bool }
 
 /// Only the membership for the selected community, never the rest of the profile.
 @export("app_device_ticket")
-pub fn app_device_ticket(member: u64) -> bool needs { Portal } {
+pub fn app_device_ticket(member: u64) -> bool needs { Host, Portal } {
     let .Some(ticket) = held(member).for_device() else { return false }
     Portal.emit(24, ticket)
     true
@@ -603,17 +692,17 @@ pub fn app_preview_added(text: [u8], network: [u8]) -> bool needs { Host, Portal
 @export("app_add_note")
 pub fn app_add_note(onion: bool, offered: bool) needs { Portal } { Portal.emit(15, arterial.web.add_note(onion, offered)) }
 
-priv fn held(member: u64) -> arterial.mailbox.Membership {
-    std.hot.with_box<Held, arterial.mailbox.Membership>(member, { h => h.member.clone() })
+priv fn held(member: u64) -> arterial.mailbox.Membership needs { Host } {
+    std.hot.with_box<Held, arterial.mailbox.Membership>(Host.root(0, member), { h => h.member.clone() })
 }
 
-priv fn place(member: u64) -> str { std.hot.with_box<Held, str>(member, { h => h.space.clone() }) }
+priv fn place(member: u64) -> str needs { Host } { std.hot.with_box<Held, str>(Host.root(0, member), { h => h.space.clone() }) }
 
 /// Whether a workspace and a mailbox are of one community. The page passes them together, and nothing here
 /// trusts that. `tab` is 0 for a volunteer.
-priv fn together(tab: u64, post: u64) -> bool {
-    let at = std.hot.with_box<Post, u64>(post, { p => p.at })
-    tab == 0 || std.hot.with_box<Tab, bool>(tab, { t => t.at == at })
+priv fn together(tab: u64, post: u64) -> bool needs { Host } {
+    let at = std.hot.with_box<Post, u64>(Host.root(0, post), { p => p.at })
+    tab == 0 || std.hot.with_box<Tab, bool>(Host.root(0, tab), { t => t.at == at })
 }
 
 /// Gives the core this member's rooms and the keys shared with each other member.
@@ -627,8 +716,8 @@ priv fn install(tab: u64, m: arterial.mailbox.Membership) -> bool needs { Host }
         let .Ok(key) = try arterial.unpack<arterial.Key>(r.pairs.view_of()[i*32..i*32+32]) else { return false }
         keys.push((r.board.members[i].box, key))
     }
-    let t = std.hot.box_take<Tab>(tab)
-    let .Some(c) = std.mem.replace(mut t.shell.client, .None) else { std.hot.box_put<Tab>(tab, move t); return false }
+    let t = std.hot.box_take<Tab>(Host.root(0, tab))
+    let .Some(c) = std.mem.replace(mut t.shell.client, .None) else { std.hot.box_put<Tab>(Host.root(0, tab), move t); return false }
     // `Membership` has checked every card.
     let ok = c.me.id == r.board.members[own-1].id && m.roster() is .Some(roster) && roster.workspace == c.invite.workspace
     if ok {
@@ -646,14 +735,14 @@ priv fn install(tab: u64, m: arterial.mailbox.Membership) -> bool needs { Host }
     }
     t.shell.client = .Some(c)
     t.paint()
-    std.hot.box_put<Tab>(tab, move t)
+    std.hot.box_put<Tab>(Host.root(0, tab), move t)
     ok
 }
 
 @export("app_install_rooms")
 pub fn app_install_rooms(member: u64, tab: u64) -> bool needs { Host } {
     let m = held(member)
-    std.hot.with_box<Tab, bool>(tab, { t => t.at == member }) && install(tab, m)
+    std.hot.with_box<Tab, bool>(Host.root(0, tab), { t => t.at == member }) && install(tab, m)
 }
 
 /// How a change went: refused with a reason in field 31, done, or impossible to go on from.
@@ -665,26 +754,26 @@ priv const BEHIND: u32 = 3
 
 /// Puts a checked change into the core, the mailbox and the saved profile together. `tab` is 0 for a volunteer.
 priv fn settle(member: u64, tab: u64, post: u64, change: arterial.mailbox.Change) -> u32 needs { Host, Portal } {
-    if !together(tab, post) || std.hot.with_box<Post, u64>(post, { p => p.at }) != member { return BROKEN }
+    if !together(tab, post) || std.hot.with_box<Post, u64>(Host.root(0, post), { p => p.at }) != member { return BROKEN }
     let next = change.member
     let space = place(member)
     if tab != 0 && next.rooms.is_some() && !install(tab, next) { return BROKEN }
     let .Some(roster) = next.roster() else { return BROKEN }
     let board: Option<arterial.Board> = if next.rooms is .Some(r) { .Some(r.board.clone()) } else { .None }
-    let p = std.hot.box_take<Post>(post)
+    let p = std.hot.box_take<Post>(Host.root(0, post))
     let admitted = p.delivery.admit(roster, board)
-    std.hot.box_put<Post>(post, move p)
+    std.hot.box_put<Post>(Host.root(0, post), move p)
     if !admitted { return BROKEN }
     if next.rooms.is_none() && next.pair.len() > 0 {
         let .Ok(key) = try arterial.unpack<arterial.Key>(next.pair) else { return BROKEN }
-        if !std.hot.with_box_mut<Tab, bool>(tab, { mut t => if t.kem.is_some() { false } else { t.kem = .Some(key); true } }) { return BROKEN }
+        if !std.hot.with_box_mut<Tab, bool>(Host.root(0, tab), { mut t => if t.kem.is_some() { false } else { t.kem = .Some(key); true } }) { return BROKEN }
     }
     provide { arterial.port.Store.Browser(space) } {
         if (try arterial.mailbox.save_entries(change.entries)).is_err() { return BROKEN }
     }
-    let h = std.hot.box_take<Held>(member)
+    let h = std.hot.box_take<Held>(Host.root(0, member))
     h.member = next.clone()
-    std.hot.box_put<Held>(member, move h)
+    std.hot.box_put<Held>(Host.root(0, member), move h)
     DONE
 }
 
@@ -697,10 +786,10 @@ pub fn app_follow(member: u64, tab: u64, post: u64, packet: [u8], network: [u8])
             arterial.mailbox.Unwelcome { why: .Behind } => BEHIND
             arterial.mailbox.Unwelcome { why } => {
                 if why is .Gone && tab != 0 {
-                    let t = std.hot.box_take<Tab>(tab)
+                    let t = std.hot.box_take<Tab>(Host.root(0, tab))
                     t.shell.gone = why.words()
                     t.paint()
-                    std.hot.box_put<Tab>(tab, move t)
+                    std.hot.box_put<Tab>(Host.root(0, tab), move t)
                 }
                 refuse(why.words())
                 REFUSED
@@ -749,7 +838,7 @@ pub fn app_appoint(member: u64, tab: u64, post: u64, who: [u8], on: bool, networ
 
 /// Field 24 gets what the creator reads before that.
 @export("app_appoint_words")
-pub fn app_appoint_words(member: u64, who: [u8], on: bool) -> bool needs { Portal } {
+pub fn app_appoint_words(member: u64, who: [u8], on: bool) -> bool needs { Host, Portal } {
     let m = held(member)
     let .Some(roster) = m.roster() else { return false }
     let .Some(p) = roster.members.find({ p => p.id.hex() == std.text.from_utf8_lossy(who) }) else { return false }
@@ -774,21 +863,21 @@ pub fn app_invitation(member: u64, slot: u32) -> bool needs { Host, Portal } {
 
 /// Opens this tab's `Delivery` for a membership. Returns a handle, or 0 if its parts do not fit.
 @export("app_delivery")
-pub fn app_delivery(member: u64) -> u64 {
+pub fn app_delivery(member: u64) -> u64 needs { Host } {
     let m = held(member)
     let .Some(roster) = m.roster() else { return 0 }
     let board: Option<arterial.Board> = if m.rooms is .Some(r) { .Some(r.board.clone()) } else { .None }
     let .Some(delivery) = arterial.mailbox.Delivery.open(roster, board, m.slot) else { return 0 }
-    std.hot.box_new<Post>(Post { at: member, delivery, space: if m.slot == 0 { "" } else { "${place(member)}mailbox/" } })
+    Host.root(4, std.hot.box_new<Post>(Post { at: member, delivery, space: if m.slot == 0 { "" } else { "${place(member)}mailbox/" } }))
 }
 
 /// Starts request `tag`. True if field 6 has its answer, to pass to `app_reply` once writes are durable.
 @export("app_ask")
 pub fn app_ask(tab: u64, post: u64, tag: u64, packet: [u8]) -> bool needs { Host, Portal } {
     if !together(tab, post) { return false }
-    let p = std.hot.box_take<Post>(post)
+    let p = std.hot.box_take<Post>(Host.root(0, post))
     let news = provide { arterial.port.Store.Browser(p.space), arterial.port.Clock.Browser } { p.delivery.ask(tag, packet) }
-    std.hot.box_put<Post>(post, move p)
+    std.hot.box_put<Post>(Host.root(0, post), move p)
     tell(tab, news)
 }
 
@@ -796,9 +885,9 @@ pub fn app_ask(tab: u64, post: u64, tag: u64, packet: [u8]) -> bool needs { Host
 @export("app_hear")
 pub fn app_hear(tab: u64, post: u64, tag: u64, bytes: [u8]) -> bool needs { Host, Portal, Signed } {
     if !together(tab, post) { return false }
-    let p = std.hot.box_take<Post>(post)
+    let p = std.hot.box_take<Post>(Host.root(0, post))
     let news = provide { arterial.port.Store.Browser(p.space), arterial.port.Clock.Browser, arterial.mailbox.Signatures.Browser(p.at) } { p.delivery.hear(tag, bytes) }
-    std.hot.box_put<Post>(post, move p)
+    std.hot.box_put<Post>(Host.root(0, post), move p)
     tell(tab, news)
 }
 
@@ -806,18 +895,18 @@ pub fn app_hear(tab: u64, post: u64, tag: u64, bytes: [u8]) -> bool needs { Host
 @export("app_end")
 pub fn app_end(tab: u64, post: u64, tag: u64) -> bool needs { Host, Portal } {
     if !together(tab, post) { return false }
-    let p = std.hot.box_take<Post>(post)
+    let p = std.hot.box_take<Post>(Host.root(0, post))
     let news = p.delivery.end(tag)
-    std.hot.box_put<Post>(post, move p)
+    std.hot.box_put<Post>(Host.root(0, post), move p)
     tell(tab, news)
 }
 
 /// Answers another tab's packet into field 6. False if no member signed it.
 @export("app_serve")
 pub fn app_serve(post: u64, packet: [u8]) -> bool needs { Host, Portal, Signed } {
-    let p = std.hot.box_take<Post>(post)
+    let p = std.hot.box_take<Post>(Host.root(0, post))
     let said = provide { arterial.port.Store.Browser(p.space), arterial.port.Clock.Browser, arterial.mailbox.Signatures.Browser(p.at) } { p.delivery.serve(packet) }
-    std.hot.box_put<Post>(post, move p)
+    std.hot.box_put<Post>(Host.root(0, post), move p)
     let .Some(bytes) = said else { return false }
     Portal.emit(6, bytes)
     true
@@ -827,15 +916,15 @@ pub fn app_serve(post: u64, packet: [u8]) -> bool needs { Host, Portal, Signed }
 @export("app_announce")
 pub fn app_announce(tab: u64, post: u64) needs { Host, Portal } {
     if !together(tab, post) { return }
-    let p = std.hot.box_take<Post>(post)
+    let p = std.hot.box_take<Post>(Host.root(0, post))
     let choice = provide { arterial.port.Store.Browser(p.space) } { p.delivery.choice() }
-    std.hot.box_put<Post>(post, move p)
+    std.hot.box_put<Post>(Host.root(0, post), move p)
     if choice is .Some(listed) { let _ = tell(tab, [.Choice(listed)]) }
 }
 
 /// Tells this tab's client the news. True if field 6 has the answer to one of its requests.
 priv fn tell(tab: u64, news: Vec<arterial.mailbox.News>) -> bool needs { Host, Portal } {
-    let t = std.hot.box_take<Tab>(tab)
+    let t = std.hot.box_take<Tab>(Host.root(0, tab))
     t.shell.shown = in_front(t)
     let answer: Option<arterial.Answer> = .None
     if std.mem.replace(mut t.shell.client, .None) is .Some(c) {
@@ -853,7 +942,7 @@ priv fn tell(tab: u64, news: Vec<arterial.mailbox.News>) -> bool needs { Host, P
     t.shell.mark_seen()
     // An answer changes the screen only when `app_reply` brings it.
     if news.any({ n => n is .Other(_) | .Lost(_) | .Letters(_) }) { t.paint() }
-    std.hot.box_put<Tab>(tab, move t)
+    std.hot.box_put<Tab>(Host.root(0, tab), move t)
     let .Some(said) = answer else { return false }
     Portal.emit(6, arterial.pack(said))
     true
@@ -964,10 +1053,10 @@ priv fn wait_ms(next: Option<u64>, now: u64) -> i32 {
 /// Opens the link that the community's signed transport record asks for. Field 30 gets its one way:
 /// `local` or `tor`. Returns a handle, or 0 if this copy cannot carry that record.
 @export("app_link_open")
-pub fn app_link_open(record: [u8], network: [u8]) -> u64 needs { Portal } {
+pub fn app_link_open(record: [u8], network: [u8]) -> u64 needs { Host, Portal } {
     let .Some(link) = arterial.web.Link.open(record, network) else { return 0 }
     Portal.emit(30, match link.way() { .Local => "local", .Tor => "tor" })
-    std.hot.box_new<arterial.web.Link>(link)
+    Host.root(6, std.hot.box_new<arterial.web.Link>(link))
 }
 
 /// `what` is 0 for a tick, 1 to send packet `id` (`a` large, `b` a request), 2 when the way took it or
@@ -975,7 +1064,7 @@ pub fn app_link_open(record: [u8], network: [u8]) -> u64 needs { Portal } {
 /// and 5 when nobody is left to answer it. Field 30 gets one order a line.
 /// Returns the wait until the next tick, or -1.
 @export("app_link")
-pub fn app_link(link: u64, what: u32, id: u32, a: bool, b: bool, now: u64) -> i32 needs { Portal } {
+pub fn app_link(link: u64, what: u32, id: u32, a: bool, b: bool, now: u64) -> i32 needs { Host, Portal } {
     let input: arterial.web.LinkInput = match what {
         1 => .Send { id: id.to_u64(), bulk: a, asks: b }
         2 => .Sent { id: id.to_u64(), left: a }
@@ -984,7 +1073,7 @@ pub fn app_link(link: u64, what: u32, id: u32, a: bool, b: bool, now: u64) -> i3
         5 => .Gone(id.to_u64())
         _ => .Tick
     }
-    let l = std.hot.box_take<arterial.web.Link>(link)
+    let l = std.hot.box_take<arterial.web.Link>(Host.root(0, link))
     let lines = ""
     for order in l.step(input, now) {
         lines.push(match order {
@@ -996,18 +1085,18 @@ pub fn app_link(link: u64, what: u32, id: u32, a: bool, b: bool, now: u64) -> i3
         })
     }
     let wait = wait_ms(l.next(), now)
-    std.hot.box_put<arterial.web.Link>(link, move l)
+    std.hot.box_put<arterial.web.Link>(Host.root(0, link), move l)
     Portal.emit(30, lines)
     wait
 }
 
 @export("app_dialer_open")
-pub fn app_dialer_open() -> u64 { std.hot.box_new<arterial.web.Dialer>(arterial.web.Dialer.open()) }
+pub fn app_dialer_open() -> u64 needs { Host } { Host.root(5, std.hot.box_new<arterial.web.Dialer>(arterial.web.Dialer.open())) }
 
 /// `what` is 0 for a tick, 1 when the carrier of attempt `n` opened, 2 when Tor is ready, 3 when it
 /// failed and 4 to end. Field 30 gets the order, if any. Returns the wait until the next tick, or -1.
 @export("app_dialer")
-pub fn app_dialer(dialer: u64, what: u32, n: u32, now: u64, entropy: u32) -> i32 needs { Portal } {
+pub fn app_dialer(dialer: u64, what: u32, n: u32, now: u64, entropy: u32) -> i32 needs { Host, Portal } {
     let input: arterial.web.DialInput = match what {
         1 => .Opened(n.to_u64())
         2 => .Ready(n.to_u64())
@@ -1015,7 +1104,7 @@ pub fn app_dialer(dialer: u64, what: u32, n: u32, now: u64, entropy: u32) -> i32
         4 => .End
         _ => .Tick
     }
-    let d = std.hot.box_take<arterial.web.Dialer>(dialer)
+    let d = std.hot.box_take<arterial.web.Dialer>(Host.root(0, dialer))
     let order = match d.step(input, now, entropy) {
         .None => ""
         .Some(.Dial(which)) => "dial $which"
@@ -1024,7 +1113,7 @@ pub fn app_dialer(dialer: u64, what: u32, n: u32, now: u64, entropy: u32) -> i32
         .Some(.Drop(which)) => "drop $which"
     }
     let wait = wait_ms(d.next(), now)
-    std.hot.box_put<arterial.web.Dialer>(dialer, move d)
+    std.hot.box_put<arterial.web.Dialer>(Host.root(0, dialer), move d)
     Portal.emit(30, order)
     wait
 }
@@ -1037,8 +1126,8 @@ pub fn app_password() needs { Host, Portal } {
 }
 
 @export("app_help")
-pub fn app_help(topic: [u8], tor: u32) needs { Portal } {
-    Portal.emit(15, arterial.web.help_page(std.text.from_utf8_lossy(topic), tor_reach(tor)))
+pub fn app_help(topic: [u8], tor: u32, broker: bool) needs { Portal } {
+    Portal.emit(15, arterial.web.help_page(std.text.from_utf8_lossy(topic), tor_reach(tor), arterial.web.introducer(tor != 0, broker)))
 }
 
 /// Which Tor network this copy of the page has: 0 none, 1 a private one and 2 the public one. Emits it in words.
@@ -1074,24 +1163,25 @@ pub fn app_passkey_ready(flags: u32, secret_bytes: u32, id_bytes: u32) -> bool {
     arterial.web.passkey_ready(flags, secret_bytes, id_bytes)
 }
 
+@derive(bind.Pack)
 priv struct Volunteers { snow: arterial.web.Snow, network: arterial.web.TorNetwork }
 
 /// `config` is the network file of this copy, which the build has checked. Emits where to ask for volunteers.
 @export("app_snow_open")
-pub fn app_snow_open(config: [u8]) -> u64 needs { Portal } {
+pub fn app_snow_open(config: [u8]) -> u64 needs { Host, Portal } {
     let .Ok(network) = try arterial.web.TorNetwork.read(std.text.from_utf8_lossy(config)) else { return 0 }
     Portal.emit(24, network.broker)
-    std.hot.box_new<Volunteers>(Volunteers { snow: arterial.web.Snow.open(), network })
+    Host.root(7, std.hot.box_new<Volunteers>(Volunteers { snow: arterial.web.Snow.open(), network }))
 }
 
 /// The orders: `dial N` with STUN servers, `offer`, `poll` and `answer` with a text, and those without one.
 @export("app_snow")
-pub fn app_snow(handle: u64, event: u32, id: u32, now: u64, data: [u8], entropy: u32) -> u32 needs { Portal } {
-    let v = std.hot.box_take<Volunteers>(handle)
+pub fn app_snow(handle: u64, event: u32, id: u32, now: u64, data: [u8], entropy: u32) -> u32 needs { Host, Portal } {
+    let v = std.hot.box_take<Volunteers>(Host.root(0, handle))
     let (order, text) = v.snow.hear(event, id, now, data, v.network, entropy)
     let retry = if order == "close" { v.snow.early_retry_ms(now) } else { 0 }
     Portal.emit(24, text)
-    std.hot.box_put<Volunteers>(handle, move v)
+    std.hot.box_put<Volunteers>(Host.root(0, handle), move v)
     Portal.emit(30, order)
     retry
 }
@@ -1108,7 +1198,7 @@ pub fn app_invite_part(total: u32, index: u32, received: u32, size: u32, same: b
 }
 
 @export("app_introduction")
-pub fn app_introduction(at: u64, other: u32, consent: bool, visible: bool) -> u32 needs { Portal } {
+pub fn app_introduction(at: u64, other: u32, consent: bool, visible: bool) -> u32 needs { Host, Portal } {
     let m = held(at)
     let .Some(r) = m.rooms else { return 0 }
     let role = arterial.web.introduction(m.slot, other, r.board.members.len().to_u32(), !m.is_onion(), consent, visible)
@@ -1119,6 +1209,113 @@ pub fn app_introduction(at: u64, other: u32, consent: bool, visible: bool) -> u3
     Portal.emit(31, std.crypto.hmac_sha256(key, "remember member v1").to_vec())
     role
 }
+
+/// Who introduces two people of a Standard community on this page. Field 15 gets its name and what people read.
+@export("app_introducer")
+pub fn app_introducer(network: [u8], broker: bool) needs { Portal } {
+    let read = (try arterial.web.TorNetwork.read(std.text.from_utf8_lossy(network))).ok()
+    let stun = if read is .Some(n) { n.stun_for(0) } else { "" }
+    Portal.emit(15, std.json.encode(arterial.web.introduction_words(arterial.web.introducer(read.is_some(), broker), stun)))
+}
+
+@derive(std.Json)
+priv struct Order { act: str, text: str = "" }
+
+@export("app_meeting_open")
+pub fn app_meeting_open(offers: bool, known: bool, nonce: [u8]) -> u64 needs { Host } {
+    Host.root(8, std.hot.box_new<arterial.web.Introduction>(arterial.web.Introduction.open(offers, if known { .Known } else { .Compare }, std.text.from_utf8_lossy(nonce))))
+}
+
+/// `what` is 0 for a tick, 1 when the person agreed, 2 to send `data`, 3 when it was heard, 4 when it is our
+/// description, 5 when the devices are connected, 6 when the introducer is lost, 7 to stop, 8 when the person sees what
+/// to compare and 9 when there is no direct way. Field 30 gets the orders and field 15 the state in words. `failed`
+/// is for the person, with a reason if there is one to give. `end` is the last order, and closes the handle.
+@export("app_meeting")
+pub fn app_meeting(meeting: u64, what: u32, data: [u8], left: u32) needs { Host, Portal } {
+    let text = std.text.from_utf8_lossy(data)
+    let input: arterial.web.IntroInput = match what {
+        1 => .Agree
+        2 => .Text(text)
+        3 => .Heard(text)
+        4 => .Described(text)
+        5 => .Connected
+        6 => .Lost
+        7 => .Stop
+        8 => .Shown
+        9 => .Broken
+        _ => .Tick
+    }
+    let m = std.hot.box_take<arterial.web.Introduction>(Host.root(0, meeting))
+    let orders = m.step(input, left)
+    let over = m.is_over()
+    Portal.emit(15, m.state().words())
+    std.hot.box_put<arterial.web.Introduction>(Host.root(0, meeting), move m)
+    if over { let _ = std.hot.box_into_inner<arterial.web.Introduction>(Host.root(255, meeting)) }
+    let out: Vec<Order> = []
+    for order in orders {
+        out.push(match order {
+            .Say(s) => Order { act: "say", text: s.clone() }
+            .Met => Order { act: "met" }
+            .Text(s) => Order { act: "text", text: s.clone() }
+            .Offer => Order { act: "offer" }
+            .Answer(s) => Order { act: "answer", text: s.clone() }
+            .Accept(s) => Order { act: "accept", text: s.clone() }
+            .Drop => Order { act: "drop" }
+            .Fail(how) => Order { act: "failed", text: if how is .Unreachable { how.words() } else { "" } }
+            .End(_) => Order { act: "end" }
+        })
+    }
+    Portal.emit(30, std.json.encode(out))
+}
+
+@export("app_onion_line_open")
+pub fn app_onion_line_open(caller: [u8], once: bool) -> u64 needs { Host } {
+    let key: Option<[u8; 32]> = .None
+    if caller.len == 32 { let k: [u8; 32] = [0; 32]; for i in 0..32u64 { k[i] = caller[i] }; key = .Some(k) }
+    Host.root(9, std.hot.box_new<arterial.web.OnionLine>(arterial.web.OnionLine.open(key, once)))
+}
+
+/// `what` is an event of tor/wasm/exports.blood, 0 for a tick, 8 when Tor is ready or lost (`id`), 9 to say `data`
+/// and 10 for the number that `host` or `dial` got. 6 says whether callers can find the address `id`. Field 30 gets an order and a number a line, field 24 its bytes.
+@export("app_onion_line")
+pub fn app_onion_line(handle: u64, what: u32, id: u64, data: [u8], now: u64) needs { Host, Portal } {
+    let input: arterial.web.OnionInput = match what {
+        1 => .Opened(id)
+        2 => .Data { line: id, bytes: data.to_vec() }
+        3 | 4 => .Closed(id)
+        5 => {
+            let key: [u8; 32] = [0; 32]
+            let address = 0u64
+            if data.len == 40 {
+                for i in 0..8u64 { address = address * 256 + data[i].to_u64() }
+                for i in 0..32u64 { key[i] = data[i + 8] }
+            }
+            .Called { line: id, address, key }
+        }
+        6 => .Findable { address: id, on: data.len == 1 && data[0] == 1 }
+        8 => .Up(id != 0)
+        9 => .Say(data.to_vec())
+        10 => .Placed(id)
+        _ => .Tick
+    }
+    let o = std.hot.box_take<arterial.web.OnionLine>(Host.root(0, handle))
+    let lines = ""
+    for order in o.step(input, now) {
+        match order {
+            .Host { once } => lines.push(if once { "invite 0\n" } else { "host 0\n" })
+            .Reach(on) => lines.push(if on { "reach 1\n" } else { "reach 0\n" })
+            .Dial => lines.push("dial 0\n")
+            .Hang(line) => lines.push("hang $line\n")
+            .Send { line, bytes } => { lines.push("send $line\n"); Portal.emit(24, bytes) }
+            .Heard(bytes) => { lines.push("heard 0\n"); Portal.emit(24, bytes) }
+        }
+    }
+    std.hot.box_put<arterial.web.OnionLine>(Host.root(0, handle), move o)
+    Portal.emit(30, lines)
+}
+
+@export("app_onion_line_close")
+pub fn app_onion_line_close(handle: u64) needs { Host } { let _ = std.hot.box_into_inner<arterial.web.OnionLine>(Host.root(255, handle)) }
 
 @export("app_invite_links")
 pub fn app_invite_links(hosted: bool, tor: bool, broker: bool, text: [u8], network: [u8]) -> u32 needs { Provider } {

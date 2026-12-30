@@ -1,0 +1,123 @@
+/// The notices over everything. The community on screen has at most one, which `arterial.web.Shell.bulletin` picks. A
+/// file that could not be kept can belong to a community that is not on screen, and then the page itself has to say so.
+namespace arterial.native
+
+/// Every message to this state has a name that starts with this.
+pub const NOTICES: str = "notice-"
+
+/// One for the page. A session is one opening of one community, as in `Errands`.
+@derive(bind.Pack)
+pub struct Notices {
+    /// The session on screen, or 0.
+    priv front: u64 = 0
+    updates: Vec<UpdateRow> = []
+    /// What to say of the files of session `from`.
+    priv away: str = "", priv from: u64 = 0
+}
+
+pub fn Notices.new() -> Notices { Notices {} }
+
+/// A community comes on screen. It shows its own notices from now on.
+pub fn Notices.show(mut n: Notices, session: u64) {
+    n.front = session
+    if n.from == session { n.away = "" }
+}
+
+/// Files of a session are done, or failed. `before` is `Shell.notice` from before that, which nobody has to hear again.
+pub fn Notices.file(mut n: Notices, session: u64, s: arterial.web.Shell, before: str = "") {
+    if session == n.front || s.notice.is_empty() || s.notice == before { return }
+    n.away = s.notice.clone()
+    n.from = session
+}
+
+/// The community was closed or the profile locked.
+pub fn Notices.end(mut n: Notices, session: u64) {
+    if n.from == session { n.away = "" }
+    if n.front == session { n.front = 0 }
+}
+
+/// Dismissal survives a repeated check of the same release. A new outcome
+/// replaces the old row, even if both arrive before the next drawing.
+@derive(bind.Pack)
+struct UpdateRow { report: arterial.web.ReleaseReport, fresh: bool = true, banner: bool = true, dropped: bool = false }
+
+fn UpdateRow.key(row: UpdateRow) -> str { match row.report.part { .Desktop => "desktop", .Conversations => "conversations" } }
+
+pub fn Notices.releases(mut n: Notices, reports: [arterial.web.ReleaseReport]) {
+    n.updates.retain({ row => reports.any({ r => r == row.report }) })
+    for r in reports {
+        if !n.updates.any({ row => row.report == r }) { n.updates.push(UpdateRow { report: r }) }
+    }
+}
+
+pub fn Notices.unread(n: Notices) -> u64 { n.updates.count({ row => row.fresh }) }
+
+/// Closing the banner leaves the rows in the bell. Opening or reading a row
+/// also takes its text out of the banner.
+pub fn Notices.act(mut n: Notices, name: str, arg: str = "") {
+    if name == "notice-away-close" { n.away = "" }
+    for row in mut n.updates {
+        if name == "notice-updates-close" { row.banner = false }
+        if name == "alerts-read" || (row.key() == arg && (name == "notice-updates" || name == "notice-drop")) {
+            row.banner = false
+            row.fresh = false
+            if name == "notice-drop" { row.dropped = true }
+        }
+    }
+}
+
+priv fn Notices.banners(n: Notices) -> Vec<str> { [row.report.words() for row in n.updates if row.banner] }
+
+/// Page notices survive community switches. Each release is heard separately,
+/// so adding or dismissing one cannot repeat the other.
+pub fn Notices.page_words(n: Notices) -> Vec<str> {
+    let words = n.banners()
+    if !n.away.is_empty() { words.push(n.away.clone()) }
+    words
+}
+
+priv fn notice_lines(s: arterial.web.Shell) -> Vec<str> {
+    match s.bulletin() { .Nothing => [], .Gone(why) => [why], .Lost(lines) => lines, .CaughtUp { words, .. } => [words], .Said(words) => [words] }
+}
+
+/// What the community's own notice says to a screen reader, in one text. Empty without one.
+pub fn notice_words(s: arterial.web.Shell) -> str { std.text.join(notice_lines(s), " ") }
+
+/// The notices, one under the other. It takes no room when there are none. `size` is the most it may have.
+pub fn notices(n: Notices, s: arterial.web.Shell, mut v: ui.View<Msg>, size: ui.Size) {
+    let dismiss: Option<Msg> = match s.bulletin() {
+        .Nothing | .Gone(_) => .None
+        .Lost(_) => .Some(side_act("side-read-lost"))
+        .CaughtUp { .. } => .Some(side_act("caught-up"))
+        .Said(_) => .Some(side_act("dismiss"))
+    }
+    let lines = notice_lines(s)
+    let updates = n.banners()
+    if lines.is_empty() && n.away.is_empty() && updates.is_empty() { return }
+    v.col("notices", ui.Box { w: .Hug, max_w: size.w, h: .Hug, gap: arterial.native.look.RELATED, align: .Center }) { mut v =>
+        if !lines.is_empty() { notice_box(mut v, "own", lines, dismiss, size) }
+        if !updates.is_empty() { notice_box(mut v, "updates", updates, .Some(side_act("notice-updates-close")), size, "Dismiss update notices") }
+        if !n.away.is_empty() { notice_box(mut v, "away", [n.away.clone()], .Some(side_act("notice-away-close")), size, "Dismiss the notice about a file") }
+    }
+}
+
+/// Light on dark. Without a message it stays.
+priv fn notice_box(mut v: ui.View<Msg>, key: str, lines: Vec<str>, dismiss: Option<Msg>, size: ui.Size, spoken: str = "") {
+    let room = size.w - 28.0 - (if dismiss is .Some(_) { 100.0 } else { 0.0 })
+    let ground = v.style(ui.Style { overlay: true, blocks_input: true, corners: .Sharp, bg: .Some(arterial.native.look.Paint.Ink.color()), shadow_blur: 24.0, shadow_dy: 6.0, shadow_alpha: 0.25 })
+    // No wider than its longest line, as `para` takes the width that it is told.
+    let widest: f32 = 1.0
+    for l in lines { widest = std.num.max<f32>(widest, arterial.native.look.Type.Body.width(l)) }
+    let wide = std.num.min<f32>(widest + 1.0, room)
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: arterial.native.look.GROUP, align: .Center, pad: ui.Insets { left: 16.0, top: 12.0, right: 12.0, bottom: 12.0 }, style: ground }) { mut v =>
+        v.scroll("lines", ui.Box { w: .Fixed { pt: wide }, h: .Hug, max_h: size.h / 2.0, gap: arterial.native.look.TIGHT }) { mut v =>
+            for i in 0..lines.len() { arterial.native.look.para(mut v, "line-$i", lines[i], .Body, .Panel, wide) }
+        }
+        // As `look.status` does, so that the `Herald` has it said once. That of the page is in `page_words`.
+        if spoken.is_empty() {
+            v.describe_live_polite()
+            v.describe(0, std.text.join(lines, " "))
+        }
+        if dismiss is .Some(msg) { arterial.native.look.button(mut v, "dismiss", "Dismiss", arterial.native.look.Press { small: true, spoken: spoken.clone() }, msg.clone()) }
+    }
+}

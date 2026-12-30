@@ -1,0 +1,353 @@
+/// Inviting somebody: the choice between a friend link and a saved invite, and a saved invite as link, code or QR code.
+namespace arterial.native
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum InviteFormat { Link, Code, Qr }
+
+/// A code in this many characters for each QR code. Join reads up to 512 of them. web/invite_parts.blood
+pub const FRAME: u64 = 400
+pub const FRAMES: u64 = 512
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum LiveLink { Off, Starting, On, Ended }
+
+@derive(bind.Pack)
+pub struct Invites {
+    pub run: u32 = 0
+    /// The page with a saved invite, not the one that makes a new one.
+    pub sharing: bool = false
+    pub name: str = ""
+    pub problem: str = ""
+    /// The member is being added.
+    pub busy: bool = false
+    pub slot: u32 = 0
+    /// Empty until the page has read it.
+    pub code: str = ""
+    /// What may carry the code: 0 only the code and QR codes, 1 also a link, 2 also a live link.
+    pub level: u32 = 0
+    pub format: InviteFormat = .Link
+    pub said: str = ""
+    /// The copy whose answer `said` waits for, or 0.
+    pub copying: u32 = 0
+    /// The text is on screen to select, by choice or because the clipboard refused.
+    pub shown: bool = false
+    pub playing: bool = false
+    pub frame: u64 = 0
+    pub qr: QrCode = QrCode {}
+    pub live: LiveLink = .Off
+    /// Each live link is an attempt of its own.
+    pub live_run: u32 = 0
+    /// About the live link alone: what was said about its copy, which copy that waits for, and whether people can reach
+    /// this page for it now.
+    pub live_note: str = ""
+    pub live_copying: u32 = 0
+    pub live_up: bool = true
+    pub live_since: Moment = Moment {}
+    pub live_link: str = ""
+    /// When it last answered somebody.
+    live_said: Option<Moment> = .None
+}
+
+pub fn frame_count(code: str) -> u64 { (code.len() + FRAME - 1) / FRAME }
+
+/// QR code `at` of `code`. Each one names the whole, so frames of two invites never mix.
+pub fn frame_text(code: str, at: u64) -> str {
+    let whole = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(code)))
+    let end = std.num.min((at + 1) * FRAME, code.len())
+    "art1:$whole:${frame_count(code)}:$at:${std.text.from_utf8_lossy(std.bytes.of_str(code)[at * FRAME..end])}"
+}
+
+/// Some apps split a link at the period before the long part, so the period is written as an escape.
+fn Dialogs.invite_link(d: Dialogs) -> str {
+    if d.invite.level == 0 || d.invite.code.is_empty() { "" } else { "${d.place.page}#join=${d.invite.code.replace("%", "%25").replace(".", "%2E").replace("+", "%2B").replace("/", "%2F").replace("=", "%3D")}" }
+}
+
+/// What Copy takes in the format on screen.
+fn Dialogs.invite_text(d: Dialogs) -> str { match d.invite.format { .Link => d.invite_link(), .Code => d.invite.code.clone(), .Qr => "" } }
+
+fn Dialogs.open_invites(mut d: Dialogs, share: bool) {
+    if !d.place.manages { return }
+    let page = arterial.web.invite_page(d.place.invites.len() > 0, d.place.space, share)
+    if page is .Closed { return }
+    d.leave()
+    // The member is still being added. A second form would add another.
+    if d.invite.busy { d.page = .Invite; return }
+    let last = d.invite.slot
+    d.invite = Invites { run: d.new_run(), sharing: page is .Share }
+    d.page = .Invite
+    if page is .Share {
+        let slot = if d.place.invites.contains(last) { last } else { d.place.invites[d.place.invites.len() - 1] }
+        d.share(slot, if share { .Code } else { .Link })
+    }
+}
+
+/// Puts the invite of member `slot` on screen, once the page has read it.
+fn Dialogs.share(mut d: Dialogs, slot: u32, format: InviteFormat) {
+    d.stop_invites()
+    d.invite = Invites { run: d.new_run(), sharing: true, slot, format }
+    d.ask(DialogOrder { act: "invitation", run: d.invite.run, slot })
+}
+
+/// Ends everything that shows or sends an invite. The live link works only while its invite is on screen.
+fn Dialogs.stop_invites(mut d: Dialogs) {
+    if d.invite.playing { d.ask(DialogOrder { act: "play", run: d.invite.run, on: false }) }
+    if d.invite.live is .Starting | .On { d.ask(DialogOrder { act: "live-stop", run: d.invite.live_run }) }
+    d.invite.playing = false
+    d.drop_live(.Off)
+    d.invite.qr = QrCode {}
+    d.invite.code = ""
+    d.invite.copying = 0
+}
+
+/// An invite that ended, or a role that did, leaves the screen.
+fn Dialogs.check_invites(mut d: Dialogs) {
+    if !(d.page is .Invite) || d.invite.busy { return }
+    if !d.place.manages || (d.invite.sharing && !d.place.invites.contains(d.invite.slot)) { d.leave() }
+}
+
+fn Dialogs.check_live(mut d: Dialogs) {
+    if !(d.invite.live is .Starting | .On) || arterial.web.invite_left(d.now.since(d.invite.live_since)) > 0 { return }
+    d.ask(DialogOrder { act: "live-stop", run: d.invite.live_run })
+    d.drop_live(.Ended)
+}
+
+/// The live link is gone, with all that was said about it.
+fn Dialogs.drop_live(mut d: Dialogs, to: LiveLink) {
+    d.invite.live = to
+    d.invite.live_link = ""
+    d.invite.live_note = ""
+    d.invite.live_copying = 0
+    d.invite.live_up = true
+}
+
+fn Dialogs.draw_frame(mut d: Dialogs) {
+    d.ask(DialogOrder { act: "matrix", run: d.invite.run, tag: "invite", slot: d.invite.frame.to_u32(), text: frame_text(d.invite.code, d.invite.frame) })
+}
+
+fn Dialogs.set_format(mut d: Dialogs, format: InviteFormat) {
+    if d.invite.code.is_empty() || (format is .Link && d.invite.level == 0) { return }
+    if d.invite.playing { d.ask(DialogOrder { act: "play", run: d.invite.run, on: false }) }
+    if d.invite.live is .Starting | .On { d.ask(DialogOrder { act: "live-stop", run: d.invite.live_run }) }
+    d.drop_live(.Off)
+    d.invite.format = format
+    d.invite.said = ""
+    d.invite.copying = 0
+    d.invite.shown = false
+    d.invite.playing = false
+    d.invite.frame = 0
+    d.invite.qr = QrCode {}
+    if !(format is .Qr) || frame_count(d.invite.code) > FRAMES { return }
+    d.draw_frame()
+    if frame_count(d.invite.code) > 1 { d.invite.playing = true; d.ask(DialogOrder { act: "play", run: d.invite.run, on: true }) }
+}
+
+fn Dialogs.invite_act(mut d: Dialogs, what: str, arg: str) {
+    if !(d.page is .Invite) || d.invite.busy || !d.place.manages { return }
+    match what {
+        "invite-name" => { d.invite.name = arg.clone(); d.invite.problem = "" }
+        "invite-make" => if !d.invite.sharing && d.place.space {
+            let name = d.invite.name.trim()
+            if name.is_empty() { d.invite.problem = "Enter their name."; return }
+            d.invite.problem = ""
+            d.invite.busy = true
+            d.ask(DialogOrder { act: "member", run: d.invite.run, tag: "invite", name })
+        }
+        "invite-friend" => d.share_friend(0)
+        "invite-resend" => if d.invite.sharing && d.place.onion { d.share_friend(d.invite.slot) }
+        "invite-another" => d.open_invites(false)
+        "invite-slot" => {
+            let slot = (try std.text.parse_u64(arg)).ok() ?? 0
+            let format = d.invite.format
+            if d.invite.sharing && slot <= 0xffff && d.place.invites.contains(slot.to_u32()) { d.share(slot.to_u32(), format) }
+        }
+        "invite-format" => d.set_format(if arg == "link" { .Link } else if arg == "qr" { .Qr } else { .Code })
+        "invite-copy" => { let text = d.invite_text(); if !text.is_empty() { let run = d.to_clipboard("invite", text); d.invite.copying = run } }
+        "invite-copy-page" => if d.invite.format is .Code && d.invite.level > 0 { let run = d.to_clipboard("invite-page", "${d.place.page}#join"); d.invite.copying = run }
+        "invite-show" => d.invite.shown = !d.invite.shown
+        "invite-pause" => if d.invite.format is .Qr && frame_count(d.invite.code) > 1 {
+            d.invite.playing = !d.invite.playing
+            d.ask(DialogOrder { act: "play", run: d.invite.run, on: d.invite.playing })
+        }
+        "invite-next" => if d.invite.format is .Qr {
+            if d.invite.playing { d.ask(DialogOrder { act: "play", run: d.invite.run, on: false }) }
+            d.invite.playing = false
+            d.next_frame()
+        }
+        "invite-live" => if d.invite.level == 2 && !d.place.onion && d.invite.format is .Link && !(d.invite.live is .Starting | .On) {
+            d.drop_live(.Starting)
+            d.invite.live_since = d.now
+            d.invite.live_run = d.new_run()
+            d.ask(DialogOrder { act: "live", run: d.invite.live_run, text: d.invite.code.clone() })
+        }
+        "invite-copy-live" => if d.invite.live is .On { let link = d.invite.live_link.clone(); let run = d.to_clipboard("invite-live", link); d.invite.live_copying = run }
+        // Both tabs then share their addresses, which the words beside the button say.
+        "invite-dial" => if d.invite.sharing && !d.place.onion && !d.place.introducing.by.is_empty() { d.dial(d.invite.slot) }
+        _ => {}
+    }
+}
+
+@derive(std.Json)
+priv struct LiveSaid { challenge: str, code: str }
+
+/// Somebody with the live link asks for the invite. Each question gets one answer, and only while the invite is here.
+fn Dialogs.answer_live(mut d: Dialogs, challenge: str) {
+    let plain = challenge.len == 32 && std.bytes.of_str(challenge).all({ b => b >= '0' && b <= '9' || b >= 'a' && b <= 'f' })
+    let here = d.shown && d.page is .Invite && d.invite.live is .On && d.invite.level == 2 && !d.place.onion && !d.invite.code.is_empty()
+    if !arterial.web.live_invite(here, plain, d.now.since(d.invite.live_since)) { return }
+    if d.invite.live_said is .Some(last) && d.now.since(last) < 1500 { return }
+    d.invite.live_said = .Some(d.now)
+    d.ask(DialogOrder { act: "live-say", run: d.invite.live_run, text: std.json.encode(LiveSaid { challenge: challenge.clone(), code: d.invite.code.clone() }) })
+}
+
+fn Dialogs.next_frame(mut d: Dialogs) {
+    let count = frame_count(d.invite.code)
+    if count == 0 || count > FRAMES { return }
+    d.invite.frame = (d.invite.frame + 1) % count
+    d.draw_frame()
+}
+
+fn Dialogs.invite_news(mut d: Dialogs, news: DialogNews) {
+    let live = news.what == "live" || news.what == "live-lost" || news.what == "live-asked" || news.what == "live-reach"
+    let wanted = if live { d.invite.live_run } else if news.what != "copied" { d.invite.run } else if news.tag == "invite-live" { d.invite.live_copying } else { d.invite.copying }
+    if news.run == 0 || news.run != wanted { return }
+    match news.what {
+        "added" => if d.invite.busy {
+            d.invite = Invites {}
+            if d.page is .Invite {
+                // The roster says whose invite it is. Another change may have come first.
+                if d.place.invites.contains(news.slot) { d.share(news.slot, .Link) } else { d.leave() }
+            }
+        }
+        "refused" => if d.invite.busy { d.invite.busy = false; d.invite.problem = news.text.clone() }
+        "invitation" => if d.page is .Invite && d.invite.sharing && news.slot == d.invite.slot && d.invite.code.is_empty() {
+            d.invite.code = news.text.clone()
+            d.invite.level = news.name_level()
+            d.set_format(if d.invite.format is .Link && d.invite.level == 0 { .Code } else { d.invite.format })
+        }
+        "matrix" => if d.page is .Invite && d.invite.format is .Qr && news.slot.to_u64() == d.invite.frame {
+            d.invite.qr = news.code()
+            if !d.invite.qr.is_whole() { d.invite.said = "QR unavailable. Choose Code." }
+        }
+        "beat" => if d.page is .Invite && d.invite.playing { d.next_frame() }
+        "live" => if d.invite.live is .Starting { d.invite.live = .On; d.invite.live_link = "${d.place.page}#live=${news.text}" }
+        "live-asked" => d.answer_live(news.text)
+        "live-lost" => if d.invite.live is .Starting | .On { d.drop_live(.Ended) }
+        // The page's own Tor connection went away or came back. The link stays the same.
+        "live-reach" => if d.invite.live is .Starting | .On { d.invite.live_up = news.on; d.invite.live_note = "" }
+        "copied" => {
+            if news.tag == "invite-live" { d.invite.live_copying = 0 } else { d.invite.copying = 0 }
+            match news.tag {
+                "invite" => { d.invite.said = if news.on { "Copied. Now send it privately." } else { "Select the text below and copy it." }; d.invite.shown = d.invite.shown || !news.on }
+                "invite-page" => d.invite.said = if news.on { "Join page copied. Send it, then copy the private code." } else { "Send this page address, then the private code separately: ${d.place.page}#join" }
+                "invite-live" => d.invite.live_note = if news.on { "Copied. Keep this invite open until they receive it." } else { "Select the live link and copy it." }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The page puts a small number in `name`.
+fn DialogNews.name_level(n: DialogNews) -> u32 { match n.name { "1" => 1, "2" => 2, _ => 0 } }
+
+/// A code comes as its side and a digit for each module.
+fn DialogNews.code(n: DialogNews) -> QrCode {
+    let dark = [if b == 49 { 1u8 } else { 0u8 } for b in std.bytes.of_str(n.text)]
+    let size = (try std.text.parse_u64(n.name)).ok() ?? 0
+    let code = QrCode { size, dark }
+    if code.is_whole() { code } else { QrCode {} }
+}
+
+priv fn invites_view(d: Dialogs, mut v: ui.View<Msg>) {
+    let i = d.invite
+    let close: Option<str> = if i.busy { .None } else { .Some("${DIALOG}close") }
+    dialog_sheet(mut v, d.touch, "invites", if i.sharing { "Invite ready" } else { "Invite someone" }, close) { mut v, wide =>
+        if i.sharing { shared_invite(d, mut v, wide) } else { new_invite(d, mut v, wide) }
+    }
+}
+
+priv fn new_invite(d: Dialogs, mut v: ui.View<Msg>, wide: f32) {
+    if d.may_share_friend() {
+        dialog_say(mut v, "friend-words", "Share a 15-minute link or QR code. Compare three words before you approve.", wide)
+        dialog_say(mut v, "friend-route", d.friend_route(), wide, .Small, .Soft)
+        dialog_button(mut v, d.touch, "friend", if d.friend.clone() is .Some(f) && f.open() { "Resume friend invite" } else { "Invite a friend" }, .Stamp, dialog_act("${DIALOG}invite-friend"))
+        dialog_heading(mut v, "or", "Or create a saved invite", .Strong, wide)
+    }
+    if d.place.invites.len() > 0 { dialog_button(mut v, d.touch, "saved", "View saved invites", .Plain, dialog_act("${DIALOG}saved")) }
+    dialog_say(mut v, "label-note", "This name is a label in ${d.place.title}. Arterial won’t look anyone up or send an invite for you.", wide)
+    dialog_entry(mut v, d.touch, "name", "Their display name", d.invite.name, wide, "${DIALOG}invite-name", "invite-make")
+    dialog_say(mut v, "adds", "Creating the invite adds a member to community rooms right away. You can’t remove them later.", wide, .Small, .Soft)
+    dialog_say(mut v, "copies", "Your page makes this person’s keys and keeps a copy. With it you could read their private messages and write in their name. Tell them before you invite them.", wide, .Small, .Soft)
+    dialog_problem(mut v, "problem", d.invite.problem, wide)
+    if d.invite.busy { dialog_state(mut v, "busy", "Creating the invite…", wide) }
+    else { dialog_button(mut v, d.touch, "make", "Create private invite", .Stamp, dialog_act("${DIALOG}invite-make")) }
+}
+
+priv fn shared_invite(d: Dialogs, mut v: ui.View<Msg>, wide: f32) {
+    let i = d.invite
+    let name = d.place.name_of(i.slot)
+    dialog_heading(mut v, "who", "Invite $name", .Strong, wide)
+    dialog_say(mut v, "private", "Share privately. Anyone who has it can join ${d.place.title} as this person.", wide)
+    if d.place.invites.len() > 1 {
+        dialog_say(mut v, "for", "Invite for", wide, .Small, .Soft)
+        v.col("members", ui.Box { gap: arterial.native.look.TIGHT }) { mut v =>
+            for slot in d.place.invites { dialog_option(mut v, d.touch, "m$slot", d.place.name_of(slot), slot == i.slot, dialog_act("${DIALOG}invite-slot", "$slot")) }
+        }
+    }
+    if i.code.is_empty() { dialog_state(mut v, "reading", "Reading the invite…", wide); return }
+    if d.place.onion {
+        dialog_button(mut v, d.touch, "resend", if d.place.hosted { "Make 15-minute link" } else { "Make 15-minute QR code" }, .Plain, dialog_act("${DIALOG}invite-resend"))
+        dialog_say(mut v, "resend-note", "Both of you stay on Tor. Compare three words before sharing this member’s existing invite.", wide, .Small, .Soft)
+    } else if !d.place.introducing.by.is_empty() {
+        dialog_button(mut v, d.touch, "dial", "Connect to guest", .Plain, dialog_act("${DIALOG}invite-dial"))
+        dialog_say(mut v, "dial-note", d.place.introducing.host, wide, .Small, .Soft)
+        dialog_state(mut v, "dial-state", d.links.said, wide)
+    }
+    v.row("formats", ui.Box { gap: arterial.native.look.TIGHT }) { mut v =>
+        if i.level > 0 { dialog_choice(mut v, d.touch, "link", "Link", i.format is .Link, dialog_act("${DIALOG}invite-format", "link")) }
+        dialog_choice(mut v, d.touch, "code", "Code", i.format is .Code, dialog_act("${DIALOG}invite-format", "code"))
+        dialog_choice(mut v, d.touch, "qr", "QR code", i.format is .Qr, dialog_act("${DIALOG}invite-format", "qr"))
+    }
+    match i.format {
+        .Link => dialog_say(mut v, "help", "${if d.place.onion { "Opening this link loads the website before Tor starts. " } else { "" }}If Messages splits the link, choose Code to send the Join page and code separately.", wide, .Small, .Soft)
+        .Code => dialog_say(mut v, "help", "Paste the entire code into Join.${if i.level == 0 { " Links require a secure hosted page." } else { "" }}", wide, .Small, .Soft)
+        .Qr => if frame_count(i.code) > FRAMES { dialog_problem(mut v, "help", "This invite is too large for the scanner. Choose Code.", wide) }
+            else { dialog_say(mut v, "help", "On the other device, choose Join, then Scan QR Code. Keep the camera steady through the sequence. Missed frames repeat.", wide, .Small, .Soft) }
+    }
+    if i.format is .Qr {
+        qr(mut v, "picture", "Private invite, QR code ${i.frame + 1} of ${frame_count(i.code)}", i.qr, wide)
+        if frame_count(i.code) > 1 && frame_count(i.code) <= FRAMES {
+            v.row("frames", ui.Box { gap: arterial.native.look.RELATED, align: .Center }) { mut v =>
+                dialog_button(mut v, d.touch, "pause", if i.playing { "Pause" } else { "Resume" }, .Plain, dialog_act("${DIALOG}invite-pause"))
+                dialog_button(mut v, d.touch, "next", "Next", .Plain, dialog_act("${DIALOG}invite-next"))
+                dialog_say(mut v, "count", "${i.frame + 1} / ${frame_count(i.code)}", 100.0, .Small, .Soft)
+            }
+        }
+    } else {
+        if i.format is .Code && i.level > 0 {
+            dialog_say(mut v, "split", "For iMessage, send the Join page first. Then send the private code in a separate message for your guest to paste.", wide, .Small, .Soft)
+            dialog_button(mut v, d.touch, "copy-page", "Copy Join page", .Plain, dialog_act("${DIALOG}invite-copy-page"))
+        }
+        let noun = if i.format is .Link { "link" } else { "code" }
+        dialog_button(mut v, d.touch, "copy", "Copy $noun", .Stamp, dialog_act("${DIALOG}invite-copy"))
+        dialog_button(mut v, d.touch, "show", if i.shown { "Hide private $noun" } else { "Show private $noun" }, .Quiet, dialog_act("${DIALOG}invite-show"))
+        if i.shown { shown_code(mut v, d.touch, "text", "Private $noun", d.invite_text(), wide) }
+    }
+    if i.format is .Link && i.level == 2 && !d.place.onion {
+        dialog_say(mut v, "live-note", d.place.introducing.live, wide, .Small, .Soft)
+        match i.live {
+            .Off | .Ended => dialog_button(mut v, d.touch, "live", "Make 15-minute link", .Plain, dialog_act("${DIALOG}invite-live"))
+            .Starting => dialog_state(mut v, "starting", if d.place.introducing.by == "onion" { "Connecting to Tor…" } else { "Starting…" }, wide)
+            .On => {
+                shown_code(mut v, d.touch, "live-link", "Live link", i.live_link, wide)
+                dialog_button(mut v, d.touch, "copy-live", "Copy short link", .Plain, dialog_act("${DIALOG}invite-copy-live"))
+                dialog_state(mut v, "live-state", if !i.live_up { "The link cannot be reached right now. Keep this invite open." } else if i.live_note.is_empty() { "Keep this invite open." } else { i.live_note.clone() }, wide)
+                dialog_say(mut v, "live-time", "${clock_text(arterial.web.invite_left(d.now.since(i.live_since)))} left on this link", wide, .Small, .Soft)
+            }
+        }
+        if i.live is .Ended { dialog_state(mut v, "ended", "Live link ended. Make another or copy the full link.", wide) }
+    }
+    dialog_state(mut v, "said", i.said, wide)
+    dialog_say(mut v, "devices", if d.place.onion { "This invite works on up to three devices at once. Open this same address on each and choose Join." } else { "Other devices need to be paired." }, wide, .Small, .Soft)
+    if d.place.space { dialog_button(mut v, d.touch, "another", "Invite someone else", .Quiet, dialog_act("${DIALOG}invite-another")) }
+}

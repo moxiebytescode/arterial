@@ -1,0 +1,81 @@
+#!/usr/bin/env node
+// Whether each way into a dialog or panel opens it: a real press on the button, then words that only the opened one has.
+// One profile opens with a passkey and has a Standard community, one has a password and a community on Tor.
+// The Standard page has no clock that ticks each second, because a dialog must open at the first press and not after a tick.
+// The same walk with buttons that are deaf has to report every one of them.
+//   CHROME=... web/native/js/entrance-check PREVIEW [FOLDER for pictures]    PREVIEW comes from check-preview
+const fs = require("node:fs"), http = require("node:http"), {join,resolve} = require("node:path"), {drive,pause} = require("./chrome.js");
+const page = resolve(process.argv[2] ?? join(__dirname,"../../../build/native-test.html")), keep = process.argv[3];
+// Everything that the page tells of itself.
+const NAMES = `[...document.querySelectorAll("#surface *")].map(e => e.ariaLabel || (e.children.length ? "" : e.textContent)).filter(Boolean)`;
+const MENU = "Your profile";
+// What to press first, the entrance, and what only shows once it is open.
+const STANDARD = [
+  [[],"Connections",/^Lab · /],
+  [[],"Help",/^ARTERIAL HELP$/],
+  [[],"Notifications",/^NOTIFICATIONS$/],
+  [[],MENU,/^About your profile$/],
+  [[MENU],"Settings",/^Settings window$/],
+  [[MENU],"Add a community",/^(Create|Join) community$/],
+  [[MENU],"Unlock keys",/^Add backup key$/],
+  [[MENU],"About your profile",/^ARTERIAL HELP$/],
+  [[],"Directory",/^Directory window$/],
+  [[],"Files",/^Files window$/],
+  [[],"Apps",/^Apps window$/],
+  [[],"Chat",/^Chat window$/],
+  [[],"Invite someone",/^Create private invite$/],
+  [["Invite someone"],"Create private invite",/^Invite ready$/],
+  [[],"Saved invites",/^Invite ready$/],
+];
+const TOR = [[[],/^Tor: /,/^About connections$/]];
+
+async function walk(name, url, entrances, enter, {deaf, still} = {}) {
+  return drive(name,async b => {
+    await b.call("WebAuthn.enable");
+    await b.call("WebAuthn.addVirtualAuthenticator",{options:{protocol:"ctap2",ctap2Version:"ctap2_1",transport:"internal",hasResidentKey:true,hasUserVerification:true,isUserVerified:true,hasPrf:true,hasHmacSecret:true}});
+    if (still) await b.call("Page.addScriptToEvaluateOnNewDocument",{source:`{ const every = setInterval; globalThis.setInterval = (run,ms,...more) => ms === 1000 ? 0 : every(run,ms,...more); }`});
+    await b.call("Page.navigate",{url});
+    await enter(b);
+    await b.place(MENU);
+    if (deaf) await pause(500);
+    if (deaf) await b.ask(`for (const what of ["pointerdown","pointerup","mousedown","mouseup","click"]) addEventListener(what,e => { e.stopImmediatePropagation(); e.preventDefault(); },true)`);
+    const inert = [], seen = async words => (await b.ask(NAMES)).filter(name => words.test(name));
+    for (const [first,entrance,opened] of entrances) {
+      try {
+        for (const step of first) await b.press(step,"button",deaf ? 300 : 5000);
+        const before = await seen(opened);
+        if (entrance === "Create private invite") await b.fill("Their display name","Bo");
+        await b.press(entrance,"button",deaf ? 300 : 5000);
+        let after = [];
+        for (let i = 0; i < (deaf ? 3 : 40) && after.length <= before.length; i++) { await pause(100); after = await seen(opened); }
+        if (after.length <= before.length) throw Error("nothing opened");
+      } catch (error) {
+        inert.push(String(entrance));
+        if (!deaf) console.error(name + ": " + entrance + ": " + error.message + "\n  " + JSON.stringify(await b.ask(NAMES)).slice(0,3000));
+      }
+      if (keep) { fs.mkdirSync(keep,{recursive:true}); fs.writeFileSync(join(keep,name + "-" + String(entrance).replace(/\W+/g,"") + ".png"),Buffer.from((await b.call("Page.captureScreenshot",{format:"png"})).data,"base64")); }
+      // Windows stay, dialogs and menus close.
+      for (let i = 0; i < 2; i++) if (!/ window/.test(String(opened))) await b.key("Escape",27);
+    }
+    if (b.errors.length) throw Error("the page reported " + b.errors[0]);
+    return inert;
+  // High enough that no button of a dialog has to be scrolled to.
+  },{size:"1200,1200",dense:1});
+}
+
+(async () => {
+  const body = fs.readFileSync(page), site = http.createServer((_ask,answer) => { answer.setHeader("content-type","text/html"); answer.end(body); });
+  await new Promise(done => site.listen(0,"127.0.0.1",done));
+  // Passkeys need a name, and not a number.
+  const url = "http://localhost:" + site.address().port + "/";
+  const start = async (b,route) => { await b.fill("Community name","Lab"); await b.fill("Your display name","Ada"); await b.press(route,"button,input"); };
+  const key = async b => { await start(b,/^Standard/); await b.press("Use a passkey or security key"); await b.press("Create community"); };
+  const tor = async b => { await start(b,/^Tor/); await b.fill("Choose a password","synthetic look pass"); await b.press("Create community"); await b.press(/^Continue/); };
+  try {
+    const [plain,onion,deaf,deafTor] = await Promise.all([walk("standard",url,STANDARD,key,{still:true}),walk("tor",url,TOR,tor),walk("deaf",url,STANDARD,key,{deaf:true}),walk("deaf-tor",url,TOR,tor,{deaf:true})]);
+    if (plain.length + onion.length) throw Error("these open nothing: " + [...plain,...onion].join(", "));
+    const missed = STANDARD.length + TOR.length - deaf.length - deafTor.length;
+    if (missed) throw Error(missed + " deaf buttons were not noticed");
+    console.log("ok: " + (STANDARD.length + TOR.length) + " buttons open what they name, and each one is noticed when it is deaf");
+  } finally { site.close(); site.closeAllConnections(); }
+})().catch(error => { console.error("entrance-check: " + error.message); process.exitCode = 1; });

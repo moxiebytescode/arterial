@@ -1,0 +1,268 @@
+/// Settings, compared with the page's own, and the key of the community, compared with a model.
+namespace arterial.native
+
+test "Settings says and asks for what the page does, for every permission" {
+    for (w, h) in SIDE_SIZES {
+        for (may, on) in [("unsupported", false), ("denied", true), ("default", false), ("granted", false), ("granted", true)] {
+            for motion in [true, false] {
+                let whole = SidePage.open("settings", w, SIDE_TALL)?
+                let p = SidePage.open("settings", w, h)?
+                p.on.s.presence(false, may)
+                p.on.s.outside.on = on
+                p.on.s.desk.motion = motion
+                p.look()
+                whole.on.s = p.on.s.clone()
+                whole.look()
+                // The window already supplies the app heading.
+                let html = p.on.s.render(.Inside(.Settings)).replace("<h2>Settings</h2>", "")
+                assert !whole.shows("SETTINGS")
+                // The key has buttons of its own, and Updates comes from `Views`.
+                side_same(whole.misses(html.split("<details>")[0]), [], "missing")
+                side_same(whole.untitled(html.split("<details>")[0]), [], "headings")
+                assert whole.shows("Community key")
+                let asked = whole.asks()
+                assert asked.contains((if motion { "Pause animation" } else { "Resume animation" }, "dock", "motion"))
+                assert asked.any({ a => a.1 == "outside-off" }) == p.on.s.outside.is_on()
+                assert asked.any({ a => a.1 == "side-allow" }) == (!p.on.s.outside.is_on() && (may == "default" || may == "granted"))
+                side_same([a.0.clone() for a in asked if a.1 == "side-key"], ["Community key"], "$w x $h $asked")
+                assert asked.all({ a => a.1 != "" })
+                side_same(p.faults(), [], "faults")
+            }
+        }
+    }
+    let p = SidePage.open("settings", 700.0, 460.0)?
+    p.on.s = side_shell(side_store(), "Rowing club", false)?
+    p.look()
+    // It is about this browser, so it opens before the community has answered, and shuts once that refuses.
+    assert p.asks().any({ a => a.1 == "dock" && a.2 == "motion" })
+    if std.mem.replace(mut p.on.s.client, .None) is .Some(c) { c.link = .Removed; p.on.s.client = .Some(c) }
+    p.look()
+    assert p.controls().is_empty()
+}
+
+test "Updates shows what Views says, and each button only while it can be used" {
+    let p = SidePage.open("settings", 700.0, 1200.0)?
+    p.look()
+    assert !p.shows("Updates")
+    let u = arterial.web.Standing { release: 4, from: "It came with this page.", asks: false, why: "This copy of Arterial doesn’t check for updates.", ended: "", advice: "", status: "", next: .None, busy: false, automatic: false }
+    p.on.p.updates = .Some(u.clone())
+    p.look()
+    assert p.shows("Conversations Release 4 It came with this page.") && p.shows(u.why)
+    assert !p.asks().any({ a => a.1.starts_with("update-") })
+    u.asks = true
+    u.source = "Updates come from GitHub Releases."
+    u.desktop = "A desktop update is available."
+    u.install = true
+    u.ended = "Release 4 has reached its end of support."
+    u.advice = "It still works, and nothing is deleted."
+    u.next = .Some((5, "Faster <b>polls</b>."))
+    for busy in [false, true] {
+        for automatic in [false, true] {
+            u.busy = busy
+            u.automatic = automatic
+            u.status = if busy { "Loading release 5…" } else { "Release 5 is ready." }
+            p.on.p.updates = .Some(u.clone())
+            p.look()
+            assert !p.shows("doesn’t check for updates") && p.shows(u.ended) && p.shows(u.advice) && p.shows(u.status) && p.shows("Release 5: Faster <b>polls</b>.")
+            let asked = p.asks()
+            assert p.shows(u.source) && p.shows(u.desktop)
+            assert asked.contains(("Update desktop", "update-desktop", "")) == !busy
+            assert asked.contains(("Update automatically: ${if automatic { "on" } else { "off" }}", "update-auto", ""))
+            assert asked.any({ a => a.1 == "update-now" }) == !busy && asked.any({ a => a.1 == "update-check" }) == !busy
+            side_same(p.faults(), [], "faults")
+        }
+    }
+}
+
+/// The part about the key: whether it is open, whether the key can be read, and what a member was told of copying it.
+@derive(Copy, Eq, Hash, Show)
+priv struct KeyPart { open: bool = false, shown: bool = false, told: KeyTold = .Nothing, waits: bool = false }
+@derive(Copy, Eq, Hash, Show)
+priv enum KeyTold { Nothing, Copied, Refused }
+@derive(Copy, Eq, Hash, Show)
+priv enum KeyAct { Fold, Show, Copy, Works, Fails }
+
+@derive(Copy)
+priv struct KeyRule {}
+impl verify.Named<KeyAct> for KeyRule { fn action_name(_m: Self, a: KeyAct) -> str { "$a" } }
+impl verify.Model<KeyPart, KeyAct> for KeyRule {
+    fn init(_m: Self, mut out: Vec<KeyPart>) { out.push(KeyPart {}) }
+    fn actions(_m: Self, _s: KeyPart, mut out: Vec<KeyAct>) { for a in [KeyAct.Fold, .Show, .Copy, .Works, .Fails] { out.push(a) } }
+    fn step(_m: Self, before: KeyPart, a: KeyAct) -> Option<KeyPart> {
+        let s = before
+        match a {
+            // Closing it hides the key, and nobody hears later what came of a copy.
+            .Fold => return .Some(KeyPart { open: !s.open })
+            .Show | .Copy => if !s.open { return .None } else if a is .Copy { s.waits = true } else { s.shown = !s.shown; s.told = .Nothing }
+            .Works | .Fails => {
+                // The browser can answer when nobody waits any more.
+                if !s.waits { return .Some(s) }
+                s.waits = false
+                s.told = if a is .Works { .Copied } else { .Refused }
+                // Whoever cannot copy it has to see it.
+                if a is .Fails { s.shown = true }
+            }
+        }
+        .Some(s)
+    }
+}
+
+/// `ticket` is what the loop would hold for the browser, in the real ledger.
+priv struct KeyCheck { p: SidePage, desk: Errands, session: u64, ticket: u64 = 0, slip: str }
+priv fn KeyCheck.new(slip: str) -> KeyCheck fails { arterial.port.Unavailable, std.Malformed } {
+    let p = SidePage.open("settings", 700.0, 1000.0)?
+    p.look()
+    let desk = Errands {}
+    let session = desk.begin()
+    KeyCheck { p, desk, session, slip: slip.clone() }
+}
+impl verify.Sut<KeyPart, KeyAct> for KeyCheck {
+    fn reset(mut t: Self) { if (try KeyCheck.new(t.slip)).ok() is .Some(new) { t = new } else { assert false } }
+    fn apply(mut t: Self, a: KeyAct) fails { verify.Refused } {
+        if a is .Works | .Fails {
+            let heard = t.desk.answer(t.ticket, true).is_some()
+            if heard || t.slip == "a late answer is heard" { t.p.on.p.tell(SideNews { ok: a is .Works || t.slip == "a refusal looks like a copy" }) }
+        } else {
+            let label = match a { .Fold => "Community key", .Copy => "Copy key", _ => if t.p.on.p.key_shown { "Hide key" } else { "Show key" } }
+            let .Some((name, arg)) = t.p.press(label) else { fail verify.Refused {} }
+            t.p.on.p.act(name, arg)
+            while t.p.on.p.take_order() is .Some(ask) {
+                match ask {
+                    .Drop => t.desk.drop_all(t.session, .Shell)
+                    .Instead(o) => { assert o.act == "copy" && o.text == side_club_key(); t.ticket = t.desk.send(t.session, .Shell, true) }
+                    .Also(_) => assert false
+                }
+            }
+        }
+        t.p.look()
+    }
+    fn observe(t: Self) -> KeyPart {
+        KeyPart {
+            open: t.p.controls().any({ c => c.name == "Copy key" }), shown: t.p.controls().any({ c => c.name == "Community key text" && c.value == side_club_key() }), waits: t.desk.waits(t.ticket)
+            told: if t.p.shows("Copied") { .Copied } else if t.p.shows("Select Copy in your browser.") { .Refused } else { .Nothing }
+        }
+    }
+}
+fn side_club_key() -> str { std.enc.hex_str(std.crypto.ed25519_public(side_key("Rowing club").raw)) }
+
+test "the community key is hidden until somebody asks, and shown when it cannot be copied" {
+    let spec = verify.spec<KeyRule, KeyPart, KeyAct>(KeyRule {})
+    let space = spec.explore(.{ name: "community key", deadlock: false })
+    let t = KeyCheck.new("")?
+    spec.try_conform(space, mut t, .{ name: "community key" }).assert_proved()
+    for slip in ["a refusal looks like a copy", "a late answer is heard"] {
+        let broken = KeyCheck.new(slip)?
+        verify.breaks(slip, spec.try_conform(space, mut broken, .{ name: "community key" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "every other press becomes one order, and a strange name does nothing" {
+    let p = Side {}
+    for (name, act) in [("side-allow", "allow"), ("side-read-lost", "read-lost")] {
+        p.act(name, "")
+        assert p.take_order() is .Some(.Also(o)) && o == SideOrder { act: act.clone() }
+        assert p.take_order() is .None
+    }
+    p.act("side-strange", "x")
+    p.tell(SideNews { ok: true })
+    assert p.take_order() is .None && p.copied == "" && !p.key_shown
+}
+
+test "the key has the larger text because of the page, and never because its window is narrow" {
+    let heights: Vec<f32> = []
+    for touch in [false, true] {
+        let p = SidePage.open("settings", 300.0, 2400.0)?
+        p.on.p.touch = touch
+        p.on.p.key_open = true
+        p.on.p.key_shown = true
+        p.look()
+        let .Some(field) = p.controls().find({ c => c.name == "Community key text" }) else { assert false; return }
+        heights.push(field.at.h)
+    }
+    assert heights[1] > heights[0]
+}
+
+test "a missing GitHub release stays visible in Settings without two live errors" {
+    let p = SidePage.open("settings", 700.0, 1200.0)?
+    let u = arterial.web.Standing {
+        release: 10, from: "It came with this page.", asks: true
+        desktop: "Couldn’t update the desktop. Try again later."
+        status: "Couldn’t get the conversation list from GitHub. Try again later."
+    }
+    p.on.p.updates = .Some(u.clone())
+    p.look()
+    assert p.shows(u.status) && p.shows(u.desktop) && side_news(p).is_empty()
+}
+
+/// An offer has two numbers. Only the running number belongs beside Desktop.
+@derive(Eq, Hash, Show)
+priv struct SettingsRelease { stage: str, shown: str }
+@derive(Copy)
+priv struct SettingsRule {}
+impl verify.Named<str> for SettingsRule { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<SettingsRelease, str> for SettingsRule {
+    fn init(_m: Self, mut out: Vec<SettingsRelease>) { out.push(SettingsRelease { stage: "start", shown: "bundled" }) }
+    fn actions(_m: Self, s: SettingsRelease, mut out: Vec<str>) {
+        if s.stage == "offer" { out.push("install"); out.push("fail") }
+        else if s.stage == "install" { out.push("start") } else { out.push("offer") }
+    }
+    fn step(_m: Self, _s: SettingsRelease, a: str) -> Option<SettingsRelease> {
+        .Some(SettingsRelease { stage: a.clone(), shown: match a { "start" => "bundled", "install" => "8", _ => "7" } })
+    }
+}
+priv struct SettingsCheck { p: SidePage, slip: bool }
+impl verify.Sut<SettingsRelease, str> for SettingsCheck {
+    fn reset(mut t: Self) {
+        t.p.on.p.updates = .Some(arterial.web.Standing { release: 10, from: "It came with this page.", asks: true, local_desktop: true })
+        t.p.look()
+    }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        if a == "start" { t.reset(); return }
+        let .Some(u) = t.p.on.p.updates.clone() else { fail verify.Refused {} }
+        u.install = a == "offer"
+        u.reports = [arterial.web.ReleaseReport { part: .Desktop, result: match a { "offer" => .Available, "install" => .Installed, _ => .Failed },
+            target: 8, running: if a == "install" || t.slip { 8 } else { 7 } }]
+        u.desktop = a.clone()
+        t.p.on.p.updates = .Some(u)
+        t.p.look()
+    }
+    fn observe(t: Self) -> SettingsRelease {
+        let p = t.p
+        let stage = if p.shows("fail") { "fail" } else if p.shows("install") { "install" }
+            else if p.controls().any({ c => c.name == "Update desktop" }) { "offer" } else { "start" }
+        let shown = if p.shows("Desktop Bundled release 1") { "bundled" } else if p.shows("Desktop Release 7") { "7" } else if p.shows("Desktop Release 8") { "8" } else { "missing" }
+        SettingsRelease { stage, shown }
+    }
+}
+test "Settings distinguishes a desktop offer from the running release" {
+    let spec = verify.spec<SettingsRule, SettingsRelease, str>(SettingsRule {})
+    let space = spec.explore(.{ name: "Settings releases", deadlock: true })
+    for slip in [false, true] {
+        let t = SettingsCheck { p: SidePage.open("settings", 320.0, SIDE_TALL)?, slip }
+        let proof = spec.try_conform(space, mut t, .{ name: "Settings releases" })
+        if slip { verify.breaks("offer shown as installed", proof, .{ kind: .Some(.ConformDrift) }).assert_caught() }
+        else { proof.assert_proved() }
+    }
+}
+
+test "Settings keeps desktop actions ahead of offline import and marks automatic updates" {
+    for width in [320.0f32, 546.0, 700.0] {
+        let p = SidePage.open("settings", width, SIDE_TALL)?
+        p.on.p.touch = width == 320.0
+        for on in [true, false] {
+            p.on.p.updates = .Some(arterial.web.Standing {
+                asks: true, release: 10, from: "It came with this page.", local_desktop: true, automatic: on, install: true
+            })
+            p.look()
+            let labels = p.controls()
+            let .Some(check) = labels.find({ c => c.name == "Check for updates" }) else { assert false; return }
+            let .Some(install) = labels.find({ c => c.name == "Update desktop" }) else { assert false; return }
+            let .Some(files) = labels.find({ c => c.name == "Import desktop files" }) else { assert false; return }
+            let .Some(auto) = labels.find({ c => c.name.starts_with("Update automatically") }) else { assert false; return }
+            assert check.at.y < install.at.y && install.at.y < files.at.y && auto.at.y <= files.at.y
+            assert (auto.flags & ui.SELECTED != 0) == on
+            assert p.shows("GitHub Pages or Releases over Tor") && !p.shows("desktop.assets")
+            side_same(p.faults(if p.on.p.touch { 44.0 } else { 24.0 }), [], "Settings")
+        }
+    }
+}

@@ -1,0 +1,114 @@
+/// The conversation as scenes. It says what release 3 says in HTML.
+namespace arterial.view
+
+/// The first release for pages that draw scenes, and built into them. These have a signed list, numbers and forms of
+/// their own. They start at 10 only so that nobody mixes them up with the releases for HTML. No state goes from one kind
+/// to the other, because an open page has only one of them.
+@derive(Eq, Show)
+pub struct Ten { priv three: Three }
+
+impl Release for Ten {
+    fn about() -> About { About { release: 10, interface: SCENES, reads: 10, writes: 10 } }
+    fn fresh() -> Self { Ten { three: Release.fresh() } }
+    fn opened(mut r: Self, at: u64, order: u64) { r.three.opened(at, order) }
+    fn act(mut r: Self, at: u64, arg: str) { r.three.act(at, arg) }
+    fn draw(r: Self, pane: u32, c: Conversation) -> str {
+        let place = r.three.places.find({ p => p.at == c.at })
+        if pane == ANNOUNCE {
+            let .Some(p) = place else { return "" }
+            return if spoken(c, p.order) is .Some(s) { std.json.encode(s) } else { "" }
+        }
+        let only = "all"
+        if place is .Some(p) {
+            only = if p.picks.find({ k => k.peer == c.peer }) is .Some(pick) { pick.only.clone() } else { p.rest.clone() }
+        }
+        std.json.encode(scene(c, only, THREE_CHOICES))
+    }
+    fn save(r: Self) -> str { r.three.save() }
+    fn take(form: u64, state: str) -> Option<Self> { if form == 10 { .Some(Ten { three: Three.read(state)? }) } else { .None } }
+}
+
+priv fn scene(c: Conversation, only: str, choices: [(str, str)]) -> Scene {
+    if !c.chat { return Scene {} }
+    if c.peer.is_empty() { return Scene { empty: "Choose a room or a person to send messages and files." } }
+    let head = Head { title: c.title.clone(), mark: "", detail: "", names: [], buttons: [Button { label: "All conversations", act: .Back }] }
+    if c.room is .Some(r) {
+        head.detail = "${if r.hidden { "Private · " } else { "" }}${if r.members.len() == 1 { "1 member" } else { "${r.members.len()} members" }}"
+        head.names = r.members.clone()
+        if r.access.is_some() { head.buttons.push(Button { label: "Members", act: .Members }) }
+    } else { head.mark = c.mark.clone() }
+    if c.messages.is_empty() { return Scene { head: .Some(head), empty: first_words(c) } }
+    let shown = c.messages.filter({ item => shows(item, only) })
+    Scene {
+        head: .Some(head)
+        tools: [Button { label: words.clone(), act: .Choose(id.clone()), pressed: .Some(id == only) } for (id, words) in choices]
+        tally: if only == "all" { "" } else { "${shown.len()} of ${c.messages.len()}" }
+        entries: [entry(c, item) for item in shown]
+        empty: if shown.is_empty() { "No $only in this conversation." } else { "" }
+    }
+}
+
+/// A name inside a sentence for a screen reader. Nothing in it can turn around the words beside it.
+priv fn isolated(name: str) -> str {
+    let out = ""
+    for ch in name.chars() {
+        let turns = ch >= '\u{202a}' && ch <= '\u{202e}' || ch >= '\u{2066}' && ch <= '\u{2069}'
+        if !turns { std.text.push_scalar(mut out, ch) }
+    }
+    "\u{2068}$out\u{2069}"
+}
+
+priv fn spoken(c: Conversation, opened: u64) -> Option<Spoken> {
+    let last = c.newest.clone()?
+    if last.mine || last.order < opened { return .None }
+    let from = if last.from.is_empty() { "someone" } else { isolated(last.from) }
+    .Some(Spoken { order: last.order, text: "${if last.poll { "New poll from" } else { "New message from" }} $from" })
+}
+
+priv fn entry(c: Conversation, item: Message) -> Entry {
+    let parts: Vec<Part> = []
+    if !item.author.is_empty() { parts.push(.Words { role: .Author, text: item.author.clone() }) }
+    if item.poll is .Some(p) { answers(p, mut parts) }
+    else if !item.text.is_empty() { parts.push(.Words { role: .Text, text: item.text.clone() }) }
+    if item.file is .Some(f) { parts.push(card(item, f)) }
+    parts.push(.Time)
+    let words = state_words(c, item)
+    if !words.is_empty() { parts.push(.Words { role: .State, text: words }) }
+    Entry { path: item.path.clone(), parts }
+}
+
+priv fn card(item: Message, f: Attachment) -> Part {
+    let note = ""
+    let buttons: Vec<Button> = []
+    if item.state != "broken" {
+        // Every button says which file it is for, because a screen reader may meet it without the card around it.
+        let add = [("Open", Act.OpenFile, "ready"), ("Save encrypted", .SaveFile, "ready"), ("Try again", .TakeFile, "paused")]
+        for (label, act, stage) in add { if f.stage == stage { buttons.push(for_file(label, f, act)) } }
+        note = transfer_words(item.mine, f)
+        if f.stage == "offered" || f.stage == "declined" { buttons.push(for_file(if f.ask { "Accept" } else { "Download" }, f, .TakeFile)) }
+        if f.ask && f.stage == "offered" { buttons.push(for_file("Decline", f, .DeclineFile)) }
+    }
+    .File { name: f.name.clone(), size: size_text(f.size), note, buttons }
+}
+
+priv fn for_file(label: str, f: Attachment, act: Act) -> Button { Button { label: label.clone(), name: "$label ${isolated(f.name)}", act: act.clone() } }
+
+priv fn answers(poll: Poll, mut parts: Vec<Part>) {
+    let votes: u64 = 0
+    for a in poll.answers { votes += a.voters.len() }
+    parts.push(.Words { role: .Question, text: poll.question.clone() })
+    for i in 0..poll.answers.len() {
+        let a = poll.answers[i].clone()
+        let count = a.voters.len()
+        let voters = [if v.you { "You" } else if v.name.is_empty() { "Someone" } else { v.name.clone() } for v in a.voters]
+        let said = if count == 0 { "" } else { ": ${std.text.join([isolated(v) for v in voters], ", ")}" }
+        parts.push(.Choice {
+            button: Button {
+                label: a.text.clone(), name: "${isolated(a.text)}, ${if count == 1 { "1 vote" } else { "$count votes" }}$said"
+                act: .Vote(i), pressed: .Some(a.chosen), on: !poll.closed
+            }
+            share: if votes == 0 { 0u64 } else { count * 100 / votes }, count, voters
+        })
+    }
+    parts.push(.Words { role: .Note, text: vote_words(poll, votes) })
+}

@@ -1,0 +1,216 @@
+/// The fields of `web/native/input` in the finished page, at the gate that Blood draws: a password, an invite, the
+/// keyboard, what is left when the gate goes, and how often a screen reader hears one notice. Made-up text only.
+/// Copies of the page with one rule taken out must each fail.
+namespace arterial.e2e.input_gate
+
+const PASS: str = "synthetic vault only"
+const TICKET: str = "arterial-synthetic-invite-0000"
+const REFUSED: str = "No profile opened with that password"
+
+/// Where a secret is outside its own field: in the page, in what a screen reader is told, on the canvas, or in storage.
+fn loose(mut b: arterial.e2e.Browser, secret: str, field: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let q = arterial.e2e.quote(secret)
+    if arterial.e2e.native.shows(mut b, secret)? { fail arterial.e2e.Problem { what: "$field is drawn" } }
+    if arterial.e2e.native.said(mut b)?.any({ s => s.contains(secret) }) { fail arterial.e2e.Problem { what: "$field is read out" } }
+    let at = b.text("[...document.querySelectorAll('body *')].filter(e => !e.matches(${arterial.e2e.quote(field)}) && ((e.value ?? '')+[...e.attributes].map(a => a.value).join()+(e.children.length ? '' : e.textContent)).includes($q)).map(e => e.tagName+'.'+(e.ariaLabel ?? e.id)).join()")?
+    if !at.is_empty() { fail arterial.e2e.Problem { what: "$field is in the page at $at" } }
+    let kept = b.text("(async () => { const seen = [JSON.stringify(localStorage), JSON.stringify(sessionStorage), location.href, document.title]; for (const {name} of await indexedDB.databases()) { const db = await new Promise((y, n) => { const r = indexedDB.open(name); r.onsuccess = () => y(r.result); r.onerror = n; }); for (const s of db.objectStoreNames) seen.push(...await new Promise((y, n) => { const r = db.transaction(s).objectStore(s).getAll(); r.onsuccess = () => y(r.result.map(v => v instanceof Uint8Array || v instanceof ArrayBuffer ? new TextDecoder().decode(v) : JSON.stringify(v, (k, x) => x instanceof Uint8Array ? new TextDecoder().decode(x) : x) ?? '')); r.onerror = n; })); db.close(); } return String(seen.some(x => x.includes($q))); })()")?
+    if kept != "false" { fail arterial.e2e.Problem { what: "$field is in the storage of the browser" } }
+    if !b.firefox && std.json.encode(b.call("Accessibility.getFullAXTree", "{}")?).contains(secret) { fail arterial.e2e.Problem { what: "$field is in the accessibility tree" } }
+}
+fn must(mut b: arterial.e2e.Browser, what: str, js: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } { b.wait_for(what, js, 5_000)? }
+
+/// Fields of the canvas and the gate that still hold something, and any password, by where they are and how much, without what it is.
+fn emptied(mut b: arterial.e2e.Browser, when: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let left = "[...document.querySelectorAll('#surface :is(input,textarea), #gate :is(input,textarea), [type=password]')].filter(e => e.value !== '' && !['checkbox','radio','hidden'].includes(e.type)).map(e => [e.closest('[id]:not(input):not(textarea)')?.id, e.id || e.ariaLabel, e.type, e.value.length].join('/')).join('; ')"
+    for _ in 0..30 { if b.text(left)?.is_empty() { return }; b.idle(100)? }
+    fail arterial.e2e.Problem { what: "$when, fields still hold text: ${b.text(left)?}" }
+}
+
+fn load(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    arterial.e2e.native.open(mut b, url)?
+    // In Chrome's own small window the end of the gate is further down.
+    arterial.e2e.native.resize(mut b, 1200, 880)?
+    b.wait_for("the gate", "document.body?.dataset.ready==='yes' && nativeProbe.controls().length>0", 60_000)?
+    let _ = arterial.e2e.native.usable(mut b, "button", "About encryption", "", 30_000)?
+}
+
+fn step(mut b: arterial.e2e.Browser, name: str, url: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let password = "[type=password]"
+    match name {
+        "mask" => {
+            load(mut b, url)?
+            arterial.e2e.native.fill(mut b, "Community name", "The Lab")?
+            arterial.e2e.native.press(mut b, "Tab")?
+            arterial.e2e.native.keys(mut b, "Ada")?
+            arterial.e2e.native.press(mut b, "Tab")?
+            must(mut b, "Tab from the name to the password", "document.activeElement.ariaLabel === 'Choose a password' && document.activeElement.type === 'password'")?
+            arterial.e2e.native.keys(mut b, PASS)?
+            must(mut b, "what was typed", "document.activeElement.value === ${arterial.e2e.quote(PASS)}")?
+            loose(mut b, PASS, password)?
+            // The same search finds it once the member asks to see it.
+            arterial.e2e.native.click(mut b, "Show")?
+            must(mut b, "the password in its field", "document.querySelector('#surface [aria-label=\"Choose a password\"]').type === 'text'")?
+            if (try loose(mut b, PASS, password)).is_ok() { fail arterial.e2e.Problem { what: "the search did not find a password that is shown" } }
+            arterial.e2e.native.click(mut b, "Hide")?
+            must(mut b, "a hidden password", "document.querySelector('#surface [aria-label=\"Choose a password\"]').type === 'password'")?
+            loose(mut b, PASS, password)?
+        }
+        // Only a page with Tor asks how members connect. Its answers are the browser's radio buttons, and neither is chosen.
+        "route" => {
+            let routes = "[...document.querySelectorAll('#access input[type=radio]')]"
+            let state = "$routes.map(e => e.ariaLabel.split(/[. ]/)[0] + (e.checked ? '*' : '') + (document.activeElement === e ? '!' : '')).join()"
+            load(mut b, url)?
+            must(mut b, "one question", "(() => { const q = document.querySelector('#access [role=radiogroup]'); return q?.ariaLabel === 'How members connect' && q.getAttribute('aria-owns') === $routes.map(e => e.id).join(' ') })()")?
+            must(mut b, "two answers", "$state === 'Standard,Tor'")?
+            must(mut b, "answers that paint nothing over the canvas", "$routes.every(e => { const s = getComputedStyle(e); return s.appearance === 'none' && s.backgroundColor === 'rgba(0, 0, 0, 0)' && s.borderTopWidth === '0px' && s.boxShadow === 'none' })")?
+            let _ = b.eval("($routes[0].focus(), true)")?
+            arterial.e2e.native.press(mut b, " ")?
+            must(mut b, "Standard", "$state === 'Standard*!,Tor'")?
+            arterial.e2e.native.press(mut b, "ArrowDown")?
+            must(mut b, "the other answer", "$state === 'Standard,Tor*!'")?
+            arterial.e2e.native.press(mut b, "ArrowUp")?
+            must(mut b, "Standard again", "$state === 'Standard*!,Tor'")?
+        }
+        // Follows "mask". The canvas draws the buttons, so the ones over it paint nothing: they would cover the words.
+        "clear" => {
+            let painted = b.text("[...document.querySelectorAll('#access button, #access-overlay button')].filter(e => { const s = getComputedStyle(e); return s.backgroundColor !== 'rgba(0, 0, 0, 0)' || s.backgroundImage !== 'none' || s.borderTopWidth !== '0px' || s.boxShadow !== 'none' }).map(e => e.ariaLabel).join()")?
+            if !painted.is_empty() { fail arterial.e2e.Problem { what: "buttons paint over the canvas: $painted" } }
+            must(mut b, "buttons to look at", "document.querySelectorAll('#access button').length > 3")?
+        }
+        // Follows "mask": Enter in the password opens the community.
+        "enter" => {
+            arterial.e2e.native.click(mut b, "Choose a password", "", "field")?
+            arterial.e2e.native.press(mut b, "Enter")?
+            let _ = arterial.e2e.native.usable(mut b, "button", "Your profile", "", 60_000)?
+            emptied(mut b, "after the gate closed")?
+            must(mut b, "no field of the gate", "!document.querySelector('#surface input[type=password]')")?
+            loose(mut b, PASS, password)?
+        }
+        // Follows "enter": what the page tells the dialogs reaches them although the gate was there a moment ago.
+        "member" => {
+            // Longer than the page takes to say it again.
+            b.idle(1_500)?
+            arterial.e2e.native.click(mut b, "Directory")?
+            arterial.e2e.native.click(mut b, "Invite someone")?
+            must(mut b, "the invite form", "[...document.querySelectorAll('#surface input')].some(e => e.ariaLabel === 'Their display name')")?
+            arterial.e2e.native.click(mut b, "Their display name", "", "field")?
+            arterial.e2e.native.keys(mut b, "Grace")?
+            arterial.e2e.native.press(mut b, "Enter")?
+            must(mut b, "the invite of the new member", "nativeProbe.controls().some(c => c.name === 'Copy link' || c.name === 'Copy code')")?
+            arterial.e2e.native.press(mut b, "Escape")?
+            arterial.e2e.native.click(mut b, "Chat")?
+            must(mut b, "the rooms as a list with their places", "(() => { const l = document.querySelector('#access [role=list][aria-label=Rooms]'), r = l && document.getElementById(l.getAttribute('aria-owns').split(' ')[0]); return r?.role === 'listitem' && r.ariaPosInSet === '1' && !!document.getElementById(r.getAttribute('aria-owns').split(' ')[0]) })()")?
+        }
+        // Follows "enter".
+        "lock" => {
+            arterial.e2e.native.click(mut b, "Lock")?
+            b.wait_for("the gate again", "document.body?.dataset.ready==='yes' && nativeProbe.controls().some(c => c.name === 'Your password')", 60_000)?
+            emptied(mut b, "after Lock")?
+        }
+        // One notice, drawn again and again while it is up.
+        "notice" => {
+            load(mut b, url)?
+            arterial.e2e.native.fill(mut b, "Your password", "another password")?
+            arterial.e2e.native.press(mut b, "Enter")?
+            arterial.e2e.native.wait_text(mut b, REFUSED, 30_000)?
+            for n in 0..4u32 { b.idle(500)?; arterial.e2e.native.resize(mut b, 1100 + 60 * n, 760)? }
+            must(mut b, "the keyboard in the field again", "document.activeElement.ariaLabel === 'Your password'")?
+            let heard = arterial.e2e.native.said(mut b)?.filter({ s => s.contains(REFUSED) }).len()
+            if heard != 1 { fail arterial.e2e.Problem { what: "one notice was announced $heard times" } }
+            let drawn = arterial.e2e.native.drawn(mut b)?.filter({ w => w.text.contains(REFUSED) }).len()
+            if drawn != 1 { fail arterial.e2e.Problem { what: "one notice is drawn $drawn times" } }
+            must(mut b, "an empty live region", "[...document.querySelectorAll('#surface [aria-live]')].every(e => e.textContent === '')")?
+            must(mut b, "one element with the words", "[...document.querySelectorAll('#surface p, #surface [aria-live]')].filter(e => e.textContent.includes('$REFUSED')).length === 1")?
+            // Whoever types again has read it.
+            arterial.e2e.native.keys(mut b, "x")?
+            must(mut b, "no old notice beside a new password", "document.activeElement.value === 'x' && ![...document.querySelectorAll('#surface p')].some(e => e.textContent.includes('$REFUSED'))")?
+        }
+        "invite" => {
+            load(mut b, url)?
+            arterial.e2e.native.click(mut b, "Join")?
+            must(mut b, "the invite box with its hint", "document.querySelector('#surface textarea')?.ariaLabel === 'Private invite' && document.querySelector('#surface textarea').placeholder.startsWith('Paste a private link')")?
+            arterial.e2e.native.click(mut b, "Private invite", "", "field")?
+            arterial.e2e.native.paste(mut b, TICKET)?
+            must(mut b, "the invite as pasted", "document.querySelector('#surface textarea').value === ${arterial.e2e.quote(TICKET)}")?
+            b.idle(500)?
+            if arterial.e2e.native.said(mut b)?.any({ s => s.contains(TICKET) }) { fail arterial.e2e.Problem { what: "the invite is read out" } }
+            loose_invite(mut b)?
+            // Another tab of the form: nothing of it stays behind.
+            arterial.e2e.native.click(mut b, "Unlock")?
+            must(mut b, "no invite once its box is gone", "!document.querySelector('#surface textarea') && !document.documentElement.outerHTML.includes(${arterial.e2e.quote(TICKET)})")?
+            emptied(mut b, "after another tab of the form")?
+        }
+        _ => fail arterial.e2e.Problem { what: "no step $name" }
+    }
+}
+/// An invite is shown while it is pasted. It is only ever in its own box.
+fn loose_invite(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let at = b.text("[...document.querySelectorAll('body *')].filter(e => e.tagName !== 'TEXTAREA' && ((e.value ?? '')+[...e.attributes].map(a => a.value).join()+(e.children.length ? '' : e.textContent)).includes('$TICKET')).map(e => e.tagName).join()+(JSON.stringify(localStorage)+JSON.stringify(sessionStorage)+location.href).includes('$TICKET')")?
+    if at != "false" { fail arterial.e2e.Problem { what: "the invite is also at $at" } }
+}
+
+const STEPS: [str; 7] = ["mask", "clear", "enter", "member", "lock", "notice", "invite"]
+/// `also` takes out what would hide the fault by chance.
+struct Fault { name: str, steps: Vec<str>, old: str, new: str, caught: str, also: Option<(str, str)> = .None }
+/// The gate of a page with Tor also asks how members connect. That is all that is checked there.
+fn has_tor(source: str) -> bool { source.contains("id=\"network\"") }
+fn faults_of(source: str) -> Vec<Fault> {
+    if !has_tor(source) { return faults() }
+    [
+        Fault { name: "an answer that never looks chosen", steps: ["route"], old: "put(b, 'checked', !!(c.flags & A11Y_FLAG.checked))", new: "put(b, 'checked', false)", caught: "Standard" }
+        Fault { name: "answers that are buttons", steps: ["route"], old: "c.role === RADIO ? 'radio'", new: "c.role === RADIO ? 'button'", caught: "one question" }
+    ]
+}
+fn faults() -> Vec<Fault> {
+    [
+        Fault { name: "buttons with the look of the page", steps: ["mask", "clear"], old: "button { margin: 0; padding: 0; min-height: 0; border: 0;", new: "i { margin: 0; padding: 0; min-height: 0; border: 0;", caught: "paint over the canvas" }
+        Fault { name: "a password in the open", steps: ["mask"], old: "put(b, 'type', shown ? 'text' : 'password')", new: "put(b, 'type', 'text')", caught: "Tab from the name to the password" }
+        Fault { name: "a password that is kept", steps: ["mask"], old: "    sending = true\n", new: "    sending = true; localStorage.last = b.value\n", caught: "storage" }
+        Fault { name: "Enter that stays in the field", steps: ["mask", "enter"], old: "const frame = send(EV_KEY,", new: "const frame = e.key === 'Enter' ? null : send(EV_KEY,", caught: "Your profile" }
+        Fault { name: "dialogs that never hear of the community", steps: ["mask", "enter", "member"], old: "if (nativeCall(\"dialogs\",nativeUi.canvas,now,utf8.encode(place))) nativeUi.place = known;", new: "nativeUi.place = known;", caught: "the invite form" }
+        Fault { name: "an answer before the roster it speaks of", steps: ["mask", "enter", "member"], old: "if (nativeAreas[area] === \"dialog\") nativeSecond();", new: "", caught: "the invite of the new member"
+            also: .Some(("setInterval(nativeSecond,1000);", "setInterval(() => { if (!document.querySelector('[aria-label=\"Their display name\"]')) nativeSecond(); },1000);")) }
+        Fault { name: "a notice that is announced twice", steps: ["mask", "enter", "lock", "notice"], old: "if (nativeUi.frames) nativeUi.frames.announce(words);", new: "if (nativeUi.frames) { nativeUi.frames.announce(words); setTimeout(() => nativeUi.frames.announce(words), 400); }", caught: "announced 2 times" }
+    ]
+}
+
+fn run(mut b: arterial.e2e.Browser, page: str, dir: str, part: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let source = std.text.from_utf8_lossy(std.sys.Fs.read(page)?)
+    if part == "steps" {
+        std.sys.Fs.write("$dir/page.html", std.bytes.of_str(source))?
+        let steps: Vec<str> = if has_tor(source) { ["route"] } else { [s.clone() for s in STEPS] }
+        for s in steps { step(mut b, s, "file://$dir/page.html")?; std.sys.Stdio.eprintln("ok   ${b.name}: $s") }
+        if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "the page reported ${b.errors[0]}" } }
+        return
+    }
+    let open = arterial.e2e.rules.any_script(source)?
+    for f in faults_of(source) {
+        // Each copy has a name of its own, and so a storage of its own where files do.
+        let broken = arterial.e2e.rules.swap(open, f.old, f.new)?
+        if f.also is .Some((old, new)) { broken = arterial.e2e.rules.swap(broken, old, new)? }
+        std.sys.Fs.write("$dir/broken.html", std.bytes.of_str(broken))?
+        arterial.e2e.native.open(mut b, "file://$dir/broken.html")?
+        let _ = b.text("(async () => { localStorage.clear(); for (const {name} of await indexedDB.databases()) indexedDB.deleteDatabase(name); return '' })()")?
+        let why = try { for s in f.steps { step(mut b, s, "file://$dir/broken.html")? }; "" } catch { arterial.e2e.Problem { what } => what, _ => ? }
+        if !why.contains(f.caught) { fail arterial.e2e.Problem { what: "“${f.name}” was to fail at “${f.caught}”, and gave “$why”" } }
+        std.sys.Stdio.eprintln("ok   ${b.name}: caught ${f.name}: ${why.split("\n")[0]}")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let a = std.os.args()
+            if a.len() != 4 { fail arterial.e2e.Problem { what: "usage: input-gate BROWSER PAGE.html DIR steps|faults" } }
+            let b = arterial.e2e.Browser.start(a[0], "${a[2]}/profile", if a[0].contains("firefox") { "Firefox" } else { "Chrome" })?
+            defer b.quit()
+            run(mut b, a[1], a[2], a[3])?
+            std.sys.Stdio.eprintln("PASS input gate ${a[3]}")
+            0
+        } catch {
+            arterial.e2e.Problem { what } => { std.sys.Stdio.eprintln("FAIL $what"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("FAIL $kind $path"); 1 }
+        }
+    }
+}

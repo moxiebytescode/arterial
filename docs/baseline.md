@@ -1,10 +1,14 @@
-# Arterial experimental baseline
+<a id="arterial-experimental-baseline"></a>
 
-Use synthetic data only. There is one browser build. It can include the [private Tor test network](#tor-communities). Standard communities exchange mail without an Arterial-operated server, and their members can see each other’s network addresses. Tor communities test IP separation between members through the Blood Tor client.
+# Community guide
+
+Use synthetic data only. The default build is the [native Blood desktop](../web/native/README.md). A build with a [Tor network configuration](#tor-communities) also supports Tor communities. Standard communities exchange mail without an Arterial-operated server, and their members can see each other’s network addresses. Tor communities test IP separation between members through the Blood Tor client.
+
+[Invite someone](#one-html-file-and-browser-mailboxes) · [Share files](#files-and-chat-attachments) · [Unlock a profile](#local-storage) · [Connect devices](introductions.md) · [Update the desktop](updates.md#check-for-updates)
 
 ## One HTML file and browser mailboxes
 
-Run `./web/bundle` from the project root. Open `build/arterial.html` in recent desktop Chrome or Firefox. The printed SHA-256 describes that file. Verify it through a separately trusted channel before sharing. A new disposable signing key makes each build different. The embedded verifier cannot protect against a replaced HTML file.
+Run `./web/bundle` from the project root. Open `build/arterial.html` in recent desktop Chrome or Firefox. The printed SHA-256 describes that file. Verify it through a separately trusted channel before sharing. The default build includes no update source or Tor configuration. For compatibility tests, `./web/bundle legacy` writes the earlier HTML interface to `build/legacy.html`.
 
 1. Select **Create**. Enter a community name such as The Lab and your display name, for example Ada. Choose a password of at least 12 characters or select **Generate password**. Save the generated value before continuing. Each click uses 32 fresh random bytes. The clipboard may retain copied text. On a compatible HTTPS hostname or localhost you can also choose **Use a passkey or security key**. See [local storage](#local-storage) for requirements.
 2. Select **Create community**. You can start alone. Every member’s tab keeps a [mailbox](#every-tab-helps) in its encrypted profile. Locking or closing the tab stops it from helping. The question mark in the system bar opens the desktop guide. Each app’s question mark opens its own guide. Close Help with Escape.
@@ -15,8 +19,8 @@ Run `./web/bundle` from the project root. Open `build/arterial.html` in recent d
    - To try both sides locally, keep the creator tab unlocked and choose **join in a new tab** after copying. Paste the invite, check the community and name, and choose a separate password or key. Select **Join community**. On later visits use **Unlock** at the same address in the same browser profile.
    - For a different guest use **Invite someone else**. For the same guest, open **Saved invites** in Chat or Directory on the profile that made the invite. Choose their name and select **Copy code**. This uses their existing membership. At capacity **Invites** opens the saved invites directly. Each of the seven guests has a separate invite.
 4. From the desktop, open **Chat** and choose **#general**. Send a room message or choose a person under **Direct messages**. Directory listings are optional. Try closing Grace’s tab and sending a small attachment from Ada. Keep Ada open. In a new tab choose **Unlock** and enter Grace’s password. If several profiles match, choose by display name and community. Open the room, choose **Download**, save the encrypted attachment and compare its digest via **Files → Open encrypted → File details**. Tabs in one browser profile at the same origin use BroadcastChannel. Sharing a static HTML address by itself gives another device no connection to the mailbox.
-5. To connect another device in a Standard community, both members open **Pair trusted devices**. Both accept IP exposure. Exchange the offer and answer privately, and repeat after reload. By default WebRTC uses no external discovery service. For separate networks, both members can check **Try across the internet** before creating or applying the offer. This contacts Cloudflare STUN at `stun.cloudflare.com:3478` over UDP and may include a public address in the codes. Share them only through a trusted private channel. Chat and files use the resulting direct channel. There is no relay fallback for restrictive NAT or blocked UDP. Disconnecting clears both permissions. A volunteer from outside the community can also hold mail: give them the roster ticket from **Connections → Add a backup mailbox**. They paste it in **Join** and choose **Host mailbox**.
-6. Open an app from the labeled dock. Hover or use keyboard focus to see its purpose. One window is visible at a time. Drag its title bar on desktop, maximize it, or use the monitor button in the dock to return home. Minimize keeps the current tool ready. Closing it clears the tool selection. Press the heartbeat in the system bar to open **Pulse** and again to put it away. It shows the connection and the sent, received and queued messages for the selected chat or all conversations. The heart responds to mailbox replies. **Pause** stops animation while counts continue. **Settings** controls the same preference. Pulse also respects reduced motion.
+5. To connect another device in a Standard community, both members open **Pair trusted devices**. Both accept IP exposure. Exchange the offer and answer privately, and repeat after reload. By default WebRTC uses no external discovery service. For separate networks, both members can check **Try across the internet** before creating or applying the offer. This contacts a STUN server over UDP: the one in the page’s Tor network file, or else Cloudflare’s at `stun.cloudflare.com:3478`. It may include a public address in the codes. Share them only through a trusted private channel. Chat and files use the resulting direct channel. There is no relay fallback for restrictive NAT or blocked UDP. Disconnecting clears both permissions. A volunteer from outside the community can also hold mail: give them the roster ticket from **Connections → Add a backup mailbox**. They paste it in **Join** and choose **Host mailbox**.
+6. Open an app from the labeled dock. Hover or use keyboard focus to see its purpose. Each app has its own window, and several can stand open. Click one, or its icon in the dock, to bring it to the front. Drag its title bar to move it and an edge or corner to resize it. With the title bar focused, the arrow keys move it, and with Shift they resize it. The size and place are saved in the profile. The monitor button in the dock clears the desktop. Minimize keeps the contents ready, and Close clears them. On a phone the app in front fills the screen. Press the heartbeat in the system bar to open **Pulse** and again to put it away. It shows the connection and the sent, received and queued messages for the selected chat or all conversations. The heart responds to mailbox replies. **Pause** stops animation while counts continue. **Settings** controls the same preference. Pulse also respects reduced motion.
 7. Use **Connections → Community directories → Copy listing** to share a public community name and key. **Show listing** reveals the signed text without changing the import field. Anyone can assemble a plain text directory of these signed lines, including on a static site. Paste one line per entry and choose **Add listings**. Verified entries appear by name. Only rejected lines stay in the input. Use **Copy key** or **Show key** to compare a saved workspace key. If copying is blocked, the value opens selected for manual copying. **Forget** removes the listing from this profile. No memberships, private tickets or contact data are in this format. A listing does not grant access. Compare keys independently and request a private ticket. Automatic federation and recovery are open design questions.
 
 ### Invite a friend while you’re both online
@@ -28,7 +32,7 @@ Use throwaway profiles. The inviter creates and retains the guest’s keys and c
 3. Approve only if all three words match in order. Otherwise choose **Decline** and start again. Approval creates the membership immediately. If delivery fails after approval, check **Saved invites** before creating another one.
 4. Your friend checks the community and name in Join and saves a separate profile. When the creator invites someone in Standard, choose **Connect to guest** and have the guest check **Join and connect to the creator**. The invitation channel closes after delivery.
 
-Standard requires an online build, uses EMQX for signaling and Cloudflare STUN, and exposes IP addresses. Direct connections can fail on restrictive networks. Tor invitations use a temporary onion service on the configured Tor network. Both sides need compatible builds. Use the saved invite flow above if you cannot be online together.
+In Standard the page needs an [introducer](introductions.md): Tor in a page with a Tor network, or EMQX in an `online` one. Both people compare and approve. Only then do the two devices connect directly and see each other’s IP address. If they cannot connect, nobody is added. That can happen on restrictive networks. Tor communities use a temporary onion service on the configured Tor network. Both sides need compatible builds. Use the saved invite flow above if you cannot be online together.
 
 ### Resend a Tor invite to its original recipient
 
@@ -50,7 +54,7 @@ Use up to three devices for the same identity, including the creator. A member o
 The phone saves its own profile. A passkey must support PRF and cannot already belong to a local profile. Pairing does not transfer a passkey.
 
 Live links expire after five minutes. Tor communities need both devices connected through Tor.
-Standard uses a direct WebRTC connection and shares your IP with the other device, EMQX and Cloudflare STUN.
+Standard uses a direct WebRTC connection after you approve, and shares your IP with the other device. [Introductions](introductions.md) says who else sees it.
 If the connection fails, reopen **Link a device → Use offline transfer**. Paste the encrypted code into Join on the phone.
 Choose **Show link key** on the original device and type the key into the phone.
 Never send the key alongside the encrypted code.
@@ -87,11 +91,11 @@ and catches a deliberately broken implementation that trusts the previous
 connection. The peer Chrome test checks the disabled launcher and all four
 enabled apps together.
 
-The desktop model checks 32 transitions between home and the apps,
+The model of the app in front checks 32 transitions between home and the apps,
 including reopening. Broken variants that ignore Home, or where the heartbeat
 opens Pulse but never hides it, must be caught as conformance drift. [Polls](#polls) have their own models. Browser tests cover the connection
-gate, solo state, dock launchers and delivery. The models do not cover pixel
-layout, pointer placement or browser focus.
+gate, solo state, dock launchers and delivery. Two more models cover [which windows are open and where](testing.md#exhaustive-checks).
+The models do not cover pixel layout or browser focus.
 
 ## Files and Chat attachments
 
@@ -238,6 +242,33 @@ present, the Tor or post-quantum Wasm module before base64 encoding. The build c
 that each module shrinks and decodes byte for byte. Chrome streams the
 embedded gzip into the Wasm compiler and reuses the compiled module on
 reconnect. The network configuration keeps its original encoding.
+
+Every page also carries the [evaluator](../runtime/ABI.md) for [Blood apps](blood-apps.md), packed the same way.
+`web/bundle` builds it with `runtime/build`. A page unpacks and compiles it only when the first app runs, so opening Arterial costs no more than reading a longer
+file. It is most of the file, as measured on 29 December 2026 at commit `c8a06f4`:
+
+| Part | Bytes |
+| --- | --- |
+| Legacy `arterial.html` before the evaluator | 1,927,918 |
+| Legacy `arterial.html` | 8,528,301 |
+| The evaluator in it, as gzip and base64 | 6,541,628 |
+| The evaluator, unpacked | 14,279,850 |
+| A page that asks a website for updates | 8,528,581 |
+
+[`guest.js`](../web/static/guest.js) runs it in a worker, one for each community that uses it. The page's policy
+allows `worker-src blob:` for the worker's script, which is a constant in the page. The worker inherits the rest of the
+policy: `connect-src` and the ban on other scripts and on `eval`. The source of an app reaches it as bytes and never as a
+script.
+
+Two separate things keep an app from the network. The evaluator imports nothing, so no app can ask for anything, whatever
+the page may do. The worker around it is a script of ours, and it is as strong as its page: a page with Tor, a broker or
+updates has addresses in `connect-src`, and a worker may use those too. So the worker deletes `fetch`, the other ways to
+connect, storage, `navigator`, further scripts and further workers before it takes the evaluator. It does not start in a
+browser that keeps one of them.
+
+Each run gets a new instance. The page ends the worker after 5 seconds of one
+run or 60 seconds of starting, on Stop, on a newer run during a run, on Lock, when the page stops and when it is left.
+A page that the browser keeps after leaving is frozen with its worker, which goes on if the page returns.
 
 See [payload compression](protocol.md#payload-compression) for the Zstandard
 wire format and compatibility limits. Run `./check` for the finite models in
@@ -576,17 +607,19 @@ During launcher testing, an interrupt left a decrypted mount accessible. Explici
 
 ## Experimental automatic pairing
 
-Build with `web/bundle online` to allow a temporary WebSocket to [EMQX's public test broker](https://www.emqx.com/en/mqtt/public-mqtt5-broker). Use synthetic data only. The ordinary offline bundle and standalone Tor builds exclude the broker. For the combined Pages build, use `web/bundle online public CLIENT_CONF index.html`. To let it update while it is open, see [updates.md](updates.md). Only Standard can use introductions. Selecting Tor cancels an outstanding live invite retrieval. The site itself is served over HTTPS by GitHub. Neither the operator nor the network promises availability. The broker can correlate IP addresses, timing and repeated pair topics. Cloudflare STUN sees each address, and each peer learns the other's address.
+A page with a Tor network introduces devices through [a temporary onion service](introductions.md) and never uses a broker. The rest of this section says what is different with the optional broker.
 
-The creator chooses **Connect to guest** and keeps the tab open. Within two minutes the guest checks **Join and connect to the creator** before joining. Already joined or invited by an admin? Both people open **Pair trusted devices**, check both permissions, select each other, then choose **Connect automatically**. The waiting screen links to this panel. Disconnect clears permission and cancels pending introductions.
+Without a Tor network, build with `web/bundle online` to allow a temporary WebSocket to [EMQX's public test broker](https://www.emqx.com/en/mqtt/public-mqtt5-broker). Use synthetic data only. The ordinary offline bundle and standalone Tor builds exclude the broker. For a page with Standard and Tor communities, use `web/bundle public CLIENT_CONF index.html`, without `online`. To let it update while it is open, see [updates.md](updates.md). Only Standard can use introductions. Selecting Tor cancels an outstanding live invite retrieval. The site itself is served over HTTPS by GitHub. Neither the operator nor the network promises availability. The broker can correlate IP addresses, timing and repeated pair topics. Cloudflare STUN sees each address, and each peer learns the other's address.
 
-Each pair derives a separate signaling key from its existing shared key. Each side authenticates encrypted, direction-bound setup messages, requiring its fresh random challenge before accepting SDP. The broker subscription ends on connection, timeout or cancellation. Chat and file packets never use MQTT. If discovery fails, retry or exchange codes manually.
+The creator chooses **Connect to guest** and keeps the tab open. Within five minutes with Tor, or two with the broker, the guest checks **Join and connect to the creator** before joining. Already joined or invited by an admin? Both people open **Pair trusted devices**, check both permissions, select each other, then choose **Connect automatically**. The waiting screen links to this panel. Disconnect clears permission and cancels pending introductions.
 
-**Make 15-minute link** is available under Link for Standard communities in the hosted online build. Keep the invitation open while the guest opens the short URL and chooses **Retrieve private invite**. Both browsers contact the test broker. A community with admins works the same way. An invite above 200,000 characters gets no live link. The random secret stays in the fragment and the response is encrypted for its holder. Closing the dialog, switching formats or expiry stops new replies. The limit also counts time while the computer sleeps. Anyone with the link during that time can take the invite. Expiry cannot revoke a code already received. Use the full link or code for asynchronous delivery.
+Each pair derives a separate signaling key from its existing shared key. Each side authenticates encrypted, direction-bound setup messages, requiring its fresh random challenge before accepting SDP. The broker subscription ends on connection, timeout or cancellation. Chat and file packets never use the introducer. If discovery fails, retry or exchange codes manually.
+
+**Make 15-minute link** is available under Link for Standard communities on a hosted page with an introducer. Keep the invitation open while the guest opens the short URL and chooses **Retrieve private invite**. Both browsers use the introducer. A community with admins works the same way. An invite above 200,000 characters gets no live link. The random secret stays in the fragment and the response is encrypted for its holder. Closing the dialog, switching formats or expiry stops new replies. The limit also counts time while the computer sleeps. Anyone with the link during that time can take the invite. Expiry cannot revoke a code already received. Use the full link or code for asynchronous delivery.
 
 ### Remember a Standard connection
 
-After a successful automatic pairing, both people select each other in **Pair trusted devices** and choose **Remember selected member**. Each encrypted profile remembers one peer per community and checks a pairing fingerprint before reconnecting. Unlocking that community starts a new introduction. A lost channel retries after 2, 8 and 30 seconds, with up to two minutes per attempt. Keep both tabs open. **Forget automatic reconnect** cancels future attempts. **Disconnect devices** also closes live connections and clears consent. A person who never chooses Remember still needs to opt in after reload.
+After a successful automatic pairing, both people select each other in **Pair trusted devices** and choose **Remember selected member**. Each encrypted profile remembers one peer per community and checks a pairing fingerprint before reconnecting. Unlocking that community starts a new introduction. A lost channel retries after 2, 8 and 30 seconds, with up to two minutes per attempt, or five with Tor. Keep both tabs open. **Forget automatic reconnect** cancels future attempts. **Disconnect devices** also closes live connections and clears consent. A person who never chooses Remember still needs to opt in after reload.
 
 ### Experimental relay for Standard chat
 

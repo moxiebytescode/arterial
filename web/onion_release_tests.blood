@@ -1,0 +1,60 @@
+namespace arterial.web
+
+test "onion release accepts only bounded canonical mirror replies" {
+    let valid = "HTTP/1.0 200 OK\r\nContent-Length: 42\r\nConnection: close\r\n\r\n"
+    assert onion_release_size(valid, 42) == 42
+    assert onion_release_size(valid, 41) == 0
+    for bad in [
+        "HTTP/1.0 302 Found\r\nContent-Length: 42\r\nConnection: close\r\n\r\n",
+        "HTTP/1.0 200 OK\r\nContent-Length: 042\r\nConnection: close\r\n\r\n",
+        "HTTP/1.0 200 OK\r\nContent-Length: 42\r\nContent-Length: 42\r\nConnection: close\r\n\r\n",
+        "HTTP/1.0 200 OK\r\nContent-Length: 42\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        "HTTP/1.0 200 OK\r\nContent-Length: 42\r\n\r\n",
+    ] { assert onion_release_size(bad, 64) == 0 }
+}
+
+/// One release stream, unrelated peer traffic, a two-byte signed part.
+/// Only the matching stream can finish it. Cancellation and disconnect
+/// are terminal even if an earlier read is delivered late.
+@derive(Copy, Eq, Hash, Show)
+priv struct FetchState {
+    header: bool = false, bytes: u64 = 0, closed: bool = false
+    cancelled: bool = false, accepted: bool = false, leaked: bool = false
+}
+@derive(Copy)
+priv struct FetchRule { leak: bool, short: bool }
+impl verify.Named<str> for FetchRule { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<FetchState, str> for FetchRule {
+    fn init(_m: Self, mut out: Vec<FetchState>) { out.push(FetchState {}) }
+    fn actions(_m: Self, _s: FetchState, mut out: Vec<str>) {
+        for a in ["header", "data", "peer", "close", "cancel", "disconnect"] { out.push(a.clone()) }
+    }
+    fn step(m: Self, s: FetchState, a: str) -> Option<FetchState> {
+        let n = s
+        if a == "peer" { return .Some(n) }
+        if m.leak && a == "data" { n.leaked = true }
+        if s.closed || s.cancelled { return .Some(n) }
+        if a == "header" && !s.header { n.header = true }
+        else if a == "data" && s.header && s.bytes < 2 { n.bytes += 1 }
+        else if a == "close" {
+            n.closed = true
+            n.accepted = s.header && (s.bytes == 2 || m.short)
+        } else { n.cancelled = true }
+        .Some(n)
+    }
+    fn check(_m: Self, s: FetchState, mut broken: Vec<verify.FailureId>) {
+        if s.leaked { broken.push(verify.FailureId.invariant("peer saw response", .Custom("peer"))) }
+        if s.accepted && (!s.closed || s.cancelled || !s.header || s.bytes != 2) {
+            broken.push(verify.FailureId.invariant("incomplete response", .Custom("short")))
+        }
+    }
+}
+
+test "onion release streams are isolated and complete" {
+    for (leak, short, why) in [(false, false, ""), (true, false, "peer"), (false, true, "short")] {
+        let spec = verify.spec<FetchRule, FetchState, str>(FetchRule { leak, short })
+        let proof = spec.try_explore(.{ name: "onion release" }).verdict
+        if why == "" { proof.assert_proved() }
+        else { verify.breaks(why, proof, .{ kind: .Some(.Custom(why.clone())) }).assert_caught() }
+    }
+}

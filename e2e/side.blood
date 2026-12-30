@@ -77,10 +77,28 @@ const SEEN: str = r#"(() => {
     return place && fixed && still && first!==last ? first ? 'First' : 'Last' : JSON.stringify({place,fixed,at,first,last});
 })()"#
 
+/// Resolves once the page has had the wheel event and nothing has scrolled for twelve frames in a row, so also when
+/// nothing scrolls at all. The frames are the page's own: a slow page gets more time. False after twenty seconds.
+const REST: str = r#"new Promise(done => {
+    const places = () => [document.querySelector('#thread').scrollTop,document.querySelector('#alerts').scrollTop,scrollY].join();
+    const end = performance.now()+20000;
+    let last = '', still = 0;
+    const look = () => {
+        const now = places();
+        still = window.wheeled && now===last ? still+1 : 0;
+        last = now;
+        if (still>=12 || performance.now()>end) done(still>=12); else requestAnimationFrame(look);
+    };
+    requestAnimationFrame(look);
+})"#
+
+/// Turns the wheel and waits until everything it moved is at rest.
 fn wheel(mut b: arterial.e2e.Browser, x: u32, y: i64) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.eval("window.wheeled=false; addEventListener('wheel',() => { wheeled=true; },{once:true,capture:true,passive:true}); 0")?
     let _ = if b.firefox {
         b.call("input.performActions", "{\"context\":${arterial.e2e.quote(b.session)},\"actions\":[{\"type\":\"wheel\",\"id\":\"wheel\",\"actions\":[{\"type\":\"scroll\",\"x\":$x,\"y\":300,\"deltaX\":0,\"deltaY\":$y}]}]}")?
     } else { b.call("Input.dispatchMouseEvent", "{\"type\":\"mouseWheel\",\"x\":$x,\"y\":300,\"deltaX\":0,\"deltaY\":$y}")? }
+    if !(b.eval(REST)?.as_bool() ?? false) { fail arterial.e2e.Problem { what: "the page did not come to rest after the wheel" } }
 }
 
 /// A real press on the strip of the page beside the drawer. It must do nothing but close.
@@ -118,8 +136,6 @@ fn walk(mut b: arterial.e2e.Browser) -> Option<str> needs { std.sys.Clock } fail
                     .Behind => wheel(mut b, 15, 400)?
                     .News => { let _ = b.eval("repaint(manyRows()); 0")? }
                 }
-                // A page that moves needs a moment to show it.
-                if a is .Behind | .Down { b.idle(150)? }
                 let want = match s { .Shut => "Shut", .First => "First", .Last => "Last" }
                 let seen = ""
                 for _ in 0..20 {
@@ -140,7 +156,7 @@ fn caught(mut b: arterial.e2e.Browser, name: str, why: str) needs { std.sys.Cloc
     if !got.contains(why) { fail arterial.e2e.Problem { what: "the check should have caught $name, and found$got" } }
 }
 
-fn style(mut b: arterial.e2e.Browser, css: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+pub fn style(mut b: arterial.e2e.Browser, css: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
     let _ = b.eval("(sheet => { sheet.replaceSync(${arterial.e2e.quote(css)}); document.adoptedStyleSheets=[sheet]; })(new CSSStyleSheet()); 0")?
 }
 
@@ -187,13 +203,18 @@ fn side(mut b: arterial.e2e.Browser) needs { std.sys.Clock, std.sys.Stdio } fail
         style(mut b, css)?
         caught(mut b, name, why)?
     }
+    // A page with slow frames shows a scroll late. The page behind must be caught at the same step, and not in the next walk.
+    style(mut b, "#desktop { pointer-events: auto !important; }")?
+    let _ = b.eval("window.busy=true; (function slow() { const end=performance.now()+200; while (performance.now()<end); if (busy) requestAnimationFrame(slow); })(); 0")?
+    caught(mut b, "a slow page that moves behind it", "Hand.Behind: expected")?
+    let _ = b.eval("busy=false; 0")?
     style(mut b, "")?
     let _ = b.eval("document.querySelector('#alerts').addEventListener('toggle',window.forget=event => { if (event.newState==='closed') document.activeElement.blur(); }); 0")?
     caught(mut b, "a drawer that forgets the focus", "expected Shut, got shut 500")?
     let _ = b.eval("document.querySelector('#alerts').removeEventListener('toggle',forget); document.querySelector('#alerts').hidePopover(); 0")?
     b.click("#home")?
     b.resize(1280, 800)?
-    std.sys.Stdio.eprintln("ok   on a phone the drawer stands at the side, its first and last rows are in reach, the page behind stays, and six broken copies are caught")
+    std.sys.Stdio.eprintln("ok   on a phone the drawer stands at the side, its first and last rows are in reach, the page behind stays, and seven broken copies are caught")
 }
 
 /// The bar of a Tor community that shows `23` members. Every control must be whole, apart from the others and in reach of a

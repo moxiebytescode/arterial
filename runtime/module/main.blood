@@ -1,0 +1,78 @@
+namespace evaluator_file
+
+struct Reader { bytes: Vec<u8>, at: u64 = 0 }
+
+/// An unsigned LEB128 number.
+fn Reader.number(mut r: Reader) -> u64 {
+    let out = 0u64
+    let shift = 0u64
+    loop {
+        let b = r.bytes[r.at].to_u64()
+        r.at += 1
+        out = out | ((b & 127) << shift)
+        shift += 7
+        if b < 128 { break out }
+    }
+}
+
+fn Reader.name(mut r: Reader) -> str {
+    let n = r.number()
+    let from = r.at
+    r.at += n
+    std.text.from_utf8_lossy(r.bytes[from..r.at])
+}
+
+/// 256 MiB in pages of 64 KiB.
+const PAGES: u64 = 4096
+
+/// 16 MiB in bytes, below all data.
+const STACK: u64 = 16777216
+
+/// What is wrong with a module, or nothing. ABI.md: no imports, these exports, a memory with a limit and a stack.
+fn wrong(bytes: Vec<u8>) -> Option<str> {
+    if bytes.len() < 8 || bytes[..4] != [0u8, 97, 115, 109][..] { return .Some("this is no Wasm module") }
+    let r = Reader { bytes: bytes.clone(), at: 8 }
+    let missing = ["memory", "blood_alloc", "blood_free", "evaluator_run"].to_vec()
+    let limited = false
+    let stacked = false
+    while r.at < r.bytes.len() {
+        let id = r.bytes[r.at]
+        r.at += 1
+        let size = r.number()
+        let end = r.at + size
+        if id == 2 && r.number() > 0 { return .Some("it imports something") }
+        if id == 5 {
+            limited = r.number() == 1 && r.number() == 1
+            let _ = r.number()
+            limited = limited && r.number() <= PAGES
+        }
+        // The linker puts the stack pointer first: a mutable i32 that starts with a constant, at the stack's upper end.
+        if id == 6 && r.number() > 0 {
+            stacked = r.bytes[r.at..r.at + 3] == [127u8, 1, 65][..]
+            r.at += 3
+            stacked = stacked && r.number() == STACK
+        }
+        if id == 7 {
+            for _ in 0..r.number() {
+                let name = r.name()
+                r.at += 1
+                let _ = r.number()
+                missing = missing.filter({ m => m != name })
+            }
+        }
+        r.at = end
+    }
+    if !limited { return .Some("its memory has no limit of $PAGES pages") }
+    if !stacked { return .Some("its stack does not have $STACK bytes") }
+    if missing.len() > 0 { return .Some("it has no export ${missing[0]}") }
+    .None
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    try {
+        let path = std.os.args()[0]
+        let .Some(why) = wrong(std.sys.Fs.read(path)?) else { return 0 }
+        std.sys.Stdio.eprintln("$path: $why")
+        1
+    } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("the module cannot be read"); 1 } }
+}

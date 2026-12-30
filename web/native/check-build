@@ -1,0 +1,135 @@
+#!/bin/sh
+# What the native page may load, and that a changed adapter stops the build. Run web/native/bundle first.
+set -eu
+cd "$(dirname "$0")/../.."
+page=${1:-build/native.html}
+# What the page may connect to, `'none'` unless it was built with a network, and the file of that network. For one with a
+# network that is
+#   web/native/check-build PAGE "$(build/embed network CONF [public])" CONF
+connect=${2:-"'none'"}
+network=${3:-}
+parts=build/native
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+fail() { echo "native/check-build: $1" >&2; exit 1; }
+
+# The page has one policy, word for word this one. It names the hash of the only script that may run.
+# A release draws part of the page, so a page that asks for releases also may load nothing for what they draw.
+also=
+grep -q '^const releaseSite = null;$' "$parts/page.js" ||
+  also="default-src 'none'; img-src data: blob:; media-src blob:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; "
+sound() {
+  grep -q "^const drawsScenes = true;$" "$1" &&
+  [ "$(grep -c 'http-equiv="Content-Security-Policy"' "$1")" = 1 ] &&
+    grep -Fq "<meta http-equiv=\"Content-Security-Policy\" content=\"${also}script-src '$(build/embed script "$parts/page.js")' 'wasm-unsafe-eval'; connect-src $connect; worker-src blob:; base-uri 'none'\">" "$1" &&
+    [ "$(grep -c '<script type="module">' "$1")" = 1 ] && grep -q 'id="surface"' "$1"
+}
+sound "$page" || fail "the page may run or load something else"
+loose() { # NAME SED: a copy whose policy must be refused
+  sed "$2" "$page" >"$dir/loose.html"
+  if cmp -s "$page" "$dir/loose.html"; then fail "nothing to break: $1"; fi
+  if sound "$dir/loose.html"; then fail "a page that $1 passed"; fi
+}
+loose "selects the HTML view" "s/^const drawsScenes = true;/const drawsScenes = false;/"
+loose "may connect" "s/; connect-src /&* /"
+loose "may start a worker from anywhere" "s/; worker-src blob:/; worker-src */"
+loose "runs any script, as the first rule of a kind counts" "s/script-src 'sha256-/script-src *; &/"
+loose "names another script" "s/script-src 'sha256-..../script-src 'sha256-AAAA/"
+[ -z "$also" ] || loose "lets a release load pictures" "s/; img-src data:/& https:/"
+loose "has no policy" '/http-equiv="Content-Security-Policy"/d'
+
+# Every part is the one that was built, and the network is the file that was given. Without one the page has neither a
+# network nor a Tor client. The browser would refuse only a script that has another hash. The copies came from the build
+# for the public network: each part is swapped, cut short, left out and there twice.
+cat >"$dir/parts.mjs" <<'END'
+import {readFileSync} from "node:fs";
+import {gunzipSync} from "node:zlib";
+const [page,parts,network] = process.argv.slice(2), read = name => readFileSync(name), text = read(page).toString();
+const open = '<script type="module">', close = "</script></body></html>\n", blob = id => `<script type="application/octet-stream" id="${id}">`;
+const files = {pq:"build/pq/provider.wasm",view:parts + "/view.wasm",evaluator:"build/blood-evaluator.wasm",binary:parts + "/app.wasm",...network && {tor:"build/tor.wasm",network}};
+const built = Object.fromEntries(Object.entries(files).map(([id,name]) => [id,read(name)])), script = read(parts + "/page.js").toString();
+const descriptor = '<script type="application/json" id="desktopAdapter">' + read("web/native/integration.json").toString() + "</script>";
+function wrong(text) {
+  const found = [], blobs = [...text.matchAll(/<script type="application\/octet-stream" id="(\w+)">([^<]*)<\/script>/g)];
+  if (!text.includes(descriptor) || text.split('id="desktopAdapter"').length !== 2) found.push("adapter");
+  if (!text.endsWith(close) || text.slice(text.lastIndexOf(open) + open.length,-close.length) !== script) found.push("script");
+  if (blobs.map(([,id]) => id).sort().join() !== Object.keys(built).sort().join()) found.push("list");
+  for (const [,id,packed] of blobs) if (built[id]) try {
+    const bytes = Buffer.from(packed,"base64");
+    if (!(id === "network" ? bytes : gunzipSync(bytes)).equals(built[id])) throw Error();
+  } catch { found.push(id); }
+  return found.join(" ");
+}
+const is = wrong(text);
+if (is) { console.error("not what was built: " + is); process.exit(1); }
+const inside = id => { const at = text.indexOf(blob(id)) + blob(id).length; return text.slice(at,text.indexOf("<",at)); };
+const copies = [["another script","script",text.replace('const introductionBroker = "','$&x')]];
+copies.push(["another adapter","adapter",text.replace(descriptor,descriptor.replace('"version":1','"version":0'))],
+  ["no adapter","adapter",text.replace(descriptor,"")],["two adapters","adapter",text.replace(descriptor,descriptor + descriptor)]);
+for (const id in built) {
+  const own = inside(id), whole = blob(id) + own + "</script>", other = id === "network" ? Buffer.from(built.network.toString().replace(/[a-z]/,"x$&")).toString("base64") : inside(id === "pq" ? "view" : "pq");
+  copies.push(["another " + id,id,text.replace(own,() => other)],["half of " + id,id,text.replace(own,() => own.slice(0,own.length >> 3 << 2))],
+    ["no " + id,"list",text.replace(whole,"")],["twice " + id,"list",text.replace(whole,() => whole + whole)]);
+}
+if (!network) for (const id of ["tor","network"]) copies.push(["a page without a network that has " + id,"list",text.replace(blob("pq"),() => blob(id) + "AAAA</script>" + blob("pq"))]);
+for (const [name,why,copy] of copies) {
+  if (copy === text) { console.error("nothing to break: " + name); process.exit(1); }
+  if (wrong(copy) !== why) { console.error(`${name} was noticed as '${wrong(copy)}', not '${why}'`); process.exit(1); }
+}
+END
+node "$dir/parts.mjs" "$page" "$parts" "$network" || fail "the parts of the page are not checked, or not the built ones"
+
+# What stays when no script runs: the loading screen, and after a while a way to reload.
+helps() { grep -q '<div id="loading" role="status"' "$1" && grep -q '<p id="loadLate">.*<a href="">reload</a>.*invite link, open it again' "$1" && grep -q '<noscript>' "$1"; }
+helps "$page" || fail "nothing helps when the script does not run"
+sed '/<p id="loadLate">/d' "$page" >"$dir/mute.html"
+if helps "$dir/mute.html"; then fail "a page without a way to reload passed"; fi
+sed 's/ If you came with an invite link, open it again\.//' "$page" >"$dir/mute.html"
+if helps "$dir/mute.html"; then fail "a page that is silent about a lost invite passed"; fi
+
+# Everything that the module imports is in the page. Without one of them it does not start.
+cat >"$dir/imports.mjs" <<'END'
+import {readFileSync} from "node:fs";
+const [module,page] = process.argv.slice(2).map(name => readFileSync(name));
+const text = page.toString(), stubs = /for \(const name of (\["a11y_update".*?\])\)/.exec(text)?.[1] ?? "[]";
+const known = new Set(JSON.parse(stubs).map(name => "blood_ui_" + name));
+const missing = WebAssembly.Module.imports(new WebAssembly.Module(module)).filter(({name}) => !known.has(name) && !new RegExp("(^|[ .{,])" + name + "\\b *(=|:|\\()","m").test(text));
+if (missing.length) { console.error(missing.map(({name}) => name).join(" ")); process.exit(1); }
+END
+node "$dir/imports.mjs" "$parts/app.wasm" "$parts/page.js" || fail "the module imports what the page does not have"
+sed 's/"gpu_fence",//' "$parts/page.js" >"$dir/less.js"
+if node "$dir/imports.mjs" "$parts/app.wasm" "$dir/less.js" 2>"$dir/log"; then fail "a page without an import passed"; fi
+grep -q '^blood_ui_gpu_fence$' "$dir/log" || fail "a missing import was refused for another reason: $(cat "$dir/log")"
+
+# Reject bypassing the layer trial, using a lost device, and other routes to WebGPU.
+web/native/check-drawing "$page" || fail "the page may lose its words in Safari"
+drawn() { # NAME SED: a copy that must be refused for how it draws
+  sed "$2" "$page" >"$dir/drawn.html"
+  if cmp -s "$page" "$dir/drawn.html"; then fail "nothing to break: $1"; fi
+  if web/native/check-drawing "$dir/drawn.html" 2>"$dir/log"; then fail "a page that $1 passed"; fi
+  grep -q "may draw with WebGPU" "$dir/log" || fail "a page that $1 was refused for another reason: $(cat "$dir/log")"
+}
+drawn "skips the trial" '/^      if (!nativeLayers(/d'
+drawn "asks for WebGPU elsewhere" "s/^const drawsScenes = true;/&back.getContext('webgpu');/"
+drawn "reuses a lost device" 's/^  if (!nativeUi.lost .*navigator.gpu) {$/  if (navigator.gpu) {/'
+drawn "ignores the second copy" 's/pixels\[7\],nativeUi.lost/0,nativeUi.lost/'
+
+# Nothing in the adapter loads a file, starts a second module, or uses the fonts of the system.
+alone() { ! grep -Eq "import\.meta|surface\.wasm|WebAssembly\.instantiate|system-ui,sans|^(import|export) " "$1"; }
+alone "$parts/adapter.js" || fail "the adapter still does what a page of its own does"
+for name in host window render; do
+  mkdir -p "$dir/raw"
+  cat "$parts/$name.js" >"$dir/raw/$name"
+  if alone "$dir/raw/$name"; then fail "$name.js from upstream passed unchanged"; fi
+done
+
+# One line that upstream says another way stops the build, and names the module.
+mkdir "$dir/new"
+cp "$parts"/*.js "$parts/adapter.json" "$parts/ui.wgsl" "$dir/new/"
+"$parts/adapter" "$dir/new" >"$dir/same.js"
+cmp -s "$dir/same.js" "$parts/adapter.js" || fail "the same modules make another script"
+sed "s/surface\.wasm/app.wasm/" "$parts/host.js" >"$dir/new/host.js"
+if "$parts/adapter" "$dir/new" >"$dir/out.js" 2>"$dir/log"; then fail "a changed host.js was accepted"; fi
+grep -q "adapter: host has 0 of" "$dir/log" || fail "a changed host.js was refused for another reason: $(cat "$dir/log")"
+[ ! -s "$dir/out.js" ] || fail "a refused adapter left a script"
+echo "ok: native build"

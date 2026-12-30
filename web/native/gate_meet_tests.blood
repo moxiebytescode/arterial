@@ -1,0 +1,131 @@
+/// `Door` says what a guest's page may do at the other end of a link, without looking at how it decides. A friend or the
+/// person's own desktop has to approve, so nothing goes out before a press, and codes are shown only for this attempt.
+namespace arterial.native
+
+@derive(Eq, Hash, Show)
+priv struct Door { place: str, codes: bool, did: str }
+
+/// Over Tor nobody learns an address, so there is nothing for the guest to approve.
+@derive(Copy)
+priv struct DoorRule { tor: bool }
+
+impl verify.Named<str> for DoorRule { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<Door, str> for DoorRule {
+    fn init(_m: Self, mut out: Vec<Door>) { out.push(Door { place: "form", codes: false, did: "" }) }
+    fn actions(m: Self, s: Door, mut out: Vec<str>) {
+        for a in ["codes", "parted", "time", "stray ask", "stray agree", "stray tab"] { out.push(a.clone()) }
+        out.push("link")
+        if s.place != "form" { out.push("leave"); out.push("invite"); out.push("received") }
+        if s.place == "asking" { out.push("ask") }
+        if s.place == "comparing" && !m.tor { out.push("agree") }
+    }
+    fn step(m: Self, s: Door, a: str) -> Option<Door> {
+        let n = s.clone()
+        n.did = ""
+        match a {
+            // Whoever is at the other end of an older link hears that this person left, and can end nothing here any more.
+            "link" => return .Some(Door { place: "asking", codes: false, did: if s.place == "form" { "" } else { "forget" } })
+            "ask" => { n.place = "waiting"; n.did = "ask" }
+            // Codes from before the person asked, or after they left, belong to nothing on this page.
+            "codes" => if s.place == "waiting" { n.place = "comparing"; n.codes = true }
+            "agree" | "stray agree" => if s.place == "comparing" && !m.tor { n.place = "agreed"; n.did = "agree" }
+            "parted" => if s.place != "form" { n.place = "over"; n.codes = false }
+            "leave" => return .Some(Door { place: "form", codes: false, did: "forget" })
+            "invite" => return .Some(Door { place: "form", codes: false, did: "forget inspect" })
+            // It came from the other end, so there is nobody to leave.
+            "received" => return .Some(Door { place: "form", codes: false, did: "inspect" })
+            _ => {}
+        }
+        // A second press while the first is under way asks nobody.
+        if a == "stray ask" && s.place == "asking" { n.place = "waiting"; n.did = "ask" }
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum DoorSlip { Nothing, AsksAtOnce, LateCodes, KeepsCodes, Listens, Agrees, Stays }
+
+priv struct DoorCheck { stand: Stand, slip: DoorSlip, phone: bool, tor: bool = false, did: str }
+
+impl verify.Sut<Door, str> for DoorCheck {
+    fn reset(mut t: Self) {
+        t.stand = Stand.ready(390.0, GateFacts { can_use_keys: true, tor: .Some(.Public), by: "onion" })
+        t.stand.gate.update(.Mode(.Join))
+        t.did = ""
+    }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        t.did = ""
+        let there = match a {
+            "link" => {
+                if t.slip is .Stays { t.stand.gate.meet = .None }
+                let one = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+                t.stand.gate.tell(.Pasted(match (t.phone, t.tor) {
+                    (true, true) => "art-pair-1.t.$one.$one.$one", (true, false) => "art-pair-1.s.$one"
+                    (false, true) => "#friend=t${"A".repeat(128)}", (false, false) => "#friend=s${"A".repeat(43)}"
+                }))
+                t.stand.gate.guest.set("Grace")
+                if t.slip is .AsksAtOnce { t.stand.gate.update(.Meet) }
+                true
+            }
+            "ask" => t.stand.press(if t.phone { "Connect to desktop" } else { "Request to join" })
+            "codes" => {
+                if t.slip is .LateCodes && t.stand.gate.meet is .Some(with) && with.at is .Asking { t.stand.gate.meet = .Some(GateMeet { at: .Waiting, ..with.clone() }) }
+                t.stand.gate.tell(.Compare(["amber", "river", "stone"]))
+                if t.slip is .Agrees { t.stand.gate.update(.Agree) }
+                true
+            }
+            "parted" => {
+                let old = if t.stand.gate.meet is .Some(with) { with.parts.clone() } else { [] }
+                t.stand.gate.tell(.Parted { title: "Link expired", words: "Ask for a new link." })
+                if t.slip is .KeepsCodes && t.stand.gate.meet is .Some(with) { t.stand.gate.meet = .Some(GateMeet { parts: old, ..with.clone() }) }
+                true
+            }
+            "time" => { t.stand.gate.tell(.Meeting { note: "", title: "", time: "9:59" }); true }
+            "leave" => t.stand.press("Cancel") || t.stand.press("Cancel pairing") || t.stand.press("Close") || t.stand.press("Back to Join")
+            "invite" => { t.stand.gate.tell(.Pasted("arterial-pair-2.abc")); true }
+            "agree" => t.stand.press(if t.phone { "Codes match · Approve" } else { "Words match · Approve" })
+            "stray agree" => { let offered = t.stand.says("Words match · Approve") || t.stand.says("Codes match · Approve"); t.stand.gate.update(.Agree); !(t.tor && offered) }
+            "received" => { t.stand.gate.tell(.Received("arterial-pair-2.abc")); true }
+            "stray ask" => { t.stand.gate.update(.Meet); true }
+            "stray tab" => {
+                // On the form itself a tab may be pressed.
+                if t.stand.gate.meet.is_none() { return }
+                if t.slip is .Listens { t.stand.gate.meet = .None }
+                t.stand.gate.update(.Mode(.Join))
+                true
+            }
+            _ => false
+        }
+        if !there { fail verify.Refused {} }
+        for o in t.stand.orders() {
+            let did = match o { .Meet { .. } => "ask", .Agree => "agree", .Forget => "forget", .Inspect(_) => "inspect", _ => "" }
+            t.did = if t.did.is_empty() { did.clone() } else if did.is_empty() { t.did.clone() } else { "${t.did} $did" }
+        }
+    }
+    fn observe(t: Self) -> Door {
+        let g = t.stand.gate
+        let place = if g.meet is .Some(with) { match with.at { .Asking => "asking", .Waiting => "waiting", .Comparing => "comparing", .Agreed => "agreed", .Over => "over" } } else { "form" }
+        Door { place: place.clone(), codes: g.meet is .Some(with) && !with.parts.is_empty(), did: t.did.clone() }
+    }
+}
+
+test "nobody is asked before a press, and codes are for this attempt only" {
+    for (phone, tor) in [(false, true), (true, true), (true, false)] {
+        let rule = verify.spec<DoorRule, Door, str>(DoorRule { tor })
+        let t = DoorCheck { stand: Stand.new(390.0), slip: .Nothing, phone, tor, did: "" }
+        rule.try_conform(rule.explore(.{ name: "door", deadlock: false }), mut t, .{ name: "door" }).assert_proved()
+    }
+    let spec = verify.spec<DoorRule, Door, str>(DoorRule { tor: false })
+    let space = spec.explore(.{ name: "door", deadlock: false })
+    assert space.states_len() == 12
+    let t = DoorCheck { stand: Stand.new(390.0), slip: .Nothing, phone: false, did: "" }
+    spec.try_conform(space, mut t, .{ name: "door" }).assert_proved()
+    for (what, slip) in [
+        ("the page asks before the person does", DoorSlip.AsksAtOnce), ("codes appear before anybody was asked", .LateCodes)
+        ("old codes stay on the page", .KeepsCodes), ("the form behind it listens", .Listens), ("the page agrees for the person", .Agrees)
+        ("a new link leaves the old talk running", .Stays)
+    ] {
+        t.slip = slip
+        verify.breaks(what, spec.try_conform(space, mut t, .{ name: "door" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

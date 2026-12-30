@@ -1,0 +1,149 @@
+/// `Writing` says what an editor does to a text of a few units, one of which is a line break and one takes two bytes.
+/// It knows whole texts and no bytes, splices or revisions. Every step of it is taken on a real `Area`.
+namespace arterial.native.input
+
+@derive(Eq, Hash, Show)
+struct Page { units: Vec<str>, from: u64, to: u64 }
+
+@derive(Eq, Hash, Show)
+struct Change { before: Page, after: Page }
+
+@derive(Eq, Hash, Show)
+struct Desk { now: Page, past: Vec<Change>, next: Vec<Change>, typing: bool }
+
+@derive(Eq, Show)
+enum Act { Type(str), Later(str), Paste(str), Select(u64, u64), Back, Delete, Cut, Undo, Redo, Stale }
+
+struct Writing {}
+impl verify.Named<Act> for Writing { fn action_name(_m: Self, a: Act) -> str { "$a" } }
+
+fn put(p: Page, lo: u64, hi: u64, unit: str) -> Page {
+    let units: Vec<str> = []
+    for i in 0..lo { units.push(p.units[i].clone()) }
+    if unit != "" { units.push(unit.clone()) }
+    for i in hi..p.units.len() { units.push(p.units[i].clone()) }
+    let at = lo + (if unit != "" { 1 } else { 0 })
+    Page { units, from: at, to: at }
+}
+
+impl verify.Model<Desk, Act> for Writing {
+    fn init(_m: Self, mut out: Vec<Desk>) { out.push(Desk { now: Page { units: [], from: 0, to: 0 }, past: [], next: [], typing: false }) }
+    fn actions(_m: Self, s: Desk, mut out: Vec<Act>) {
+        let n = s.now.units.len()
+        for a in 0..n + 1 { for b in 0..n + 1 { if a != s.now.from || b != s.now.to { out.push(.Select(a, b)) } } }
+        if s.past.len() < 2 {
+            if n < 2 || s.now.from != s.now.to {
+                for u in ["a", "\n", "é"] { out.push(.Type(u.clone())); out.push(.Later(u.clone())); out.push(.Paste(u.clone())) }
+            }
+            out.push(.Back); out.push(.Delete); out.push(.Cut)
+        }
+        out.push(.Undo); out.push(.Redo); out.push(.Stale)
+    }
+    fn step(_m: Self, s: Desk, a: Act) -> Option<Desk> {
+        let lo = if s.now.from < s.now.to { s.now.from } else { s.now.to }
+        let hi = if s.now.from < s.now.to { s.now.to } else { s.now.from }
+        let empty = lo == hi
+        let put_in = ""
+        match a {
+            .Stale => return .Some(s.clone())
+            .Select(x, y) => return .Some(Desk { now: Page { units: s.now.units.clone(), from: x, to: y }, past: s.past.clone(), next: s.next.clone(), typing: false })
+            .Undo | .Redo => {
+                let d = s.clone()
+                d.typing = false
+                let from = if a is .Undo { d.past.clone() } else { d.next.clone() }
+                if from.len() > 0 {
+                    let c = from[from.len() - 1].clone()
+                    from.truncate(from.len() - 1)
+                    if a is .Undo { d.now = c.before.clone(); d.past = from.clone(); d.next.push(c) }
+                    else { d.now = c.after.clone(); d.next = from.clone(); d.past.push(c) }
+                }
+                return .Some(d)
+            }
+            .Type(u) | .Later(u) | .Paste(u) => put_in = u.clone()
+            .Back => if empty { if lo == 0 { return .Some(Desk { typing: false, ..s.clone() }) }; lo -= 1 }
+            .Delete => if empty { if hi == s.now.units.len() { return .Some(Desk { typing: false, ..s.clone() }) }; hi += 1 }
+            .Cut => if empty { return .Some(Desk { typing: false, ..s.clone() }) }
+        }
+        let now = put(s.now, lo, hi, put_in)
+        let types = a is .Type(_) | .Later(_)
+        // The same text again is no change. Only the caret moves behind it.
+        if now.units == s.now.units { return .Some(Desk { now, past: s.past.clone(), next: s.next.clone(), typing: false }) }
+        let past = s.past.clone()
+        if a is .Type(_) && s.typing && empty && past.len() > 0 { let last = past.len() - 1; past[last].after = now.clone() }
+        else { past.push(Change { before: s.now.clone(), after: now.clone() }) }
+        .Some(Desk { now, past, next: [], typing: types })
+    }
+}
+
+struct Sheet { area: Area, time: u64, slip: str }
+
+fn units(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in text.chars() { let one = ""; one.push_char(c); out.push(one) }
+    out
+}
+fn count(text: str, bytes: u64) -> u64 { units(text[0..bytes].clone()).len() }
+fn bytes(text: str, n: u64) -> u64 { let b: u64 = 0; let i: u64 = 0; for u in units(text) { if i < n { b += u.len }; i += 1 }; b }
+fn page(a: Area) -> Page { Page { units: units(a.value()), from: count(a.value(), a.selection().anchor), to: count(a.value(), a.selection().caret) } }
+
+impl verify.Sut<Desk, Act> for Sheet {
+    fn reset(mut t: Self) { t.area = Area.new(""); t.time = 0 }
+    fn apply(mut t: Self, a: Act) fails { verify.Refused } {
+        t.time += if a is .Later(_) { 2000000000 } else { 1000 }
+        let text = t.area.value()
+        let place = t.area.selection()
+        let op = ui.FieldOperation.Select
+        let with = ""
+        let basis = t.area.rev()
+        match a {
+            .Type(u) | .Later(u) => { op = .Type; with = u.clone() }
+            .Paste(u) => { op = .Paste; with = if u != "\n" { u.clone() } else if t.slip == "raw" { "\n\n" } else { "\r\n" } }
+            .Select(x, y) => {
+                place = ui.FieldSelection { anchor: bytes(text, x), caret: bytes(text, y) }
+            }
+            .Back => op = .Backspace
+            .Delete => op = .ForwardDelete
+            .Cut => op = .Cut
+            .Undo => op = .Undo
+            .Redo => op = .Redo
+            .Stale => { op = .Paste; with = "z"; basis += 1 }
+        }
+        if t.slip == "stale" && a is .Stale { basis = t.area.rev() }
+        if t.slip == "apart" { t.area.typed = .None }
+        let _ = t.area.apply(ui.FieldChange { operation: op, selection: place, text: with, time_ns: t.time, basis: .Some(basis) })
+        if t.slip == "forgets" && a is .Undo { t.area.next = [] }
+    }
+    /// Undo and redo are seen by doing them on a copy.
+    fn observe(t: Self) -> Desk {
+        let past: Vec<Change> = []
+        let next: Vec<Change> = []
+        let a = t.area.clone()
+        while a.back() {
+            let before = page(a)
+            let again = a.clone()
+            let _ = again.forth()
+            past.push(Change { before, after: page(again) })
+        }
+        past.reverse()
+        a = t.area.clone()
+        while true {
+            if !a.forth() { break }
+            let again = a.clone()
+            let _ = again.back()
+            next.push(Change { before: page(again), after: page(a) })
+        }
+        next.reverse()
+        Desk { now: page(t.area), past, next, typing: t.area.typed is .Some(_) }
+    }
+}
+
+test "an area edits, undoes and refuses as the model says" {
+    let spec = verify.spec<Writing, Desk, Act>(Writing {})
+    let space = spec.explore(.{ name: "area", deadlock: true })
+    let t = Sheet { area: Area.new(""), time: 0, slip: "" }
+    spec.try_conform(space, mut t, .{ name: "area" }).assert_proved()
+    for slip in ["raw", "stale", "apart", "forgets"] {
+        t.slip = slip.clone()
+        verify.breaks(slip, spec.try_conform(space, mut t, .{ name: "area" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

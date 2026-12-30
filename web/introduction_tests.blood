@@ -1,0 +1,423 @@
+/// Two people who look for each other, against a model that knows no messages, nonces or introducers. The same real
+/// code runs on both sides over three introducers that behave as differently as they may.
+namespace arterial.web
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Seeker {
+    here: bool = false, agreed: bool = false, read: bool = false, shared: bool = false
+    ended: bool = false, linked: bool = false, left: bool = false, apart: bool = false, gone: bool = false
+}
+@derive(Copy, Eq, Hash, Show)
+priv struct Seekers { one: Seeker = Seeker {}, two: Seeker = Seeker {}, cut: bool = false }
+@derive(Copy, Eq, Hash, Show)
+priv enum SeekAct {
+    /// Starts to look for the other. The flag says which of the two it is. Two members may start over with a new page.
+    Come(bool)
+    Agree(bool)
+    /// Takes the agreement back, which the other can see while the introducer works.
+    Leave(bool)
+    /// The time of this side is over. Its page is still there and says so.
+    Late(bool)
+    /// The page of this side is gone. The other cannot see that.
+    Vanish(bool)
+    /// The browser of this side finds no way to the other device.
+    Apart(bool)
+    /// The two devices reach each other.
+    Link
+    /// The introducer fails for good.
+    Cut
+}
+
+/// Together at one time they can read each other. The first offers its address once it agreed and knows that the
+/// second did. It cannot know that the second left after that. The second answers an offer while it is here.
+priv fn Seekers.settled(s: Seekers) -> Seekers {
+    let out = s
+    if s.one.here && s.two.here { out.one.read = true; out.two.read = true }
+    if s.one.here && out.one.read && s.one.agreed && s.two.agreed { out.one.shared = true }
+    if s.one.here && s.two.here && s.two.agreed && out.one.shared { out.two.shared = true }
+    out
+}
+priv fn Seeker.stop(s: Seeker, linked: bool = false, apart: bool = false) -> Seeker { if s.here { Seeker { here: false, ended: true, linked, apart, ..s } } else { s } }
+
+/// `known`: two members, who have nothing to compare. Otherwise nobody can agree before they read the other's words.
+@derive(Copy)
+priv struct Seeking { known: bool }
+impl verify.Named<SeekAct> for Seeking { fn action_name(_m: Self, a: SeekAct) -> str { "$a" } }
+impl verify.Model<Seekers, SeekAct> for Seeking {
+    fn init(_m: Self, mut out: Vec<Seekers>) { out.push(Seekers {}) }
+    fn actions(_m: Self, _s: Seekers, mut out: Vec<SeekAct>) {
+        for x in [false, true] { for a in [SeekAct.Come(x), .Agree(x), .Leave(x), .Late(x), .Vanish(x), .Apart(x)] { out.push(a) } }
+        out.push(.Link)
+        out.push(.Cut)
+    }
+    fn step(m: Self, s: Seekers, a: SeekAct) -> Option<Seekers> {
+        let n = s
+        match a {
+            .Come(x) => {
+                let me = if x { s.two } else { s.one }
+                if me.here || (me.ended && !(m.known && me.gone)) { return .None }
+                n.cut = false
+                if x { n.two = Seeker { here: true } } else { n.one = Seeker { here: true } }
+            }
+            .Agree(x) => {
+                let me = if x { s.two } else { s.one }
+                if !me.here || me.agreed { return .None }
+                let counts = m.known || me.read
+                if x { n.two.agreed = counts } else { n.one.agreed = counts }
+            }
+            .Leave(x) | .Late(x) => {
+                let seen = s.one.here && s.two.here && !s.cut
+                n.one = s.one.stop()
+                n.two = s.two.stop()
+                if x { if seen { n.one.left = true } else { n.one = s.one } } else { if seen { n.two.left = true } else { n.two = s.two } }
+            }
+            .Vanish(x) => if x { n.two = s.two.stop(); n.two.gone = s.two.here || s.two.gone } else { n.one = s.one.stop(); n.one.gone = s.one.here || s.one.gone }
+            // Both learn why it ended, as long as they can still talk.
+            .Apart(x) => {
+                let me = if x { s.two } else { s.one }
+                if !me.here || !s.one.shared || !s.two.shared { return .None }
+                let seen = s.one.here && s.two.here && !s.cut
+                if x || seen { n.two = s.two.stop(false, true) }
+                if !x || seen { n.one = s.one.stop(false, true) }
+            }
+            .Link => if s.one.here && s.two.here && s.one.shared && s.two.shared { n.one = s.one.stop(true); n.two = s.two.stop(true) }
+            // With both addresses exchanged they need nobody in the middle.
+            .Cut => {
+                if !s.one.shared || !s.two.shared { n.one = s.one.stop(); n.two = s.two.stop() }
+                n.cut = n.one.here || n.two.here
+            }
+        }
+        .Some(n.settled())
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Between {
+    /// Two real `OnionLine`s and a network that delivers in small pieces.
+    Onion
+    /// Loses two of three messages of each side, and delivers the rest twice and in the wrong order.
+    Broker
+    /// One a test made up: a board that shows each side's newest message, again and again.
+    Board
+}
+@derive(Copy, Eq, Show)
+priv enum SeekSlip {
+    Nothing, SharesEarly, KeepsIntroducer, NoEnd, FallsBack, SaysOnce, LeavesSilently, Suspects
+    /// The page agrees for the person as soon as there is something to compare.
+    AgreesForThem
+    /// It takes an agreement for a comparison.
+    Unread
+    /// It does not notice that no direct way exists.
+    WaitsOn
+    /// It never lets a page that starts over in.
+    Locked
+}
+
+priv struct SeekSide { talk: Introduction, on: bool, line: OnionLine, box: Vec<str>, board: str, seen: Seeker, told: bool = false }
+priv struct Encounter { by: Between, slip: SeekSlip, known: bool, pages: u64 = 0, sides: Vec<SeekSide>, puts: [u64; 2], cut: bool, now: u64, calls: u64, wire: Vec<(u64, OnionInput)>, up: bool }
+
+priv const ADDRESS: [str; 2] = ["address of one", "address of two"]
+priv const HELLO: [str; 2] = ["hello from one", "hello from two"]
+
+priv fn Encounter.new(by: Between, slip: SeekSlip, known: bool) -> Encounter {
+    let e = Encounter { by, slip, known, sides: [], puts: [0, 0], cut: false, now: 1000, calls: 0, wire: [], up: true }
+    e.clear()
+    e
+}
+priv fn Encounter.clear(mut e: Encounter) {
+    e.sides = []
+    for i in 0..2u64 {
+        let key: Option<[u8; 32]> = if i == 0 { .Some([9; 32]) } else { .None }
+        e.sides.push(SeekSide { talk: Introduction.open(false, .Compare, ""), on: false, line: OnionLine.open(key, !e.known), box: [], board: "", seen: Seeker {} })
+    }
+    e.wire = []
+    e.puts = [0, 0]
+    e.up = true
+    e.cut = false
+}
+
+priv fn Encounter.put(mut e: Encounter, from: u64, message: str) {
+    // Whoever watches the introducer sees whether an address left.
+    if message.contains(ADDRESS[from]) { e.sides[from].seen.shared = true }
+    if !e.up { return }
+    match e.by {
+        .Onion => e.onion(from, .Say(std.bytes.of_str(message)))
+        .Broker => {
+            e.puts[from] += 1
+            // Nobody listens yet, or the message is lost.
+            if !e.sides[1 - from].on || e.puts[from] % 3 != 0 { return }
+            let first: Vec<str> = [message.clone()]
+            for older in std.mem.take(mut e.sides[1 - from].box) { first.push(older.clone()) }
+            e.sides[1 - from].box = first
+            e.sides[1 - from].box.push(message.clone())
+        }
+        .Board => { e.sides[from].board = message.clone() }
+    }
+}
+
+/// Tor between the two: what one line orders reaches the other.
+priv fn Encounter.onion(mut e: Encounter, at: u64, move input: OnionInput) {
+    let todo: Vec<(u64, OnionInput)> = [(at, input)]
+    while todo.try_remove(0) is .Some((i, next)) {
+        for order in e.sides[i].line.step(next, e.now) {
+            match order {
+                .Reach(_) => {}
+                .Host { .. } => todo.push((i, .Placed(7)))
+                .Dial => {
+                    e.calls += 1
+                    todo.push((i, .Placed(e.calls)))
+                    if e.sides[0].on {
+                        todo.push((0, .Called { line: e.calls, address: 7, key: [9; 32] }))
+                        todo.push((1, .Opened(e.calls)))
+                    } else { todo.push((1, .Closed(e.calls))) }
+                }
+                .Send { line, bytes } => if e.sides[1 - i].on {
+                    let from = 0u64
+                    while from < bytes.len() {
+                        let end = std.num.min(from + 100, bytes.len())
+                        todo.push((1 - i, .Data { line, bytes: std.slice.to_vec(bytes[from..end]) }))
+                        from = end
+                    }
+                }
+                .Heard(bytes) => e.sides[i].box.push(std.text.from_utf8_lossy(bytes))
+                .Hang(line) => todo.push((1 - i, .Closed(line)))
+            }
+        }
+    }
+}
+
+priv fn Encounter.tell(mut e: Encounter, i: u64, move input: IntroInput, left: u32 = 1) {
+    if !e.sides[i].on { return }
+    for order in e.sides[i].talk.step(input, left) {
+        match order {
+            .Say(message) => e.put(i, message)
+            .Text(text) => {
+                e.sides[i].seen.read = text == HELLO[1 - i]
+                e.tell(i, .Shown)
+                if e.slip is .AgreesForThem { e.tell(i, .Agree) }
+            }
+            .Fail(how) => { e.sides[i].told = true; e.sides[i].seen.left = how is .Left; e.sides[i].seen.apart = how is .Unreachable }
+            .Offer | .Answer(_) => e.tell(i, .Described(ADDRESS[i]))
+            .End(how) => {
+                if how is .Connected && e.slip is .KeepsIntroducer { continue }
+                assert how is .Connected || e.sides[i].told
+                e.sides[i].seen = Seeker { here: false, ended: true, linked: how is .Connected, ..e.sides[i].seen }
+                e.sides[i].on = false
+                if e.by is .Onion { e.onion(i, .Up(false)); e.onion(1 - i, .Closed(e.calls)) }
+            }
+            .Met | .Accept(_) | .Drop => {}
+        }
+    }
+}
+
+/// Lets time pass until both have said everything.
+priv fn Encounter.run(mut e: Encounter) {
+    for round in 0..16u64 {
+        e.now += 3_000
+        for i in 0..2u64 {
+            if !e.sides[i].on { continue }
+            if e.by is .Onion && e.up { e.onion(i, .Tick) }
+            if e.by is .Board && e.up && !e.sides[1 - i].board.is_empty() { let shown = e.sides[1 - i].board.clone(); e.sides[i].box.push(shown) }
+            while e.sides[i].on && e.sides[i].box.try_remove(0) is .Some(message) { e.tell(i, .Heard(message)) }
+            if !(e.slip is .SaysOnce) || round == 0 { e.tell(i, .Tick) }
+        }
+    }
+}
+
+priv fn Encounter.vanish(mut e: Encounter, i: u64) {
+    if !e.sides[i].on { return }
+    e.sides[i].on = false
+    e.sides[i].seen = Seeker { here: false, ended: true, gone: true, ..e.sides[i].seen }
+    if e.by is .Onion { e.onion(i, .Up(false)); e.onion(1 - i, .Closed(e.calls)) }
+}
+
+impl verify.Sut<Seekers, SeekAct> for Encounter {
+    fn reset(mut e: Self) { e.clear() }
+    fn apply(mut e: Self, a: SeekAct) fails { verify.Refused } {
+        match a {
+            .Come(x) => {
+                let i: u64 = if x { 1 } else { 0 }
+                let was = e.sides[i].seen
+                if was.here || (was.ended && !(e.known && was.gone)) { fail verify.Refused {} }
+                // A new page knows nothing of the last one. What that one said can still be on its way.
+                e.pages += 1
+                e.sides[i].talk = Introduction.open(i == 0, if e.known && !(e.slip is .Locked) || e.slip is .Unread { .Known } else { .Compare }, "nonce ${e.pages}")
+                e.sides[i].seen = Seeker {}
+                e.sides[i].told = false
+                e.sides[i].box = []
+                if was.ended {
+                    let key: Option<[u8; 32]> = if i == 0 { .Some([9; 32]) } else { .None }
+                    e.sides[i].line = OnionLine.open(key, !e.known)
+                }
+                e.sides[i].on = true
+                e.cut = false
+                e.sides[i].seen.here = true
+                if e.by is .Onion && e.up { e.onion(i, .Up(true)) }
+                e.tell(i, .Text(HELLO[i]))
+                if e.slip is .SharesEarly { e.sides[i].seen.shared = true }
+                // A page that comes when the introducer already failed cannot start there.
+                if !e.up { e.up = true; if e.by is .Onion { e.onion(i, .Up(true)) } }
+            }
+            .Agree(x) => {
+                let i: u64 = if x { 1 } else { 0 }
+                if !e.sides[i].seen.here || e.sides[i].seen.agreed { fail verify.Refused {} }
+                e.tell(i, .Agree)
+                e.sides[i].seen.agreed = e.sides[i].talk.agreed
+            }
+            .Apart(x) => {
+                let i: u64 = if x { 1 } else { 0 }
+                if !e.sides[i].seen.here || !e.sides[0].seen.shared || !e.sides[1].seen.shared { fail verify.Refused {} }
+                if !(e.slip is .WaitsOn) { e.tell(i, .Broken) }
+            }
+            .Leave(x) => if e.slip is .LeavesSilently { e.vanish(if x { 1 } else { 0 }) } else { e.tell(if x { 1 } else { 0 }, .Stop) }
+            .Vanish(x) => {
+                let i: u64 = if x { 1 } else { 0 }
+                let was = e.sides[i].on
+                e.vanish(i)
+                if was && e.slip is .Suspects { e.tell(1 - i, .Stop) }
+            }
+            .Late(x) => e.tell(if x { 1 } else { 0 }, .Tick, if e.slip is .NoEnd { 1 } else { 0 })
+            .Link => if e.sides[0].seen.shared && e.sides[1].seen.shared && e.sides[0].on && e.sides[1].on {
+                e.tell(0, .Connected)
+                e.tell(1, .Connected)
+            }
+            .Cut => if !(e.slip is .FallsBack) {
+                for i in 0..2u64 { e.tell(i, .Lost) }
+                e.up = false
+                e.cut = e.sides[0].on || e.sides[1].on
+            }
+        }
+        e.run()
+    }
+    fn observe(e: Self) -> Seekers { Seekers { one: e.sides[0].seen, two: e.sides[1].seen, cut: e.cut } }
+}
+
+priv fn meets(by: Between, known: bool, slips: [(SeekSlip, str)]) needs { std.test.Asserts } {
+    let spec = verify.spec<Seeking, Seekers, SeekAct>(Seeking { known })
+    let space = spec.explore(.{ name: "introductions", deadlock: false })
+    let e = Encounter.new(by, .Nothing, known)
+    spec.try_conform(space, mut e, .{ name: "introduced by $by" }).assert_proved()
+    for (slip, why) in slips {
+        let e = Encounter.new(by, slip, known)
+        verify.breaks("$why ($by)", spec.try_conform(space, mut e, .{ name: "introduced by $by" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+/// What must be caught over every introducer, whether the two know each other or not.
+priv const ANYWHERE: [(SeekSlip, str); 7] = [(.SharesEarly, "an address before consent"), (.KeepsIntroducer, "an introducer that stays"), (.NoEnd, "a wait without end")
+    (.FallsBack, "another introducer takes over"), (.LeavesSilently, "a refusal that nobody hears"), (.Suspects, "a closed page taken for a refusal"), (.WaitsOn, "devices that cannot reach each other")]
+priv const STRANGERS: [(SeekSlip, str); 2] = [(.AgreesForThem, "a page that agrees for its person"), (.Unread, "an agreement before a comparison")]
+priv const MEMBERS: [(SeekSlip, str); 1] = [(.Locked, "a member who starts over stays outside")]
+
+test "addresses leave only when both compared and agreed, over Tor" { meets(.Onion, false, ANYWHERE); meets(.Onion, false, STRANGERS) }
+test "addresses leave only when both compared and agreed, over a broker that loses messages" { meets(.Broker, false, ANYWHERE); meets(.Broker, false, STRANGERS); meets(.Broker, false, [(.SaysOnce, "a lost message is not said again")]) }
+test "addresses leave only when both compared and agreed, over another introducer" { meets(.Board, false, ANYWHERE); meets(.Board, false, STRANGERS) }
+test "two members agree, and one can start over, over Tor" { meets(.Onion, true, ANYWHERE); meets(.Onion, true, MEMBERS) }
+test "two members agree, and one can start over, over a broker that loses messages" { meets(.Broker, true, ANYWHERE); meets(.Broker, true, MEMBERS) }
+test "two members agree, and one can start over, over another introducer" { meets(.Board, true, ANYWHERE); meets(.Board, true, MEMBERS) }
+
+test "a member who starts over takes the place of its old page, and late messages of that page change nothing" {
+    let ada = Introduction.open(true, .Known, "ada")
+    let old = Introduction.open(false, .Known, "old")
+    let _ = ada.step(.Agree, 9)
+    let _ = old.step(.Agree, 9)
+    let _ = old.step(.Heard(said(ada.step(.Tick, 9))), 9)
+    let early = said(old.step(.Tick, 9))
+    assert ada.step(.Heard(early.clone()), 9).contains(.Offer) && !said(ada.step(.Described("ada address"), 9)).is_empty()
+    let _ = old.step(.Stop, 9)
+    let bye = said(old.step(.Tick, 9))
+    let new = Introduction.open(false, .Known, "new")
+    let _ = new.step(.Agree, 9)
+    // It has to hear this very page first. Until then it could be a message from some time ago.
+    assert ada.step(.Heard(said(new.step(.Tick, 9))), 9).is_empty()
+    let _ = new.step(.Heard(said(ada.step(.Tick, 9))), 9)
+    let orders = ada.step(.Heard(said(new.step(.Tick, 9))), 9)
+    assert orders.contains(.Drop) && orders.contains(.Met) && orders.contains(.Offer)
+    for late in [early, bye] { assert ada.step(.Heard(late.clone()), 9).is_empty() }
+    // Nothing of the old address is left in what it says before the new offer is made.
+    assert !said(ada.step(.Tick, 9)).contains("ada address")
+}
+
+priv fn said(orders: [IntroOrder]) -> str { for o in orders { if o is .Say(s) { return s.clone() } }; "" }
+
+test "a third page with the link cannot replace whoever was compared, and an old answer counts for nothing" {
+    let host = Introduction.open(true, .Compare, "host")
+    let guest = Introduction.open(false, .Compare, "guest")
+    let hello = said(host.step(.Tick, 9))
+    assert host.step(.Heard(said(guest.step(.Heard(hello), 9))), 9).contains(.Met)
+    // The third page agrees at once and answers the nonce of the host.
+    let thief = Introduction.open(false, .Known, "thief")
+    let _ = thief.step(.Agree, 9)
+    let _ = thief.step(.Heard(said(host.step(.Tick, 9))), 9)
+    let barge = said(thief.step(.Tick, 9))
+    assert !barge.is_empty()
+    assert host.step(.Heard(barge.clone()), 9).is_empty()
+    assert host.step(.Agree, 9).is_empty() && host.step(.Shown, 9).len() == 1
+    let agreed = host.step(.Agree, 9)
+    assert !agreed.contains(.Offer) && !host.step(.Heard(barge.clone()), 9).contains(.Offer)
+    assert host.step(.Heard(said(guest.step(.Heard(said(agreed)), 9))), 9).contains(.Offer) == false
+    let _ = guest.step(.Shown, 9)
+    assert host.step(.Heard(said(guest.step(.Agree, 9))), 9).contains(.Offer)
+    let offer = said(host.step(.Described("host address"), 9))
+    assert guest.step(.Heard(offer), 9).contains(.Answer("host address"))
+    // Without a comparison the same message would let the third page in.
+    let open = Introduction.open(true, .Known, "host")
+    let _ = open.step(.Heard(said(guest.step(.Tick, 9))), 9)
+    assert open.step(.Heard(barge.clone()), 9).contains(.Met)
+    // An answer to an earlier host, and things that are no messages.
+    let late = Introduction.open(true, .Compare, "later")
+    let answer = said(guest.step(.Described("guest address"), 9))
+    assert late.step(.Heard(answer.clone()), 9).is_empty()
+    for junk in ["", "{", "[]", "x".repeat(200_000)] { assert host.step(.Heard(junk.clone()), 9).is_empty() }
+    assert host.step(.Heard(answer), 9).contains(.Accept("guest address"))
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Picked { asked: Option<(bool, bool)>, by: Option<Introducer> }
+@derive(Copy)
+priv struct Picks {}
+impl verify.Named<(bool, bool)> for Picks { fn action_name(_m: Self, a: (bool, bool)) -> str { "Tor ${a.0}, broker ${a.1}" } }
+impl verify.Model<Picked, (bool, bool)> for Picks {
+    fn init(_m: Self, mut out: Vec<Picked>) { out.push(Picked { asked: .None, by: .None }) }
+    fn actions(_m: Self, s: Picked, mut out: Vec<(bool, bool)>) {
+        if s.asked.is_none() { for a in [(false, false), (false, true), (true, false), (true, true)] { out.push(a) } }
+    }
+    fn step(_m: Self, _s: Picked, a: (bool, bool)) -> Option<Picked> {
+        let by: Option<Introducer> = match a { (false, false) => .None, (false, true) => .Some(.Broker), _ => .Some(.Onion) }
+        .Some(Picked { asked: .Some(a), by })
+    }
+}
+priv struct PickDesk { seen: Picked, broker_first: bool }
+impl verify.Sut<Picked, (bool, bool)> for PickDesk {
+    fn reset(mut d: Self) { d.seen = Picked { asked: .None, by: .None } }
+    fn apply(mut d: Self, a: (bool, bool)) fails { verify.Refused } {
+        d.seen = Picked { asked: .Some(a), by: introducer(a.0 && !(d.broker_first && a.1), a.1) }
+    }
+    fn observe(d: Self) -> Picked { d.seen }
+}
+test "a page with Tor never uses the broker" {
+    let spec = verify.spec<Picks, Picked, (bool, bool)>(Picks {})
+    let space = spec.explore(.{ name: "introducer", deadlock: false })
+    let d = PickDesk { seen: Picked { asked: .None, by: .None }, broker_first: false }
+    spec.try_conform(space, mut d, .{ name: "introducer" }).assert_proved()
+    d.broker_first = true
+    verify.breaks("the broker comes first", spec.try_conform(space, mut d, .{ name: "introducer" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "the words before consent name the introducer that the page uses, and what the other person sees" {
+    for reach in [Reach.Private, .Public] {
+        let w = introduction_words(.Some(.Onion), "stun:a.example:3478")
+        for p in w.places { assert !p.text.contains("EMQX") && !p.text.contains("Cloudflare") }
+        for text in [w.friend, w.device, w.phone, w.delivered] { assert text.contains("Tor") && text.contains("IP address") && !text.contains("EMQX") }
+        for topic in ["Connection", "Privacy", "Invites"] {
+            let html = help_page(topic, .Some(reach), .Some(.Onion))
+            assert !html.contains("EMQX") && !html.contains("Cloudflare")
+        }
+        assert help_page("Privacy", .Some(reach), .Some(.Onion)).contains("Tor only introduces")
+    }
+    let w = introduction_words(.Some(.Broker), "")
+    for text in [w.friend, w.device, w.phone, w.delivered] { assert text.contains("EMQX") && text.contains("Cloudflare STUN") && !text.contains("Tor") }
+    assert help_page("Privacy", .None, .Some(.Broker)).contains("EMQX") && !help_page("Privacy", .None).contains("EMQX")
+    let none = introduction_words(.None, "")
+    assert none.by == "" && none.friend == "" && none.stun == ["stun:stun.cloudflare.com:3478"]
+    assert introduction_words(.Some(.Onion), "stun:a:1 stun:b:2").stun == ["stun:a:1", "stun:b:2"]
+}

@@ -1,0 +1,773 @@
+/// What a person sees before a community is open: starting up, making, joining or unlocking a profile, waiting for Tor,
+/// and why the page stopped. No `Shell` exists yet, so it has a state and messages of its own.
+/// The browser works between frames. It gets each `GateOrder` right after the message, and answers with `GateNews`.
+namespace arterial.native
+
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub enum GateMode { Create, Join, Unlock }
+
+/// The name that `arterial.web.gate_words` and `arterial.web.landing` use.
+pub fn GateMode.word(m: GateMode) -> str { match m { .Create => "new", .Join => "join", .Unlock => "resume" } }
+
+/// What covers the form, if anything does.
+@derive(Eq, Show, bind.Pack)
+pub enum GateCover {
+    Form
+    Waiting { title: str, detail: str }
+    /// The profile is saved and open, and Tor is not there yet.
+    Tor { detail: str, stage: str, retry: bool, seconds: u64 }
+    /// The profile is open. The desktop is next.
+    Open
+}
+
+/// What the page knows once it has started.
+@derive(Eq, Show, std.Json, bind.Pack)
+pub struct GateFacts {
+    /// Opened from an invite link.
+    pub joining: bool = false
+    pub passwords: bool = false
+    pub keys: bool = false
+    /// This browser and address can use passkeys and security keys.
+    pub can_use_keys: bool = false
+    pub tor: Option<arterial.web.Reach> = .None
+    /// The screen is worked with fingers.
+    pub touch: bool = false
+    /// Who introduces people of Standard communities on this page. Empty if nobody does.
+    pub by: str = ""
+    /// What each kind of link gives away, read before anything is sent.
+    pub friend_note: str = ""
+    pub phone_note: str = ""
+    pub live_note: str = ""
+    /// What approving the words or codes gives away. Beside the button.
+    pub approve_note: str = ""
+    /// What connecting to the creator by itself means here. Empty if this copy cannot.
+    pub dial_note: str = ""
+}
+
+/// A checked invite, or the profile that another device sent.
+@derive(Eq, Show, std.Json, bind.Pack)
+pub struct GateInvite { pub community: str, pub name: str, pub hosting: bool = false, pub onion: bool = false, pub device: bool = false, pub can_dial: bool = false }
+
+@derive(Eq, Show, std.Json, bind.Pack)
+pub struct GateProfile { pub id: str, pub name: str }
+
+/// How far a guest is with the person or the device that lets them in.
+/// `Agreed`: this person let the devices connect directly, and waits for the other. Never with Tor.
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub enum GateMeeting { Asking, Waiting, Comparing, Agreed, Over }
+
+/// Someone at the other end has to approve: a friend who sent a link, or this member's own desktop.
+@derive(Eq, Show, bind.Pack)
+pub struct GateMeet {
+    pub link: str
+    pub phone: bool
+    /// The friend has to be told a name. Without one this is a saved invite, sent again.
+    pub named: bool
+    pub tor: bool
+    pub at: GateMeeting = .Asking
+    pub title: str
+    pub note: str
+    /// How long is left, or how long it has taken.
+    pub time: str = ""
+    /// The words or digits that both screens show.
+    pub parts: Vec<str> = []
+}
+
+/// `Make` registers a passkey or security key and `Use` asks for one. Both open the browser's own prompt, which it
+/// allows only inside the click or key press that led here. The host must start them before it lets go of that event.
+@derive(Copy, Eq, Hash, Show, std.Json, bind.Pack)
+pub enum GateKey { No, Make, Use }
+
+/// What a main button starts. `password` is empty when a key is used.
+@derive(Eq, Show, std.Json, bind.Pack)
+pub struct GateEntry {
+    /// create, accept, device, volunteer or resume.
+    pub action: str
+    pub key: GateKey
+    /// A new record, and not one that exists.
+    pub fresh: bool
+    pub password: str
+    /// The chosen profile. Empty: look for the ones that `password` opens and answer `Found`.
+    pub id: str
+    pub community: str
+    pub name: str
+    pub ticket: str
+    pub onion: bool
+    pub dial: bool
+}
+
+@derive(Eq, Show, std.Json, bind.Pack)
+pub enum GateOrder {
+    /// Load everything. `Doing` on the way, `Ready` at the end.
+    Start
+    /// Check what is in the box, and answer `Invited`, `Uninvited` or `Locked`.
+    Inspect(str)
+    /// Forget the invite or link, and the profile of another device if one came.
+    Forget
+    Enter(GateEntry)
+    /// Draw a password.
+    Draw
+    /// `id` comes back with the answer.
+    Copy { text: str, id: u32 }
+    /// Films until the errand is over, or a code was read: `Pasted`.
+    Scan
+    /// Open the encrypted device code with its link key.
+    Unseal(str)
+    /// Ask at the other end of this link. `GuestTalk` does it: `Meeting` and `Compare` on the way, then `Received`,
+    /// `Invited`, `Parted` or, for a live link, `Uninvited`.
+    Meet { link: str, name: str }
+    /// The person compared, and lets the devices of this `Meet` see each other's address.
+    Agree
+    /// Open Help over the gate. The loop does it, and calls `Gate.help_closed` afterwards.
+    Help(str)
+    RetryTor
+}
+
+pub enum GateMsg {
+    Guest(ui.FieldChange)
+    /// Ask at the other end.
+    Meet
+    /// The words or codes match.
+    Agree
+    /// Cancel, or back to the form.
+    Part
+    Retrieve
+    Mode(GateMode)
+    Community(ui.FieldChange)
+    Name(ui.FieldChange)
+    Ticket(ui.FieldChange)
+    Pass(ui.FieldChange)
+    LinkKey(ui.FieldChange)
+    Route(arterial.web.Network)
+    /// Between a password and a key.
+    Method
+    Show
+    Generate
+    CopyPass
+    Kept
+    Dial
+    /// The main button.
+    Go
+    /// The passkey of the other device opens this copy too.
+    SameKey
+    Pick(str)
+    Change
+    Scan
+    Unseal
+    CancelUnseal
+    About
+    Help(str)
+    RetryTor
+    /// To the desktop while Tor connects.
+    Continue
+}
+
+@derive(Eq, Show, std.Json)
+pub enum GateNews {
+    Doing { title: str, detail: str }
+    Ready(GateFacts)
+    /// A code came by link or camera. It ends whatever was under way.
+    Pasted(str)
+    /// The invite that this page's own `Meet` asked for.
+    Received(str)
+    Invited(GateInvite)
+    Uninvited(str)
+    /// The box holds a device code that needs its link key.
+    Locked
+    /// The link key does not open the code.
+    Shut
+    /// What is empty stays as it is.
+    Meeting { note: str, title: str, time: str }
+    Compare(Vec<str>)
+    Parted { title: str, words: str }
+    Drawn(str)
+    Copied { id: u32, done: bool }
+    /// How the camera is doing. It is off once `on` is false.
+    Scanning { on: bool, words: str }
+    /// The profiles that the password opens.
+    Found(Vec<GateProfile>)
+    /// The step under way, inside an entry.
+    Step(str)
+    Failed(str)
+    /// The profile is saved and open. `tor` says that it still waits for Tor.
+    Opened { tor: bool }
+    Tor { stage: str, retry: bool, seconds: u64, up: bool }
+}
+
+/// The buttons that open Help.
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub enum GateHelp { Privacy, Invites, Profiles }
+
+/// Where the keyboard goes next.
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub enum GateSpot { Title, Community, Name, Route, Ticket, LinkKey, Pass, Kept, Go, Continue, Choice, MeetName, Meet, Help(GateHelp) }
+
+pub struct Gate {
+    pub cover: GateCover = .Waiting { title: "Opening Arterial", detail: "Loading the app…" }
+    pub mode: GateMode = .Create
+    pub facts: GateFacts = GateFacts {}
+    pub community: ui.TextField = ui.TextField {}
+    pub name: ui.TextField = ui.TextField {}
+    pub ticket: arterial.native.input.Area = arterial.native.input.Area.new("")
+    pub pass: arterial.native.input.Secret = arterial.native.input.Secret.new()
+    pub link_key: arterial.native.input.Secret = arterial.native.input.Secret.new()
+    pub route: arterial.web.Network = .Unchosen
+    pub key: bool = false
+    pub generated: bool = false
+    pub kept: bool = false
+    pub invite: Option<GateInvite> = .None
+    pub sealed: bool = false
+    pub meet: Option<GateMeet> = .None
+    pub guest: ui.TextField = ui.TextField {}
+    /// A live link that waits until the person asks for its invite.
+    pub live: str = ""
+    priv helped: Option<GateHelp> = .None
+    /// A link that came while the form was covered.
+    priv next: str = ""
+    /// Which password the form holds, for the clipboard's answer.
+    priv copy_id: u32 = 0
+    pub dial: bool = false
+    pub scanning: bool = false
+    pub about: bool = false
+    /// Under the invite box.
+    pub ticket_note: str = ""
+    pub scan_note: str = ""
+    pub hint: str = ""
+    pub problem: str = ""
+    pub found: Vec<GateProfile> = []
+    /// What is being entered. Nothing else can start until it ends.
+    priv entering: Option<GateEntry> = .None
+    priv orders: Vec<Ask<GateOrder>> = [Ask.Also(.Start)]
+    priv spot: Option<GateSpot> = .None
+}
+
+/// Whatever begins on the form ends what was under way there, so no answer is about an older press or an older invite.
+pub fn Gate.take_order(mut g: Gate) -> Option<Ask<GateOrder>> { (try g.orders.remove(0)).ok() }
+/// The profile is open and nothing waits for Tor any more, or the person went on without it. The desktop is next.
+pub fn Gate.is_done(g: Gate) -> bool { g.cover is .Open }
+pub fn Gate.take_spot(mut g: Gate) -> Option<GateSpot> { std.mem.replace(mut g.spot, .None) }
+
+pub fn Gate.words(g: Gate) -> arterial.web.GateWords { arterial.web.gate_words(g.mode.word(), g.key) }
+/// The invite is the profile of another of this member's devices.
+pub fn Gate.linking(g: Gate) -> bool { g.invite is .Some(i) && i.device }
+pub fn Gate.hosting(g: Gate) -> bool { g.invite is .Some(i) && i.hosting }
+
+/// What the person reads about Tor before they choose it, or join with it.
+pub fn Gate.note(g: Gate) -> str {
+    arterial.web.gate_note(g.facts.tor, g.network())
+}
+
+/// How the community of this form connects. Unlocking asks for nothing: the profile knows.
+priv fn Gate.network(g: Gate) -> arterial.web.Network {
+    match g.mode {
+        .Create => g.route
+        .Join => if g.invite is .Some(i) { if i.onion { .Tor } else { .Standard } } else { .Unchosen }
+        .Unlock => .Standard
+    }
+}
+
+priv fn Gate.order(mut g: Gate, move o: GateOrder) { g.orders.push(.Instead(move o)) }
+priv fn Gate.also(mut g: Gate, move o: GateOrder) { g.orders.push(.Also(move o)) }
+
+priv fn Gate.method(mut g: Gate, key: bool) {
+    g.found = []
+    g.problem = ""
+    g.key = key
+    g.copy_id += 1
+    if key { g.pass.show(false) }
+}
+
+priv fn Gate.end_scan(mut g: Gate) {
+    if g.scanning { g.orders.push(.Drop) }
+    g.scanning = false
+    g.scan_note = ""
+}
+
+/// Drops the checked invite. The text in the box stays.
+priv fn Gate.forget(mut g: Gate) {
+    if g.invite.is_some() || g.sealed || g.meet.is_some() || !g.live.is_empty() { g.order(.Forget) }
+    g.invite = .None
+    g.sealed = false
+    g.meet = .None
+    g.live = ""
+    g.dial = false
+    g.ticket_note = ""
+    g.link_key.clear()
+}
+
+priv fn Gate.inspect(mut g: Gate) {
+    g.forget()
+    g.problem = ""
+    let text = invite_code(g.ticket.value().trim())
+    if text.is_empty() { return }
+    if guest_kind(text) is .Some(kind) { g.follow(kind, text) } else { g.order(.Inspect(text)) }
+}
+
+/// A link that leads to somebody. Nothing is sent to them before the person asks for it.
+priv fn Gate.follow(mut g: Gate, kind: GuestKind, text: str) {
+    g.ticket.set("")
+    let link = GuestLink.read(text)
+    let usable = link is .Some(l) && (if l.onion { g.facts.tor.is_some() } else { !g.facts.by.is_empty() })
+    if !usable {
+        g.ticket_note = match kind {
+            .Phone => "This device link cannot open in this build."
+            .Live => "Invite unavailable. Ask for a new link or the full code."
+            .Friend | .Again => "This link is incomplete or needs another build. Ask for a saved invite."
+        }
+        return
+    }
+    // Not the page address that it came in.
+    let own = if link is .Some(l) { l.text.clone() } else { "" }
+    if kind is .Live { g.live = own; return }
+    let tor = link is .Some(l) && l.onion
+    let (title, note) = match kind {
+        .Phone => ("Link to your desktop", if tor { "This phone will use Tor. Keep the desktop tab open and unlocked until you approve." } else { g.facts.phone_note.clone() })
+        _ => (if kind is .Friend { "Request an invite" } else { "Retrieve your saved invite" }, if tor { "Both of you connect through Tor. Keep this tab open and unlocked." } else { g.facts.friend_note.clone() })
+    }
+    let named = kind is .Friend
+    g.meet = .Some(GateMeet { link: own, phone: kind is .Phone, named, tor, title: title.clone(), note: note.clone() })
+    g.guest.set(g.name.value)
+    g.spot = .Some(if named { .MeetName } else { .Meet })
+}
+
+/// Help was closed: back to the button that opened it.
+pub fn Gate.help_closed(mut g: Gate) { if std.mem.replace(mut g.helped, .None) is .Some(h) { g.spot = .Some(.Help(h)) } }
+
+priv fn Gate.turn(mut g: Gate, mode: GateMode) {
+    g.end_scan()
+    g.mode = mode
+    let returning = mode is .Unlock
+    // Someone who only has key profiles here meant their key.
+    g.method(returning && g.facts.keys && !g.facts.passwords && g.facts.can_use_keys)
+    if returning {
+        g.pass.show(false)
+        if g.generated { g.pass.clear(); g.generated = false; g.kept = false }
+    }
+    g.hint = g.words().hint
+    g.spot = .Some(match mode {
+        .Create => .Community
+        .Join => .Ticket
+        .Unlock => if g.key { .Go } else { .Pass }
+    })
+    // A link to somebody has a place of its own for the keyboard.
+    if mode is .Join { g.inspect() } else { g.forget() }
+}
+
+/// What the main button does. `device` is for this page only: `arterial.web.gate_step` calls it accept.
+pub fn Gate.action(g: Gate) -> str {
+    match g.mode { .Create => "create", .Unlock => "resume", .Join => if g.hosting() { "volunteer" } else { "accept" } }
+}
+
+priv fn Gate.press(mut g: Gate, same_key: bool, id: str) {
+    if g.entering.is_some() { return }
+    g.found = []
+    g.problem = ""
+    let action = g.action()
+    let key = g.key || same_key
+    let form = arterial.web.GateForm {
+        action: action.clone(), community: !g.community.value.trim().is_empty(), name: !g.name.value.trim().is_empty(), invited: g.invite.is_some()
+        key, generated: g.generated, kept: g.kept, chosen: !id.is_empty(), password_len: typed_len(g.pass.value())
+        start: arterial.web.network_start(g.facts.tor.is_some(), g.network())
+    }
+    let step = arterial.web.gate_step(form)
+    if step is .Stop(why) {
+        g.problem = why.clone()
+        g.spot = .Some(g.missing())
+        return
+    }
+    let linking = g.linking()
+    let fresh = step is .Create
+    let entry = GateEntry {
+        action: if linking { "device" } else { action }
+        key: if !key { .No } else if fresh && !same_key { .Make } else { .Use }
+        fresh, id: id.clone(), password: if key { "" } else { g.pass.value().clone() }
+        community: g.community.value.trim(), name: g.name.value.trim(), ticket: invite_code(g.ticket.value().trim())
+        onion: g.mode is .Create && g.facts.tor.is_some() && g.route is .Tor, dial: g.dial
+    }
+    g.end_scan()
+    g.entering = .Some(entry.clone())
+    g.cover = .Waiting { title: entry.title(), detail: if key { "Waiting for your passkey…" } else if fresh { "Preparing your keys…" } else { "Checking your profile…" } }
+    g.order(.Enter(entry))
+}
+
+priv fn Gate.ask(mut g: Gate, move with: GateMeet) {
+    if !(with.at is .Asking) { return }
+    let name = if with.named { g.guest.value.trim() } else { "" }
+    if with.named && name.is_empty() {
+        with.note = "Enter your display name."
+        g.meet = .Some(with)
+        g.spot = .Some(.MeetName)
+        return
+    }
+    let link = with.link.clone()
+    with.at = .Waiting
+    if with.phone {
+        with.title = if with.tor { "Connecting to Tor" } else { "Reaching your desktop" }
+        with.note = "Keep this screen open and your desktop unlocked. We’ll ask you to compare codes."
+    }
+    g.meet = .Some(with)
+    g.order(.Meet { link: link, name })
+}
+
+/// Takes a change, and drops what is too long for a name.
+priv fn type_name(mut f: ui.TextField, most: u32, change: ui.FieldChange) {
+    let _ = f.apply_change(change)
+    if typed_len(f.value) <= most { return }
+    let kept = ""
+    for c in std.text.chars(f.value) {
+        if typed_len(kept) + (if c >= 0x10000 { 2 } else { 1 }) > most { break }
+        kept.push_char(c)
+    }
+    f.set(kept)
+}
+
+/// As a browser counts them, which is how the rule of 12 has always counted.
+priv fn typed_len(text: str) -> u32 {
+    let n: u32 = 0
+    for c in std.text.chars(text) { n += if c >= 0x10000 { 2 } else { 1 } }
+    n
+}
+
+priv fn GateEntry.title(e: GateEntry) -> str {
+    match e.action { "create" => "Creating community", "device" => "Saving this device", "accept" => "Joining community", "volunteer" => "Opening mailbox", _ => "Unlocking Arterial" }
+}
+
+/// The first thing on the form that is still empty, or else the password.
+priv fn Gate.missing(g: Gate) -> GateSpot {
+    if g.mode is .Create {
+        if g.community.value.trim().is_empty() { return .Community }
+        if g.name.value.trim().is_empty() { return .Name }
+        if g.facts.tor.is_some() && g.route is .Unchosen { return .Route }
+    }
+    if g.mode is .Join && g.invite.is_none() { return .Ticket }
+    if g.key { return .Go }
+    if g.generated && !g.kept && !g.pass.value().is_empty() { .Kept } else { .Pass }
+}
+
+/// What a person did. Covered by anything, the form does not listen.
+pub fn Gate.update(mut g: Gate, move m: GateMsg) {
+    match g.cover {
+        .Form => {}
+        .Tor { .. } => {
+            match m {
+                .Continue => g.cover = .Open
+                .RetryTor => g.also(.RetryTor)
+                _ => {}
+            }
+            return
+        }
+        .Waiting { .. } | .Open => return
+    }
+    if g.meet is .Some(with) {
+        match m {
+            .Guest(c) => type_name(mut g.guest, 32, c)
+            .Meet => g.ask(with.clone())
+            .Agree => if with.at is .Comparing && !with.tor {
+                // It belongs to the talk that is under way.
+                g.also(.Agree)
+                g.meet = .Some(GateMeet { at: .Agreed, note: "Keep this open while they approve.", ..with.clone() })
+                g.spot = .Some(.Title)
+            }
+            .Part => { g.forget(); g.spot = .Some(.Ticket) }
+            _ => {}
+        }
+        return
+    }
+    match move m {
+        .Mode(mode) => g.turn(mode)
+        .Guest(_) | .Meet | .Agree | .Part => {}
+        .Retrieve => if !g.live.is_empty() { g.ticket_note = "Waiting for the sender…"; g.order(.Meet { link: g.live.clone(), name: "" }) }
+        .Community(c) => type_name(mut g.community, 48, c)
+        .Name(c) => type_name(mut g.name, 32, c)
+        .Ticket(c) => if g.ticket.apply(c) { g.end_scan(); g.inspect() }
+        .LinkKey(c) => { let _ = g.link_key.apply(c) }
+        .Pass(c) => if g.pass.apply(c) {
+            g.copy_id += 1
+            g.found = []
+            g.generated = false
+            g.kept = false
+            g.hint = g.words().hint
+            g.problem = ""
+        }
+        .Route(n) => { g.route = n; g.problem = "" }
+        .Method => { g.method(!g.key); if !g.key { g.spot = .Some(.Pass) } }
+        .Show => g.pass.show(!g.pass.shown())
+        .Generate => g.also(.Draw)
+        .CopyPass => if !g.pass.value().is_empty() { g.also(.Copy { text: g.pass.value().clone(), id: g.copy_id }) }
+        .Kept => g.kept = !g.kept
+        .Dial => g.dial = !g.dial
+        .Go => if g.found.is_empty() { g.press(false, "") } else { g.spot = .Some(.Choice) }
+        .SameKey => if g.linking() { g.press(true, "") }
+        .Pick(id) => if g.found.any({ p => p.id == id }) { g.press(false, id) }
+        .Change => {
+            g.ticket.set("")
+            g.inspect()
+            g.spot = .Some(.Ticket)
+        }
+        .Scan => if g.scanning { g.end_scan() } else {
+            g.forget()
+            g.scanning = true
+            g.order(.Scan)
+        }
+        .Unseal => g.order(.Unseal(g.link_key.value().trim()))
+        .CancelUnseal => { g.ticket.set(""); g.forget(); g.spot = .Some(.Ticket) }
+        .About => g.about = !g.about
+        .Help(topic) => {
+            g.helped = match topic { "Privacy" => .Some(.Privacy), "Invites" => .Some(.Invites), _ => .Some(.Profiles) }
+            g.also(.Help(topic))
+        }
+        .RetryTor | .Continue => {}
+    }
+}
+
+/// What the page did, or found out. None of it opens a key prompt: that takes a person.
+pub fn Gate.tell(mut g: Gate, move n: GateNews) {
+    match move n {
+        .Doing { title, detail } => if g.starting() { g.cover = .Waiting { title, detail } }
+        .Ready(facts) => if g.starting() {
+            let mode: GateMode = match arterial.web.landing(facts.joining, facts.passwords || facts.keys) { "join" => .Join, "resume" => .Unlock, _ => .Create }
+            g.facts = facts
+            g.cover = .Form
+            g.turn(mode)
+            g.take_next()
+        }
+        .Pasted(text) => {
+            // The form still shows the invite that is being saved, and may come back with it.
+            if g.cover is .Waiting { .. } { g.next = text } else if g.cover is .Form { g.paste(text) }
+        }
+        .Received(text) => if g.reading() {
+            // What this came from is done. Forgetting it would cut off the receipt.
+            g.meet = .None
+            g.live = ""
+            g.paste(text)
+        }
+        .Invited(i) => if g.reading() {
+            g.ticket_note = if i.device {
+                "Profile received. Choose how to unlock it on this device.${if g.facts.can_use_keys { " If your desktop passkey is available here, select it to save and open your profile." } else { "" }}"
+            } else if i.hosting { "This tab will store the private member list and sealed messages. Keep it open to host." }
+            else { "Check the name and community, then choose your own password." }
+            g.spot = .Some(if i.device { .Title } else if !g.key { .Pass } else { .Go })
+            g.sealed = false
+            g.meet = .None
+            g.invite = .Some(i)
+        }
+        .Uninvited(words) => if g.reading() {
+            // A live link can be tried again.
+            if g.live.is_empty() { g.forget() }
+            g.ticket_note = words
+        }
+        .Meeting { note, title, time } => if g.meet is .None {
+            if g.reading() && !g.live.is_empty() && !note.is_empty() { g.ticket_note = note }
+        } else if g.meet is .Some(with) && !(with.at is .Over) {
+            g.meet = .Some(GateMeet {
+                note: if note.is_empty() { with.note.clone() } else { note }, title: if title.is_empty() { with.title.clone() } else { title }
+                time: if time.is_empty() { with.time.clone() } else { time }, ..with.clone()
+            })
+        }
+        .Compare(parts) => if g.meet is .Some(with) && with.at is .Waiting {
+            let title = if with.phone { "Compare codes" } else { "Compare these words" }
+            let call = "Call your friend or use a chat you already trust. Read all three words in order."
+            // Over Tor nobody learns an address, so only the other side has something to approve.
+            let note = match (with.phone, with.tor) {
+                (true, true) => "If the codes match, choose Approve on your desktop. If they differ, cancel pairing."
+                (true, false) => "If the codes match, approve here and on your desktop. If they differ, cancel pairing. ${g.facts.approve_note}"
+                (false, true) => "$call Keep this open while they approve."
+                (false, false) => "$call Cancel if any differ. ${g.facts.approve_note}"
+            }
+            g.meet = .Some(GateMeet { at: .Comparing, title: title.clone(), note: note.clone(), parts, ..with.clone() })
+            g.spot = .Some(.Title)
+        }
+        .Parted { title, words } => if g.meet is .Some(with) {
+            g.meet = .Some(GateMeet { at: .Over, title, note: words, time: "", parts: [], ..with.clone() })
+            g.spot = .Some(.Title)
+        }
+        .Shut => if g.reading() && g.sealed {
+            g.ticket_note = "Could not unlock. Check the link key or paste the code again."
+            g.spot = .Some(.LinkKey)
+        }
+        .Locked => if g.reading() {
+            g.sealed = true
+            g.ticket_note = "Choose Show link key on the original device. Type it here. Never send the key with the code."
+            g.spot = .Some(.LinkKey)
+        }
+        .Drawn(password) => if g.cover is .Form && !(g.mode is .Unlock) && !g.key {
+            g.pass.set(password)
+            g.copy_id += 1
+            g.found = []
+            g.generated = true
+            g.kept = false
+            g.pass.show(true)
+            g.problem = ""
+            g.hint = "Save this password in your password manager before continuing."
+        }
+        .Copied { id, done } => if g.cover is .Form && id == g.copy_id {
+            if !done { g.pass.show(true); g.spot = .Some(.Pass) }
+            g.hint = if done { "Copied to clipboard. Save it in your password manager." } else { "Use your browser’s Copy command." }
+        }
+        .Scanning { on, words } => if g.cover is .Form { g.scanning = on; g.scan_note = words }
+        .Step(detail) => if g.entering is .Some(e) { g.cover = .Waiting { title: e.title(), detail } }
+        .Failed(words) => if g.entering.is_some() {
+            g.back(words)
+            g.spot = .Some(g.missing())
+            g.take_next()
+        }
+        .Found(profiles) => if g.entering is .Some(e) && !e.fresh && e.key is .No && e.id.is_empty() {
+            match arterial.web.profile_route(profiles.len().to_u32()) {
+                .Retry => {
+                    g.back("No profile opened with that password. Use the original browser and address.")
+                    g.spot = .Some(.Pass)
+                    g.take_next()
+                }
+                .Open => {
+                    let known = GateEntry { id: profiles[0].id.clone(), ..e.clone() }
+                    g.entering = .Some(known.clone())
+                    g.order(.Enter(known))
+                }
+                .Choose => {
+                    g.back("")
+                    g.found = profiles
+                    g.spot = .Some(.Choice)
+                    g.take_next()
+                }
+            }
+        }
+        .Opened { tor } => if g.entering is .Some(e) {
+            let detail = match e.action {
+                "create" => "Community saved on this device."
+                "device" => "Your profile is saved. Use Unlock next time."
+                "accept" => "Invite and profile saved on this device."
+                _ => "Your profile is open."
+            }
+            g.close()
+            g.cover = if tor { .Tor { detail, stage: "", retry: false, seconds: 0 } } else { .Open }
+            if tor { g.spot = .Some(.Continue) }
+        }
+        .Tor { stage, retry, seconds, up } => if g.cover is .Tor { detail, .. } {
+            g.cover = if up { .Open } else { .Tor { detail: detail.clone(), stage, retry, seconds } }
+        }
+    }
+}
+
+/// Nothing has been shown but the start.
+priv fn Gate.starting(g: Gate) -> bool { g.cover is .Waiting { .. } && g.entering.is_none() }
+/// An answer about the invite box still has a use.
+priv fn Gate.reading(g: Gate) -> bool { g.cover is .Form && g.mode is .Join }
+
+/// Reads a link on the form that is there.
+priv fn Gate.paste(mut g: Gate, text: str) {
+    g.ticket.set(text)
+    g.turn(.Join)
+}
+/// Goes on with the link that came meanwhile. What went wrong before it still stands.
+priv fn Gate.take_next(mut g: Gate) {
+    let text = std.mem.replace(mut g.next, "")
+    if text.is_empty() { return }
+    let why = g.problem.clone()
+    g.paste(text)
+    g.problem = why
+}
+
+/// To the form as it was, with the reason.
+priv fn Gate.back(mut g: Gate, words: str) {
+    g.entering = .None
+    g.cover = .Form
+    g.problem = words.clone()
+}
+
+/// What nobody may hear announced, for the loop's `Herald`: what is typed or was drawn, and the links that let people in.
+pub fn Gate.secrets(g: Gate) -> Vec<str> {
+    let out: Vec<str> = [g.pass.value().clone(), g.link_key.value().trim(), g.ticket.value().trim(), g.live.clone(), g.next.clone()]
+    if g.meet is .Some(m) { out.push(m.link.clone()) }
+    if g.entering is .Some(e) { out.push(e.password.clone()); out.push(e.ticket.clone()) }
+    out.retain({ s => !s.is_empty() })
+    out
+}
+
+/// Nothing secret stays once the form is done.
+priv fn Gate.close(mut g: Gate) {
+    g.end_scan()
+    g.entering = .None
+    g.orders = g.orders.filter({ o => !(o is .Instead(.Enter(_)) | .Also(.Copy { .. })) })
+    g.pass.clear()
+    g.pass.show(false)
+    g.link_key.clear()
+    g.ticket.set("")
+    g.next = ""
+}
+
+impl bind.Pack for Gate {
+    fn pack(x: Self, mut out: buf<u8>) {
+        bind.Pack.pack(x.community.value, mut out)
+        bind.Pack.pack(x.name.value, mut out)
+        bind.Pack.pack(x.guest.value, mut out)
+        bind.Pack.pack(x.cover, mut out)
+        bind.Pack.pack(x.mode, mut out)
+        bind.Pack.pack(x.facts, mut out)
+        bind.Pack.pack(x.ticket, mut out)
+        bind.Pack.pack(x.pass, mut out)
+        bind.Pack.pack(x.link_key, mut out)
+        bind.Pack.pack(x.route, mut out)
+        bind.Pack.pack(x.key, mut out)
+        bind.Pack.pack(x.generated, mut out)
+        bind.Pack.pack(x.kept, mut out)
+        bind.Pack.pack(x.invite, mut out)
+        bind.Pack.pack(x.sealed, mut out)
+        bind.Pack.pack(x.meet, mut out)
+        bind.Pack.pack(x.live, mut out)
+        bind.Pack.pack(x.helped, mut out)
+        bind.Pack.pack(x.next, mut out)
+        bind.Pack.pack(x.copy_id, mut out)
+        bind.Pack.pack(x.dial, mut out)
+        bind.Pack.pack(x.scanning, mut out)
+        bind.Pack.pack(x.about, mut out)
+        bind.Pack.pack(x.ticket_note, mut out)
+        bind.Pack.pack(x.scan_note, mut out)
+        bind.Pack.pack(x.hint, mut out)
+        bind.Pack.pack(x.problem, mut out)
+        bind.Pack.pack(x.found, mut out)
+        bind.Pack.pack(x.entering, mut out)
+        bind.Pack.pack(x.orders, mut out)
+        bind.Pack.pack(x.spot, mut out)
+    }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> Gate fails { std.Malformed } {
+        let community = ui.TextField {}
+        community.set(bind.Pack.unpack(bytes, mut r)?)
+        let name = ui.TextField {}
+        name.set(bind.Pack.unpack(bytes, mut r)?)
+        let guest = ui.TextField {}
+        guest.set(bind.Pack.unpack(bytes, mut r)?)
+        Gate {
+            cover: bind.Pack.unpack(bytes, mut r)?
+            mode: bind.Pack.unpack(bytes, mut r)?
+            facts: bind.Pack.unpack(bytes, mut r)?
+            community: community
+            name: name
+            ticket: bind.Pack.unpack(bytes, mut r)?
+            pass: bind.Pack.unpack(bytes, mut r)?
+            link_key: bind.Pack.unpack(bytes, mut r)?
+            route: bind.Pack.unpack(bytes, mut r)?
+            key: bind.Pack.unpack(bytes, mut r)?
+            generated: bind.Pack.unpack(bytes, mut r)?
+            kept: bind.Pack.unpack(bytes, mut r)?
+            invite: bind.Pack.unpack(bytes, mut r)?
+            sealed: bind.Pack.unpack(bytes, mut r)?
+            meet: bind.Pack.unpack(bytes, mut r)?
+            guest: guest
+            live: bind.Pack.unpack(bytes, mut r)?
+            helped: bind.Pack.unpack(bytes, mut r)?
+            next: bind.Pack.unpack(bytes, mut r)?
+            copy_id: bind.Pack.unpack(bytes, mut r)?
+            dial: bind.Pack.unpack(bytes, mut r)?
+            scanning: bind.Pack.unpack(bytes, mut r)?
+            about: bind.Pack.unpack(bytes, mut r)?
+            ticket_note: bind.Pack.unpack(bytes, mut r)?
+            scan_note: bind.Pack.unpack(bytes, mut r)?
+            hint: bind.Pack.unpack(bytes, mut r)?
+            problem: bind.Pack.unpack(bytes, mut r)?
+            found: bind.Pack.unpack(bytes, mut r)?
+            entering: bind.Pack.unpack(bytes, mut r)?
+            orders: bind.Pack.unpack(bytes, mut r)?
+            spot: bind.Pack.unpack(bytes, mut r)?
+        }
+    }
+}

@@ -1,4 +1,4 @@
-/// The client: one link to a pinned entry relay, circuits over it, and connections to onion services.
+/// One pinned entry link carries separate circuits for onion services and GitHub updates.
 /// It performs no input or output. The host passes in bytes and the time, then moves `output` to the
 /// relay and reads `events`. It never offers another route: without the link, nothing is sent.
 namespace tor
@@ -62,7 +62,7 @@ enum LinkStage { Tls, Versions, Certificates, Open }
 
 @derive(Copy, Eq)
 /// `Point` and `Upload` name the hosted address first.
-enum Goal { Directory, Descriptor(u64), Meeting(u64), Introduction(u64), Point(u64, u64), Upload(u64, u64), Answer(u64) }
+enum Goal { Directory, Github(u64, GithubSite), Descriptor(u64), Meeting(u64), Introduction(u64), Point(u64, u64), Upload(u64, u64), Answer(u64) }
 
 @derive(Copy, Eq)
 enum Job { Bridge, Authorities, Consensus, Relays, Descriptor(u64), Connection(u64), Upload(u64, u64) }
@@ -313,7 +313,8 @@ pub fn Client.tick(mut c: Client, now_ms: u64) fails { Bad } {
 /// Whether a relay owes an answer on this circuit, and the work can go on elsewhere without it. Other finished
 /// circuits have limits of their own.
 fn Circuit.is_waiting(x: Circuit) -> bool {
-    x.hops.len() < x.path.len() || x.goal is .Descriptor(_) | .Introduction(_)
+    x.hops.len() < x.path.len() || x.goal is .Descriptor(_) | .Introduction(_) ||
+        x.goal is .Github(_, _) && !x.streams.any({ s => s.is_open })
 }
 
 /// Starts a connection to an onion service. `Connected` or `Failed` follows. `pass` tells the service, and
@@ -350,7 +351,7 @@ fn authenticated_update(data: [u8], proof: [u8;20]) -> bool {
 }
 
 /// Whether this circuit is the one that connection `conn` runs on.
-fn Goal.carries(g: Goal, conn: u64) -> bool { g == .Meeting(conn) || g == .Answer(conn) }
+fn Goal.carries(g: Goal, conn: u64) -> bool { g == .Meeting(conn) || g == .Answer(conn) || (g is .Github(id, _) && id == conn) }
 
 /// False if the connection is closed or the stream needs backpressure.
 pub fn Client.send(mut c: Client, conn: u64, bytes: [u8]) -> bool {
@@ -389,7 +390,8 @@ pub fn Client.pause(mut c: Client, conn: u64, on: bool) {
 /// The receiving browser only calls. Signing a call does not require an onion
 /// service of our own. Never use an existing community client for this path.
 pub fn Client.pair(mut c: Client, seed: [u8; 32], to: Onion, port: u16, now_ms: u64) -> u64 {
-    if !c.is_ready() || !c.service.is_empty() || !c.conns.is_empty() || c.paired_ms.is_some() || c.retiring.is_some() || port == 0 { return 0 }
+    if !c.is_ready() || !c.service.is_empty() || !c.conns.is_empty() || c.paired_ms.is_some() || c.retiring.is_some() ||
+        c.circuits.any({ x => !x.dead && x.goal is .Github(_, _) }) || port == 0 { return 0 }
     c.connect(to, port, now_ms, 1, .Some(Pass.of(seed, to)))
 }
 
@@ -603,6 +605,7 @@ fn Client.extend(mut c: Client, i: u64) fails { Bad } {
 /// The circuit has all its hops.
 fn Client.built(mut c: Client, i: u64) fails { Bad } {
     match c.circuits[i].goal {
+        .Github(conn, site) => c.begin(i, .Connection(conn), 1, site.address(), [])
         .Directory => {
             // Use the same directory circuit, overlapping the independent HTTP requests.
             if c.config.bridge.is_some() { c.get(i, .Bridge, "/tor/server/authority") }
@@ -641,7 +644,10 @@ fn Client.destroy_all(mut c: Client, goal: Goal) {
 }
 
 fn Client.drop_circuits(mut c: Client, conn: u64) {
-    for goal in [Goal.Descriptor(conn), .Meeting(conn), .Introduction(conn), .Answer(conn)] { c.destroy_all(goal) }
+    for i in 0..c.circuits.len() {
+        let g = c.circuits[i].goal
+        if g.carries(conn) || g == .Descriptor(conn) || g == .Introduction(conn) { c.destroy(i) }
+    }
 }
 
 /// A circuit broke: do the same work another way.
@@ -671,12 +677,17 @@ fn Client.lost(mut c: Client, i: u64, why: str) fails { Bad } {
         }
         .Point(s, n) => { c.drop_point(s, n); c.hosted(s, .Down(n)) }
         .Upload(s, id) => c.posted(s, id, false)
+        .Github(conn, _) => {
+            if c.circuits[i].streams.any({ s => s.is_open }) { c.events.push(.Closed(conn)) }
+            else { c.events.push(.Failed { conn, why: why.clone() }) }
+        }
         .Answer(conn) => c.hang_up(conn)
     }
 }
 
 /// Opens a new circuit for `goal`. Only a meeting point may move to another relay.
 fn Client.rebuild(mut c: Client, goal: Goal, old: Relay) -> bool {
+    if goal is .Github(_, _) { return false }
     let target = old
     if goal is .Meeting(conn) {
         let .Some(x) = c.conns.find_index({ x => x.id == conn }) else { return false }
@@ -769,6 +780,10 @@ fn Client.stream_cell(mut c: Client, i: u64, cell: RelayCell) fails { Bad } {
             }
         }
         _ => {
+            if c.circuits[i].goal is .Github(_, _) && !c.circuits[i].streams[s].is_open {
+                c.lost(i, "the exit refused the stream")?
+                return
+            }
             let body = std.mem.take(mut c.circuits[i].streams[s].body)
             let _ = try c.circuits[i].streams.remove(s)
             if job is .Connection(conn) {
@@ -945,7 +960,7 @@ fn Client.use_directory(mut c: Client, i: u64) fails { Bad } {
         let family = Family { listed: if lists { k.family.listed.clone() } else { [] }, ids: if ids { k.family.ids.clone() } else { [] } }
         let place = 0u64
         if !family.listed.is_empty() || !family.ids.is_empty() { families.push(move family); place = families.len() }
-        relays.push(Relay { ed: k.ed, ntor: k.ntor, family: place, ..l.relay })
+        relays.push(Relay { ed: k.ed, ntor: k.ntor, https: k.https, family: place, ..l.relay })
     }
     // Relays without a weight hold descriptors, but no path uses them.
     if relays.filter({ r => r.weight > 0 }).len() < 4 { c.directory_later(i); return }

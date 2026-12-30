@@ -1,0 +1,90 @@
+/// Two generations and one edit suffice to distinguish the live workspace from
+/// a snapshot taken during staging. A synchronous turn either commits or undoes
+/// both parts before the next call. Only authenticated releases reach this point.
+namespace arterial.native
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Handoff {
+    staged: bool = false, compatible: bool = false, inside: bool = false
+    edited: bool = false, visible: bool = false, saved: bool = false
+    running: bool = false, assets: bool = false
+    refresh_failed: bool = false, fresh: bool = false, shared: bool = false, borrowed: bool = false
+}
+@derive(Copy, Eq, Show)
+priv enum Change { Stage, Migrate, WrongSignature, Unsupported, Busy, TrialFailure, BodyTrialFailure, Reject, Enter, Edit, Leave, Activate, Abort }
+@derive(Copy, Eq)
+priv enum Fault { None, Snapshot, Partial, Unchecked, Reenter, Reuse, Leak, SkipRefresh }
+@derive(Copy)
+priv struct Changes { fault: Fault }
+
+impl verify.Named<Change> for Changes { fn action_name(_m: Self, a: Change) -> str { "$a" } }
+impl verify.Model<Handoff, Change> for Changes {
+    fn init(_m: Self, mut out: Vec<Handoff>) { out.push(Handoff {}) }
+    fn actions(_m: Self, _s: Handoff, mut out: Vec<Change>) {
+        for a in [Change.Stage, .Migrate, .WrongSignature, .Unsupported, .Busy, .TrialFailure, .BodyTrialFailure, .Reject, .Enter, .Edit, .Leave, .Activate, .Abort] { out.push(a) }
+    }
+    fn step(m: Self, before: Handoff, a: Change) -> Option<Handoff> {
+        let s = before
+        match a {
+            .Stage | .Migrate | .WrongSignature | .Unsupported | .Busy | .TrialFailure | .BodyTrialFailure | .Reject => if !s.running {
+                s.staged = true
+                s.fresh = a != .Stage && a != .BodyTrialFailure
+                s.refresh_failed = a == .TrialFailure || a == .BodyTrialFailure
+                s.compatible = a == .Stage || a == .Migrate
+                s.saved = s.visible
+            }
+            .Enter => if !s.running { s.inside = true }
+            .Edit => if s.inside { s.edited = true; s.visible = true }
+            .Leave => s.inside = false
+            .Activate | .Abort => if s.staged && (!s.inside || m.fault == .Reenter) {
+                s.staged = false
+                s.borrowed = m.fault == .Leak
+                if (s.compatible || m.fault == .Unchecked && !s.refresh_failed) ||
+                    (m.fault == .SkipRefresh && !s.fresh && s.refresh_failed) {
+                    s.assets = a == .Activate
+                    s.running = s.assets || m.fault == .Partial
+                    s.shared = s.running && (!s.fresh || m.fault == .Reuse)
+                    if s.running && m.fault == .Snapshot { s.visible = s.saved }
+                }
+            }
+        }
+        .Some(s)
+    }
+    fn check(_m: Self, s: Handoff, mut broken: Vec<verify.FailureId>) {
+        if s.running && s.refresh_failed { broken.push(verify.FailureId.invariant("generation", .Custom("failed refresh"))) }
+        if s.fresh && s.shared { broken.push(verify.FailureId.invariant("generation", .Custom("heap reused"))) }
+        if s.borrowed { broken.push(verify.FailureId.invariant("generation", .Custom("loan retained"))) }
+        if s.running != s.assets { broken.push(verify.FailureId.invariant("generation", .Custom("partial"))) }
+        if s.edited != s.visible { broken.push(verify.FailureId.invariant("generation", .Custom("lost edit"))) }
+        if s.running && !s.compatible { broken.push(verify.FailureId.invariant("generation", .Custom("wrong layout"))) }
+        if s.running && s.inside { broken.push(verify.FailureId.invariant("generation", .Custom("during call"))) }
+    }
+}
+
+priv fn generations(fault: Fault) -> verify.Proof<Change> {
+    verify.spec<Changes, Handoff, Change>(Changes { fault }).try_explore(.{ name: "generation", deadlock: false }).verdict
+}
+
+test "native generation changes only between calls and keeps the latest edit" {
+    generations(.None).assert_proved()
+    for (fault, why) in [(Fault.Snapshot, "lost edit"), (.Partial, "partial"), (.Unchecked, "wrong layout"), (.Reenter, "during call"), (.Reuse, "heap reused"), (.Leak, "loan retained"), (.SkipRefresh, "failed refresh")] {
+        verify.breaks(why, generations(fault), .{ op: .Some("generation"), kind: .Some(.Custom(why.clone())) }).assert_caught()
+    }
+}
+
+test "native generation keeps drafts keys and outstanding browser replies" {
+    let talk = Talk.new()
+    talk.drafts.insert("Ada", Draft { words: arterial.native.input.Area.new("unsent") })
+    let secret = arterial.native.input.Secret.new()
+    secret.set("synthetic secret")
+    let errands = Errands.new()
+    let session = errands.begin()
+    let ticket = errands.send(session, .Chat, false)
+    let bytes = arterial.pack((talk, secret, errands))
+    let .Ok((next, key, replies)) = try arterial.unpack<(Talk, arterial.native.input.Secret, Errands)>(bytes) else { assert false; return }
+    assert next.draft("Ada").words.value() == "unsent"
+    assert key.value() == "synthetic secret"
+    assert replies.answer(ticket, true) == .Some(Errand { ticket, session, area: .Chat })
+    assert !replies.waits(ticket)
+    assert (try arterial.unpack<(Talk, arterial.native.input.Secret, Errands)>(bytes[..bytes.len() - 1])).is_err()
+}

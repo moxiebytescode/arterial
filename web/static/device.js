@@ -39,12 +39,13 @@ function pairSession(desktop) {
     if (!desktop) $("pairTrace").toggleAttribute("hidden",!busy);
     $(desktop ? "deviceHelp" : "pairNote").textContent = words;
   };
-  const fail = () => {
+  const fail = why => {
     if (signal.aborted) return;
-    note("Open Link a device on the desktop and scan a new QR code, or use offline transfer.",
+    note(typeof why === "string" && why || "Open Link a device on the desktop and scan a new QR code, or use offline transfer.",
       age() >= 300000 ? "Pairing expired" : "Couldn’t connect");
     if (!desktop) {
       $("phoneStart").hidden = true;
+      $("phoneStart").onclick = null;
       $("phoneDigits").textContent = "";
       $("phoneCancel").textContent = "Back to Join";
     }
@@ -66,17 +67,21 @@ function pairSession(desktop) {
       $("deviceQR").width = 0;
     }
   });
-  return {control,active,note,fail,age,originalTitle};
+  return {control,active,note,fail,age,left:() => Math.max(0,Math.ceil(300000-age())),originalTitle};
 }
 
-// Same encrypted signaling as Standard pairing. Only the direct data channel
-// carries the device request and the sealed membership.
-async function directPair(session,secret,desktop,open,receive) {
-  const {control,fail,active} = session;
+// The introducer carries what people compare. Once both agreed, the direct data
+// channel carries the sealed membership. `session.shown()` says that the person
+// sees what to compare. `session.direct()` agrees and waits for the channel.
+function directPair(session,secret,desktop,open,receive) {
+  const {control,fail,active,left} = session;
   const label = session.friend ? "arterial-friend" : "arterial-link";
-  let channel;
-  await introduce(secret,label,desktop ? 1 : 2,control,gathered => {
-    const pc = new RTCPeerConnection({iceServers:[{urls:"stun:stun.cloudflare.com:3478"}]});
+  let channel, joined, isOpen = false, agreed = false;
+  const direct = new Promise(done => { joined = done; });
+  const meeting = introduce(secret,label,desktop,control,{left,fail,note:words => { if (agreed) session.note(words); },heard:receive,cover:() => session.cover,met() {
+    open(chunk => isOpen ? channel.send(chunk) : meeting.say(chunk));
+  },make(gathered) {
+    const pc = new RTCPeerConnection({iceServers:[{urls:introduction().stun}]});
     control.signal.addEventListener("abort",()=>pc.close());
     pc.onicecandidate = e => { if (!e.candidate && active()) gathered(pc.localDescription.toJSON()); };
     pc.ondatachannel = e => {
@@ -85,10 +90,12 @@ async function directPair(session,secret,desktop,open,receive) {
       channel = dc;
       dc.onclose = dc.onerror = fail;
       dc.onmessage = event => receive(event.data);
-      dc.onopen = () => open(chunk => dc.send(chunk));
+      dc.onopen = () => { isOpen = true; meeting.connected(); joined(); };
     };
     return pc;
-  },fail);
+  }});
+  session.shown = meeting.shown;
+  session.direct = () => { agreed = true; meeting.agree(); return direct; };
 }
 
 // Called after consent. A Tor receiver can start finding a volunteer while
@@ -164,11 +171,13 @@ async function pairTransport(session,tor,seed,remote,factor,desktop,open,receive
         return true;
       }
     };
+    route.desktopAvailability?.();
     control.signal.addEventListener("abort",() => {
       route.changed.delete(ready);
       if (route.invite !== invite) return;
       route.invite = null;
       if (invite.address) client.endInvite(invite.address);
+      route.desktopAvailability?.();
     },{once:true});
     if (route.up) ready(true);
     return;
@@ -199,6 +208,22 @@ async function requestKey() {
 async function digits(bytes) {
   const hash = new Uint8Array(await crypto.subtle.digest("SHA-256",bytes));
   return hash.slice(0,6).toHex().toUpperCase().match(/..../g).join(" ");
+}
+// Seals the descriptions of a direct connection for the device whose code was compared.
+async function linkCover(raw) {
+  const key = await crypto.subtle.importKey("raw",raw,"AES-GCM",false,["encrypt","decrypt"]);
+  raw.fill(0);
+  const params = (iv,kind) => ({name:"AES-GCM",iv,additionalData:utf8.encode("link "+kind)});
+  return {
+    async seal(kind,words) {
+      const iv = random(12);
+      return [iv,new Uint8Array(await crypto.subtle.encrypt(params(iv,kind),key,utf8.encode(words)))].map(b=>b.toBase64()).join(".");
+    },
+    async open(kind,sealed) {
+      const [iv,data] = sealed.split(".").map(x=>Uint8Array.fromBase64(x));
+      return text.decode(await crypto.subtle.decrypt(params(iv,kind),key,data));
+    }
+  };
 }
 async function pairChannel(session,desktop,tor,seed,remote,factor) {
   const {active,control,note,fail,age} = session;
@@ -240,13 +265,21 @@ async function pairChannel(session,desktop,tor,seed,remote,factor) {
     $("compareDevice").hidden = false;
     if (!$("devicesDialog").open) $("devicesDialog").showModal();
     document.title = "Approve device · Arterial";
-    note("A device wants to link. Do the codes match?", "Compare codes");
+    note("A device wants to link. Do the codes match?"+(tor ? "" : " "+introduction().approve), "Compare codes");
     $("devicesDialog").scrollTop = 0;
     $("devicesTitle").focus({preventScroll:true});
+    session.shown?.();
     $("approveDevice").onclick = async () => {
       $("approveDevice").onclick = null;
       try {
         transition(2);
+        if (!tor) {
+          const raw = random(32);
+          send(new Uint8Array(await crypto.subtle.encrypt(rsaLink,key,raw)).toBase64());
+          session.cover = linkCover(raw);
+          await session.direct();
+          if (!active()) return;
+        }
         if (!call("app_device_ticket",desktop.at)) throw Error();
         const ticket = outputs[24], raw = random(32), iv = random(12);
         try {
@@ -262,6 +295,11 @@ async function pairChannel(session,desktop,tor,seed,remote,factor) {
         } finally { raw.fill(0); ticket.fill(0); }
       } catch { fail(); }
     };
+  }
+  // Only the desktop that this phone's code was compared on can have wrapped this key.
+  function trust(value) {
+    expected = true;
+    return session.cover = crypto.subtle.decrypt(rsaLink,privateKey,Uint8Array.fromBase64(value)).then(raw => linkCover(new Uint8Array(raw)));
   }
   async function deliver(value) {
     const parts = value.split(".");
@@ -295,15 +333,27 @@ async function pairChannel(session,desktop,tor,seed,remote,factor) {
       note("On your phone, choose how to unlock your profile and save it.","Profile transferred");
       return control.abort();
     }
-    (desktop ? request(line) : deliver(line)).catch(fail);
+    (desktop ? request(line) : !tor && !session.cover ? trust(line) : deliver(line)).catch(fail);
   }
   function open(out) {
     if (!active() || write) return fail();
     write = out;
     if (desktop) note("Phone connected. Waiting for its code…");
     if (!desktop) {
-      note("If the codes match, choose Approve on your desktop. If they differ, cancel pairing.","Compare codes");
+      note(tor ? "If the codes match, choose Approve on your desktop. If they differ, cancel pairing."
+        : "If the codes match, approve here and on your desktop. If they differ, cancel pairing. "+introduction().approve,"Compare codes");
       $("phoneDigits").textContent = code;
+      if (!tor) {
+        session.shown();
+        $("phoneStart").textContent = "Codes match · Approve";
+        $("phoneStart").hidden = false;
+        $("phoneStart").onclick = () => {
+          $("phoneStart").hidden = true;
+          $("phoneStart").onclick = null;
+          $("phoneCancel").focus();
+          session.direct();
+        };
+      }
       try { send(pub.toBase64()); } catch { fail(); }
     }
   }
@@ -350,7 +400,7 @@ function offerDevice(raw) {
   const [,mode,...fields] = raw.split(".");
   const tor = mode === "t";
   if (!(tor || mode === "s") || fields.length !== (tor ? 3 : 1) || fields.some(x=>!/^[A-Za-z0-9+/]{43}=$/.test(x)) ||
-      (tor ? !torKind() : !introductionBroker)) {
+      (tor ? !torKind() : !introduction().by)) {
     $("scanProgress").textContent = "This device link cannot open in this build.";
     return;
   }
@@ -358,9 +408,10 @@ function offerDevice(raw) {
   phonePair = session.control;
   $("retrieve").hidden = true;
   $("ticket").value = "";
+  $("phoneStart").textContent = "Connect to desktop";
   $("phoneStart").hidden = false;
   $("phoneCancel").textContent = "Cancel pairing";
-  session.note(tor ? "This phone will use Tor. Keep the desktop tab open and unlocked until you approve." : "Keep the desktop tab open. Connecting shares your IP with the other device, EMQX and Cloudflare STUN.","Link to your desktop");
+  session.note(tor ? "This phone will use Tor. Keep the desktop tab open and unlocked until you approve." : introduction().phone,"Link to your desktop");
   $("phonePair").showModal();
   $("phoneStart").onclick = () => {
     if (!session.active()) return;

@@ -1,0 +1,353 @@
+/// Two people meet on the desktop that Blood draws, each in a browser of their own, over a private Tor network: a friend
+/// link into a Standard community, whose devices then connect directly, and one into a community that stays on Tor. Every
+/// step is a press or a key on the canvas. `web/check tor canvasmeet canvastor` runs it.
+///
+/// The model knows nothing of the page. It says after every step what each side reads and which connections exist.
+/// The same walks go through the model, through pages with one rule taken out, and through the real page.
+namespace arterial.e2e.native_tor
+
+@derive(Copy, Eq, Hash, Show)
+enum Step { Open, Ask, AdaAgrees, GraceAgrees, AdaDeclines, GraceCancels, Join, Reach, AdaSays, GraceSays }
+const STEPS: [Step; 10] = [.Open, .Ask, .AdaAgrees, .GraceAgrees, .AdaDeclines, .GraceCancels, .Join, .Reach, .AdaSays, .GraceSays]
+
+/// What a side has on its canvas. `Compare` is the three words, `Agreed` the wait for the other person, `Invite` the form
+/// with the invite, `Over` the note that it ended.
+@derive(Copy, Eq, Hash, Show)
+enum Sight { Nothing, Link, Compare, Agreed, Delivered, Invite, Desk, Over }
+
+/// `direct`: the devices have a connection that shows their addresses. `ada_read` and `grace_read` count the chat messages
+/// that came from the other side.
+@derive(Copy, Eq, Hash, Show)
+struct Scene { ada: Sight = .Link, grace: Sight = .Nothing, direct: bool = false, linked: bool = false, ada_read: u64 = 0, grace_read: u64 = 0 }
+
+/// `Kept` is the promise. Mistakes: a direct connection when one side has agreed, one although the community is on Tor, an
+/// invite after a refusal, a cancel that the other side never hears of, and a chat that says nothing arrived.
+@derive(Copy, Eq, Show)
+enum Slip { Kept, Willing, Exposed, Generous, Deaf, Mute }
+
+fn stepped(onion: bool, slip: Slip, s: Scene, a: Step) -> Option<Scene> {
+    let comparing = s.ada is .Compare | .Agreed && s.grace is .Compare | .Agreed
+    match a {
+        .Open => if s.grace is .Nothing && s.ada is .Link { .Some(Scene { grace: .Link, ..s }) } else { .None }
+        // Both Tor clients start, find each other and show the same words.
+        .Ask => if s.grace is .Link { .Some(Scene { ada: .Compare, grace: .Compare, direct: slip is .Exposed && onion, ..s }) } else { .None }
+        .AdaAgrees => {
+            if !comparing || !(s.ada is .Compare) { return .None }
+            // On Tor no address leaves, so only the inviter decides.
+            if onion || s.grace is .Agreed { return .Some(came(s)) }
+            .Some(Scene { ada: .Agreed, direct: slip is .Willing, ..s })
+        }
+        .GraceAgrees => {
+            if onion || !comparing || !(s.grace is .Compare) { return .None }
+            if s.ada is .Agreed { return .Some(came(s)) }
+            .Some(Scene { grace: .Agreed, direct: slip is .Willing, ..s })
+        }
+        .AdaDeclines => if comparing && s.ada is .Compare { .Some(Scene { ada: .Nothing, grace: if slip is .Generous { .Invite } else { .Over }, ..s }) } else { .None }
+        .GraceCancels => if comparing && s.grace is .Compare { .Some(Scene { ada: if slip is .Deaf { s.ada } else { .Over }, grace: .Nothing, ..s }) } else { .None }
+        .Join => if s.grace is .Invite { .Some(Scene { ada: if onion { .Desk } else { s.ada }, grace: .Desk, linked: onion, direct: false, ..s }) } else { .None }
+        // Two members of a Standard community look for each other. Grace asked for it when she joined.
+        .Reach => if !onion && s.grace is .Desk && !s.linked { .Some(Scene { ada: .Desk, linked: true, direct: true, ..s }) } else { .None }
+        .AdaSays => if s.linked && s.grace_read == 0 { .Some(Scene { grace_read: if slip is .Mute { 0 } else { 1 }, ..s }) } else { .None }
+        .GraceSays => if s.linked && s.ada_read == 0 { .Some(Scene { ada_read: if slip is .Mute { 0 } else { 1 }, ..s }) } else { .None }
+    }
+}
+/// The invite has come. The direct connection that carried it has closed, or there was none.
+fn came(s: Scene) -> Scene { Scene { ada: .Delivered, grace: .Invite, direct: false, linked: false, ..s } }
+
+@derive(Copy)
+struct Meeting { onion: bool, slip: Slip }
+impl verify.Named<Step> for Meeting { fn action_name(_m: Self, a: Step) -> str { "$a" } }
+impl verify.Model<Scene, Step> for Meeting {
+    fn init(_m: Self, mut out: Vec<Scene>) { out.push(Scene {}) }
+    fn actions(m: Self, s: Scene, mut out: Vec<Step>) { for a in STEPS { if stepped(m.onion, m.slip, s, a).is_some() { out.push(a) } } }
+    fn step(m: Self, s: Scene, a: Step) -> Option<Scene> { stepped(m.onion, m.slip, s, a) }
+    fn check(m: Self, s: Scene, mut broken: Vec<verify.FailureId>) {
+        if s.direct && m.onion { broken.push(verify.FailureId.invariant("a direct connection in a Tor community", .Custom("broken"))) }
+        // Until the profile is saved, one side has at least not agreed yet while a page still asks.
+        if s.direct && !(s.ada is .Desk && s.grace is .Desk) { broken.push(verify.FailureId.invariant("a direct connection before both agreed", .Custom("broken"))) }
+        if s.grace is .Invite && !(s.ada is .Delivered) { broken.push(verify.FailureId.invariant("an invite without approval", .Custom("broken"))) }
+        if s.grace is .Nothing && s.ada is .Compare | .Agreed { broken.push(verify.FailureId.invariant("one side waits for nobody", .Custom("broken"))) }
+    }
+}
+
+@derive(Copy)
+struct Real { onion: bool, slip: Slip, now: Scene }
+impl verify.Sut<Scene, Step> for Real {
+    fn reset(mut r: Self) { r.now = Scene {} }
+    fn apply(mut r: Self, a: Step) fails { verify.Refused } { r.now = stepped(r.onion, r.slip, r.now, a) ?? fail verify.Refused {} }
+    fn observe(r: Self) -> Scene { r.now }
+}
+
+/// Paths for two real browsers. Each assumes that the private network is available.
+fn walks(onion: bool) -> Vec<Vec<Step>> {
+    if onion { [[.Open, .Ask, .AdaDeclines], [.Open, .Ask, .GraceCancels], [.Open, .Ask, .AdaAgrees, .Join, .AdaSays, .GraceSays]] }
+    else { [[.Open, .Ask, .AdaAgrees, .GraceCancels], [.Open, .Ask, .GraceAgrees, .AdaDeclines], [.Open, .Ask, .GraceAgrees, .AdaAgrees, .Join, .Reach, .AdaSays, .GraceSays]] }
+}
+
+test "nobody's address leaves before both agree, never on Tor, and whoever leaves is noticed" {
+    for onion in [false, true] {
+        for (slip, why) in [
+            (Slip.Kept, ""), (.Willing, "a direct connection before both agreed"), (.Exposed, "a direct connection in a Tor community"),
+            (.Generous, "an invite without approval"), (.Deaf, "one side waits for nobody"),
+        ] {
+            // The first cannot happen on Tor and the second nowhere else.
+            if onion && slip is .Willing || !onion && slip is .Exposed { continue }
+            let found = verify.spec<Meeting, Scene, Step>(Meeting { onion, slip }).try_explore(.{ name: "canvas meeting, $onion, $slip", deadlock: false })
+            if why == "" { found.verdict.assert_proved() } else { verify.breaks("$slip", found.verdict, .{ op: .Some(why.clone()) }).assert_caught() }
+        }
+    }
+}
+
+test "the walks of the real browsers tell every mistake apart from the promise" {
+    let seen: Vec<Step> = []
+    for onion in [false, true] {
+        let spec = verify.spec<Meeting, Scene, Step>(Meeting { onion, slip: .Kept })
+        let space = spec.explore(.{ name: "canvas meeting", deadlock: false })
+        let r = Real { onion, slip: .Kept, now: Scene {} }
+        spec.try_conform(space, mut r, .{ name: "canvas meeting" }).assert_proved()
+        for slip in [Slip.Willing, .Exposed, .Generous, .Deaf, .Mute] {
+            if onion && slip is .Willing || !onion && slip is .Exposed { continue }
+            r.slip = slip
+            verify.breaks("$slip", spec.try_conform(space, mut r, .{ name: "canvas meeting with $slip" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+            assert walks(onion).any({ w => differs(onion, slip, w) })
+        }
+        for w in walks(onion) { for a in w { seen.push(a) } }
+    }
+    assert STEPS.all({ a => seen.any({ b => b == a }) })
+}
+
+/// Whether this walk shows the mistake at some step.
+priv fn differs(onion: bool, slip: Slip, walk: Vec<Step>) -> bool {
+    let good = Scene {}
+    let bad = Scene {}
+    for a in walk {
+        good = stepped(onion, .Kept, good, a) ?? return false
+        bad = stepped(onion, slip, bad, a) ?? return true
+        if good != bad { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------- the real page
+
+const PASS: str = "synthetic vault only"
+const WAY: u64 = 240_000
+
+fn drew(mut b: arterial.e2e.Browser, text: str) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } { arterial.e2e.native.reads(mut b, text)? }
+fn has(mut b: arterial.e2e.Browser, kind: str, name: str) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } { arterial.e2e.native.control(mut b, kind, name)?.is_some() }
+fn is(mut b: arterial.e2e.Browser, js: str) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } { b.eval(js)?.as_bool() ?? false }
+
+/// The canvas as a person sees it now. `.None` while it shows something on the way.
+fn sight(mut b: arterial.e2e.Browser) -> Option<Sight> needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let text = std.text.join(arterial.e2e.native.drawn(mut b)?.map({ w => w.text.trim().clone() }), " ")
+    if text.contains("Invite interrupted") { return .Some(.Over) }
+    if text.contains("Invite delivered") { return .Some(.Delivered) }
+    if text.contains("Waiting for the other person to agree") { return .Some(.Agreed) }
+    if text.contains("Joining as Grace") { return .Some(.Invite) }
+    if words(mut b)?.len() == 3 { return .Some(.Compare) }
+    if has(mut b, "field", "Private link")? || has(mut b, "button", "Request to join")? { return .Some(.Link) }
+    if has(mut b, "button", "Your profile")? { return .Some(.Desk) }
+    if has(mut b, "field", "Private invite")? { return .Some(.Nothing) }
+    .None
+}
+
+/// The inviter sees a numbered list. The guest sees three lines below the heading.
+fn words(mut b: arterial.e2e.Browser) -> Vec<str> needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let runs = arterial.e2e.native.drawn(mut b)?.map({ w => w.text.trim().clone() })
+    for i in 0..runs.len() {
+        if i + 3 < runs.len() && runs[i] == "Compare these words" { return [runs[i+1].clone(), runs[i+2].clone(), runs[i+3].clone()] }
+        if i + 5 < runs.len() && runs[i] == "1" && runs[i+2] == "2" && runs[i+4] == "3" { return [runs[i+1].clone(), runs[i+3].clone(), runs[i+5].clone()] }
+    }
+    []
+}
+
+fn chat(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    if arterial.e2e.native.controls(mut b)?.any({ c => c.kind == "field" && c.name.starts_with("Message to") }) { return }
+    for c in arterial.e2e.native.controls(mut b)?.filter({ c => c.kind == "button" && (c.name == "Chat" || c.name.starts_with("Chat, ")) }) { arterial.e2e.native.click(mut b, c.name)? }
+    b.idle(400)?
+    for c in arterial.e2e.native.controls(mut b)?.filter({ c => c.kind == "button" && c.name.starts_with("Room general") }) { arterial.e2e.native.click(mut b, c.name)? }
+}
+
+fn says(mut b: arterial.e2e.Browser, words: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    chat(mut b)?
+    b.wait_for("the message box", "nativeProbe.controls().some(c=>c.kind==='field' && c.name.startsWith('Message to'))", WAY)?
+    arterial.e2e.native_people.enter(mut b, "Message to", words)?
+    arterial.e2e.native.click(mut b, "Send")?
+}
+
+/// Ada makes her community. Nothing may be contacted before she has.
+fn found(mut ada: arterial.e2e.Browser, onion: bool, url: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    arterial.e2e.gate_canvas.load(mut ada, url)?
+    let _ = ada.eval(arterial.e2e.introduction.WATCH)?
+    if !has(mut ada, "field", "Community name")? { arterial.e2e.native.click(mut ada, "Create")? }
+    arterial.e2e.gate_canvas.names(mut ada)?
+    let route = if onion { "Tor (experimental)." } else { "Standard." }
+    for c in arterial.e2e.native.controls(mut ada)?.filter({ c => c.name.starts_with(route) }) { arterial.e2e.native.click(mut ada, c.name, "", c.kind)? }
+    arterial.e2e.native.fill(mut ada, "Choose a password", PASS)?
+    if !is(mut ada, arterial.e2e.introduction.NOTHING)? { fail arterial.e2e.Problem { what: "something was contacted before Create" } }
+    arterial.e2e.native.click(mut ada, "Create community")?
+    if onion { arterial.e2e.native.click(mut ada, "Continue while connecting")? }
+    arterial.e2e.gate_canvas.desktop(mut ada)?
+    if !onion {
+        ada.idle(2_000)?
+        if !is(mut ada, arterial.e2e.introduction.NOTHING)? { fail arterial.e2e.Problem { what: "a Standard community contacted somebody by itself" } }
+    }
+}
+
+/// Ada shows a new friend link, and Grace's tab has nothing yet.
+fn start(mut ada: arterial.e2e.Browser, mut grace: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    grace.visit("about:blank")?
+    if sight(mut ada)? is .Some(.Over) { arterial.e2e.native.click(mut ada, "Close")? }
+    chat(mut ada)?
+    // An empty chat has a second button of that name, which does the same.
+    let ways = arterial.e2e.native.controls(mut ada)?.filter({ c => c.kind == "button" && c.name == "Invite someone" && c.enabled && c.inside && c.free })
+    if ways.is_empty() { fail arterial.e2e.Problem { what: "nothing invites someone" } }
+    let at = ((ways[0].x + ways[0].w / 2.0).to_i64(), (ways[0].y + ways[0].h / 2.0).to_i64())
+    arterial.e2e.native.drag(mut ada, at, at)?
+    arterial.e2e.native_people.reach(mut ada, "Invite a friend", "")?
+    arterial.e2e.native.click(mut ada, "Invite a friend")?
+    ada.wait_for("the friend link", "nativeProbe.controls().some(c=>c.name==='Private link' && /#friend=/.test(c.value))", WAY)?
+    let _ = ada.eval("window.was=straight.length; 0")?
+}
+
+/// Does one step as a person would.
+fn take(mut ada: arterial.e2e.Browser, mut grace: arterial.e2e.Browser, onion: bool, a: Step) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    match a {
+        .Open => {
+            let link = ada.text("nativeProbe.controls().find(c=>c.name==='Private link').value")?
+            arterial.e2e.gate_canvas.load(mut grace, link)?
+            let _ = grace.eval("${arterial.e2e.introduction.WATCH}; window.was=0; 0")?
+            grace.idle(1_000)?
+            if !is(mut grace, arterial.e2e.introduction.NOTHING)? { fail arterial.e2e.Problem { what: "opening the link contacted somebody" } }
+        }
+        .Ask => {
+            arterial.e2e.native.fill(mut grace, "Your display name", "Grace")?
+            arterial.e2e.native.click(mut grace, "Request to join")?
+        }
+        .AdaAgrees => arterial.e2e.native.click(mut ada, "Words match · Approve")?
+        .GraceAgrees => arterial.e2e.native.click(mut grace, "Words match · Approve")?
+        .AdaDeclines => arterial.e2e.native.click(mut ada, "Decline")?
+        .GraceCancels => arterial.e2e.native.click(mut grace, "Cancel")?
+        .Join => {
+            for c in arterial.e2e.native.controls(mut grace)?.filter({ c => c.name.starts_with("Join and connect to the creator") }) { arterial.e2e.native.click(mut grace, c.name, "", c.kind)? }
+            arterial.e2e.native.fill(mut grace, "Choose a password", "synthetic guest pass")?
+            arterial.e2e.native.click(mut grace, "Join community")?
+            if onion { arterial.e2e.native.click(mut ada, "Close")? }
+        }
+        .Reach => {
+            arterial.e2e.native.click(mut ada, "Connect to guest")?
+            ada.wait_for("the direct connection", "alive(straight)===1", WAY)?
+        }
+        .AdaSays => { chat(mut grace)?; says(mut ada, "Hello from Ada")? }
+        .GraceSays => says(mut grace, "Hello from Grace")?
+    }
+}
+
+/// The page's own state in the model's words, as far as it differs from `want`. Waits for it, then makes sure that it stays.
+fn settles(mut ada: arterial.e2e.Browser, mut grace: arterial.e2e.Browser, onion: bool, port: str, want: Scene, patience: u64) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let wrong = ""
+    let tries = patience / 500
+    for i in 0..tries + 1 {
+        wrong = compare(mut ada, mut grace, onion, port, want)?
+        if wrong == "" { break }
+        if wrong == "Grace agreed without a press" { return wrong }
+        if i < tries { ada.idle(500)? }
+    }
+    if wrong != "" { return wrong }
+    ada.idle(1_500)?
+    compare(mut ada, mut grace, onion, port, want)?
+}
+fn compare(mut ada: arterial.e2e.Browser, mut grace: arterial.e2e.Browser, onion: bool, port: str, want: Scene) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let (hers, theirs) = (sight(mut ada)?, sight(mut grace)?)
+    // Ada's desktop is all that is left when her dialog is gone.
+    let due = if want.ada is .Nothing { Sight.Desk } else { want.ada }
+    if want.grace is .Compare && theirs is .Some(.Agreed) { return "Grace agreed without a press" }
+    if want.ada is .Over && hers is .Some(.Compare) && theirs is .Some(.Nothing) { return "Ada still asks about a guest who cancelled" }
+    if hers != .Some(due) { return "Ada sees $hers and not $due" }
+    if theirs != .Some(want.grace) { return "Grace sees $theirs and not ${want.grace}" }
+    if want.ada is .Compare && want.grace is .Compare {
+        let (one, two) = (words(mut ada)?, words(mut grace)?)
+        if one != two { return "Ada reads $one and Grace $two" }
+    }
+    let one = lines(mut ada, "Ada", onion, port, want)?
+    if one != "" { return one }
+    let two = lines(mut grace, "Grace", onion, port, want)?
+    if two != "" { return two }
+    if want.grace_read == 1 && !drew(mut grace, "Hello from Ada")? { return "Grace does not read Ada's message" }
+    if want.ada_read == 1 && !drew(mut ada, "Hello from Grace")? { return "Ada does not read Grace's message" }
+    ""
+}
+
+/// What this tab has open against what the model allows.
+fn lines(mut b: arterial.e2e.Browser, who: str, onion: bool, port: str, want: Scene) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    if want.ada is .Compare && want.grace is .Compare && !is(mut b, "alive(carriers)>0")? { return "$who has no Tor connection" }
+    if !onion && want.grace is .Invite && b.count("straight.length-was")? != 1 { return "$who did not use one direct connection for the invite" }
+    if (want.direct || want.grace is .Invite && !onion) && !is(mut b, "alive(carriers)===0")? { return "$who still has Tor" }
+    let open = b.count("alive(straight)")?
+    if open != (if want.direct { 1 } else { 0 }) { return "$who has $open direct connections" }
+    // The invite of a Standard community comes over one, which is closed again.
+    let may = !onion && (want.grace is .Invite | .Desk)
+    if !may && b.count("straight.length-was")? != 0 { return "$who made a direct connection" }
+    if !arterial.e2e.introduction.clean(mut b, port)? { return "$who contacted something else" }
+    ""
+}
+
+/// Takes the steps on the canvas and through the model. Returns the first step after which they differ, and how.
+fn walk(mut ada: arterial.e2e.Browser, mut grace: arterial.e2e.Browser, onion: bool, port: str, steps: Vec<Step>) -> (Option<Step>, str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    start(mut ada, mut grace)?
+    let s = Scene {}
+    for a in steps {
+        take(mut ada, mut grace, onion, a)?
+        s = stepped(onion, .Kept, s, a) ?? fail arterial.e2e.Problem { what: "the model has no $a here" }
+        // Only here somebody waits for Tor or for the other device.
+        let wrong = settles(mut ada, mut grace, onion, port, s, if a is .Ask | .AdaSays | .GraceSays | .Join { WAY } else { 30_000 })?
+        if wrong != "" { return (.Some(a), wrong) }
+    }
+    (.None, "")
+}
+
+/// Runs all walks of one kind of community, and first the page with one rule taken out.
+pub fn run(s: arterial.e2e.community.Setup, onion: bool) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let source = arterial.e2e.rules.any_script(std.text.from_utf8_lossy(std.sys.Fs.read("${s.pages}/native.html")?))?
+    let proxy = s.volunteer()?
+    defer proxy.stop()
+    let (site, url) = s.site()?
+    defer site.stop()
+    let (name, rule, without, steps, caught) = if onion {
+        ("a guest who leaves without a word", "if (line) tor.client.close(line);", "", walks(true)[1].clone(), Step.GraceCancels)
+    } else {
+        ("a guest whose page agrees by itself", "if (!told && !answer.over()) meeting.shown();", "meeting.shown(); step(14);", walks(false)[0].clone(), Step.Ask)
+    }
+    let kind = if onion { "a community on Tor" } else { "a Standard community" }
+    let altered = arterial.e2e.rules.swap(source, rule, without)?
+    for (broken, page) in [(true, altered), (false, source)] {
+        std.sys.Fs.write("${s.dir}/introduction.html", std.bytes.of_str(page))?
+        let dir = "${s.dir}/${if broken { "broken" } else { "kept" }}"
+        let ada = arterial.e2e.Browser.start(s.chrome, "$dir/ada", "Ada")?
+        defer ada.quit()
+        let grace = arterial.e2e.Browser.start(s.chrome, "$dir/grace", "Grace")?
+        defer grace.quit()
+        try {
+            found(mut ada, onion, url)?
+            if broken {
+                let (at, wrong) = walk(mut ada, mut grace, onion, s.port, steps)?
+                if at != .Some(caught) || wrong != (if onion { "Ada still asks about a guest who cancelled" } else { "Grace agreed without a press" }) { fail arterial.e2e.Problem { what: "$name was to be noticed at $caught and not at '$at': $wrong" } }
+                std.sys.Stdio.eprintln("ok   $kind: $name is caught at $at: $wrong")
+            } else {
+                for w in walks(onion) {
+                    let (at, wrong) = walk(mut ada, mut grace, onion, s.port, w)?
+                    if at.is_some() { fail arterial.e2e.Problem { what: "$kind, $w, after $at: $wrong" } }
+                    std.sys.Stdio.eprintln("ok   $kind: $w")
+                }
+                if !ada.errors.is_empty() || !grace.errors.is_empty() { fail arterial.e2e.Problem { what: "a page reported an error: ${ada.errors} ${grace.errors}" } }
+            }
+        } catch {
+            arterial.e2e.Problem { what } => {
+                let _one: Option<()> = try ada.screenshot("$dir/ada.png")
+                let _two: Option<()> = try grace.screenshot("$dir/grace.png")
+                fail arterial.e2e.Problem { what: "$what. See $dir" }
+            }
+            _ => ?
+        }
+    }
+}

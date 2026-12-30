@@ -1,0 +1,482 @@
+/// The dialogs as people meet them: what is on screen, what a screen reader says, and what a press does.
+namespace arterial.native
+
+/// A person at the drawn dialogs, and a page that only counts what it was asked.
+priv struct Sitter { d: Dialogs, now: Moment, both: bool = false, under: bool = false }
+priv struct DialogRoom { at: Sitter, scene: ui.Scene<Msg>, window: ui.Window }
+
+priv fn sitter_draw(s: Sitter, mut v: ui.View<Msg>) {
+    v.stack("desk", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        dialog_button(mut v, false, "under", "Under", .Plain, .Act { name: "under", arg: "" })
+    }
+    dialogs(s.d, mut v)
+    // The slip that the test of secrets must notice.
+    if s.both && s.d.pairing.clone() is .Some(p) { dialog_state(mut v, "slip", p.key, 300.0) }
+}
+priv fn sitter_on(mut s: Sitter, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let .Act { name, arg } = m else { return cmds }
+    if name == "under" { s.under = true }
+    s.d.act(name, arg, s.now)
+    cmds
+}
+priv fn dialog_room(onion: bool, wide: f32 = 1000.0, both: bool = false) -> DialogRoom {
+    let s = Sitter { d: Dialogs {}, now: Moment { mono: 5, wall: 1_000_000 }, both }
+    s.d.show(place_of(onion), s.now)
+    let r = DialogRoom { at: move s, scene: ui.Scene.open<Msg>(512, wide, 900.0), window: ui.Window.headless(.Dark) }
+    r.draw()
+    r
+}
+priv fn DialogRoom.draw(mut r: DialogRoom) { r.scene.invalidate(); let _ = r.scene.step_with(r.at, mut r.window, ui.OutlineText {}, sitter_draw) }
+/// Every word that is drawn or spoken.
+priv fn DialogRoom.words(r: DialogRoom) -> str { std.text.from_utf8_lossy(r.scene.a11y.curr.name_bytes()) }
+priv fn dialog_panel(name: str) -> ui.Id { ui.key(name).child("place").child("panel") }
+priv fn DialogRoom.said(r: DialogRoom, id: ui.Id) -> str { r.scene.a11y.speak(id) }
+/// Activates a control the way a screen reader and the web adapter do.
+priv fn DialogRoom.press(mut r: DialogRoom, dialog: str, key: str) {
+    let id = dialog_panel(dialog).child(if key == "close" { "header" } else { "body" }).child(key).child("action")
+    r.scene.input_with(mut r.at, .Activate { id }, sitter_draw, sitter_on)
+    r.draw()
+}
+priv fn DialogRoom.escape(mut r: DialogRoom) { r.scene.input_with(mut r.at, .Key { key: .Escape }, sitter_draw, sitter_on); r.draw() }
+priv fn DialogRoom.act(mut r: DialogRoom, name: str, arg: str = "") { r.at.d.act("$DIALOG$name", arg, r.at.now); r.draw() }
+priv fn DialogRoom.tell(mut r: DialogRoom, move n: DialogNews) { r.at.d.tell(n, r.at.now); r.draw() }
+priv fn DialogRoom.friend_run(r: DialogRoom) -> u32 { if r.at.d.friend.clone() is .Some(f) { f.run } else { 0 } }
+priv fn DialogRoom.pair_run(r: DialogRoom) -> u32 { if r.at.d.pairing.clone() is .Some(p) { p.run } else { 0 } }
+priv fn DialogRoom.orders(mut r: DialogRoom) -> Vec<str> { [o.act.clone() for ask in r.at.d.decisions() if ask is .Also(o)] }
+
+priv fn dialog_heard(mut d: Dialogs, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let .Act { name, arg } = m else { return cmds }
+    let now = d.now
+    d.act(name, arg, now)
+    cmds
+}
+/// Draws the dialogs, puts the focus in the field `key` of `dialog` and presses Enter, as the web adapter does. `heard`
+/// is false for a page that loses the key.
+fn dialog_enter(mut d: Dialogs, dialog: str, key: str, heard: bool = true) {
+    let scene = ui.Scene.open<Msg>(512, 1000.0, 900.0)
+    let window = ui.Window.headless(.Dark)
+    let _ = scene.step_with(d, mut window, ui.OutlineText {}, dialogs)
+    let id = dialog_panel(dialog).child("body").child(key).child("text")
+    scene.input_with(mut d, .Focus { id }, dialogs, dialog_heard)
+    assert scene.focused() == id
+    if heard { scene.input_with(mut d, .Key { key: .Enter }, dialogs, dialog_heard) }
+}
+
+test "Enter in the name of a guest makes the invite once, and says what is missing" {
+    let r = dialog_room(false)
+    r.act("invite")
+    let _ = r.orders()
+    dialog_enter(mut r.at.d, "invites", "name")
+    assert r.at.d.invite.problem == "Enter their name." && r.orders().is_empty()
+    r.act("invite-name", "Cleo")
+    dialog_enter(mut r.at.d, "invites", "name")
+    dialog_enter(mut r.at.d, "invites", "name")
+    assert r.orders() == ["member"]
+}
+
+test "a friend is let in by the drawn buttons, and only the button that says so approves" {
+    let r = dialog_room(false)
+    r.act("invite")
+    r.press("invites", "friend")
+    assert r.words().contains("Invite to Garden")
+    assert r.orders().contains("friend")
+    let run = r.friend_run()
+    r.tell(DialogNews { what: "friend-link", run, text: "https://garden.example/#friend=x" })
+    assert r.words().contains("Copy link") && r.words().contains("15:00 left on this link")
+    r.tell(DialogNews { what: "friend-asked", run, name: "Cleo" })
+    assert !r.words().contains("Approve")
+    r.tell(DialogNews { what: "friend-proved", run, text: "Acorn · Boat · Cedar" })
+    assert r.words().contains("Let Cleo in?") && r.words().contains("Words to compare, Acorn, Boat, Cedar")
+    assert r.said(dialog_panel("friend").child("body").child("approve").child("action")).contains("button")
+    let _ = r.orders()
+    r.press("friend", "approve")
+    assert r.orders() == ["friend-direct"]
+    // The other person may still have to agree, and the page says so.
+    assert r.words().contains("Waiting for the other person to agree")
+    r.tell(DialogNews { what: "friend-note", run, text: "Connecting directly…" })
+    assert r.words().contains("Connecting directly")
+    // While the devices connect there is nothing left to approve.
+    r.press("friend", "approve")
+    assert r.orders().is_empty()
+    r.press("friend", "cancel")
+    assert r.orders() == ["friend-stop"] && r.at.d.page is .Closed
+}
+
+test "a live link says when its page is out of reach, and nothing once it ended" {
+    let i = dialog_room(false)
+    i.act("invite")
+    i.at.d.invite.sharing = true
+    i.at.d.invite.code = "privatecode"
+    i.at.d.invite.level = 2
+    i.act("invite-format", "link")
+    i.act("invite-live")
+    let run = i.at.d.invite.live_run
+    i.tell(DialogNews { what: "live-reach", run, on: true })
+    i.tell(DialogNews { what: "live", run, text: "07" })
+    assert i.words().contains("Keep this invite open")
+    i.act("invite-copy-live")
+    i.tell(DialogNews { what: "copied", run: i.at.d.invite.live_copying, tag: "invite-live", on: true })
+    assert i.words().contains("until they receive it")
+    i.tell(DialogNews { what: "live-reach", run })
+    assert i.words().contains("cannot be reached right now") && !i.words().contains("until they receive it")
+    i.tell(DialogNews { what: "live-reach", run, on: true })
+    assert !i.words().contains("cannot be reached right now")
+    i.tell(DialogNews { what: "live-reach", run })
+    i.tell(DialogNews { what: "live-lost", run })
+    assert i.words().contains("Live link ended") && !i.words().contains("cannot be reached right now") && !i.words().contains("until they receive it")
+}
+
+test "Escape hides a link that nobody opened and declines somebody who waits" {
+    let r = dialog_room(true)
+    r.act("invite")
+    r.press("invites", "friend")
+    let run = r.friend_run()
+    let _ = r.orders()
+    r.escape()
+    assert r.at.d.page is .Closed && r.at.d.friend.is_some() && r.orders().is_empty()
+    r.tell(DialogNews { what: "friend-asked", run, name: "Cleo" })
+    r.tell(DialogNews { what: "friend-proved", run, text: "Acorn · Boat · Cedar" })
+    assert r.at.d.page is .Friend
+    r.escape()
+    assert r.at.d.page is .Closed && r.at.d.friend.is_none() && r.orders() == ["friend-stop"]
+}
+
+/// Whether the encrypted code and its key are ever on screen together.
+priv fn code_and_key_seen(slip: bool) -> bool {
+    let r = dialog_room(false, 1000.0, slip)
+    r.act("devices")
+    r.press("devices", "offline")
+    let run = r.pair_run()
+    let seen = false
+    r.tell(DialogNews { what: "pair-offline", run, text: "sealedcode", name: "4821 7730" })
+    // Before the key is asked for, only the code. The field's value is spoken.
+    let field = r.said(dialog_panel("devices").child("body").child("code").child("text"))
+    assert field.contains("sealedcode")
+    if r.words().contains("4821") || r.words().contains("7730") { seen = true }
+    r.press("devices", "key")
+    assert r.words().contains("4821")
+    if r.words().contains("sealedcode") { seen = true }
+    seen
+}
+
+test "the encrypted device code and its key are never on screen together" {
+    assert !code_and_key_seen(false)
+    assert code_and_key_seen(true)
+}
+
+/// Whether a text for `Herald` has any of `secrets` in it, or a part of a key.
+priv fn DialogRoom.tells(r: DialogRoom, secrets: [str]) -> bool {
+    let news = arterial.native.look.news(r.scene.slab.v.decl)
+    secrets.any({ s => news.any({ n => n.text.contains(s) }) })
+}
+/// Goes through every step that shows a key, code or private link, and says whether a screen reader is told of one.
+priv fn secret_told(slip: bool) -> bool {
+    let told = false
+    let r = dialog_room(false, 1000.0, slip)
+    r.act("devices")
+    r.press("devices", "offline")
+    let run = r.pair_run()
+    let secrets = ["sealedcode", "4821", "7730"]
+    r.tell(DialogNews { what: "pair-offline", run, text: "sealedcode", name: "4821 7730" })
+    if r.tells(secrets) { told = true }
+    r.act("pair-copy")
+    r.tell(DialogNews { what: "copied", run, tag: "pair", on: false })
+    // Something is said here, so an empty list is not why this passes.
+    assert !arterial.native.look.news(r.scene.slab.v.decl).is_empty()
+    if r.tells(secrets) { told = true }
+    r.act("pair-key")
+    assert r.words().contains("4821")
+    if r.tells(secrets) { told = true }
+
+    let f = dialog_room(false, 1000.0, slip)
+    f.act("invite")
+    f.press("invites", "friend")
+    let run = f.friend_run()
+    let secrets = ["#friend=", "Acorn", "Boat", "Cedar"]
+    f.tell(DialogNews { what: "friend-link", run, text: "https://garden.example/#friend=x" })
+    f.act("friend-copy")
+    f.tell(DialogNews { what: "copied", run, tag: "friend", on: false })
+    if f.tells(secrets) { told = true }
+    f.tell(DialogNews { what: "friend-asked", run, name: "Cleo" })
+    f.tell(DialogNews { what: "friend-proved", run, text: "Acorn · Boat · Cedar" })
+    assert f.words().contains("Acorn")
+    if f.tells(secrets) { told = true }
+
+    let i = dialog_room(false, 1000.0, slip)
+    i.act("invite")
+    i.at.d.invite.sharing = true
+    i.at.d.invite.code = "privatecode"
+    i.at.d.invite.level = 2
+    let secrets = ["privatecode", "#live="]
+    for format in ["code", "link"] {
+        i.act("invite-format", format)
+        i.act("invite-copy")
+        i.tell(DialogNews { what: "copied", run: i.at.d.invite.copying, tag: "invite", on: false })
+        assert i.at.d.invite.shown && !arterial.native.look.news(i.scene.slab.v.decl).is_empty()
+        if i.tells(secrets) { told = true }
+    }
+    i.at.d.invite.live = .On
+    i.at.d.invite.live_since = i.at.now
+    i.at.d.invite.live_link = "https://garden.example/#live=07"
+    i.act("invite-copy-live")
+    i.tell(DialogNews { what: "copied", run: i.at.d.invite.live_copying, tag: "invite-live", on: false })
+    assert i.words().contains("Select the live link and copy it.")
+    if i.tells(secrets) { told = true }
+
+    let a = dialog_room(false, 1000.0, slip)
+    a.act("add")
+    a.at.d.adding.ticket = "privatecode"
+    a.at.d.adding.seen = "Join Garden as Cleo"
+    a.draw()
+    if a.tells(["privatecode"]) { told = true }
+    told
+}
+
+test "no key, code, private link or word to compare is ever announced" {
+    assert !secret_told(false)
+    assert secret_told(true)
+}
+
+test "each dialog says its name, fits a phone and closes with its button" {
+    for wide in [1000.0f32, 360.0] {
+        for (name, dialog, title) in [("invite", "invites", "Invite someone"), ("devices", "devices", "Link a device"), ("keys", "keys", "Unlock keys"), ("add", "adding", "Add a community"), ("links", "links", "Connections")] {
+            let r = dialog_room(false, wide)
+            r.act(name)
+            assert r.words().contains(title)
+            // A mark on a paragraph of several lines would reach nobody.
+            assert r.scene.a11y.node(dialog_panel(dialog).child("header").child("title").child("name")) is .Some(n) && n.role is .Heading
+            let at = r.scene.rect_of(dialog_panel(dialog)) ?? ui.Rect.zero()
+            assert at.x >= 0.0 && at.x + at.w <= wide && at.w > 300.0
+            r.press(dialog, "close")
+            assert r.at.d.page is .Closed
+        }
+    }
+}
+
+test "a password profile gets no keys dialog, and a Tor community no way to share an address" {
+    let r = dialog_room(true)
+    r.at.d.place.keys = 0
+    r.act("keys")
+    assert r.at.d.page is .Closed
+    r.act("links")
+    let words = r.words()
+    assert words.contains("only uses Tor") && !words.contains("Pair trusted devices") && !words.contains("volunteer")
+    // The same dialog in a Standard community has it.
+    let s = dialog_room(false)
+    s.act("links")
+    s.act("link-part", "pair")
+    assert s.words().contains("Allow direct connections for this session")
+}
+
+test "the answer to Create offer stands above that button, where it is in view with it" {
+    let c = dialog_room(false)
+    c.act("links")
+    c.act("link-part", "pair")
+    c.act("link-offer")
+    let words = c.words()
+    let (said, offer) = ((try words.find("Confirm address sharing first.")).ok(), (try words.find("Create offer")).ok())
+    assert said is .Some(a) && offer is .Some(b) && a < b
+}
+
+/// The buttons of a dialog that are lower than a finger needs, and how many buttons there are.
+priv fn DialogRoom.low(mut r: DialogRoom) -> (Vec<str>, u64) {
+    r.draw()
+    let out: Vec<str> = []
+    let all: u64 = 0
+    for id in r.scene.slab.v.decl.id {
+        if !(r.scene.a11y.node(id) is .Some(n) && n.role is .Button) || r.said(id) == "Under, button" { continue }
+        all += 1
+        if (r.scene.rect_of(id) ?? ui.Rect.zero()).h < arterial.native.look.FINGER { out.push(r.said(id)) }
+    }
+    (out, all)
+}
+
+test "every button of a dialog is high enough for a finger, on a narrow screen and on a wide one that is touched" {
+    for (wide, touch) in [(360.0f32, false), (1000.0, true), (1000.0, false)] {
+        let seen: Vec<(Vec<str>, u64)> = []
+        for name in ["invite", "devices", "keys", "add"] {
+            let r = dialog_room(false, wide)
+            r.at.d.touch = touch
+            r.act(name)
+            seen.push(r.low())
+        }
+        for part in ["pair", "directories", "backup"] {
+            let r = dialog_room(false, wide)
+            r.at.d.touch = touch
+            r.act("links")
+            r.act("link-consent", "true")
+            r.act("link-part", part)
+            seen.push(r.low())
+        }
+        for format in ["code", "link", "qr"] {
+            let r = dialog_room(false, wide)
+            r.at.d.touch = touch
+            r.act("invite")
+            r.at.d.invite.sharing = true
+            r.at.d.invite.code = "privatecode"
+            r.at.d.invite.level = 2
+            r.act("invite-format", format)
+            seen.push(r.low())
+        }
+        for (low, all) in seen {
+            assert all > 0
+            // A mouse needs less. That layout shows that the count can fail.
+            if touch || wide < 700.0 { assert low.is_empty() } else { assert low.len() == all }
+        }
+    }
+}
+
+test "Connections has one Close in the upper right even after scrolling, including on Tor" {
+    for onion in [true, false] {
+        for width in [360.0f32, 1000.0] {
+            let r = dialog_room(onion, width)
+            r.scene = ui.Scene.open<Msg>(512, width, 240.0)
+            r.act("links")
+            r.act("link-part", "directories")
+            let panel = dialog_panel("links")
+            let edge = r.scene.rect_of(panel) ?? ui.Rect.zero()
+            for down in [false, true] {
+                if down {
+                    r.scene.input_with(mut r.at, .Wheel { x: edge.x + edge.w / 2.0, y: 150.0, dy: 300.0 }, sitter_draw, sitter_on)
+                    r.draw()
+                    assert r.scene.scroll_of(panel.child("body")) > 0.0
+                }
+                let count: u64 = 0
+                for id in r.scene.slab.v.decl.id {
+                    if r.said(id) == "Close, button" {
+                        let box = r.scene.rect_of(id) ?? ui.Rect.zero()
+                        assert box.y >= edge.y && box.y <= edge.y + 6.0
+                        assert box.x + box.w == edge.x + edge.w - 4.0
+                        count += 1
+                    }
+                }
+                assert count == 1
+            }
+            r.press("links", "close")
+            assert r.at.d.page is .Closed
+        }
+    }
+}
+
+test "a busy key prompt offers neither Close nor Escape until it finishes" {
+    let r = dialog_room(false)
+    r.act("keys")
+    r.at.d.keys.busy = true
+    r.draw()
+    assert !r.words().contains("Close")
+    r.escape()
+    assert r.at.d.page is .Keys
+    r.at.d.keys.busy = false
+    r.draw()
+    r.escape()
+    assert r.at.d.page is .Closed
+}
+
+/// A sheet can be dismissed from either end of its contents, unless an operation prevents dismissal.
+/// The broken sheet keeps the only close action at the bottom of the scrolling contents.
+@derive(Copy, Eq, Hash)
+priv struct SheetState { busy: bool = false, bottom: bool = false, reachable: bool = true }
+@derive(Copy, Eq, Show)
+priv enum SheetEvent { Scroll, Begin, Finish }
+@derive(Copy)
+priv struct SheetRules { footer: bool }
+impl verify.Named<SheetEvent> for SheetRules { fn action_name(_m: Self, a: SheetEvent) -> str { "$a" } }
+impl verify.Model<SheetState, SheetEvent> for SheetRules {
+    fn init(_m: Self, mut out: Vec<SheetState>) { out.push(SheetState { bottom: true }) }
+    fn actions(_m: Self, _s: SheetState, mut out: Vec<SheetEvent>) {
+        for a in [SheetEvent.Scroll, .Begin, .Finish] { out.push(a) }
+    }
+    fn step(m: Self, s: SheetState, a: SheetEvent) -> Option<SheetState> {
+        let busy = match a { .Begin => true, .Finish => false, .Scroll => s.busy }
+        let bottom = if a is .Scroll { !s.bottom } else { s.bottom }
+        .Some(SheetState { busy, bottom, reachable: !busy && (!m.footer || bottom) })
+    }
+    fn check(_m: Self, s: SheetState, mut broken: Vec<verify.FailureId>) {
+        if s.reachable == s.busy { broken.push(verify.FailureId.invariant("Close follows the operation", .Custom("wrong close action"))) }
+    }
+}
+
+priv fn sheet_proof(footer: bool) -> verify.Proof<SheetEvent> {
+    let spec = verify.spec<SheetRules, SheetState, SheetEvent>(SheetRules { footer })
+    spec.try_explore(.{ name: "sheet dismissal", deadlock: false }).verdict
+}
+
+test "only the pending operation can prevent dismissal of a sheet" {
+    sheet_proof(false).assert_proved()
+    verify.breaks("Close scrolls away", sheet_proof(true), .{ kind: .Some(.Custom("wrong close action")) }).assert_caught()
+}
+
+/// Putting Connections away does not cancel an attempt, discard the pasted code
+/// or activate the control under the pointer. Reopening returns to the same part.
+@derive(Eq, Hash, Show)
+priv struct LinkPanel { shown: bool, intact: bool = true, through: bool = false }
+@derive(Copy)
+priv struct LinkPanelRule {}
+impl verify.Named<str> for LinkPanelRule { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<LinkPanel, str> for LinkPanelRule {
+    fn init(_m: Self, mut out: Vec<LinkPanel>) { out.push(LinkPanel { shown: true }) }
+    fn actions(_m: Self, s: LinkPanel, mut out: Vec<str>) {
+        if s.shown { out.push("outside"); out.push("escape"); out.push("close"); out.push("inside") }
+        else { out.push("reopen") }
+    }
+    fn step(_m: Self, _s: LinkPanel, a: str) -> Option<LinkPanel> {
+        .Some(LinkPanel { shown: a == "reopen" || a == "inside" })
+    }
+}
+priv fn links_draw(s: Sitter, mut v: ui.View<Msg>) {
+    v.stack("all", ui.Box { w: .Fill, h: .Fill }) { mut v => sitter_draw(s, mut v) }
+}
+priv struct LinkPanelCheck { at: Sitter, ui: ui.web.Surface<Msg>, width: f32, lose: bool, now: u64 = 0 }
+priv fn LinkPanelCheck.send(mut t: LinkPanelCheck, kind: u32, a: i32 = 0, b: i32 = 0) {
+    t.now += 100_000_000
+    t.ui.win.invalidate()
+    let _ = t.ui.step_with(mut t.at, t.now, kind, 0, a, b, links_draw, sitter_on)
+}
+impl verify.Sut<LinkPanel, str> for LinkPanelCheck {
+    fn reset(mut t: Self) {
+        let room = dialog_room(false, t.width)
+        room.act("links")
+        room.act("link-part", "pair")
+        room.act("link-consent", "true")
+        room.act("link-internet", "true")
+        room.act("link-find")
+        room.act("link-incoming", "their code")
+        t.at = room.at.clone()
+        t.ui = ui.web.Surface.open<Msg>(t.width, 900.0, true)
+        t.send(0)
+    }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        let panel = t.ui.win.rect_of(ui.Id.root().child("all").child("links").child("place").child("panel")) ?? ui.Rect.zero()
+        match a {
+            "escape" => t.send(ui.engine.EV_KEY, ui.engine.HOST_KEY_ESCAPE)
+            "reopen" => t.at.d.act("links", "", t.at.now)
+            _ => {
+                let (x, y): (f32, f32) = match a {
+                    "inside" => (panel.x + 10.0, panel.y + 12.0)
+                    "close" => (panel.x + panel.w - 16.0, panel.y + 16.0)
+                    _ => (12.0, 12.0)
+                }
+                for kind in [ui.engine.EV_DOWN, ui.engine.EV_UP] {
+                    t.send(kind, (x * 16.0).to_i64().to_i32(), (y * 16.0).to_i64().to_i32())
+                }
+                if t.lose && a == "outside" { t.at.d.links.incoming = "" }
+            }
+        }
+        t.send(0)
+    }
+    fn observe(t: Self) -> LinkPanel {
+        let l = t.at.d.links
+        LinkPanel { shown: t.at.d.page is .Links, through: t.at.under,
+            intact: l.incoming == "their code" && l.part == "pair" && l.trying.len() == 1 && l.trying.contains(2) && l.consent && l.internet }
+    }
+}
+priv fn link_panel_proof(width: f32, lose: bool) -> verify.Proof<str> needs { std.test.Asserts } {
+    let spec = verify.spec<LinkPanelRule, LinkPanel, str>(LinkPanelRule {})
+    let space = spec.explore(.{ name: "Connections", deadlock: true })
+    let t = LinkPanelCheck { at: dialog_room(false, width).at, ui: ui.web.Surface.open<Msg>(width, 900.0, true), width, lose }
+    spec.try_conform(space, mut t, .{ name: "Connections" })
+}
+test "Connections dismisses without a press underneath or losing the pending pair" {
+    for width in [320.0f32, 1200.0] { link_panel_proof(width, false).assert_proved() }
+    verify.breaks("click away loses code", link_panel_proof(320.0, true), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}

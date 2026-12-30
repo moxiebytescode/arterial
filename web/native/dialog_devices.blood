@@ -1,0 +1,252 @@
+/// The unlocked side of linking a device: one QR code and two codes to compare, or an encrypted code with a separate
+/// key. `arterial.web.link_step` has the order of the steps and the five minutes.
+namespace arterial.native
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum PairPart {
+    Choosing
+    /// The QR code is on screen, or waits in the background.
+    Waiting
+    Comparing
+    /// Approved. In a Standard community the devices connect first.
+    Connecting
+    Sending
+    Done
+    Lost
+    /// The encrypted code is on screen.
+    Offline
+    /// Only its key is.
+    Key
+}
+
+@derive(bind.Pack)
+pub struct Pairing {
+    pub run: u32
+    pub onion: bool
+    pub since: Moment
+    pub part: PairPart = .Choosing
+    priv stage: u32 = 0
+    pub qr: QrCode = QrCode {}
+    pub said: str = ""
+    pub digits: str = ""
+    pub code: str = ""
+    pub key: str = ""
+    pub expired: bool = false
+    /// Why it ended, in the words of web/introduction.blood, if the person can do something about it.
+    pub why: str = ""
+    /// The page knows that the person sees what to compare.
+    priv seen: bool = false
+    priv due: bool = false
+}
+
+priv const LINK_MS: u32 = 300_000
+
+pub fn Pairing.open(p: Pairing) -> bool { !(p.part is .Done | .Lost) }
+
+pub fn Dialogs.pairing_left(d: Dialogs) -> u32 {
+    let .Some(p) = d.pairing.clone() else { return 0 }
+    // The choice may take as long as it likes.
+    if p.part is .Choosing { return LINK_MS }
+    LINK_MS - std.num.min(d.now.since(p.since), LINK_MS)
+}
+
+fn Dialogs.open_devices(mut d: Dialogs) {
+    if !d.place.linkable { return }
+    d.leave()
+    if d.pairing.clone() is .Some(p) && p.open() && !(p.part is .Choosing) {
+        if !(p.part is .Waiting) || d.pair_move(5, 0) { d.page = .Devices }
+        return
+    }
+    d.end_friend("")
+    d.pairing = .Some(Pairing { run: d.new_run(), onion: d.place.onion, since: d.now })
+    d.page = .Devices
+}
+
+fn Dialogs.pair_move(mut d: Dialogs, event: u32, want: u32) -> bool {
+    let .Some(p) = d.pairing.clone() else { return false }
+    if !p.open() { return false }
+    if event == 5 && p.stage == 0 { return true }
+    let next = arterial.web.link_step(p.stage, event, d.now.since(p.since), d.shown && d.place.linkable)
+    if next != want { d.lose_pairing(); return false }
+    p.stage = next
+    d.pairing = .Some(p)
+    true
+}
+
+/// It failed or ran out of time, and the person reads that.
+fn Dialogs.lose_pairing(mut d: Dialogs) {
+    let .Some(p) = d.pairing.clone() else { return }
+    if !p.open() { return }
+    let late = d.pairing_left() == 0
+    d.ask(DialogOrder { act: "pair-stop", run: p.run })
+    // The offline code just closes, as its words said.
+    if p.part is .Offline | .Key { d.pairing = .None; if d.page is .Devices { d.page = .Closed }; return }
+    d.pairing = .Some(Pairing { run: p.run, onion: p.onion, since: p.since, part: .Lost, expired: late, why: p.why.clone(), due: true })
+}
+
+fn Dialogs.end_pairing(mut d: Dialogs) {
+    let .Some(p) = std.mem.replace(mut d.pairing, .None) else { return }
+    if p.open() && !(p.part is .Choosing) { d.ask(DialogOrder { act: "pair-stop", run: p.run }) }
+    if d.page is .Devices { d.page = .Closed }
+}
+
+fn Dialogs.leave_devices(mut d: Dialogs) {
+    if d.pairing.clone() is .Some(p) && p.part is .Waiting {
+        if p.stage == 5 || d.pair_move(4, 5) { d.page = .Closed }
+        return
+    }
+    d.end_pairing()
+}
+
+fn Dialogs.bring_pairing(mut d: Dialogs) {
+    let .Some(p) = d.pairing.clone() else { return }
+    if !p.due || d.busy() { return }
+    if !(d.page is .Devices) { d.leave() }
+    p.due = false
+    d.pairing = .Some(p)
+    d.page = .Devices
+}
+
+fn Dialogs.pairing_act(mut d: Dialogs, what: str, _arg: str) {
+    let .Some(p) = d.pairing.clone() else { return }
+    if !(d.page is .Devices) { return }
+    match what {
+        "pair-live" => if p.part is .Choosing && (p.onion || !d.place.introducing.by.is_empty()) {
+            p.part = .Waiting
+            p.since = d.now
+            d.ask(DialogOrder { act: "pair", run: p.run, on: p.onion })
+            d.pairing = .Some(p)
+        }
+        "pair-offline" => if p.part is .Choosing {
+            p.part = .Offline
+            p.since = d.now
+            d.ask(DialogOrder { act: "pair-offline", run: p.run })
+            d.pairing = .Some(p)
+        }
+        "pair-copy" => if p.part is .Offline && !p.code.is_empty() { d.ask(DialogOrder { act: "copy", run: p.run, tag: "pair", text: p.code.clone() }) }
+        // Never both on screen: together they are the profile.
+        "pair-key" => if p.part is .Offline && !p.key.is_empty() { p.code = ""; p.said = ""; p.part = .Key; d.pairing = .Some(p) }
+        "pair-approve" => if p.part is .Comparing && d.pair_move(2, 2) {
+            let .Some(now) = d.pairing.clone() else { return }
+            if now.onion { d.release_pairing(); return }
+            now.part = .Connecting
+            now.said = ""
+            d.pairing = .Some(now)
+            d.ask(DialogOrder { act: "pair-direct", run: p.run })
+        }
+        // A device may have asked just before the press.
+        "pair-hide" => if p.part is .Waiting { d.leave_devices() }
+        "pair-cancel" => d.end_pairing()
+        _ => {}
+    }
+}
+
+/// The only place where a membership leaves for another device.
+fn Dialogs.release_pairing(mut d: Dialogs) {
+    if !d.pair_move(3, 4) { return }
+    let .Some(p) = d.pairing.clone() else { return }
+    p.part = .Sending
+    p.digits = ""
+    d.ask(DialogOrder { act: "pair-release", run: p.run })
+    d.pairing = .Some(p)
+}
+
+fn Dialogs.pairing_news(mut d: Dialogs, news: DialogNews) {
+    let .Some(p) = d.pairing.clone() else { return }
+    if !p.open() || news.run != p.run { return }
+    match news.what {
+        "pair-link" => if p.part is .Waiting { d.ask(DialogOrder { act: "matrix", run: p.run, tag: "pair", text: news.text.clone() }) }
+        "matrix" => if p.part is .Waiting { p.qr = news.code(); d.pairing = .Some(p) }
+        "pair-note" => { p.said = news.text.clone(); d.pairing = .Some(p) }
+        "pair-lost" => d.lose_pairing()
+        "pair-asked" => {
+            if !p.part.waits() || news.text.is_empty() { d.lose_pairing(); return }
+            if d.pair_move(1, 1) {
+                let .Some(now) = d.pairing.clone() else { return }
+                now.part = .Comparing
+                now.digits = news.text.clone()
+                now.qr = QrCode {}
+                now.said = ""
+                now.due = true
+                d.pairing = .Some(now)
+            }
+        }
+        "pair-direct" => if p.part is .Connecting { d.release_pairing() } else { d.lose_pairing() }
+        "pair-received" => if p.part is .Sending { p.part = .Done; p.due = true; d.ask(DialogOrder { act: "pair-stop", run: p.run, on: true }); d.pairing = .Some(p) } else { d.lose_pairing() }
+        "pair-offline" => if p.part is .Offline && p.code.is_empty() {
+            if news.text.is_empty() { d.lose_pairing(); return }
+            p.code = news.text.clone()
+            p.key = news.name.clone()
+            d.pairing = .Some(p)
+        }
+        "copied" => if p.part is .Offline {
+            p.said = if news.on { "Copied. Paste it into Join on the phone." } else { "Copy the selected code manually and paste it into Join on the phone." }
+            d.pairing = .Some(p)
+        }
+        _ => {}
+    }
+}
+
+priv fn PairPart.waits(p: PairPart) -> bool { p is .Waiting }
+
+priv fn devices_view(d: Dialogs, mut v: ui.View<Msg>) {
+    let .Some(p) = d.pairing.clone() else { return }
+    let title = match p.part {
+        .Choosing => "Link a device", .Waiting => "Scan with your phone", .Comparing => "Compare codes", .Connecting | .Sending => "Sending your profile"
+        .Done => "Profile transferred", .Lost => if p.expired { "Pairing expired" } else { "Couldn’t connect" }, .Offline | .Key => "Offline transfer"
+    }
+    let close: Option<str> = if p.part is .Choosing | .Done | .Lost | .Offline | .Key { .Some("${DIALOG}pair-cancel") } else { .None }
+    dialog_sheet(mut v, d.touch, "devices", title, close) { mut v, wide =>
+        match p.part {
+            .Choosing => {
+                dialog_say(mut v, "who", "${d.place.name_of(d.place.slot)} · ${d.place.title}", wide, .Strong)
+                dialog_say(mut v, "trust", "Only link a phone you trust. It can read and send messages as you. You can’t revoke this copy.", wide)
+                if p.onion || !d.place.introducing.by.is_empty() {
+                    dialog_button(mut v, d.touch, "live", "Link with one QR code", .Stamp, dialog_act("${DIALOG}pair-live"))
+                    dialog_say(mut v, "live-how", "Scan once in Arterial on your phone. Compare the codes on both screens, then approve ${if p.onion { "here" } else { "on both" }}. Both devices need to be online.", wide, .Small, .Soft)
+                    dialog_say(mut v, "live-route", if p.onion { "QR linking uses Tor on both devices." } else { d.place.introducing.device.clone() }, wide, .Small, .Soft)
+                }
+                dialog_button(mut v, d.touch, "offline", "Use offline transfer", .Plain, dialog_act("${DIALOG}pair-offline"))
+                dialog_say(mut v, "offline-how", "Use this if the devices can’t connect. Copy an encrypted code to your phone, then type a separate key. Never send the key with the code.", wide, .Small, .Soft)
+                dialog_say(mut v, "stays", "Earlier messages stay here. Use this device to manage rooms and members. Keep codes private.", wide, .Small, .Soft)
+            }
+            .Waiting => {
+                dialog_say(mut v, "scan", "On your phone, open Arterial and choose Join, then Scan QR Code. Scan below, then tap Connect to desktop.", wide)
+                qr(mut v, "picture", "Scan with Arterial on your phone", p.qr, wide)
+                dialog_state(mut v, "said", p.said, wide)
+                dialog_say(mut v, "after", "After scanning, you can hide this window. Keep this tab open and unlocked. We’ll ask you to approve here.", wide, .Small, .Soft)
+            }
+            .Comparing => {
+                dialog_say(mut v, "ask", "A device wants to link. Do the codes match?${if p.onion { "" } else { " ${d.place.introducing.approve}" }}", wide)
+                compare(mut v, "digits", "Code to compare", p.digits.split(" "), wide)
+                dialog_say(mut v, "every", "Check every group on your phone. If any differ or you didn’t scan the QR, cancel pairing.", wide)
+            }
+            .Connecting => dialog_state(mut v, "work", if p.said.is_empty() { "Waiting for the other person to agree…" } else { p.said.clone() }, wide)
+            .Sending => dialog_state(mut v, "work", "Waiting for your phone to confirm…", wide)
+            .Done => dialog_say(mut v, "done", "On your phone, choose how to unlock your profile and save it.", wide)
+            .Lost => dialog_problem(mut v, "lost", if p.why.is_empty() { "Open Link a device and scan a new QR code, or use offline transfer." } else { p.why.clone() }, wide)
+            .Offline => {
+                dialog_say(mut v, "paste", "Paste the encrypted code into Join on the phone. Then show the key and type it separately. This window closes in five minutes.", wide)
+                if p.code.is_empty() { dialog_state(mut v, "work", "Preparing the code…", wide) } else {
+                    shown_code(mut v, d.touch, "code", "Encrypted device code", p.code, wide)
+                    dialog_button(mut v, d.touch, "copy", "Copy encrypted code", .Stamp, dialog_act("${DIALOG}pair-copy"))
+                    dialog_button(mut v, d.touch, "key", "Show link key", .Plain, dialog_act("${DIALOG}pair-key"))
+                    dialog_state(mut v, "said", p.said, wide)
+                }
+            }
+            .Key => {
+                dialog_say(mut v, "type", "Enter this key on your phone, then close this window.", wide)
+                compare(mut v, "key", "Link key", p.key.split(" "), wide)
+            }
+        }
+        if p.open() && !(p.part is .Choosing) { dialog_say(mut v, "time", "${clock_text(d.pairing_left())} left", wide, .Small, .Soft) }
+        if p.part is .Waiting | .Comparing | .Connecting | .Sending {
+            // Escape hides a code that nobody scanned, and refuses anything later.
+            let away = if p.part is .Waiting { "${DIALOG}pair-hide" } else { "${DIALOG}pair-cancel" }
+            v.key(.Escape, ui.Mods {}, dialog_act(away))
+            if p.part is .Waiting { dialog_button(mut v, d.touch, "hide", "Wait in background", .Plain, dialog_act("${DIALOG}pair-hide")) }
+            dialog_button(mut v, d.touch, "cancel", "Cancel pairing", .Plain, dialog_act("${DIALOG}pair-cancel"))
+            if p.part is .Comparing { dialog_button(mut v, d.touch, "approve", "Codes match · Approve", .Stamp, dialog_act("${DIALOG}pair-approve")) }
+        }
+    }
+}

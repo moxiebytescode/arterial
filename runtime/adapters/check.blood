@@ -1,0 +1,81 @@
+/// The checker's entry for one definition in memory. The compiler itself reaches it through its store,
+/// which a browser does not have, and its fixture for this lives in a test file.
+namespace blood.check
+
+/// Checks `d`, bound as `name`, against `env`. `library` tells for each row of `env` whether it comes from the copy of `std`.
+/// Only a definition that itself comes from there is checked as `std`. Every other one is code of an ordinary package.
+/// Its types may take `most_type_rows` rows when they are written out in full.
+/// The rows are those that `closing` stands for. The checker can take more of them than the slots of `env` name.
+pub fn check_guest(d: blood.Draft, env: blood.Sigs, sig: blood.Sig, name: str, from_library: bool, library: Vec<bool>, most_type_rows: u64) -> (blood.Checked, Vec<u32>) fails { blood.Rejected, blood.Unsupported } {
+    let out = CheckOut {}
+    let open = d.open.len() != 0
+    let app = blood.PackageId.of_root("app")
+    let standard = blood.PackageId.of_root("std")
+    let (first, seen) = check_pending_with_sig(move d.clone(), move env.clone(), move CheckOpts {
+        subject: .None, own: sig.clone(), check_const_closed: false, mode: if open { CheckMode.FillAndCheck } else { CheckMode.Full }
+        home: name.clone(), path: if from_library { "std/library.blood" } else { "app.blood" }
+        trust: .Some(if from_library { .Std } else { .User })
+        own_pkg: .Some(if from_library { standard } else { app }), own_ns: .Some(if from_library { "std" } else { "" })
+        row_pkgs: [if l { standard } else { app } for l in library]
+        row_trusts: [if l { blood.PackageTrust.Std } else { blood.PackageTrust.User } for l in library]
+        row_ns: [Option<str>.Some(if l { "std" } else { "" }) for l in library]
+        most_type_rows
+    }, mut out)?
+    let (checked, sigs) = if open { seal_checked_owned(d.def, move out.filled ?? d.def.clone(), move first, move out.lookups, move seen)? } else { (move first, move seen) }
+    let rows = [sigs.slot[old.to_u64()] for old in checked.closing]
+    (move checked, rows)
+}
+
+/// How large `g` is with the closures in it: its operations, and the parts of its largest type when that is written out in full.
+/// A pair of a pair of a pair is a few rows here, but later stages write it out.
+pub fn guest_size(g: blood.cfg.Cfg) -> (u64, u64) {
+    let ops = g.ops.rows.len()
+    let most = 0u64
+    let parts: Vec<u64> = []
+    for n in g.types.nodes {
+        let kids: Vec<blood.TyId> = match n {
+            .Tuple { items } => items.clone()
+            .Named { args, .. } => args.clone()
+            .Slice { elem } | .Array { elem, .. } | .Buf { elem } | .View { elem } | .Mut { elem } => [elem]
+            .Fn { params, ret } | .Closure { params, ret, .. } => { let all = [p.ty for p in params]; all.push(ret); all }
+            _ => []
+        }
+        let sum = 1u64
+        for k in kids {
+            let i = blood.Ordinal.index(k)
+            // A part comes before the whole. A table in another order counts as too large.
+            sum = std.u64.saturating_add(sum, if i < parts.len() { parts[i] } else { std.u64.MAX })
+        }
+        most = std.num.max(most, sum)
+        parts.push(sum)
+    }
+    for c in g.closures.rows {
+        let (o, m) = guest_size(c.body)
+        ops += o
+        most = std.num.max(most, m)
+    }
+    (ops, most)
+}
+
+/// Writes the calls that the closures in `g` make to the function around them as calls to `slot`, which has to name that
+/// function. A closure becomes a function of its own, where "this function" would be the closure. `g` holds the closures inside closures too.
+/// Answers if there was any.
+pub fn guest_self_calls(mut g: blood.cfg.Cfg, slot: u16) -> bool {
+    let any = false
+    let closures = blood.Column.take_rows(mut g.closures)
+    for c in mut closures {
+        let ops = blood.Column.take_rows(mut c.body.ops)
+        for op in mut ops {
+            if op is .Call { callee, .. } && callee is .SelfRef {
+                let old = std.mem.replace<blood.cfg.Op>(mut op, blood.cfg.Op.Enter { arena: blood.Ordinal.of(0) })
+                if move old is .Call { dst, args, type_args, evidence, conventions, .. } {
+                    op = blood.cfg.Op.Call { dst, callee: blood.Callee.Slot { slot }, args, type_args, evidence, conventions }
+                    any = true
+                }
+            }
+        }
+        c.body.ops = blood.Column.from_rows(move ops)
+    }
+    g.closures = blood.Column.from_rows(move closures)
+    any
+}

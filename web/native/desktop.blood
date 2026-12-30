@@ -1,0 +1,508 @@
+/// The desktop around the panes: wallpaper, bar, communities, windows and dock. The loop holds a `Desk` and draws what lies
+/// over the windows, such as dialogs, after it.
+namespace arterial.native
+
+priv fn desk_act(name: str, arg: str) -> Msg { .Act { name: name.clone(), arg: arg.clone() } }
+
+/// A box of that size at that place in the one around it. Around it nothing is in the way of a press.
+priv fn desk_at(mut v: ui.View<Msg>, key: str, r: ui.Rect, style: ui.StyleId, body: |mut ui.View<Msg>| -> ()) {
+    if r.w <= 0.0 || r.h <= 0.0 { return }
+    v.col(key, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.stack("box", ui.Box { w: .Fixed { pt: r.w }, h: .Fixed { pt: r.h }, style }) { mut v => body(mut v) }
+    }
+}
+
+/// A button whose face the caller draws, told whether a pointer is on it. `label` is its name.
+priv fn desk_tap(mut v: ui.View<Msg>, key: str, label: str, flags: u8, ground: Option<arterial.native.look.Paint>, over: arterial.native.look.Paint, w: ui.Sizing, h: f32, move msg: Msg, body: |mut ui.View<Msg>, bool| -> ()) {
+    v.stack(key, ui.Box { w, h: .Fixed { pt: h } }) { mut v =>
+        let style = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0), corners: .Sharp, hover_bg: .Some(over.color())
+            bg: .Some(match ground { .Some(g) => g.color(), .None => ui.Color.clear() })
+        })
+        v.button_box("action", label, .Fill, .Fill, style, move msg)
+        if flags != 0 { v.describe(flags, "") }
+        let id = v.last_id()
+        let hovered = v.is_hovered(id)
+        v.stack("face", ui.Box { w: .Fill, h: .Fill }) { mut v => v.decorative(); body(mut v, hovered) }
+    }
+}
+
+/// Everything in the middle of a face.
+priv fn desk_middle(mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    v.col("middle", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => body(mut v) }
+}
+
+pub fn desktop(
+    d: Desktop, s: arterial.web.Shell, window: arterial.web.Window, facts: Facts, mut v: ui.View<Msg>,
+    inside: |mut ui.View<Msg>, arterial.web.Program, ui.Size| -> (),
+) {
+    let vp = v.vp()
+    let plan = d.plan
+    v.stack("desktop", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.memo2("wallpaper", vp.w, vp.h, wallpaper_of)
+        desk_at(mut v, "stage", plan.stage, ui.StyleId.none()) { mut v =>
+            let places = s.screen.placed(s.front.program())
+            // Under the windows, so that nothing somebody opened meanwhile is covered. A phone has room for one of them.
+            if !d.phone || places.is_empty() || !s.has_desk() { desk_waiting(d, s, mut v) }
+            if s.has_desk() { for p in places { desk_frame(d, s, p, mut v, inside) } }
+        }
+        desk_dock(d, s, mut v)
+        desk_seats(d, window, mut v)
+        desk_bar(d, s, facts, mut v)
+        if d.held.is_some() { v.key(.Escape, ui.Mods {}, desk_act("desk-drop", "back")) }
+    }
+}
+
+priv fn wallpaper_of(mut v: ui.View<Msg>, w: f32, h: f32) { v.stack("print", ui.Box { w: .Fill, h: .Fill }) { mut v => v.decorative(); wallpaper(mut v, w, h) } }
+
+// Windows
+
+priv const TITLE: f32 = 40.0
+priv const PHONE_TITLE: f32 = 48.0
+priv const RIM: f32 = 8.0
+
+fn desk_drawing_of(app: arterial.web.Program) -> arterial.native.look.Icon {
+    match app { .Chat => .Chat, .Directory => .Directory, .Files => .Files, .Pulse => .Pulse, .Settings => .Settings, .Apps => .Apps }
+}
+
+priv fn desk_frame(d: Desktop, s: arterial.web.Shell, p: arterial.web.Placed, mut v: ui.View<Msg>, inside: |mut ui.View<Msg>, arterial.web.Program, ui.Size| -> ()) {
+    let app = p.app
+    let label = app.label()
+    let front = s.front.program() == .Some(app)
+    let (w, h) = (p.at.w.to_f32(), p.at.h.to_f32())
+    // A phone in a conversation has the name of that conversation at the top, and no room for a second title.
+    let bare = d.phone && app is .Chat && s.peer.is_some()
+    let title: f32 = if bare { 0.0 } else if d.phone { PHONE_TITLE } else { TITLE }
+    let rim: f32 = if d.phone { 0.0 } else { RIM }
+    v.col("window-$label", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: p.at.x.to_f32(), top: p.at.y.to_f32(), right: 0.0, bottom: 0.0 } }) { mut v =>
+        let style = v.style(if d.phone { ui.Style { corners: .Sharp, bg: .Some(arterial.native.look.Paint.Panel.color()) } } else {
+            ui.Style { bg: .Some(arterial.native.look.Paint.Side.color()), fade_enter: s.desk.motion, ..arterial.native.look.raised() }
+        })
+        v.stack("frame", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style }) { mut v =>
+            desk_shield(mut v, front, desk_act("desk-front", label))
+            if !bare { desk_titlebar(d, s, p, front, w, title, mut v) }
+            let room = ui.Size { w: std.num.max<f32>(0.0, w - 2.0 * rim), h: std.num.max<f32>(0.0, h - title - rim) }
+            let clip = v.style(ui.Style { corners: .Sharp, bg: .Some(arterial.native.look.Paint.Panel.color()), clip_children: true })
+            desk_at(mut v, "inside", ui.Rect.new(rim, title, room.w, room.h), clip) { mut v => if s.opens(app) { inside(mut v, app, room) } else { desk_not_yet(s, app, room, mut v) } }
+            if !d.phone && !d.coarse && !p.wide { desk_edges(label, w, h, mut v) }
+        }
+    }
+}
+
+/// The lowest thing in a box that lies over others. Without it a press would go through to whatever lies behind.
+priv fn desk_shield(mut v: ui.View<Msg>, quiet: bool, move msg: Msg) {
+    v.rect("shield", ui.Box { w: .Fill, h: .Fill })
+    v.on_input { move e => match e.kind { .Down { button: _, clicks: _ } => if quiet { .Take } else { .Send(msg.clone()) }, _ => .Pass } }
+    v.decorative()
+}
+
+/// What a hand on a title bar or an edge says.
+priv fn desk_held(label: str, edge: str, e: ui.DragEvent) -> Option<Msg> {
+    .Some(match e.kind {
+        .Start => desk_act("desk-press", "$label $edge ${desk_spot(e.x, e.y)}")
+        .Move => desk_act("desk-drag", desk_spot(e.x, e.y))
+        .End => desk_act("desk-drop", "keep")
+        .Cancel => desk_act("desk-drop", "back")
+    })
+}
+
+priv fn desk_edges(label: str, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let c: f32 = 15.0
+    for (edge, r) in [
+        ("n", ui.Rect.new(c, 0.0, w - 2.0 * c, 6.0)), ("s", ui.Rect.new(c, h - 8.0, w - 2.0 * c, 8.0))
+        ("w", ui.Rect.new(0.0, c, 8.0, h - 2.0 * c)), ("e", ui.Rect.new(w - 8.0, c, 8.0, h - 2.0 * c))
+        ("nw", ui.Rect.new(0.0, 0.0, c, c)), ("ne", ui.Rect.new(w - c, 0.0, c, c))
+        ("sw", ui.Rect.new(0.0, h - c, c, c)), ("se", ui.Rect.new(w - c, h - c, c, c))
+    ] {
+        if r.w <= 0.0 || r.h <= 0.0 { continue }
+        v.col("edge-$edge", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.spacer("grip", .Fixed { pt: r.w }, .Fixed { pt: r.h })
+            v.on_drag({ e => desk_held(label, edge, e) })
+            v.decorative()
+        }
+    }
+}
+
+/// Windows and dismissible sheets use the same close target and hover treatment.
+fn desk_close(mut v: ui.View<Msg>, label: str, side: f32, front: bool, move msg: Msg) {
+    desk_tap(mut v, "close", label, 0, .None, .Stamp, .Fixed { pt: side }, side, move msg) { mut v, over =>
+        let ink: arterial.native.look.Paint = if over { .OnAccent } else if front { .Ink } else { .Soft }
+        desk_middle(mut v) { mut v => arterial.native.look.icon(mut v, "icon", .Close, 17.0, ink) }
+    }
+}
+
+priv fn desk_titlebar(d: Desktop, s: arterial.web.Shell, p: arterial.web.Placed, front: bool, w: f32, h: f32, mut v: ui.View<Msg>) {
+    let app = p.app
+    let label = app.label()
+    // Only the buttons of a window behind the others say whose they are.
+    let whose = if front { "" } else { " $label" }
+    let side: f32 = if d.phone { 44.0 } else { 34.0 }
+    v.row("title", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+        v.stack("handle", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if !d.phone {
+                let bare = v.style(ui.Style { font: ui.Font.sized(0.0, 0), corners: .Sharp, bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()) })
+                v.button_box("action", "$label window", .Fill, .Fill, bare, desk_act("desk-front", label))
+                v.on_drag({ e => desk_held(label, "move", e) })
+                for (key, name) in [(ui.KeyIn.Left, "ArrowLeft"), (ui.KeyIn.Right, "ArrowRight"), (ui.KeyIn.Up, "ArrowUp"), (ui.KeyIn.Down, "ArrowDown")] {
+                    v.on_key(key, ui.Mods {}, desk_act("desk-nudge", "$label $name move"))
+                    v.on_key(key, ui.Mods { shift: true }, desk_act("desk-nudge", "$label $name size"))
+                }
+                v.on_input { move e => match e.kind {
+                    .Down { button: _, clicks } => if clicks == 2 { .Send(desk_act("window", "resize $label")) } else { .Pass }
+                    .KeyUp { key } => if key is .Left | .Right | .Up | .Down { .Send(desk_act("desk-settle", "")) } else { .Pass }
+                    .Blur => .Send(desk_act("desk-settle", ""))
+                    _ => .Pass
+                } }
+            }
+            let dim = v.style(ui.Style { opacity: if front { 1.0 } else { 0.55 } })
+            v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 9.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.col("drawing", ui.Box { w: .Hug, h: .Hug, style: dim }) { mut v => arterial.native.look.icon(mut v, "icon", desk_drawing_of(app), 27.0, .Ink) }
+                arterial.native.look.words(mut v, "name", label.upper(), .Title, if front { .Ink } else { .Soft })
+                v.describe_heading()
+            }
+        }
+        let buttons: Vec<(str, str, arterial.native.look.Icon, str, str)> = [("help", "Help with $label", .Question, "help", label.clone())]
+        if !d.phone {
+            buttons.push(("minimize", "Minimize$whose", .Minimize, "window", "minimize $label"))
+            buttons.push(("resize", "${if p.wide { "Restore" } else { "Maximize" }}$whose", if p.wide { .Restore } else { .Resize }, "window", "resize $label"))
+        }
+        for (key, name, drawing, what, arg) in buttons {
+            desk_tap(mut v, key, name, 0, .None, .Hover, .Fixed { pt: side }, side, desk_act(what, arg)) { mut v, over =>
+                let ink: arterial.native.look.Paint = if front || over { .Ink } else { .Soft }
+                desk_middle(mut v) { mut v => arterial.native.look.icon(mut v, "icon", drawing, 17.0, ink) }
+            }
+        }
+        desk_close(mut v, "Close$whose", side, front, desk_act("window", "close $label"))
+    }
+}
+
+// The dock
+
+priv struct DeskLauncher { app: arterial.web.Program, name: str, arg: str, purpose: str }
+
+priv fn desk_launchers() -> Vec<DeskLauncher> {
+    [
+        DeskLauncher { app: .Chat, name: "show", arg: "chat", purpose: "Rooms and direct messages" }
+        DeskLauncher { app: .Directory, name: "show", arg: "directory", purpose: "Find people and list your profile" }
+        DeskLauncher { app: .Files, name: "dock", arg: "Files", purpose: "Organize and share files" }
+        DeskLauncher { app: .Apps, name: "dock", arg: "Apps", purpose: "Write and run small Blood apps" }
+        DeskLauncher { app: .Settings, name: "dock", arg: "Settings", purpose: "Animation, browser notifications, file limit and community key" }
+    ]
+}
+
+/// The mark under a launcher: long and red in front, short when open, a dot when minimized.
+fn desk_mark_of(front: bool, showing: arterial.web.Showing) -> (f32, arterial.native.look.Paint) {
+    if front { (34.0, .Stamp) } else { match showing { .Open => (14.0, .Soft), .Minimized => (5.0, .Soft), .Closed => (0.0, .Soft) } }
+}
+
+priv fn desk_dock(d: Desktop, s: arterial.web.Shell, mut v: ui.View<Msg>) {
+    let r = d.plan.dock
+    if r.h <= 0.0 { return }
+    let vp = v.vp()
+    let all = desk_launchers()
+    let (px, py): (f32, f32) = if d.phone { (0.0, 2.0) } else { (9.0, dock_pad(vp.h)) }
+    let home: f32 = if d.phone { 44.0 } else { 48.0 }
+    let each: f32 = if d.phone { (r.w - home) / 5.7 } else { std.num.min<f32>(78.0, std.num.max<f32>(48.0, vp.w * 0.12)) }
+    let after: f32 = if d.phone { 0.0 } else { 6.0 }
+    let wide = 2.0 * px + home + after + each * all.len().to_f32()
+    let box = if d.phone { r } else { ui.Rect.new(r.x + std.num.max<f32>(0.0, (r.w - wide) / 2.0), r.y, wide, r.h - DOCK_GAP) }
+    let high = box.h - 2.0 * py
+    let icon = d.plan.icon
+    let style = v.style(if d.phone { ui.Style { corners: .Sharp, bg: .Some(arterial.native.look.Paint.Page.color()) } } else { ui.Style { bg: .Some(arterial.native.look.Paint.Page.color()), shadow_blur: 0.0, shadow_alpha: 0.0, ..arterial.native.look.raised() } })
+    let tip: Option<(str, f32)> = .None
+    desk_at(mut v, "dock", box, style) { mut v =>
+        if d.phone { let line = v.style(ui.Style { bg: .Some(arterial.native.look.Paint.Line.color()) }); v.rect("rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line }) }
+        v.row("launchers", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(px, py) }) { mut v =>
+            desk_tap(mut v, "home", "Show desktop", 0, .None, .Panel, .Fixed { pt: home }, high, desk_act("home", "")) { mut v, _over =>
+                desk_middle(mut v) { mut v => arterial.native.look.icon(mut v, "icon", .Home, if d.phone { 27.0 } else { std.num.min<f32>(36.0, icon) }, .Ink) }
+            }
+            if after > 0.0 { v.spacer("after", .Fixed { pt: after }, .Fixed { pt: 1.0 }) }
+            for i in 0..all.len() {
+                let l = all[i]
+                let label = l.app.label()
+                // A phone gives the two long names more room, as the other page does. The shares add up to 5.7.
+                let mine = if d.phone && l.app is .Directory | .Settings { each * 1.35 } else { each }
+                let front = s.front.program() == .Some(l.app)
+                let showing = s.screen.showing(l.app)
+                let waiting: u64 = if l.app is .Chat { s.waiting() } else { 0 }
+                let state = if front { "" } else { match showing { .Closed => "", .Open => ", open", .Minimized => ", minimized" } }
+                let unread = if waiting == 0 { "" } else { ", $waiting unread" }
+                desk_tap(mut v, "nav-$label", "$label$unread$state", desk_choice(front), if front { .Some(.Hover) } else { .None }, .Panel, .Fixed { pt: mine }, high, desk_act(l.name, l.arg)) { mut v, over =>
+                    if over && !d.phone { tip = .Some((l.purpose.clone(), box.x + px + home + after + each * (i.to_f32() + 0.5))) }
+                    let lift = v.spring("lift", if over && s.desk.motion && !d.phone { 4.0 } else { 0.0 }, motion.SETTLE)
+                    v.col("drawing", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: 4.0 - lift, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        arterial.native.look.icon(mut v, "icon", desk_drawing_of(l.app), icon, .Ink)
+                    }
+                    let (long, ink) = desk_mark_of(front, showing)
+                    v.col("under", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End }) { mut v =>
+                        arterial.native.look.words(mut v, "name", arterial.native.look.fitted(label, .Tiny, if d.phone { mine } else { mine - 4.0 }), .Tiny, if front { .Ink } else { .Soft })
+                        let paint = v.style(ui.Style { bg: .Some(if long > 0.0 { ink.color() } else { ui.Color.clear() }) })
+                        v.rect("mark", ui.Box { w: .Fixed { pt: std.num.max<f32>(long, 1.0) }, h: .Fixed { pt: 3.0 }, style: paint })
+                    }
+                    if waiting > 0 {
+                        v.row("unread", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v => arterial.native.look.badge(mut v, "badge", desk_counted(waiting)) }
+                    }
+                }
+            }
+        }
+    }
+    if tip is .Some((text, x)) {
+        let wide = arterial.native.look.Type.Small.width(text) + 20.0
+        let left = std.num.max<f32>(4.0, std.num.min<f32>(x - wide / 2.0, vp.w - wide - 4.0))
+        // It lies right over the dock, where the shadow of a window would darken the drawings.
+        let style = v.style(ui.Style { shadow_blur: 0.0, shadow_dy: 0.0, shadow_alpha: 0.0, ..arterial.native.look.raised() })
+        desk_at(mut v, "tip", ui.Rect.new(left, box.y - 36.0, wide, 30.0), style) { mut v =>
+            v.decorative()
+            desk_middle(mut v) { mut v => arterial.native.look.words(mut v, "purpose", text, .Small, .Ink) }
+        }
+    }
+}
+
+fn desk_counted(n: u64) -> str { if n > 99 { "99+" } else { "$n" } }
+
+// The bar
+
+/// Said by each button that is one of several, chosen or not. Browsers ignore `ui.SELECTED` alone.
+priv fn desk_choice(chosen: bool) -> u8 { ui.SELECTABLE | (if chosen { ui.SELECTED } else { 0 }) }
+
+/// Said by a button that opens something, also while that is closed. Help is a dialog, so its button says nothing.
+priv fn desk_opens(open: bool) -> u8 { arterial.native.look.EXPANDABLE | (if open { ui.EXPANDED } else { 0 }) }
+
+/// A button of the bar, with a count at its corner.
+priv fn desk_signal(d: Desktop, mut v: ui.View<Msg>, key: str, label: str, name: arterial.native.look.Icon, count: str, flags: u8, w: f32, move msg: Msg) {
+    let h: f32 = if d.phone { 44.0 } else { 34.0 }
+    desk_tap(mut v, key, label, flags, .None, .Hover, .Fixed { pt: w }, h, move msg) { mut v, _over =>
+        desk_middle(mut v) { mut v => arterial.native.look.icon(mut v, "icon", name, 24.0, .Ink) }
+        if count != "" { v.row("count", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v => arterial.native.look.badge(mut v, "badge", count) } }
+    }
+}
+
+/// The heart of the bar opens Pulse, and puts it away again. Before joining it has only help to offer.
+fn desk_heartbeat(s: arterial.web.Shell, c: arterial.Client) -> (str, arterial.native.look.Icon, Msg) {
+    let queued = s.queued()
+    let waits = if queued == 0 { "" } else { ", $queued queued" }
+    let said = arterial.web.link_text(c.link).1
+    let name: arterial.native.look.Icon = match c.link { .Online => .Online, .Connecting => .Connecting, _ => .Offline }
+    if !c.joined { return ("$said$waits", name, desk_act("help", "Connection")) }
+    ("$said$waits. Pulse", name, if s.front.program() == .Some(.Pulse) { desk_act("window", "minimize") } else { desk_act("dock", "Pulse") })
+}
+
+/// Smaller than the stamps beside it, because it stands with words.
+priv const ONION: f32 = 18.0
+priv fn desk_onion_gap(d: Desktop) -> f32 { if d.phone { 3.0 } else { 6.0 } }
+
+/// What stands beside the onion, and the name of its button. The name begins with the words on the screen, as somebody who
+/// speaks to their device says them, and goes on with the full ones.
+fn desk_onion_words(o: arterial.web.OnionWords, phone: bool) -> (str, str) {
+    let short = match o.count { "" => o.label.clone(), "0" => "Only you", "1" => "1 peer", n => "$n peers" }
+    let name = if o.title.starts_with(short) { "Tor: ${o.title}" } else { "Tor: $short. ${o.title}" }
+    (if phone { o.count.clone() } else { short }, name)
+}
+
+/// The onion of a community on Tor, and who is here. It is as high as the other buttons, and shows its ground when a
+/// pointer is on it or its panel is open.
+priv fn desk_onion_button(d: Desktop, o: arterial.web.OnionWords, mut v: ui.View<Msg>, w: f32) {
+    let icon: arterial.native.look.Icon = match o.icon { "connected" => .Tor, "connecting" => .TorWait, _ => .TorOff }
+    let (words, name) = desk_onion_words(o, d.phone)
+    let open = d.over is .Tor
+    desk_tap(mut v, "tor", name, desk_opens(open), if open { .Some(.Hover) } else { .None }, .Hover, .Fixed { pt: w }, if d.phone { 44.0 } else { 34.0 }, desk_act("tor", "")) { mut v, over =>
+        v.row("said", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: desk_onion_gap(d) }) { mut v =>
+            arterial.native.look.icon(mut v, "icon", icon, ONION, .Ink)
+            if words != "" { arterial.native.look.words(mut v, "words", words, .Small, if over || open { .Ink } else { .Soft }) }
+        }
+    }
+}
+
+priv fn desk_bar(d: Desktop, s: arterial.web.Shell, facts: Facts, mut v: ui.View<Msg>) {
+    let r = d.plan.bar
+    let .Some(c) = s.client else { return }
+    if r.h <= 0.0 { return }
+    let small = r.w <= 420.0
+    let tight = r.w <= 950.0
+    let pad: f32 = if d.phone { 6.0 } else if tight { 10.0 } else { 16.0 }
+    let gap: f32 = if d.phone { 0.0 } else { 6.0 }
+    let each: f32 = if small { 36.0 } else if d.phone { 40.0 } else { 34.0 }
+    let fresh = s.fresh_alerts() + facts.update_count
+    let queued = s.queued()
+    let chip: f32 = if facts.onion is .Some(o) { std.num.max<f32>(each, ONION + desk_onion_gap(d) + (if d.phone { 6.0 } else { 16.0 }) + arterial.native.look.Type.Small.width(desk_onion_words(o, d.phone).0)) } else { 0.0 }
+    let time: f32 = if tight || facts.clock == "" { 0.0 } else { arterial.native.look.Type.Small.width(facts.clock) + 12.0 }
+    let brand: f32 = if small { 0.0 } else if d.phone { 34.0 } else { 36.0 + arterial.native.look.Type.Brand.width("ARTERIAL") + 12.0 }
+    let buttons: f32 = if c.joined { 6.0 } else { 5.0 }
+    let room = r.w - 2.0 * pad - brand - chip - time - buttons * each - 10.0 * gap
+    let page = v.style(ui.Style { corners: .Sharp, bg: .Some(arterial.native.look.Paint.Page.color()) })
+    desk_at(mut v, "bar", r, page) { mut v =>
+        v.col("rule", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v => let line = v.style(ui.Style { bg: .Some(arterial.native.look.Paint.Line.color()) }); v.rect("line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line }) }
+        v.row("parts", ui.Box { w: .Fill, h: .Fill, align: .Center, gap, pad: ui.Insets.xy(pad, 0.0) }) { mut v =>
+            if !small {
+                v.row("brand", ui.Box { w: .Fixed { pt: brand }, h: .Fill, align: .Center, gap: 9.0 }) { mut v =>
+                    arterial.native.look.icon(mut v, "mark", .Mark, if d.phone { 22.0 } else { 27.0 }, .Ink)
+                    if !d.phone { arterial.native.look.words(mut v, "name", "ARTERIAL", .Brand, .Ink) }
+                }
+            }
+            let named = "${c.invite.workspace_name}${s.mark}"
+            arterial.native.look.words(mut v, "community", arterial.native.look.fitted(named, .Small, std.num.max<f32>(room, 0.0)), .Small, .Soft)
+            v.space()
+            let (said, name, msg) = desk_heartbeat(s, c)
+            desk_signal(d, mut v, "connection", said, name, if queued > 0 && name is .Offline { desk_counted(queued) } else { "" }, if c.joined { desk_opens(s.front.program() == .Some(.Pulse)) } else { 0 }, each, move msg)
+            if facts.onion is .Some(o) { desk_onion_button(d, o, mut v, chip) }
+            desk_signal(d, mut v, "links", "Connections", .Peers, "", 0, each, desk_act("dialog-links", ""))
+            desk_signal(d, mut v, "lock", "Lock", .Padlock, "", 0, each, desk_act("lock", ""))
+            if time > 0.0 { v.row("clock", ui.Box { w: .Fixed { pt: time }, h: .Fill, align: .Center, justify: .Center }) { mut v => arterial.native.look.words(mut v, "time", facts.clock, .Small, .Soft) } }
+            desk_signal(d, mut v, "help", "Help", .Question, "", 0, each, desk_act("help", "Desktop"))
+            if c.joined { desk_signal(d, mut v, "bell", if fresh == 0 { "Notifications" } else { "Notifications, $fresh new" }, .Bell, if fresh == 0 { "" } else { desk_counted(fresh) }, desk_opens(d.over is .Alerts), each, desk_act("alerts", "")) }
+            desk_signal(d, mut v, "me", "Your profile", .User, "", desk_opens(d.over is .Menu), each, desk_act("desk-menu", ""))
+        }
+    }
+}
+
+// Over the windows
+
+/// The menu, the alerts, the Tor panel or Help, over everything `desktop` drew. A press beside it closes it and does nothing else. It
+/// needs no profile. `inside` draws the contents, no larger than the size it gets.
+pub fn desktop_over(d: Desktop, mut v: ui.View<Msg>, inside: |mut ui.View<Msg>, Over, ui.Size| -> ()) {
+    if d.over is .Nothing { return }
+    let r = d.over_place()
+    // Help dims everything. The browser draws the text in fields above the canvas, except where a layer of dialogs covers it,
+    // so without `overlay` that text would vanish and not dim.
+    let ground = if d.over is .Help(_) { ui.Style { corners: .Sharp, overlay: true, blocks_input: true, bg: .Some(ui.Color.from_rgb(0, 0.73)) } } else { ui.Style { corners: .Sharp } }
+    let veil = v.style(ground)
+    v.stack("over", ui.Box { w: .Fill, h: .Fill, style: veil }) { mut v =>
+        v.stack("beside", ui.Box { w: .Fill, h: .Fill }) { mut v => desk_shield(mut v, false, desk_act("desk-over", "")) }
+        v.key(.Escape, ui.Mods {}, desk_act("desk-over", ""))
+        v.col("place", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: r.x, top: r.y, right: 0.0, bottom: 0.0 } }) { mut v => inside(mut v, d.over, ui.Size { w: r.w, h: r.h }) }
+    }
+}
+
+/// Under the bar, over everything but Help, for notices as high as they need.
+pub fn desktop_notice(d: Desktop, mut v: ui.View<Msg>, inside: |mut ui.View<Msg>, ui.Size| -> ()) {
+    // It would lie over Help, where nothing but Help can be pressed. It waits until that closes.
+    if d.over is .Help(_) { return }
+    let top: f32 = if d.phone { 56.0 } else { 62.0 }
+    v.col("notice", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 } }) { mut v =>
+        inside(mut v, ui.Size { w: std.num.min<f32>(560.0, d.vp.w * 0.92), h: std.num.max<f32>(0.0, d.vp.h - top) })
+    }
+}
+
+// Before joining
+
+/// What stands on the desktop until then: a title, what to do, and whether to offer pairing and help.
+fn desk_waiting_words(c: arterial.Client) -> Option<(str, str, bool, bool)> {
+    if c.joined { return .None }
+    let onion = c.invite.policy is .TorOnly
+    .Some(match c.link {
+        .Removed => ("You no longer have access", "This community no longer accepts your profile. Messages you already have stay on this device.", false, false)
+        .NoRoute => ("This community needs Tor", "It only allows Tor connections, and this tab can’t make one. Nothing was sent.", false, false)
+        .Offline => ("Waiting for a connection", if onion { "Your profile is saved. Keep this tab open while it retries." } else { "Your profile is saved. Keep another member online. On separate devices, both people need to pair." }, !onion, true)
+        .Connecting | .Online => ("Connecting to your community", "Waiting for another member’s tab.", false, false)
+    })
+}
+
+/// The words, and the ways out. `first` says what an app will hold.
+priv fn desk_waiting_body(c: arterial.Client, first: str, line: f32, mut v: ui.View<Msg>) {
+    let .Some((title, words, pair, help)) = desk_waiting_words(c) else { return }
+    arterial.native.look.heading(mut v, "title", title, .Heading, .Ink, line)
+    arterial.native.look.para(mut v, "words", words, .Body, .Soft, line)
+    if first != "" { arterial.native.look.para(mut v, "first", first, .Body, .Ink, line) }
+    if pair || help {
+        v.col("ways", ui.Box { w: .Fixed { pt: line }, h: .Hug, align: .Center, gap: arterial.native.look.TOOLS, pad: ui.Insets { left: 0.0, top: 16.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            if pair { arterial.native.look.button(mut v, "pair", "Pair devices", arterial.native.look.Press {}, desk_act("dialog-devices", "")) }
+            if help { arterial.native.look.button(mut v, "how", "How to connect", arterial.native.look.Press {}, desk_act("help", "Connection")) }
+        }
+    }
+}
+
+/// The inside of an app that needs the community.
+priv fn desk_not_yet(s: arterial.web.Shell, app: arterial.web.Program, room: ui.Size, mut v: ui.View<Msg>) {
+    let .Some(c) = s.client else { return }
+    let line = std.num.max<f32>(120.0, std.num.min<f32>(408.0, room.w - 40.0))
+    let side = std.num.max<f32>(0.0, (room.w - line) / 2.0)
+    let first = match app {
+        .Chat => "Your rooms and messages open here once you’re connected."
+        .Directory => "The people of this community show here once you’re connected."
+        .Files => "Your files open here once you’re connected."
+        _ => "This opens once you’re connected."
+    }
+    v.scroll("not-yet", ui.Box { w: .Fixed { pt: room.w }, h: .Fixed { pt: room.h }, gap: 8.0, pad: ui.Insets.xy(side, 28.0) }) { mut v => desk_waiting_body(c, first, line, mut v) }
+}
+
+priv fn desk_waiting(d: Desktop, s: arterial.web.Shell, mut v: ui.View<Msg>) {
+    let .Some(c) = s.client else { return }
+    if c.joined { return }
+    let (room, edge) = (d.plan.stage, if d.phone { 20.0f32 } else { 36.0f32 })
+    let wide = if d.phone { room.w } else { std.num.min<f32>(480.0, room.w - 24.0) }
+    let line = wide - 2.0 * edge
+    let box = ui.Box { w: .Fixed { pt: wide }, h: if d.phone { .Fill } else { .Hug }, max_h: if d.phone { room.h } else { std.num.max<f32>(0.0, room.h - 20.0) }, gap: 8.0, pad: ui.Insets.all(edge) }
+    box.style = v.style(if d.phone { ui.Style { corners: .Sharp, bg: .Some(arterial.native.look.Paint.Panel.color()) } } else { ui.Style { bg: .Some(arterial.native.look.Paint.Panel.color()), ..arterial.native.look.raised() } })
+    v.col("waiting", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        v.scroll("panel", box) { mut v => desk_waiting_body(c, "", line, mut v) }
+    }
+}
+
+// Communities
+
+priv fn desk_seats(d: Desktop, window: arterial.web.Window, mut v: ui.View<Msg>) {
+    let r = d.plan.seats
+    let style = v.style(ui.Style { corners: .Sharp, bg: .Some(arterial.native.look.Paint.Side.color()) })
+    let clip = v.style(ui.Style { corners: .Sharp, clip_children: true })
+    desk_at(mut v, "communities", r, style) { mut v =>
+        if d.phone {
+            // The surface scrolls up and down only. A row that is too narrow for what it holds, and holds it at its
+            // end, reaches over its beginning by what is missing.
+            let all: f32 = if d.spans.is_empty() { 0.0 } else { let l = d.spans[d.spans.len() - 1]; l.x + l.w }
+            v.row("whole", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.stack("view", ui.Box { w: .Fixed { pt: std.num.max<f32>(0.0, r.w - LIST_ADD) }, h: .Fill, style: clip }) { mut v =>
+                    v.row("list", ui.Box { w: .Fixed { pt: std.num.max<f32>(0.0, all - d.along) }, h: .Fill, justify: .End }) { mut v =>
+                        v.spacer("edge", .Fixed { pt: LIST_EDGE }, .Fixed { pt: 1.0 })
+                        for i in 0..std.num.min<u64>(window.seats.len(), d.spans.len()) { desk_seat(window, window.seats[i], true, d.spans[i].w, mut v) }
+                    }
+                }
+                v.col("end", ui.Box { w: .Fixed { pt: LIST_ADD }, h: .Fill, align: .Center, justify: .Center }) { mut v => desk_add(true, mut v) }
+            }
+        } else {
+            v.scroll("list", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                for c in window.seats { desk_seat(window, c, false, r.w, mut v) }
+                desk_add(false, mut v)
+            }
+        }
+    }
+}
+
+priv fn desk_add(phone: bool, mut v: ui.View<Msg>) {
+    arterial.native.look.button(mut v, "add", "+ Add", arterial.native.look.Press { role: .Link, spoken: "Add a community", small: phone }, desk_act("dialog-add", ""))
+}
+
+/// What a finger on a community of a phone's list says.
+priv fn desk_finger(id: u64, e: ui.DragEvent) -> Option<Msg> {
+    .Some(desk_act("desk-finger", match e.kind { .Start => "down", .Move => "move ${(e.x - e.start_x).to_i64()}", .End => "up $id", .Cancel => "gone" }))
+}
+
+priv fn desk_seat(window: arterial.web.Window, c: arterial.web.Seat, phone: bool, wide: f32, mut v: ui.View<Msg>) {
+    let front = c.id == window.front
+    let mark = window.mark(c.id)
+    let unread = if c.unread == 0 { "" } else { ", ${c.unread} unread" }
+    let (name, below) = desk_seat_words(c, mark, (if phone { 176.0 } else { wide - 24.0 }) - desk_seat_badge(c))
+    v.stack("community-${c.id}", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: if phone { 44.0 } else { 52.0 } } }) { mut v =>
+        let style = v.style(ui.Style { font: ui.Font.sized(0.0, 0), corners: .Sharp, hover_bg: .Some(arterial.native.look.Paint.Hover.color()), bg: .Some(if front { arterial.native.look.Paint.Hover.color() } else { ui.Color.clear() }) })
+        v.button_box("action", "${c.name} as ${c.me}$mark$unread", .Fill, .Fill, style, desk_act("community", "${c.id}"))
+        if phone {
+            v.on_drag({ e => desk_finger(c.id, e) })
+            v.on_input { move e => match e.kind { .Wheel { dx, dy, precise: _ } => .Send(desk_act("desk-along", "${(if dx != 0.0 { dx } else { dy }).to_i64()}")), _ => .Pass } }
+        }
+        v.describe(desk_choice(front), "")
+        v.row("face", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            v.decorative()
+            v.col("who", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                arterial.native.look.words(mut v, "name", name, .Strong, .Ink)
+                arterial.native.look.words(mut v, "me", below, .Tiny, .Soft)
+            }
+            if c.unread > 0 { arterial.native.look.badge(mut v, "badge", desk_counted(c.unread)) }
+        }
+        if front {
+            let red = v.style(ui.Style { bg: .Some(arterial.native.look.Paint.Stamp.color()) })
+            v.col("rule", ui.Box { w: .Fill, h: .Fill, justify: if phone { .End } else { .Start } }) { mut v =>
+                v.decorative()
+                v.rect("ink", ui.Box { w: if phone { .Fill } else { .Fixed { pt: 3.0 } }, h: if phone { .Fixed { pt: 3.0 } } else { .Fill }, style: red })
+            }
+        }
+    }
+}

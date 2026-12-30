@@ -1,0 +1,49 @@
+#!/bin/sh
+# Each copy of gate.js has one fault, and the tests must fail on it.
+set -eu
+here=$(dirname "$0"); all=$(mktemp -d); trap 'rm -r "$all"' EXIT
+n=0
+fault() {
+  n=$((n+1))
+  one "$n" "$@" &
+  if [ $((n % 4)) = 0 ]; then wait; fi
+}
+one() {
+  out=$all/$1; mkdir "$out"; shift
+  python3 -c 'import sys;s=open(sys.argv[1]).read();assert s.count(sys.argv[3])==1,sys.argv[3];open(sys.argv[2],"w").write(s.replace(sys.argv[3],sys.argv[4]))' "$here/gate.js" "$out/gate.js" "$2" "$3"
+  if GATE="$out/gate.js" node --test "$here/gate_test.js" >"$out/log" 2>&1; then echo "NOT CAUGHT: $1"; exit; fi
+  echo "caught: $1"; touch "$out/caught"
+}
+fault "the page agrees for the person" "      Shown() { if (!told && !answer.over()) meeting.shown(); }," "      Shown() { meeting.shown(); acts.Agree(); },"
+fault "the page agrees when the link opens" "    step(0);
+  }" "    meeting?.agree(); step(0);
+  }"
+fault "nobody hears that the words are shown" "      Shown() { if (!told && !answer.over()) meeting.shown(); }," "      Shown() {},"
+fault "words shown to nobody" "if (!told && !answer.over()) meeting.shown();" "meeting.shown();"
+fault "a talk that outlives Cancel" "    talk?.leave();" ""
+fault "a talk that nobody waits for" "step(!told && answer.over() ? 13 : 0)" "step(0)"
+fault "the reason is lost" "typeof why === \"string\" ? why : \"\"" "\"\""
+fault "an error of the browser is shown" "typeof why === \"string\" ? why : \"\"" "String(why)"
+fault "progress before the person agreed" "if (!agreed || words === state) return;" "if (words === state) return;"
+fault "an address without its seal" "if (over() || !call(\"app_guest_cover\"" "if (over() || call(\"app_guest_cover\""
+fault "the Tor client goes with the talk" "        tor.kept = true;" ""
+fault "a Tor client that nobody ends" "      tor.client.end();" ""
+fault "a guest who leaves without hanging up" "if (line) tor.client.close(line);" ""
+fault "a key prompt after the press" "asked = entry.key === \"No\" ? null : askKey(make);" "asked = entry.key === \"No\" ? null : Promise.resolve().then(() => askKey(make));"
+fault "a profile for whoever left" "        if (answer.over()) return;
+        try {" "        try {"
+fault "an invite that stays in the address" "    history.replaceState(null,\"\",location.href.split(\"#\")[0]);" ""
+fault "an invite that is taken only once the gate asks" "  invite = takeInvite();" "  addEventListener(\"late\",() => { invite = takeInvite(); });"
+fault "an invite that is given twice" "    invite = \"\";" ""
+fault "a page that stops without a word about the invite" "owed ? words +" "false ? words +"
+fault "a word about an invite that did its work" "          owed = false;" ""
+fault "a word about an invite that the person dropped" "forget(); owed = false; answer();" "forget(); answer();"
+fault "a new link that counts as dropped with the old" "      nativePasted(found);
+      // The gate just dropped the invite before this one.
+      owed = true;" "      owed = true;
+      nativePasted(found);"
+fault "a link that comes before the gate and is lost" "    if (!started) invite = found;
+    else if" "    if"
+fault "the native camera stays on when the page hides" "stopScanOnHide?.(); forget();" "forget();"
+wait
+[ "$(ls "$all"/*/caught | wc -l)" = "$n" ]

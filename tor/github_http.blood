@@ -1,0 +1,116 @@
+/// A single HTTP/1.1 response. No decompression, connection reuse, EOF-delimited
+/// bodies or redirects. The caller can use the status to choose a new tagged GET.
+namespace tor
+
+pub enum GithubResult { Waiting, Done { status: u32, bytes: Vec<u8> }, Failed }
+
+@derive(Copy, Eq)
+enum GithubPart { Status, Headers, Fixed, Size, Chunk, Separator, Last, Complete }
+
+struct GithubReply {
+    most: u64
+    part: GithubPart = .Status
+    status: u32 = 0
+    line: Vec<u8> = []
+    overhead: u64 = 0
+    left: u64 = 0
+    length: bool = false
+    chunked: bool = false
+    body: Vec<u8> = []
+}
+
+fn github_number(value: str, radix: u8) -> Option<u64> requires radix >= 2 && radix <= 36 {
+    let at = 0u64
+    let result: Option<u64> = try std.bytes.parse_u64(value, radix, mut at)
+    if at == 0 || at != value.len() { return .None }
+    result
+}
+
+fn GithubReply.header(mut r: GithubReply, line: str) -> bool {
+    if line == "" {
+        if r.status != 200 { r.part = .Complete; return true }
+        if r.chunked { r.part = .Size; return true }
+        if !r.length { return false }
+        r.part = if r.left == 0 { .Complete } else { .Fixed }
+        return true
+    }
+    let .Ok(at) = try line.find(":") else { return false }
+    if at == 0 { return false }
+    for i in 0..at {
+        let b = line.byte(i)
+        if !(b == 45 || (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)) { return false }
+    }
+    let name = line[0..at].lower()
+    let value = line[at+1..].trim()
+    if name == "content-length" {
+        if r.length || r.chunked { return false }
+        let .Some(n) = github_number(value, 10) else { return false }
+        if r.status == 200 && n > r.most { return false }
+        r.length = true
+        r.left = n
+    }
+    if name == "transfer-encoding" {
+        if r.length || r.chunked || value.lower() != "chunked" { return false }
+        r.chunked = true
+    }
+    if name == "content-encoding" && value.lower() != "identity" { return false }
+    true
+}
+
+fn GithubReply.finish_line(mut r: GithubReply, line: str) -> bool {
+    match r.part {
+        .Status => {
+            if !line.starts_with("HTTP/1.1 ") || line.len() < 13 || line.byte(12) != 32 { return false }
+            let .Some(code) = github_number(line[9..12], 10) else { return false }
+            if code < 200 || code > 599 || (code > 200 && code < 300) { return false }
+            r.status = code.to_u32()
+            r.part = .Headers
+        }
+        .Headers => return r.header(line)
+        .Size => {
+            let .Some(n) = github_number(line, 16) else { return false }
+            if n > r.most - r.body.len() { return false }
+            r.left = n
+            r.part = if n == 0 { .Last } else { .Chunk }
+        }
+        .Separator | .Last => {
+            if line != "" { return false }
+            r.part = if r.part == .Last { .Complete } else { .Size }
+        }
+        _ => return false
+    }
+    true
+}
+
+fn GithubReply.feed(mut r: GithubReply, bytes: [u8]) -> GithubResult {
+    let i = 0u64
+    while i < bytes.len {
+        if r.part is .Fixed | .Chunk {
+            let n = std.num.min(r.left, bytes.len - i)
+            r.body.push_bytes(bytes[i..i+n])
+            i += n
+            r.left -= n
+            if r.left == 0 { r.part = if r.part == .Fixed { .Complete } else { .Separator } }
+        } else {
+            r.overhead += 1
+            if r.overhead > 32768 { return .Failed }
+            let b = bytes[i]
+            i += 1
+            if b == 10 {
+                let n = r.line.len()
+                if n == 0 || r.line[n-1] != 13 { return .Failed }
+                let line = std.text.from_utf8_lossy(r.line[0..n-1])
+                r.line.clear()
+                if !r.finish_line(line) { return .Failed }
+            } else {
+                if (b < 32 && b != 13 && b != 9) || b >= 127 || (r.line.len() > 0 && r.line[r.line.len()-1] == 13) { return .Failed }
+                r.line.push(b)
+            }
+        }
+        if r.part == .Complete {
+            if r.status == 200 && i != bytes.len { return .Failed }
+            return .Done { status: r.status, bytes: std.mem.take(mut r.body) }
+        }
+    }
+    .Waiting
+}

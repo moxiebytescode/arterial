@@ -1,0 +1,125 @@
+/// What lies over the gate and when the desktop may come, said without looking at `GateRoom`. Each step is a message of the
+/// drawn page or an answer of the page's own part, and also one that no longer fits.
+namespace arterial.native
+
+/// `back` is what gets the keyboard next, and `asked` what the page has to do.
+@derive(Eq, Hash, Show)
+priv struct RoomSeen { place: str, help: str, back: str, asked: str }
+
+@derive(Copy)
+priv struct RoomRule {}
+
+impl verify.Named<str> for RoomRule { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<RoomSeen, str> for RoomRule {
+    fn init(_m: Self, mut out: Vec<RoomSeen>) { out.push(RoomSeen { place: "loading", help: "", back: "", asked: "" }) }
+    fn actions(_m: Self, _s: RoomSeen, mut out: Vec<str>) { for a in ["ready", "Privacy", "topic", "close", "beside", "stray", "enter", "opened", "retry", "tor up"] { out.push(a.clone()) } }
+    fn step(_m: Self, s: RoomSeen, a: str) -> Option<RoomSeen> {
+        let n = RoomSeen { place: s.place.clone(), help: s.help.clone(), back: "", asked: "" }
+        match a {
+            // What no longer fits changes nothing: a late press, or an answer that comes twice.
+            "ready" => if s.place == "loading" { n.place = "form" }
+            // The form does not listen while something covers it.
+            "Privacy" => if s.place == "form" { n.help = "Privacy" }
+            "topic" => if s.help == "" { return .None } else { n.help = "Invites" }
+            "close" | "beside" => if s.help != "" { n.help = ""; n.back = "Privacy" }
+            // The desktop has other messages. None of them means anything here.
+            "stray" => {}
+            "enter" => if s.place == "form" { n.place = "busy"; n.asked = "enter" }
+            "opened" => if s.place == "busy" { n.place = "tor" }
+            "retry" => if s.place == "tor" { n.asked = "retry" }
+            "tor up" => if s.place == "tor" { n.place = "done" }
+            _ => {}
+        }
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum RoomSlip { Nothing, ForgetsTheGate, HelpLeavesTheLoop, OpensAlerts }
+
+priv struct RoomCheck { room: GateRoom, slip: RoomSlip, back: str, asked: str }
+
+impl verify.Sut<RoomSeen, str> for RoomCheck {
+    fn reset(mut t: Self) { t.room = GateRoom.new(7); let _ = t.room.take_order(); t.back = ""; t.asked = "" }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        // A topic is a button of Help.
+        if a == "topic" && t.room.desk.over is .Nothing { fail verify.Refused {} }
+        t.back = ""
+        t.asked = ""
+        match a {
+            "ready" => {
+                t.room.tell(.Ready(GateFacts { tor: .Some(.Private) }))
+                t.room.gate.community.set("The Lab")
+                t.room.gate.name.set("Ada")
+                t.room.gate.pass.set("correct horse battery")
+                t.room.gate.route = .Tor
+                let _ = t.room.take_spot()
+            }
+            "Privacy" => t.room.act(.Gate(.Help("Privacy")))
+            "topic" => t.room.act(.Act { name: "help", arg: "Invites" })
+            "close" | "beside" => {
+                if t.slip is .ForgetsTheGate { t.room.desk.over = .Nothing } else { t.room.act(.Act { name: if a == "close" { "help-close" } else { "desk-over" }, arg: "" }) }
+            }
+            "stray" => {
+                for name in ["alert-open", "alerts", "desk-menu", "lock"] { t.room.act(.Act { name: name.clone(), arg: "Chat" }) }
+                if t.slip is .OpensAlerts { t.room.desk.over = .Alerts }
+            }
+            "enter" => t.room.act(.Gate(.Go))
+            "opened" => t.room.tell(.Opened { tor: true })
+            "retry" => { t.room.tell(.Tor { stage: "", retry: true, seconds: 61, up: false }); t.room.act(.Gate(.RetryTor)) }
+            _ => t.room.tell(.Tor { stage: "", retry: false, seconds: 62, up: true })
+        }
+        let next = if t.slip is .HelpLeavesTheLoop { t.room.gate.take_order() } else { t.room.take_order() }
+        while next is .Some(ask) {
+            if ask is .Also(o) { t.asked = room_order(o) }
+            if ask is .Instead(o) { t.asked = room_order(o) }
+            next = t.room.take_order()
+        }
+        if t.room.take_spot() is .Some(.Help(_)) { t.back = "Privacy" }
+    }
+    fn observe(t: Self) -> RoomSeen {
+        let g = t.room.gate
+        let place = if g.is_done() { "done" } else { match g.cover { .Form => "form", .Tor { .. } => "tor", _ => if g.entering.is_some() { "busy" } else { "loading" } } }
+        let over = match t.room.desk.over { .Nothing => "", .Help(topic) => topic, .Menu => "menu", .Alerts => "alerts", .Tor => "tor" }
+        RoomSeen { place: place.clone(), help: over.clone(), back: t.back.clone(), asked: t.asked.clone() }
+    }
+}
+
+priv fn room_order(o: GateOrder) -> str { match o { .Enter(_) => "enter", .RetryTor => "retry", .Help(_) => "help", _ => "" } }
+
+test "Help lies over the gate and gives the keyboard back, and nothing else of the desktop comes before a profile" {
+    let spec = verify.spec<RoomRule, RoomSeen, str>(RoomRule {})
+    let space = spec.explore(.{ name: "gate room", deadlock: false })
+    let t = RoomCheck { room: GateRoom.new(7), slip: .Nothing, back: "", asked: "" }
+    spec.try_conform(space, mut t, .{ name: "gate room" }).assert_proved()
+    for (what, slip) in [("Help closes and the gate never hears of it", RoomSlip.ForgetsTheGate), ("the page is asked for Help", .HelpLeavesTheLoop), ("a message of the desktop opens something", .OpensAlerts)] {
+        t.slip = slip
+        verify.breaks(what, spec.try_conform(space, mut t, .{ name: "gate room" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+priv fn draw_door(d: GateRoom, mut v: ui.View<Msg>) {
+    // As web/native/wasm/exports.blood does it.
+    v.stack("all", ui.Box { w: .Fill, h: .Fill }) { mut v => gate_room(d, mut v, ui.Size { w: 800.0, h: 3000.0 }) }
+}
+priv fn hear_door(mut _d: GateRoom, move _m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> { move c }
+priv fn door_at(spot: GateSpot) -> ui.Id { door_spot(ui.Id.root().child("all"), spot) }
+/// Whether each place that the gate asks for is a control of the drawn room, found with `find`.
+priv fn door_reaches(mut d: GateRoom, spots: Vec<GateSpot>, find: |GateSpot| -> ui.Id) -> bool {
+    let s = ui.web.Surface.open<Msg>(800.0, 3000.0, true)
+    let _ = s.step_with(mut d, 1000, 0, 0, 0, 0, draw_door, hear_door)
+    spots.all({ spot => s.controls.any({ n => n.id == find(spot).bits }) })
+}
+test "the keyboard finds every place that the gate asks for in the room as it is drawn" {
+    let d = GateRoom.new(1)
+    d.tell(.Ready(GateFacts { tor: .Some(.Private), by: "onion", can_use_keys: true }))
+    assert d.take_spot() == .Some(.Community)
+    let making: Vec<GateSpot> = [.Community, .Name, .Route, .Pass, .Go, .Help(.Privacy)]
+    assert door_reaches(mut d, making.clone(), door_at)
+    // Without the scope's name, as the loop had it, nothing is found.
+    assert !door_reaches(mut d, making, { s => gate_spot(ui.Id.root().child("all"), s) })
+    d.tell(.Pasted("art-pair-1.s.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="))
+    assert door_reaches(mut d, [.Meet], door_at)
+    d.act(.Gate(.Part))
+    assert door_reaches(mut d, [.Ticket, .Help(.Invites)], door_at)
+}

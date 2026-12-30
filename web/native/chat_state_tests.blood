@@ -1,0 +1,419 @@
+/// Three models of what the Chat pane remembers, each replayed on `Talk` over the real workspace. A small stand-in for
+/// the page carries out the orders. `Writing` follows half-written messages and their files through two conversations,
+/// `Editing` the room editor and answers that come late, and `Polling` the poll form.
+namespace arterial.native
+
+fn seed_of(n: str) -> arterial.Key { arterial.Key { raw: std.crypto.sha256(n) } }
+fn card(name: str) -> arterial.Entry { arterial.Entry.certify(arterial.Identity.from_seed(seed_of(name)), name, seed_of("workspace")) }
+fn place(name: str) -> arterial.Id { seed_of(name).to_id() }
+
+/// Ada made the community. Grace is in both rooms and Dee only in #general.
+fn community() -> arterial.Board {
+    arterial.Board { members: [card("Ada"), card("Grace"), card("Dee")], rooms: [
+        arterial.Room { id: place("general"), name: "general", private_room: false, epochs: [7] }
+        arterial.Room { id: place("lab"), name: "lab", private_room: true, epochs: [3] }
+    ] }
+}
+
+/// The workspace of `who`, and the page around it.
+struct ChatPage {
+    store: u64, entropy: u64, s: arterial.web.Shell, t: Talk
+    /// The files whose bytes the page has.
+    held: Vec<u64> = [], next: u64 = 0
+    /// Files on their way to the disk, and saves of rooms.
+    saving: Vec<u64> = [], turns: Vec<u64> = []
+    focus: Option<Spot> = .None, appointed: Vec<str> = []
+    /// The next message is refused, as when the disk is full.
+    full: bool = false
+}
+
+fn ChatPage.open(who: str = "Ada") -> ChatPage fails { arterial.port.Unavailable, std.Malformed } {
+    let store = std.hot.box_new<Map<str, Vec<u8>>>(Map.new())
+    let entropy = std.hot.box_new<u64>(0)
+    let invite = arterial.Invite { workspace: arterial.Key { raw: std.crypto.ed25519_public(seed_of("workspace").raw) }, workspace_name: "Test", policy: .Standard, name: who.clone(), seed: seed_of(who) }
+    let s = provide { arterial.port.Store.InMemory(store) } { arterial.web.Shell.start(invite.to_text())? }
+    let p = ChatPage { store, entropy, s, t: Talk.new() }
+    p.send(.Tick)
+    p.send(.Reply { tag: 1, bytes: arterial.pack(arterial.Answer.Joined { listed: false }) })
+    let .Some(c) = std.mem.replace(mut p.s.client, .None) else { assert false; return p }
+    provide { arterial.port.Store.InMemory(store) } { assert (try c.install_board(community())).is_ok() }
+    p.s.client = .Some(c)
+    p
+}
+
+/// The same workspace once more, without signing everybody's card again.
+fn ChatPage.again(p: ChatPage) -> ChatPage {
+    let store = std.hot.box_new<Map<str, Vec<u8>>>(std.hot.with_box<Map<str, Vec<u8>>, Map<str, Vec<u8>>>(p.store, { m => m.clone() }))
+    ChatPage { store, entropy: std.hot.box_new<u64>(100), s: p.s.clone(), t: Talk.new() }
+}
+
+fn ChatPage.send(mut p: ChatPage, event: arterial.web.Event) -> bool {
+    provide {
+        arterial.port.Store.InMemory(p.store), arterial.port.Clock.At(1_800_000_000_000), arterial.port.Entropy.Counting(p.entropy),
+        arterial.port.Transport.Discard, arterial.port.Sealer.Experimental(arterial.Key { raw: [42; 32] }),
+    } { if (try p.s.handle(event)).ok() is .Some(o) { o is .Composed } else { false } }
+}
+
+/// A press, routed as the page routes it.
+fn ChatPage.press(mut p: ChatPage, name: str, arg: str = "") {
+    if name.starts_with("chat-") { p.t.act(p.s, name, arg) } else { let _ = p.send(.Act { name: name.clone(), arg: arg.clone() }); p.t.settle(p.s) }
+    p.work()
+}
+/// `words` in place of all that the composer has, as the browser's field reports it.
+fn ChatPage.write(mut p: ChatPage, words: str) {
+    let a = p.t.draft(open_peer(p.s)).words.clone()
+    let all = ui.FieldSelection { anchor: 0, caret: a.value().len() }
+    p.t.edit(p.s, "chat-draft", ui.FieldChange { operation: if words.is_empty() { .Cut } else { .Paste }, selection: all, text: words.clone(), basis: .Some(a.rev()) })
+}
+fn ChatPage.told(mut p: ChatPage, news: ChatNews) { p.t.tell(p.s, news); p.work() }
+
+fn ChatPage.work(mut p: ChatPage) {
+    while p.t.take_order() is .Some(ask) {
+        let .Also(o) = ask else { assert false; return }
+        match o {
+            .Act { name, arg } => {
+                let done = p.send(.Act { name: name.clone(), arg: arg.clone() })
+                if name == "poll" { p.t.tell(p.s, .Composed(done)) }
+            }
+            .Listen => {}
+            .Compose(words) => { let done = !p.full && p.send(.Compose(words.clone())); p.t.tell(p.s, .Composed(done)) }
+            .SendFile { file, .. } => p.saving.push(file)
+            .Forget(id) => { assert p.held.contains(id); p.held.retain({ f => f != id }) }
+            .ChangeRoom { turn, room, title, mask, mark } => p.change(turn, room, title, mask, mark)
+            .Appoint { turn, who, on } => { p.appointed.push("$who/$on"); p.turns.push(turn) }
+            .Focus(spot) => p.focus = .Some(spot)
+        }
+    }
+}
+
+/// `arterial.Board.edit` makes the change, as in the mailbox.
+fn ChatPage.change(mut p: ChatPage, turn: u64, room: str, title: str, mask: u32, mark: str) {
+    let .Some(c) = std.mem.replace(mut p.s.client, .None) else { return }
+    let .Some(b) = c.board else { return }
+    let id = (try arterial.Id.from_hex(room)).ok()
+    let board = b.clone()
+    let ok = (mask == 0 || mark == p.t.mark) && provide { arterial.port.Entropy.Counting(p.entropy) } { board.edit(c.me.id, id, title, mask) }
+    if ok { c.board = .Some(board) }
+    p.s.client = .Some(c)
+    if ok { p.turns.push(turn); p.t.tell(p.s, .Changed(turn)) } else { p.t.tell(p.s, .Refused { turn, why: "no" }) }
+}
+
+fn ChatPage.pick(mut p: ChatPage, peer: str, size: u64 = 5) {
+    p.next += 1
+    p.held.push(p.next)
+    p.told(.Picked { peer: peer.clone(), file: Picked { id: p.next, name: "a.txt", size } })
+}
+
+// Writing.
+
+/// One conversation's composer. `words` is how many letters are in it, at most one here.
+@derive(Copy, Eq, Hash, Show)
+struct Slip { words: u8 = 0, file: bool = false, all: bool = false }
+fn Slip.blank(x: Slip) -> bool { x.words == 0 && !x.file }
+
+/// Place 0 is #general and 1 is Grace. `flying` left the composer with a file that is not saved yet, and `kept` could
+/// not be saved and waits for its conversation. `held` is how many files the page has.
+@derive(Copy, Eq, Hash, Show)
+struct ComposerDesk { at: u8, slips: [Slip; 2], flying: Option<(u8, Slip)>, kept: Option<(u8, Slip)>, held: u8 }
+
+@derive(Copy)
+struct Writing {}
+impl verify.Named<str> for Writing { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<ComposerDesk, str> for Writing {
+    fn init(_m: Self, mut out: Vec<ComposerDesk>) { out.push(ComposerDesk { at: 0, slips: [Slip {}, Slip {}], flying: .None, kept: .None, held: 0 }) }
+    fn actions(_m: Self, d: ComposerDesk, mut out: Vec<str>) {
+        let here = d.slips[d.at.to_u64()]
+        out.push("turn")
+        if here.words == 0 { out.push("type") }
+        if here.words > 0 { out.push("clear") }
+        out.push("pick")
+        if d.flying.is_none() && d.kept.is_none() { out.push("pick a huge one") }
+        if here.file { out.push("remove") }
+        if here.file && d.at == 0 { out.push("all") }
+        if !here.blank() && !(here.file && d.flying.is_some()) { out.push("send"); if !here.file { out.push("send, refused") } }
+        if d.flying.is_some() { out.push("saved"); if d.kept.is_none() { out.push("not saved") } }
+    }
+    fn step(_m: Self, d: ComposerDesk, a: str) -> Option<ComposerDesk> {
+        let n = d
+        let i = d.at.to_u64()
+        let here = d.slips[i]
+        match a {
+            "turn" => n.at = 1 - d.at
+            "type" => n.slips[i].words = here.words + 1
+            "clear" => n.slips[i].words = 0
+            // A new choice starts as Download.
+            "pick" => { n.slips[i] = Slip { words: here.words, file: true }; if !here.file { n.held += 1 } }
+            "remove" => { n.slips[i] = Slip { words: here.words }; n.held -= 1 }
+            "all" => n.slips[i].all = !here.all
+            "send" => { n.slips[i] = Slip {}; if here.file { n.flying = .Some((d.at, here)) } }
+            "saved" => { n.flying = .None; n.held -= 1 }
+            "not saved" => { n.kept = d.flying; n.flying = .None }
+            _ => {}
+        }
+        // It returns when its conversation is open, unless something newer is there.
+        if n.kept is .Some((to, slip)) && to == n.at {
+            if n.slips[to.to_u64()].blank() { n.slips[to.to_u64()] = slip } else { n.held -= 1 }
+            n.kept = .None
+        }
+        .Some(n)
+    }
+}
+
+struct Writer { first: ChatPage, p: ChatPage, broken: str }
+fn Writer.peer(w: Writer, i: u8) -> str { if i == 0 { place("general").hex() } else { card("Grace").id.hex() } }
+fn Writer.at(w: Writer) -> u8 { if w.p.s.peer == .Some(place("general")) { 0 } else { 1 } }
+fn Writer.slip(_w: Writer, d: Draft) -> Slip { Slip { words: d.words.value().len().to_u8(), file: d.file.is_some(), all: d.all } }
+
+impl verify.Sut<ComposerDesk, str> for Writer {
+    fn reset(mut w: Self) {
+        w.p = w.first.again()
+        w.p.press("talk", w.peer(0))
+    }
+    fn apply(mut w: Self, a: str) fails { verify.Refused } {
+        let here = w.peer(w.at())
+        match a {
+            "turn" => w.p.press("talk", w.peer(1 - w.at()))
+            "type" => w.p.write("a")
+            "clear" => w.p.write("")
+            "pick" => w.p.pick(if w.broken == "elsewhere" { w.peer(0) } else { here })
+            "pick a huge one" => w.p.pick(here, arterial.web.max_file() + 1)
+            "remove" => w.p.press("chat-unpick")
+            "all" => w.p.press("chat-all")
+            "send" => {
+                let words = w.p.t.draft(here).words.value()
+                w.p.press("chat-send")
+                if w.broken == "stays" { w.p.write(words) }
+            }
+            "send, refused" => { w.p.full = w.broken != "eager"; w.p.press("chat-send"); w.p.full = false }
+            "saved" | "not saved" => {
+                let file = (try w.p.saving.remove(0)).ok() ?? 0
+                w.p.told(.FileSaved { file, ok: a == "saved" || w.broken == "lost" })
+            }
+            _ => fail verify.Refused {}
+        }
+    }
+    fn observe(w: Self) -> ComposerDesk {
+        let d = ComposerDesk { at: w.at(), slips: [w.slip(w.p.t.draft(w.peer(0))), w.slip(w.p.t.draft(w.peer(1)))], flying: .None, kept: .None, held: w.p.held.len().to_u8() }
+        for l in w.p.t.leaving {
+            let one: (u8, Slip) = (if l.peer == w.peer(0) { 0 } else { 1 }, Slip { words: l.words.len().to_u8(), file: true, all: l.all })
+            if l.failed { d.kept = .Some(one) } else { d.flying = .Some(one) }
+        }
+        d
+    }
+}
+
+test "a half-written message stays with its conversation, and a file that was not saved returns to it" {
+    let spec = verify.spec<Writing, ComposerDesk, str>(Writing {})
+    let space = spec.explore(.{ name: "writing", deadlock: true })
+    let w = Writer { first: ChatPage.open()?, p: ChatPage.open()?, broken: "" }
+    spec.try_conform(space, mut w, .{ name: "writing" }).assert_proved()
+    for fault in ["elsewhere", "stays", "eager", "lost"] {
+        w.broken = fault.clone()
+        verify.breaks(fault, spec.try_conform(space, mut w, .{ name: "writing" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+// Editing.
+
+@derive(Copy, Eq, Hash, Show)
+enum Sheet { Closed, New, Lab }
+/// `dee` is Dee's box. `made` is the new room, as private or not and with Dee or not. `waits` is a save of this editor
+/// under way, and `late` one whose editor was closed. `lab` tells whether Dee is in #lab.
+@derive(Copy, Eq, Hash, Show)
+struct EditorState { sheet: Sheet, title: bool, hidden: bool, dee: bool, wrong: bool, waits: bool, late: bool, made: Option<(bool, bool)>, lab: bool, there: bool }
+
+@derive(Copy)
+struct Editing {}
+impl verify.Named<str> for Editing { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<EditorState, str> for Editing {
+    fn init(_m: Self, mut out: Vec<EditorState>) {
+        out.push(EditorState { sheet: .Closed, title: false, hidden: false, dee: false, wrong: false, waits: false, late: false, made: .None, lab: false, there: false })
+    }
+    fn actions(_m: Self, e: EditorState, mut out: Vec<str>) {
+        if e.late { out.push("late answer") }
+        // A dialog lies over everything else.
+        if e.sheet is .Closed { out.push("new"); out.push("members"); return }
+        out.push("close")
+        if e.waits { out.push("answer"); return }
+        if e.sheet is .New { out.push("title"); out.push("private") }
+        out.push("dee")
+        out.push("ada")
+        out.push("save")
+    }
+    fn step(_m: Self, e: EditorState, a: str) -> Option<EditorState> {
+        let n = e
+        let shut = EditorState { sheet: .Closed, title: false, hidden: false, dee: false, wrong: false, waits: false, ..e }
+        match a {
+            "new" => n = EditorState { sheet: .New, ..shut }
+            "members" => { n = EditorState { sheet: .Lab, hidden: true, dee: e.lab, ..shut }; n.there = false }
+            "close" => { n = shut; n.late = e.late || e.waits }
+            "title" => n.title = !e.title
+            "private" => n.hidden = !e.hidden
+            "dee" => n.dee = !e.dee
+            // Nobody takes the creator out.
+            "ada" => {}
+            "answer" => n = shut
+            "late answer" => n.late = false
+            _ => {
+                n.wrong = false
+                if e.sheet is .Lab { n.lab = e.dee; n.waits = true }
+                // A room needs a name of its own.
+                else if e.title && e.made.is_none() { n.made = .Some((e.hidden, e.dee || !e.hidden)); n.waits = true; n.there = true }
+                else { n.wrong = true }
+            }
+        }
+        .Some(n)
+    }
+}
+
+struct Editorial { first: ChatPage, p: ChatPage, broken: str }
+impl verify.Sut<EditorState, str> for Editorial {
+    fn reset(mut e: Self) { e.p = e.first.again() }
+    fn apply(mut e: Self, a: str) fails { verify.Refused } {
+        match a {
+            "new" => e.p.press("chat-room-new")
+            "members" => { e.p.press("talk", place("lab").hex()); e.p.t.model = e.p.s.conversation(1); e.p.press("chat-do", "members\u{1f}") }
+            "close" => e.p.press("chat-close")
+            "title" => if e.p.t.editor is .Room(r) { let title = if r.title.is_empty() { "design" } else { "" }; e.p.press("chat-room-title", title) }
+            "private" => e.p.press("chat-room-private")
+            "dee" => e.p.press("chat-room-tick", "2")
+            "ada" => { e.p.press("chat-room-tick", "0"); if e.broken == "creator" && e.p.t.editor is .Room(r) { e.p.t.editor = .Room(RoomEditor { ticks: r.ticks & 6, ..r.clone() }) } }
+            "save" => {
+                if e.broken == "public" && e.p.t.editor is .Room(r) { e.p.t.editor = .Room(RoomEditor { hidden: false, ..r.clone() }) }
+                e.p.press("chat-save")
+            }
+            "answer" => { let turn = (try e.p.turns.pop()).ok() ?? 0; e.p.told(.Saved(turn)) }
+            _ => {
+                let turn = e.p.turns[0]
+                e.p.turns.retain({ x => x == e.p.t.turn && e.p.t.busy })
+                e.p.told(.Saved(if e.broken == "late" { e.p.t.turn } else { turn }))
+            }
+        }
+    }
+    fn observe(e: Self) -> EditorState {
+        let out = EditorState { sheet: .Closed, title: false, hidden: false, dee: false, wrong: !e.p.t.wrong.is_empty(), waits: e.p.t.busy, late: false, made: .None, lab: false, there: false }
+        if e.p.t.editor is .Room(r) {
+            // Without the creator's tick it is no editor that this model knows.
+            out.sheet = if (r.ticks & 1) == 0 { .Closed } else if r.room.is_empty() { .New } else { .Lab }
+            out.title = !r.title.is_empty()
+            out.hidden = r.hidden
+            out.dee = (r.ticks & 4) != 0
+        }
+        out.late = e.p.turns.len() > (if e.p.t.busy { 1u64 } else { 0u64 })
+        if e.p.s.client is .Some(c) && c.board is .Some(b) {
+            for r in b.rooms {
+                let mask = r.epochs[r.epochs.len() - 1]
+                if r.name == "lab" { out.lab = (mask & 4) != 0 }
+                if r.name == "design" { out.made = .Some((r.private_room, (mask & 4) != 0)); out.there = e.p.s.peer == .Some(r.id) }
+            }
+        }
+        out
+    }
+}
+
+test "the room editor saves what it shows, opens a new room at once, and a late answer leaves the next editor alone" {
+    let spec = verify.spec<Editing, EditorState, str>(Editing {})
+    let space = spec.explore(.{ name: "editing", deadlock: true })
+    let e = Editorial { first: ChatPage.open()?, p: ChatPage.open()?, broken: "" }
+    spec.try_conform(space, mut e, .{ name: "editing" }).assert_proved()
+    for fault in ["creator", "public", "late"] {
+        e.broken = fault.clone()
+        verify.breaks(fault, spec.try_conform(space, mut e, .{ name: "editing" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+// Asking.
+
+/// The poll form of two rooms. `question` and `third` tell whether something is in these fields, `more` whether the third
+/// one shows, and `asked` how many answers the poll of a room has, 0 before there is one.
+@derive(Copy, Eq, Hash, Show)
+struct Ballots { at: u8, open: bool, more: bool, question: [bool; 2], third: [bool; 2], asked: [u8; 2] }
+
+@derive(Copy)
+struct Polling {}
+impl verify.Named<str> for Polling { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<Ballots, str> for Polling {
+    fn init(_m: Self, mut out: Vec<Ballots>) { out.push(Ballots { at: 0, open: false, more: false, question: [false; 2], third: [false; 2], asked: [0; 2] }) }
+    fn actions(_m: Self, b: Ballots, mut out: Vec<str>) {
+        let i = b.at.to_u64()
+        out.push("turn")
+        if !b.open { out.push("open"); return }
+        out.push("question")
+        if b.more { out.push("third") } else { out.push("more") }
+        out.push("cancel")
+        if b.asked[i] == 0 { out.push("ask") }
+    }
+    fn step(_m: Self, b: Ballots, a: str) -> Option<Ballots> {
+        let n = b
+        let i = b.at.to_u64()
+        match a {
+            "turn" => { n.at = 1 - b.at; n.open = false; n.more = false }
+            "open" => n.open = true
+            "question" => n.question[i] = !b.question[i]
+            "more" => n.more = true
+            "third" => n.third[i] = !b.third[i]
+            _ => if a == "cancel" || b.question[i] {
+                // What does not show is not asked.
+                if a == "ask" { n.asked[i] = if b.more && b.third[i] { 3 } else { 2 } }
+                n.open = false
+                n.more = false
+                n.question[i] = false
+                n.third[i] = false
+            }
+        }
+        .Some(n)
+    }
+}
+
+struct Pollster { first: ChatPage, p: ChatPage, broken: str }
+fn Pollster.room(_x: Pollster, i: u64) -> arterial.Id { if i == 0 { place("general") } else { place("lab") } }
+impl verify.Sut<Ballots, str> for Pollster {
+    fn reset(mut x: Self) { x.p = x.first.again(); x.p.press("talk", x.room(0).hex()) }
+    fn apply(mut x: Self, a: str) fails { verify.Refused } {
+        let i: u64 = if x.p.s.peer == .Some(x.room(0)) { 0 } else { 1 }
+        let d = x.p.t.poll(x.room(i).hex())
+        match a {
+            "turn" => x.p.press("talk", x.room(1 - i).hex())
+            "open" => x.p.press("chat-poll")
+            "question" => x.p.press("chat-question", if d.question.is_empty() { "Tea?" } else { "" })
+            "more" => x.p.press("chat-poll-more")
+            "third" => x.p.press("chat-answer", if d.answers[2].is_empty() { "2\u{1f}Later" } else { "2\u{1f}" })
+            "cancel" => { x.p.press("chat-poll-cancel"); if x.broken == "kept" { x.p.t.polls.insert(x.room(i).hex(), d.clone()) } }
+            _ => {
+                if x.broken == "hidden" { x.p.s.poll_answers = 3 }
+                x.p.press("chat-ask")
+                if x.broken == "refused" && x.p.s.asking { x.p.press("chat-poll-cancel") }
+            }
+        }
+    }
+    fn observe(x: Self) -> Ballots {
+        let out = Ballots { at: if x.p.s.peer == .Some(x.room(0)) { 0 } else { 1 }, open: x.p.s.asking, more: x.p.s.asking && x.p.s.poll_answers == 3, question: [false; 2], third: [false; 2], asked: [0; 2] }
+        for i in 0..2u64 {
+            let d = x.p.t.poll(x.room(i).hex())
+            out.question[i] = !d.question.is_empty()
+            out.third[i] = !d.answers[2].is_empty()
+            let .Some(c) = x.p.s.client else { continue }
+            for item in c.items { if item.peer == x.room(i) && c.poll(item) is .Some(poll) { out.asked[i] = poll.answers.len().to_u8() } }
+        }
+        out
+    }
+}
+
+test "each room keeps its own unfinished poll until it is asked or cancelled, and a refused one stays" {
+    let spec = verify.spec<Polling, Ballots, str>(Polling {})
+    let space = spec.explore(.{ name: "polling", deadlock: true })
+    let x = Pollster { first: ChatPage.open()?, p: ChatPage.open()?, broken: "" }
+    spec.try_conform(space, mut x, .{ name: "polling" }).assert_proved()
+    for fault in ["kept", "hidden", "refused"] {
+        x.broken = fault.clone()
+        verify.breaks(fault, spec.try_conform(space, mut x, .{ name: "polling" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "orders and news are the JSON that js/chat.js writes and reads" {
+    let orders: Vec<ChatOrder> = [.Listen, .SendFile { peer: "p", words: "w", file: 7, all: true }, .Forget(7)]
+    assert std.json.encode(orders) == "[\"Listen\",{\"SendFile\":{\"peer\":\"p\",\"words\":\"w\",\"file\":7,\"all\":true}},{\"Forget\":{\"0\":7}}]"
+    assert std.json.decode<ChatNews>("{\"Picked\":{\"peer\":\"p\",\"file\":{\"id\":7,\"name\":\"a.txt\",\"size\":5}}}")? is .Picked { peer, file } && peer == "p" && file == Picked { id: 7, name: "a.txt", size: 5 }
+    assert std.json.decode<ChatNews>("{\"FileSaved\":{\"file\":7,\"ok\":false}}")? is .FileSaved { file: 7, ok: false }
+    assert std.json.decode<ChatNews>("\"Forgotten\"")? is .Forgotten
+}

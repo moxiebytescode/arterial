@@ -1,0 +1,52 @@
+#!/bin/sh
+# What the browser makes of the controls over the canvas with every style of the page: a button paints nothing, and a
+# field takes the size that Blood gives it. Four broken copies of surface.css must fail. Run web/native/bundle first.
+#   web/native/js/surface-check [PAGE]
+set -eu
+cd "$(dirname "$0")/../../.."
+page=${1:-build/native.html}
+chrome=${CHROME:-$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || true)}
+[ -x "$chrome" ] || { echo "surface-check: set CHROME to a Chrome binary" >&2; exit 1; }
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+cat >"$dir/make.mjs" <<'END'
+import {readFileSync,writeFileSync} from "node:fs";
+const [page,surface,out] = process.argv.slice(2).map((name,i) => i < 2 ? readFileSync(name,"utf8") : name);
+const styles = [...page.slice(0,page.indexOf('<script type="module">')).matchAll(/<style>([^]*?)<\/style>/g)].map(found => found[1]).join("\n");
+if (styles.split(surface).length !== 2) throw Error("the page does not have surface.css once");
+const button = "button { margin: 0; padding: 0; min-height: 0; border: 0; background: none; color: transparent; }";
+const field = "{ min-height: 0; max-height: none; field-sizing: fixed;";
+const copies = [["as it is"],["all of it",surface,""],["button",button,"button { }"],["cover","background: none; color: transparent;",""],["field",field,"{"]];
+const cases = copies.map(([name,old,now]) => {
+  const text = old === undefined ? styles : styles.replace(surface,() => surface.replace(old,() => now));
+  if (old !== undefined && text === styles) throw Error("nothing to break: " + name);
+  return [name,text];
+});
+writeFileSync(out,`<!doctype html><meta charset="utf-8"><body><pre id="out"></pre><script>
+const cases = ${JSON.stringify(cases).replaceAll("<","\\u003c")};
+document.getElementById("out").textContent = cases.map(([name,css]) => {
+  const frame = document.createElement("iframe"); document.body.append(frame);
+  const d = frame.contentDocument;
+  d.body.dataset.native = "yes";
+  d.head.append(Object.assign(d.createElement("style"),{textContent:css}));
+  const surface = Object.assign(d.createElement("div"),{id:"surface"}), wrong = [];
+  d.body.append(surface);
+  for (const id of ["access","access-overlay"]) {
+    const over = Object.assign(d.createElement("div"),{id}); surface.append(over);
+    for (const tag of ["button","input","textarea"]) {
+      const made = d.createElement(tag); made.textContent = "Run"; over.append(made);
+      const s = frame.contentWindow.getComputedStyle(made);
+      const want = tag === "button" ? {backgroundColor:"rgba(0, 0, 0, 0)",backgroundImage:"none",borderTopWidth:"0px",paddingLeft:"0px",marginTop:"0px",minHeight:"0px",color:"rgba(0, 0, 0, 0)"}
+        : {minHeight:"0px",maxHeight:"none",fieldSizing:"fixed"};
+      for (const [key,value] of Object.entries(want)) if (s[key] !== value) wrong.push(tag + " " + key + " " + s[key]);
+    }
+  }
+  return "CASE " + name + ": " + (wrong.length ? "wrong " + [...new Set(wrong)].join(", ") : "fine");
+}).join("\\n");
+</script>`);
+END
+node "$dir/make.mjs" "$page" web/native/surface.css "$dir/check.html"
+timeout 40 "$chrome" --headless --no-sandbox --disable-gpu --user-data-dir="$dir/profile" --dump-dom "file://$dir/check.html" 2>/dev/null | sed -n '/<pre/,/<\/pre>/p' | grep -o 'CASE [^<]*' >"$dir/found" || true
+[ "$(grep -c '^CASE' "$dir/found")" = 5 ] && grep -q '^CASE as it is: fine$' "$dir/found" && [ "$(grep -c ': wrong ' "$dir/found")" = 4 ] ||
+  { cat "$dir/found" >&2; echo "surface-check: the page is wrong, or a broken copy passed" >&2; exit 1; }
+echo "ok: the canvas shows through its controls, and 4 broken copies are caught"

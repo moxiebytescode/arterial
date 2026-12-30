@@ -1,0 +1,75 @@
+/// Orders of the gate that need no browser: a drawn password, what an invite says, and opening the code of another
+/// device. The rest goes to `nativeOrders.gate`.
+namespace arterial.native
+
+priv const DEVICE_CODE: str = "art-device-1."
+
+/// What must not go through a message: the sealed code of another device, and its profile once it is open.
+@derive(bind.Pack)
+pub struct GateDesk { priv code: str = "", profile: Vec<u8> = [] }
+
+/// The profile that another device sent, for entering with it. Empty if there is none.
+pub fn GateDesk.device(d: GateDesk) -> Vec<u8> { d.profile.clone() }
+
+pub fn GateDesk.forget(mut d: GateDesk) {
+    d.code = ""
+    for i in 0..d.profile.len() { d.profile[i] = 0 }
+    d.profile = []
+}
+
+/// The answer to `order`, or nothing if the browser has to give it. `random` is 32 fresh bytes.
+pub fn GateDesk.answer(mut d: GateDesk, order: GateOrder, network: [u8], random: [u8]) -> Option<GateNews> needs { arterial.mailbox.Quantum } {
+    match order {
+        .Draw => .Some(.Drawn(arterial.web.generated_password(random)?))
+        // Whoever forgets may also have a talk under way in the browser.
+        .Forget => { d.forget(); .None }
+        .Inspect(text) => {
+            d.forget()
+            if text.starts_with(DEVICE_CODE) {
+                if text.len > 1_000_000 || unbase(text[DEVICE_CODE.len..]).is_none() { return .Some(.Uninvited("Paste the complete encrypted device code.")) }
+                d.code = text.clone()
+                return .Some(.Locked)
+            }
+            .Some(try {
+                let p = arterial.mailbox.preview(std.bytes.of_str(text), network)?
+                let news: GateNews = .Invited(GateInvite {
+                    community: p.community.clone(), name: p.name.clone(), hosting: p.volunteer, onion: p.onion
+                    can_dial: !p.volunteer && !p.onion && text.starts_with("arterial-rooms-1.")
+                })
+                news
+            } catch { arterial.mailbox.Unwelcome { why } => .Uninvited(why.invite_words()) })
+        }
+        .Unseal(key) => {
+            if d.code.is_empty() { return .Some(.Shut) }
+            let .Some(profile) = d.open(key) else { return .Some(.Shut) }
+            d.forget()
+            let .Some(p) = d.read(.Profile(profile), network) else { return .Some(.Uninvited("This device link cannot open in this build.")) }
+            .Some(.Invited(GateInvite { community: p.community.clone(), name: p.name.clone(), onion: p.onion, device: true }))
+        }
+        _ => .None
+    }
+}
+
+/// Reads what came over a link, for `GuestTalk.step`. A profile that can be used is kept for `device`.
+pub fn GateDesk.read(mut d: GateDesk, goods: GuestGoods, network: [u8]) -> Option<arterial.mailbox.Preview> needs { arterial.mailbox.Quantum } {
+    match goods {
+        .Invite(code) => (try arterial.mailbox.preview(std.bytes.of_str(code), network)).ok()
+        .Profile(bytes) => {
+            let seen = (try arterial.mailbox.preview_device(bytes, network)).ok()?
+            d.forget()
+            d.profile = bytes.clone()
+            .Some(seen)
+        }
+    }
+}
+
+/// `key` is 16 bytes as people type them, with spaces or dashes between. The nonce comes first in the code.
+priv fn GateDesk.open(d: GateDesk, key: str) -> Option<Vec<u8>> {
+    let raw = (try std.enc.hex_decode_vec(key.replace(" ", "").replace("-", ""))).ok()?
+    let sealed = unbase(d.code[DEVICE_CODE.len..])?
+    if raw.len() != 16 || sealed.len() < 28 { return .None }
+    let out = std.bytes.Bytes.new()
+    let all = sealed.view_of()
+    if (try std.crypto.aes_gcm_open(raw, all[..12], std.bytes.of_str(DEVICE_CODE), all[12..], mut out)).is_err() { return .None }
+    .Some(out.into_vec())
+}

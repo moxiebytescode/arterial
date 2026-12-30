@@ -1,0 +1,337 @@
+/// Enter and Shift+Enter in the message box, from real keys in one tab to the canvas of somebody else in another.
+/// On 29 December 2026 a person found that Enter sent nothing: the page of `ui.web` keeps it from Blood in every field.
+/// The model of what the composer does with the keys it gets is in web/native/chat_keys_tests.blood.
+namespace arterial.e2e.native
+
+const BOX: str = "Message to # general"
+
+/// `slip` says what goes wrong with Enter.
+const SLIPS: str = r#"
+  window.slip = "";
+  addEventListener("keydown", e => {
+    if (e.key !== "Enter" || !e.isTrusted || !e.target.matches?.("input, textarea")) return;
+    if (slip === "deaf") { e.stopImmediatePropagation(); e.preventDefault(); }
+    if (slip === "shiftless") Object.defineProperty(e, "shiftKey", {value:false});
+    if (slip === "hasty") { Object.defineProperty(e, "isComposing", {value:false}); Object.defineProperty(e, "keyCode", {value:13}); }
+  }, true);
+"#
+
+/// Puts these in before the page's own scripts, so they hear a key first. For the tab that will write.
+pub fn spoil(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.visit("about:blank")?
+    let _ = if b.firefox { b.call("script.addPreloadScript", "{\"functionDeclaration\":${arterial.e2e.quote("() => {$SLIPS}")}}")? }
+        else { b.call("Page.enable", "{}")?; b.call("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${arterial.e2e.quote(SLIPS)}}")? }
+}
+priv fn typed_box(mut b: arterial.e2e.Browser) -> Control needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let all = controls(mut b)?.filter({ c => c.kind == "field" && c.name.split("\n")[0] == BOX })
+    if all.len() != 1 { fail arterial.e2e.Problem { what: "${b.name}: ${all.len()} fields are called $BOX" } }
+    all[0].clone()
+}
+/// Without web/native/input/js/native.js its hint is in its name.
+priv fn into_box(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } { let name = typed_box(mut b)?.name; click(mut b, name, "", "field")? }
+/// Waits until the box has these words. Its keys are handled at once, but a frame may still be on its way.
+priv fn box_has(mut b: arterial.e2e.Browser, words: str, when: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let now = ""
+    for _ in 0..20 {
+        now = typed_box(mut b)?.value
+        if now == words { return }
+        b.idle(100)?
+    }
+    fail arterial.e2e.Problem { what: "${b.name}: $when the box has ${arterial.e2e.quote(now)} and not ${arterial.e2e.quote(words)}" }
+}
+/// Where each line with these words is, from the top. Every message with them has one.
+priv fn lines_of(mut b: arterial.e2e.Browser, words: str) -> Vec<f64> needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let out: Vec<f64> = []
+    for w in read(mut b)? { if w.text.trim() == words && !out.contains(w.y) { out.push(w.y) } }
+    out
+}
+
+const THREAD: (i64, i64) = (760, 450)
+/// Shows the reader the end of the conversation as it is now: opening the room again reads it again. Whether the page
+/// shows a new message by itself is for `page-follow`.
+priv fn to_end(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    click(mut b, "Room general")?
+    for _ in 0..3 { wheel(mut b, THREAD, 900)?; b.idle(60)? }
+}
+/// Keeps this tab awake while the other one is in front, like two windows side by side. Browsers slow the timers of a
+/// tab that nobody sees, and then a message can take most of a minute. Firefox cannot be asked to.
+priv fn awake(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } { if !b.firefox { let _ = b.call("Emulation.setFocusEmulationEnabled", "{\"enabled\":true}")? } }
+
+/// The two tabs of a conversation, and which one is in front.
+struct Pair { writer: str, reader: str }
+/// The other person sees `lines` once each, one below the other, and still does a moment later.
+priv fn Pair.receives(p: Pair, mut b: arterial.e2e.Browser, lines: Vec<str>) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.switch_tab(p.reader)
+    b.foreground()?
+    for _ in 0..12 {
+        to_end(mut b)?
+        if !lines_of(mut b, lines[lines.len() - 1])?.is_empty() { break }
+        b.idle(400)?
+    }
+    // Time for a second copy.
+    b.idle(700)?
+    to_end(mut b)?
+    let last: f64 = 0.0
+    for l in lines {
+        let at = lines_of(mut b, l)?
+        if at.len() != 1 {
+            b.switch_tab(p.writer)
+            b.foreground()?
+            to_end(mut b)?
+            let own = std.text.join([w.text.clone() for w in read(mut b)?], " | ")
+            fail arterial.e2e.Problem { what: "${b.name}: the other person reads \"$l\" ${at.len()} times. The writer has $own" }
+        }
+        if at[0] <= last { fail arterial.e2e.Problem { what: "${b.name}: \"$l\" is not on a line of its own" } }
+        last = at[0]
+    }
+    b.switch_tab(p.writer)
+    b.foreground()?
+}
+priv fn Pair.receives_nothing(p: Pair, mut b: arterial.e2e.Browser, words: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.idle(700)?
+    b.switch_tab(p.reader)
+    b.foreground()?
+    to_end(mut b)?
+    let seen = read(mut b)?.any({ w => w.text.contains(words) })
+    b.switch_tab(p.writer)
+    b.foreground()?
+    if seen { fail arterial.e2e.Problem { what: "${b.name}: \"$words\" was sent too early" } }
+}
+
+/// Leaves the box empty, whatever is in it.
+priv fn emptied(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    into_box(mut b)?
+    press(mut b, "End", false, true)?
+    let n = typed_box(mut b)?.value.char_count()
+    for _ in 0..n { press(mut b, "Backspace")? }
+    box_has(mut b, "", "after Backspace")?
+}
+
+priv fn send_line(mut b: arterial.e2e.Browser, words: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    into_box(mut b)?
+    keys(mut b, words)?
+    // Without a pause, so the last letter has to be there already.
+    press(mut b, "Enter")?
+    box_has(mut b, "", "after Enter")?
+}
+priv fn one_line(p: Pair, mut b: arterial.e2e.Browser, words: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    send_line(mut b, words)?
+    p.receives(mut b, [words.clone()])?
+}
+/// A line break in the middle of what is there, more words after it, and only then Enter.
+priv fn two_lines(p: Pair, mut b: arterial.e2e.Browser, n: u64) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let (top, low) = ("upper row $n", "lower row $n")
+    into_box(mut b)?
+    keys(mut b, "$top$low")?
+    for _ in 0..low.char_count() { press(mut b, "ArrowLeft")? }
+    press(mut b, "Enter", true)?
+    box_has(mut b, "$top\n$low", "after Shift+Enter in the middle")?
+    keys(mut b, "the ")?
+    box_has(mut b, "$top\nthe $low", "after more words")?
+    p.receives_nothing(mut b, top)?
+    press(mut b, "Enter")?
+    box_has(mut b, "", "after Enter")?
+    p.receives(mut b, [top.clone(), "the $low"])?
+}
+/// A held key repeats. Only its first press counts.
+priv fn held(p: Pair, mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    into_box(mut b)?
+    keys(mut b, "held down")?
+    press(mut b, "Enter", false, false, 5)?
+    p.receives(mut b, ["held down"])?
+}
+/// How many times of day are on the canvas. Each message has one.
+priv fn messages(mut b: arterial.e2e.Browser) -> u64 needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let n: u64 = 0
+    for w in read(mut b)? { let t = std.bytes.of_str(w.text.trim()); if t.len() >= 5 && t[2] == 58 && t[0] >= 48 && t[0] <= 57 { n += 1 } }
+    n
+}
+/// Neither an empty box nor blanks are a message.
+priv fn blank(_p: Pair, mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    into_box(mut b)?
+    let before = messages(mut b)?
+    press(mut b, "Enter")?
+    keys(mut b, "   ")?
+    press(mut b, "Enter")?
+    b.idle(500)?
+    let after = messages(mut b)?
+    if before == 0 || after != before { fail arterial.e2e.Problem { what: "${b.name}: blanks made ${after} messages of $before" } }
+    emptied(mut b)?
+}
+/// The words are accented, because the harness can only read letters that the machine has a font for.
+/// An input method ends its word with Enter. Browsers mark that key in two ways, and Safari's comes after the word is in.
+priv fn composed(p: Pair, mut b: arterial.e2e.Browser, word: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    into_box(mut b)?
+    let _ = b.call("Input.imeSetComposition", "{\"text\":${arterial.e2e.quote(word)},\"selectionStart\":2,\"selectionEnd\":2}")?
+    let confirm = "\"key\":\"Enter\",\"code\":\"Enter\",\"windowsVirtualKeyCode\":229"
+    let _ = b.call("Input.dispatchKeyEvent", "{\"type\":\"rawKeyDown\",$confirm}")?
+    let _ = b.call("Input.insertText", "{\"text\":${arterial.e2e.quote(word)}}")?
+    let _ = b.call("Input.dispatchKeyEvent", "{\"type\":\"keyUp\",$confirm}")?
+    let _ = b.call("Input.dispatchKeyEvent", "{\"type\":\"rawKeyDown\",$confirm}")?
+    let _ = b.call("Input.dispatchKeyEvent", "{\"type\":\"keyUp\",$confirm}")?
+    box_has(mut b, word, "after the word is confirmed")?
+    p.receives_nothing(mut b, word)?
+    press(mut b, "Enter")?
+    p.receives(mut b, [word.clone()])?
+}
+
+/// Fails unless the check that `slip` should spoil notices it.
+priv fn slipped(mut b: arterial.e2e.Browser, p: Pair, slip: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.eval("slip = ${arterial.e2e.quote(slip)}; 0")?
+    let why = match slip {
+        "deaf" => "after Enter the box has"
+        "twice" => "the other person reads \"sent twice\" 2 times"
+        "shiftless" => "after Shift+Enter"
+        _ => "after the word is confirmed"
+    }
+    let said = try {
+        match slip {
+            "deaf" => one_line(p, mut b, "never sent")?
+            "twice" => {
+                // Put the extra copy through the real composer before switching tabs. A timer in
+                // the background tab could fire after the reader had already counted the lines.
+                send_line(mut b, "sent twice")?
+                one_line(p, mut b, "sent twice")?
+            }
+            "shiftless" => two_lines(p, mut b, 2)?
+            _ => composed(p, mut b, "über")?
+        }
+        "nothing"
+    } catch { arterial.e2e.Problem { what } => what }
+    b.switch_tab(p.writer)
+    b.foreground()?
+    let _ = b.eval("slip = ''; 0")?
+    if !said.contains(why) { fail arterial.e2e.Problem { what: "${b.name}: Enter was $slip, and the check said $said" } }
+    emptied(mut b)?
+}
+
+/// Opens the community of this tab in another one, as Grace. Both the canvas and the page's own first screen will do.
+priv fn joined(mut b: arterial.e2e.Browser, url: str) -> Pair needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    // The dialogs of the canvas have a part of their own. The page behind them makes the same invite.
+    let _ = b.eval("document.querySelector('#inviteSomeone').click(); 0")?
+    b.type_into("#guest", "Grace")?
+    b.click("#makeInvite")?
+    b.wait_for("an invite", "document.querySelector('#guestKey').value.length>50")?
+    let invite = b.text("document.querySelector('#guestKey').value")?
+    b.click("#closeInvite")?
+    awake(mut b)?
+    let writer = b.new_tab()?
+    awake(mut b)?
+    let reader = b.session.clone()
+    resize(mut b, 1200, 880)?
+    // Chrome puts the probe into this tab only if the tab reports about its page.
+    if !b.firefox { let _ = b.call("Page.enable", "{}")? }
+    open(mut b, url)?
+    b.foreground()?
+    b.wait_for("the page", "document.body?.dataset.ready==='yes'", 60_000)?
+    b.wait_for("a gate", "document.querySelector('[data-mode=join]')?.checkVisibility() || nativeProbe.controls().some(c=>c.name==='Join')", 30_000)?
+    b.idle(1500)?
+    if b.eval("nativeProbe.controls().length>0")?.as_bool() ?? false {
+        click(mut b, "Join")?
+        for (name, text) in [("Private invite", invite), ("Choose a password", "another synthetic vault")] {
+            let all = controls(mut b)?.filter({ c => c.kind == "field" && c.name.starts_with(name) })
+            if all.len() != 1 { fail arterial.e2e.Problem { what: "${b.name}: ${all.len()} fields are called $name" } }
+            click(mut b, all[0].name, "", "field")?
+            if name == "Private invite" { paste(mut b, text)? } else { keys(mut b, text)? }
+        }
+        click(mut b, "Join community")?
+    } else {
+        b.click("[data-mode=join]")?
+        b.type_into("#ticket", invite)?
+        b.type_into("#pass", "another synthetic vault")?
+        b.click("#accept")?
+    }
+    b.wait_for("the desktop of Grace", "nativeProbe.controls().some(c=>c.name==='Your profile')", 60_000)?
+    Pair { writer, reader }
+}
+
+/// Both tabs show the same room.
+priv fn meet(mut b: arterial.e2e.Browser, url: str) -> Pair needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let p = joined(mut b, url)?
+    for tab in [p.reader.clone(), p.writer.clone()] {
+        b.switch_tab(tab)
+        b.foreground()?
+        if control(mut b, "button", "Room general")?.is_none() { click(mut b, "Chat", "Chat")? }
+        click(mut b, "Room general", "general")?
+    }
+    p
+}
+
+/// `b` shows the desktop of a community that has only its creator.
+pub fn enter_sends(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let p = meet(mut b, url)?
+    one_line(p, mut b, "one row")?
+    two_lines(p, mut b, 1)?
+    held(p, mut b)?
+    blank(p, mut b)?
+    // Firefox cannot be asked to compose a word.
+    if !b.firefox { composed(p, mut b, "élan")? }
+}
+
+/// Each of these must be noticed, or `enter_sends` proves nothing.
+pub fn enter_spoilt(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let p = meet(mut b, url)?
+    for slip in ["deaf", "twice", "shiftless"] { slipped(mut b, p, slip)? }
+    if !b.firefox { slipped(mut b, p, "hasty")? }
+}
+
+/// Somebody at the end of a full conversation sees each new message without touching anything. Somebody who reads
+/// further up keeps what they read where it is, and finds the new message at the end.
+pub fn follows(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let p = meet(mut b, url)?
+    for n in 1..13u64 {
+        into_box(mut b)?
+        keys(mut b, "row $n")?
+        click(mut b, "Send", "SEND")?
+    }
+    b.switch_tab(p.reader)
+    b.foreground()?
+    // Nothing touches this tab from here on. A busy computer needs many seconds for twelve messages.
+    for _ in 0..40 { if !lines_of(mut b, "row 12")?.is_empty() { break }; b.idle(400)? }
+    if lines_of(mut b, "row 12")?.len() != 1 { fail arterial.e2e.Problem { what: "${b.name}: the newest of 12 messages is not in view" } }
+    if lines_of(mut b, "row 1")?.len() != 0 { fail arterial.e2e.Problem { what: "${b.name}: 12 messages do not fill the window, so this shows nothing" } }
+    let _ = b.eval(arterial.e2e.alerts.BROWSER)?
+    click(mut b, "Settings")?
+    click(mut b, "Turn on browser notifications")?
+    b.wait_for("notifications enabled", "nativeProbe.controls().some(c=>c.name==='Turn off browser notifications')")?
+    click(mut b, "Close")?
+    let _ = b.eval(arterial.e2e.alerts.LEAVE)?
+    for _ in 0..2 { wheel(mut b, THREAD, -250)?; b.idle(150)? }
+    b.idle(500)?
+    let before = [(w.text.clone(), w.y) for w in read(mut b)? if w.text.starts_with("row ")]
+    if before.is_empty() || before.any({ w => w.0 == "row 12" }) { fail arterial.e2e.Problem { what: "${b.name}: the wheel did not leave the end" } }
+    b.switch_tab(p.writer)
+    b.foreground()?
+    into_box(mut b)?
+    keys(mut b, "row 13")?
+    click(mut b, "Send", "SEND")?
+    b.switch_tab(p.reader)
+    b.foreground()?
+    b.idle(700)?
+    let after = [(w.text.clone(), w.y) for w in read(mut b)? if w.text.starts_with("row ")]
+    if after != before { fail arterial.e2e.Problem { what: "${b.name}: a new message moved what somebody was reading" } }
+    b.wait_for("a browser notification", "made.length===1")?
+    click(mut b, "Your profile")?
+    click(mut b, "Add a community")?
+    wait_text(mut b, "Private invite")?
+    let _ = b.eval("made[0].onclick(new Event('click',{cancelable:true})); 0")?
+    b.wait_for("notification returns to the native composer", "here && made[0].closed && nativeProbe.focus()?.name.startsWith('Message to # general') && !nativeProbe.controls().some(c=>c.name.startsWith('Private invite'))")?
+    if lines_of(mut b, "row 13")?.len() != 1 { fail arterial.e2e.Problem { what: "${b.name}: the new message is not at the end" } }
+    // The same row can be new again. A filter must not hide its destination.
+    click(mut b, "Polls")?
+    chosen(mut b, "Polls", true)?
+    let _ = b.eval(arterial.e2e.alerts.LEAVE)?
+    b.switch_tab(p.writer)
+    b.foreground()?
+    into_box(mut b)?
+    keys(mut b, "row 14")?
+    click(mut b, "Send", "SEND")?
+    b.switch_tab(p.reader)
+    b.foreground()?
+    b.wait_for("a second browser notification", "made.length===2")?
+    if !lines_of(mut b, "row 14")?.is_empty() { fail arterial.e2e.Problem { what: "the poll filter already shows messages" } }
+    let _ = b.eval("made[1].onclick(new Event('click',{cancelable:true})); 0")?
+    b.wait_for("the filtered message in Chat", "here && made[1].closed && nativeProbe.focus()?.name.startsWith('Message to # general')")?
+    chosen(mut b, "All", true)?
+    if lines_of(mut b, "row 14")?.len() != 1 { fail arterial.e2e.Problem { what: "the filter still hides the new message" } }
+}

@@ -1,0 +1,304 @@
+/// How two people of a Standard community find each other before their devices connect directly.
+///
+/// An introducer is anything that carries sealed messages between two pages that hold one secret. It may lose,
+/// repeat or reorder them. It learns nothing from them and decides nothing. A page has one, or none. What the
+/// messages say, when an address may be shared, and when the introducer is no longer needed is decided here.
+/// docs/introductions.md says how to add one.
+namespace arterial.web
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Introducer {
+    /// A short-lived onion service on the page's Tor network.
+    Onion
+    /// The optional public MQTT broker of `web/bundle online`.
+    Broker
+}
+
+/// The only introducer that this page uses. If it fails, no other one takes over.
+pub fn introducer(network: bool, broker: bool) -> Option<Introducer> {
+    if network { .Some(.Onion) } else if broker { .Some(.Broker) } else { .None }
+}
+
+/// Under which name the page finds the browser part of it.
+pub fn Introducer.name(i: Introducer) -> str { match i { .Onion => "onion", .Broker => "broker" } }
+
+/// How long two members wait for each other. Tor needs time to start on both sides.
+pub fn Introducer.wait_ms(i: Introducer) -> u32 { match i { .Onion => 300_000, .Broker => 120_000 } }
+
+/// What the two know of each other before they meet.
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub enum IntroKind {
+    /// Whoever has the link or the code can be there. An agreement counts only after a comparison, and whoever was
+    /// there first stays the only one.
+    Compare
+    /// Two members, with a key that only they have. There is nothing to compare, and a page that starts over is let in.
+    Known
+}
+
+/// Longest text or description, and longest message with everything in it.
+priv const MAX_PART: u64 = 32_768
+priv const MAX_SIGNAL: u64 = 131_072
+
+/// One whole message. It repeats what the other side may have missed, so any of them can get lost.
+@derive(std.Json)
+priv struct Signal {
+    /// New for each introduction.
+    nonce: str
+    /// The other side's nonce, once heard. An old message has another one.
+    echo: str
+    /// The sender agreed to a direct connection.
+    ready: bool
+    /// Text number `part`, if one waits, and the last one that arrived here.
+    part: u32
+    text: str
+    ack: u32
+    description: str
+    /// The sender takes its agreement back and leaves.
+    gone: bool
+    /// It leaves because the devices cannot reach each other.
+    unreachable: bool
+}
+
+/// How often someone who leaves says so. A page that closes says nothing, and the other side waits for its limit.
+priv const GOODBYES: u32 = 3
+
+/// What a person can be told at any time. `words` has it in words.
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub enum IntroState {
+    Looking
+    /// The other side is here. The person here has yet to agree.
+    Comparing
+    /// The person here agreed. The other side has yet to.
+    Agreed
+    Connecting
+    Connected
+    /// The other person stopped or declined.
+    Left
+    Expired
+    /// Both agreed, but no direct connection is possible between these networks.
+    Unreachable
+    Failed
+}
+
+pub fn IntroState.words(s: IntroState) -> str {
+    match s {
+        .Looking => "Waiting for the other member to connect…"
+        .Comparing => "Compare before you agree."
+        .Agreed => "Waiting for the other person to agree…"
+        .Connecting => "Connecting directly…"
+        .Connected => "Connected directly."
+        .Left => "Could not connect. The other person stopped. Retry or exchange codes manually."
+        .Unreachable => "Could not connect. These devices cannot reach each other directly. Try another network."
+        .Expired | .Failed => "Could not connect. Retry or exchange codes manually."
+    }
+}
+
+@derive(bind.Pack)
+pub struct Introduction {
+    priv offers: bool
+    priv kind: IntroKind
+    priv nonce: str
+    priv remote: str = ""
+    /// Nonces of pages that the other side has left. Late messages may still have them.
+    priv past: Vec<str> = []
+    priv met: bool = false
+    /// The person here sees what to compare.
+    priv shown: bool = false
+    agreed: bool = false
+    priv ready: bool = false
+    /// Every text, for a page that starts over. The other side has the first `done`.
+    priv texts: Vec<str> = []
+    priv done: u32 = 0
+    priv heard: u32 = 0
+    priv sought: bool = false
+    priv local: str = ""
+    priv settled: bool = false
+    /// How many goodbyes are left to say.
+    priv leaving: u32 = 0
+    priv why: IntroState = .Failed
+    priv over: Option<IntroState> = .None
+}
+
+pub enum IntroInput {
+    Tick
+    /// What to compare is on the screen here.
+    Shown
+    /// The person here agreed to connect directly to whoever was compared.
+    Agree
+    /// Send a text. Texts arrive once each and in order.
+    Text(str)
+    Heard(str)
+    /// The browser made our description, which has our address.
+    Described(str)
+    /// The devices are connected directly.
+    Connected
+    /// The browser found no direct way to the other device.
+    Broken
+    /// The introducer is gone for good.
+    Lost
+    /// The person here takes the agreement back, or the browser refused something.
+    Stop
+}
+
+@derive(Eq, Show)
+pub enum IntroOrder {
+    Say(str)
+    /// The other side is here now, and answers this very introduction.
+    Met
+    Text(str)
+    /// Make a direct connection: offer one, answer this offer, or accept this answer.
+    Offer
+    Answer(str)
+    Accept(str)
+    /// The other side started over. Close the connection that was being made.
+    Drop
+    /// It is over without a connection, so tell the person now. A goodbye can still follow.
+    Fail(IntroState)
+    /// Leave the introducer. Given once, and nothing follows.
+    End(IntroState)
+}
+
+/// One of the two sides offers. `nonce` is random.
+pub fn Introduction.open(offers: bool, kind: IntroKind, move nonce: str) -> Introduction { Introduction { offers, kind, nonce } }
+
+pub fn Introduction.is_over(m: Introduction) -> bool { m.over.is_some() }
+
+pub fn Introduction.state(m: Introduction) -> IntroState {
+    if m.over is .Some(end) { return end }
+    if m.leaving > 0 { return m.why }
+    if !m.met { .Looking } else if m.sought { .Connecting } else if m.agreed { .Agreed } else { .Comparing }
+}
+
+/// `left` is what remains of the time that the two have, in milliseconds.
+pub fn Introduction.step(mut m: Introduction, move input: IntroInput, left: u32) -> Vec<IntroOrder> {
+    let out: Vec<IntroOrder> = []
+    if m.over.is_some() { return out }
+    if m.leaving > 0 {
+        if input is .Tick {
+            m.leaving -= 1
+            if m.leaving == 0 { m.over = .Some(m.why); return [.End(m.why)] }
+            out.push(.Say(m.signal()))
+        }
+        return out
+    }
+    if left == 0 { return m.leave(.Expired) }
+    let news = true
+    match input {
+        .Tick => {}
+        .Shown => { m.shown = m.met }
+        // Nobody can agree to a person who was not compared.
+        .Agree => { if m.kind is .Compare && !m.shown { return out }; m.agreed = true }
+        .Text(text) => {
+            if text.is_empty() || text.len() > MAX_PART { return m.end(.Failed) }
+            m.texts.push(text)
+        }
+        .Heard(message) => {
+            news = m.hear(message, mut out)
+            if m.over is .Some(how) { return m.end(how) }
+        }
+        .Described(own) => {
+            if !m.sought || own.is_empty() || own.len() > MAX_PART { return m.end(.Failed) }
+            m.local = own
+            // Whoever answers has both descriptions now.
+            if !m.offers { m.settled = true }
+        }
+        .Connected => return if m.settled { m.end(.Connected) } else { out }
+        .Broken => return if m.sought { m.leave(.Unreachable) } else { out }
+        // With both descriptions in place the devices need nobody in the middle.
+        .Lost => return if m.settled { out } else { m.end(.Failed) }
+        .Stop => return m.leave(.Failed)
+    }
+    // Our own address leaves only after both agreed, and after the other side has every text.
+    if m.offers && m.met && m.agreed && m.ready && !m.waits() && !m.sought {
+        m.sought = true
+        out.push(.Offer)
+    }
+    if news { out.push(.Say(m.signal())) }
+    out
+}
+
+priv fn Introduction.end(mut m: Introduction, how: IntroState) -> Vec<IntroOrder> {
+    m.over = .Some(how)
+    if how is .Connected { [.End(how)] } else { [.Fail(how), .End(how)] }
+}
+
+/// Whether the other side still lacks a text.
+priv fn Introduction.waits(m: Introduction) -> bool { m.texts.len() > m.done.to_u64() }
+
+/// The same member with a new page. It has to agree again, and nothing of the old connection counts.
+priv fn Introduction.restart(mut m: Introduction, mut out: Vec<IntroOrder>) {
+    m.past.push(m.remote.clone())
+    if m.sought { out.push(.Drop) }
+    m.met = false
+    m.ready = false
+    m.done = 0
+    m.heard = 0
+    m.sought = false
+    m.local = ""
+    m.settled = false
+}
+
+/// From here on no address leaves, whatever else arrives. The other side hears of it, if it is there.
+priv fn Introduction.leave(mut m: Introduction, why: IntroState) -> Vec<IntroOrder> {
+    m.agreed = false
+    m.local = ""
+    m.texts = []
+    m.why = why
+    if !m.met { return m.end(why) }
+    m.leaving = GOODBYES
+    [.Fail(why), .Say(m.signal())]
+}
+
+priv fn Introduction.signal(m: Introduction) -> str {
+    let waits = m.waits()
+    std.json.encode(Signal {
+        nonce: m.nonce.clone(), echo: m.remote.clone(), ready: m.agreed, part: if waits { m.done + 1 } else { 0 }
+        text: if waits { m.texts[m.done.to_u64()].clone() } else { "" }, ack: m.heard, description: m.local.clone(), gone: m.leaving > 0
+        unreachable: m.leaving > 0 && m.why is .Unreachable
+    })
+}
+
+/// Whether the other side should hear from us before the next tick.
+priv fn Introduction.hear(mut m: Introduction, message: str, mut out: Vec<IntroOrder>) -> bool {
+    if message.len() > MAX_SIGNAL { return false }
+    let .Ok(s) = try std.json.decode<Signal>(message) else { return false }
+    if s.nonce.is_empty() || s.nonce.len() > 64 || s.nonce == m.nonce { return false }
+    if m.past.contains(s.nonce) { return false }
+    if m.met && s.nonce != m.remote {
+        // Only a page that hears this one now can repeat its nonce, so this is no message from before.
+        if !(m.kind is .Known) || s.echo != m.nonce { return false }
+        m.restart(mut out)
+    }
+    if !m.met { m.remote = s.nonce.clone() }
+    if s.echo != m.nonce { return s.echo.is_empty() && !m.met }
+    if s.gone {
+        m.over = .Some(if s.unreachable { .Unreachable } else { .Left })
+        return false
+    }
+    let news = !m.met
+    if !m.met {
+        m.met = true
+        out.push(.Met)
+    }
+    if s.ready && !m.ready { m.ready = true; news = true }
+    if m.waits() && s.ack == m.done + 1 {
+        m.done += 1
+        news = true
+    }
+    if s.part == m.heard + 1 && !s.text.is_empty() && s.text.len() <= MAX_PART {
+        m.heard += 1
+        out.push(.Text(s.text.clone()))
+        news = true
+    }
+    if s.description.is_empty() || s.description.len() > MAX_PART || !m.agreed || !m.ready { return news }
+    if m.offers {
+        if !m.local.is_empty() && !m.settled {
+            m.settled = true
+            out.push(.Accept(s.description.clone()))
+        }
+    } else if !m.sought {
+        m.sought = true
+        out.push(.Answer(s.description.clone()))
+    }
+    news
+}

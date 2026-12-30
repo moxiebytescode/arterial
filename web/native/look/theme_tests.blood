@@ -1,0 +1,242 @@
+/// The colors people read by, the widths that the web surface must be told, and how text breaks into lines.
+namespace arterial.native.look
+
+/// WCAG 2.2 asks for 4.5 to 1. These are the pairs that `DESIGN.md` puts together.
+priv fn unreadable(pairs: [(Paint, Paint)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for (ink, ground) in pairs {
+        if color.contrast_ratio(solid(ink), solid(ground)) < 4.5 { out.push("$ink on $ground") }
+    }
+    out
+}
+priv fn solid(p: Paint) -> color.Rgb { let c = p.color(); color.Rgb.new(c.r, c.g, c.b) }
+
+test "every pair of text and ground can be read" {
+    assert unreadable([(.Ink, .Page), (.Ink, .Panel), (.Ink, .Side), (.Ink, .Hover), (.Ink, .Mine), (.Ink, .Theirs), (.Soft, .Page), (.Soft, .Panel)
+        (.Soft, .Side), (.Soft, .Hover), (.Accent, .Panel), (.Accent, .Side), (.Bad, .Panel), (.Bad, .Page), (.OnAccent, .Accent), (.OnAccent, .Bad)]).is_empty()
+    // A line is not for text, and the check must say so.
+    assert unreadable([(.Line, .Panel)]) == ["Paint.Line on Paint.Panel"]
+}
+
+/// The colors at the top of `DESIGN.md`, by their names in `Paint`.
+priv fn listed(doc: str) -> Vec<(str, u32)> fails { std.Malformed, std.Overflow } {
+    let out: Vec<(str, u32)> = []
+    for l in doc.split("typography:")[0].split("\n") {
+        let parts = l.split(": \"#")
+        if parts.len() == 2 { out.push((parts[0].trim().replace("-", "").lower(), std.num.parse_u64_radix(parts[1].replace("\"", ""), 16)?.to_u32())) }
+    }
+    out
+}
+/// The colors that differ, or that only one of the two has.
+priv fn strayed(doc: str) -> Vec<str> fails { std.Malformed, std.Overflow } {
+    let out: Vec<str> = []
+    let ours: Vec<Paint> = [Paint.Page, .Panel, .Side, .Hover, .Line, .Ink, .Soft, .Accent, .Bright, .Stamp, .OnAccent, .Mine, .Theirs, .Bad, .Good]
+    let theirs = listed(doc)?
+    for p in ours {
+        let name = "$p".replace("Paint.", "").lower()
+        if !theirs.any({ t => t.0 == name && ui.Color.from_rgb(t.1, 1.0) == p.color() }) { out.push(name) }
+    }
+    for t in theirs { if !ours.any({ p => "$p".replace("Paint.", "").lower() == t.0 }) { out.push(t.0.clone()) } }
+    out
+}
+
+test "the palette is the one in DESIGN.md" {
+    provide { std.sys.SystemFs } {
+        let doc = std.sys.Fs.read_text("DESIGN.md")?
+        assert listed(doc)?.len() == 15 && strayed(doc)?.is_empty()
+        assert strayed(doc.replace("#ff5068", "#ff5069"))? == ["bright"] && strayed(doc.replace("  mine:", "  yours:"))? == ["mine", "yours"]
+    }
+
+    let t = theme()
+    assert t.bg == ui.Color.from_rgb(0x0a0a0a, 1.0) && t.surface == ui.Color.from_rgb(0x131211, 1.0) && t.accent == ui.Color.from_rgb(0xf23652, 1.0)
+}
+
+/// Chrome's measureText gives OpenMono Kinky 0.60 and OpenMono Cond 0.53 of the size for each character.
+test "the surface measures our two fonts at their real width" {
+    let ten = std.bytes.of_str("abcdefghij")
+    let cases: [(Type, f32); 4] = [(.Body, 84.0), (.Small, 78.0), (.Number, 168.0), (.Title, 121.9)]
+    for (type, want) in cases {
+        let got = ui.engine.TextSystem.line(ui.OutlineText {}, type.font(), ten, 0, 10).w
+        assert std.f32.abs(got - want) < 0.05
+        assert std.f32.abs(type.width("abcdefghij") - want) < 0.05
+    }
+    // The font as upstream makes it is measured too narrow by more than a character.
+    assert ui.engine.TextSystem.line(ui.OutlineText {}, ui.Font.sized(14.0, 0), ten, 0, 10).w < 76.0
+}
+
+// How text breaks. The promise knows only lengths: a word goes on the line if it and the space before it fit, else on a
+// new one, and a word longer than a line fills lines of its own.
+priv const FIT: u64 = 4
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Set { lines: u64, last: u64 }
+@derive(Copy, Eq, Show)
+priv enum Piece { Word(u64), Return }
+@derive(Copy)
+priv struct Setting {}
+impl verify.Named<Piece> for Setting { fn action_name(_m: Self, a: Piece) -> str { "$a" } }
+impl verify.Model<Set, Piece> for Setting {
+    fn init(_m: Self, mut out: Vec<Set>) { out.push(Set { lines: 1, last: 0 }) }
+    fn actions(_m: Self, s: Set, mut out: Vec<Piece>) {
+        if s.lines > 4 { return }
+        for a in [Piece.Word(1), .Word(2), .Word(4), .Word(6), .Return] { out.push(a) }
+    }
+    fn step(_m: Self, s: Set, a: Piece) -> Option<Set> {
+        .Some(match a {
+            .Return => Set { lines: s.lines + 1, last: 0 }
+            .Word(n) if s.last > 0 && s.last + 1 + n <= FIT => Set { lines: s.lines, last: s.last + 1 + n }
+            .Word(n) => {
+                let first = if s.last == 0 { s.lines } else { s.lines + 1 }
+                Set { lines: first + (n - 1) / FIT, last: (n - 1) % FIT + 1 }
+            }
+        })
+    }
+}
+
+/// Breaks at spaces and nowhere else.
+priv fn between_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for passage in text.split("\n") {
+        let line = ""
+        for word in passage.split(" ") {
+            if line != "" && line.len() + 1 + word.len() > FIT { out.push(move line); line = "" }
+            if line != "" { line.push(" ") }
+            line.push(word)
+        }
+        out.push(move line)
+    }
+    out
+}
+
+@derive(Copy, Eq)
+priv enum BreakSlip { Nothing, LongWordsRunOver, OneColumnMore }
+priv struct Printer { text: str, slip: BreakSlip }
+impl verify.Sut<Set, Piece> for Printer {
+    fn reset(mut p: Self) { p.text = "" }
+    fn apply(mut p: Self, a: Piece) fails { verify.Refused } {
+        match a {
+            .Return => p.text.push("\n")
+            .Word(n) => {
+                if !p.text.is_empty() && !p.text.ends_with("\n") { p.text.push(" ") }
+                for _ in 0..n { p.text.push("m") }
+            }
+        }
+    }
+    fn observe(p: Self) -> Set {
+        let out = match p.slip { .Nothing => broken(p.text, FIT), .OneColumnMore => broken(p.text, FIT + 1), .LongWordsRunOver => between_words(p.text) }
+        // Nothing may be lost or added, whatever the line.
+        let letters: u64 = 0
+        for l in out { letters += l.replace(" ", "").len() }
+        if letters != p.text.replace(" ", "").replace("\n", "").len() { return Set { lines: 0, last: 0 } }
+        Set { lines: out.len(), last: out[out.len() - 1].len() }
+    }
+}
+
+test "text breaks between words, and inside a word only if it is longer than a line" {
+    let spec = verify.spec<Setting, Set, Piece>(Setting {})
+    let space = spec.explore(.{ name: "lines", deadlock: false })
+    let p = Printer { text: "", slip: .Nothing }
+    spec.try_conform(space, mut p, .{ name: "lines" }).assert_proved()
+    for (what, slip) in [("a long word runs over the edge", BreakSlip.LongWordsRunOver), ("a line has one column too many", .OneColumnMore)] {
+        p = Printer { text: "", slip }
+        verify.breaks(what, spec.try_conform(space, mut p, .{ name: "lines" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "a drawing or an East Asian letter takes two columns, and an accent none" {
+    assert columns("né") == 2 && columns("ne\u{301}") == 2 && columns("日本") == 4 && columns("👍") == 2
+    assert broken("日本日本", 4) == ["日本", "日本"]
+    assert broken("a", 0) == ["a"]
+}
+
+test "indentation stays, and spaces at the end of a line do not make another" {
+    assert broken("  x\n    y z", 8) == ["  x", "    y z"]
+    assert broken("abcd   ef", 4) == ["abcd", "ef"]
+    assert broken("", 4) == [""] && broken("a\n\nb", 4) == ["a", "", "b"]
+}
+
+/// Whether no character is cut in two. A half counts as a character of its own.
+priv fn whole(lines: Vec<str>, text: str) -> bool {
+    let n: u64 = 0
+    for l in lines { n += std.text.grapheme_count(l) }
+    n == std.text.grapheme_count(text)
+}
+priv fn by_scalar(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in std.text.chars(text) { let l = ""; l.push_char(c); out.push(move l) }
+    out
+}
+
+test "emoji, flags and accents stay whole where a line ends" {
+    for text in ["👩‍👩‍👧👩‍👩‍👧👩‍👩‍👧", "🇸🇪🇳🇴🇩🇰", "abc👍🏽d", "e\u{301}e\u{301}e\u{301}"] {
+        for fit in 1..7 { assert whole(broken(text, fit), text) }
+        assert !whole(by_scalar(text), text)
+    }
+    assert columns("👩‍👩‍👧") == 2 && broken("👩‍👩‍👧👩‍👩‍👧", 4) == ["👩‍👩‍👧👩‍👩‍👧"]
+    assert broken("abc👍🏽", 4) == ["abc", "👍🏽"] && broken("🇸🇪🇳🇴", 3) == ["🇸🇪", "🇳🇴"]
+    assert fitted("🇸🇪🇳🇴🇩🇰", .Body, 4.0 * 8.4) == "🇸🇪…"
+}
+
+/// Labels that cannot be read on some ground they can have: at rest, under the pointer, chosen or not.
+priv fn unreadable_on(dress: Dress) -> Vec<str> {
+    let out: Vec<str> = []
+    let grounds: Vec<Paint> = [dress.over]
+    match dress.ground { .Some(g) => grounds.push(g), .None => { for g in [Paint.Panel, .Side, .Page] { grounds.push(g) } } }
+    for g in grounds { for u in unreadable([(dress.ink, g)]) { out.push(u.clone()) } }
+    out
+}
+
+test "every kind of button can be read at rest and under the pointer" {
+    for role in [Role.Plain, .Stamp, .Quiet, .Link, .Danger, .Tab] {
+        for chosen in [false, true] { assert unreadable_on(Press { role, chosen }.dress()).is_empty() }
+    }
+    // Links in the plain accent, as they were.
+    assert unreadable_on(Dress { ground: .None, over: .Hover, edge: .None, ink: .Accent }) == ["Paint.Accent on Paint.Hover"]
+}
+
+// A tab goes to the next stop, wherever the text before it ends. Wide characters take two columns on the way.
+@derive(Copy, Eq, Hash, Show)
+priv struct Carriage { line: u64, at: u64 }
+@derive(Copy, Eq, Show)
+priv enum Stroke { Letter, Wide, Tab, Return }
+@derive(Copy)
+priv struct Stops {}
+impl verify.Named<Stroke> for Stops { fn action_name(_m: Self, a: Stroke) -> str { "$a" } }
+impl verify.Model<Carriage, Stroke> for Stops {
+    fn init(_m: Self, mut out: Vec<Carriage>) { out.push(Carriage { line: 1, at: 0 }) }
+    fn actions(_m: Self, s: Carriage, mut out: Vec<Stroke>) { if s.at < 18 && s.line < 3 { for a in [Stroke.Letter, .Wide, .Tab, .Return] { out.push(a) } } }
+    fn step(_m: Self, s: Carriage, a: Stroke) -> Option<Carriage> {
+        .Some(match a {
+            .Letter => Carriage { at: s.at + 1, ..s }
+            .Wide => Carriage { at: s.at + 2, ..s }
+            .Tab => { let to = s.at + 1; while to % 8 != 0 { to += 1 }; Carriage { at: to, ..s } }
+            .Return => Carriage { line: s.line + 1, at: 0 }
+        })
+    }
+}
+@derive(Copy, Eq)
+priv enum TabSlip { Nothing, EightAlways, OneColumn }
+priv struct Typist { text: str, slip: TabSlip }
+impl verify.Sut<Carriage, Stroke> for Typist {
+    fn reset(mut t: Self) { t.text = "" }
+    fn apply(mut t: Self, a: Stroke) fails { verify.Refused } { t.text.push(match a { .Letter => "m", .Wide => "語", .Tab => "\t", .Return => "\n" }) }
+    fn observe(t: Self) -> Carriage {
+        let lines = broken(match t.slip { .Nothing => t.text.clone(), .EightAlways => t.text.replace("\t", "        "), .OneColumn => t.text.replace("\t", " ") }, 80)
+        Carriage { line: lines.len(), at: std.text.str_width(lines[lines.len() - 1]) }
+    }
+}
+
+test "tabs reach the next stop, and lines with them stay inside" {
+    let spec = verify.spec<Stops, Carriage, Stroke>(Stops {})
+    let space = spec.explore(.{ name: "tab stops", deadlock: false })
+    let fine = Typist { text: "", slip: .Nothing }
+    spec.try_conform(space, mut fine, .{ name: "untabbed" }).assert_proved()
+    for (what, slip) in [("a tab is always eight columns", TabSlip.EightAlways), ("a tab is drawn as one space", .OneColumn)] {
+        let wrong = Typist { text: "", slip }
+        verify.breaks(what, spec.try_conform(space, mut wrong, .{ name: "untabbed" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+    let code = "if x {\n\tif y {\n\t\treturn\t1\n\t}\n}"
+    assert columns("a\tb") == 9 && broken(code, 40)[2] == "                return  1"
+    for fit in 1..30 { for l in broken(code, fit) { assert !l.contains("\t") && std.text.str_width(l) <= fit } }
+    assert fitted("a\tbcdef", .Body, 10.0 * 8.4) == "a       b…"
+}

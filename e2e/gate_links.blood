@@ -1,0 +1,257 @@
+/// A friend, a second device and a live link on the gate that Blood draws, as a person uses them in Chrome, against
+/// today's dialogs on the other side: over a broker and over Tor, and then a profile made from the invite. The broker is
+/// a channel between tabs and the Tor client a stand-in, so nothing leaves this computer.
+/// Copies of the page with one rule taken out must be caught.
+namespace arterial.e2e.gate_links
+
+const PASS: str = "synthetic vault only"
+const GUEST_PASS: str = "synthetic guest pass"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let a = std.os.args()
+            if a.len() != 4 { fail arterial.e2e.Problem { what: "usage: gate-links CHROME PAGE.html WORK_DIR friend|phone|live|tor|broken" } }
+            let b = arterial.e2e.Browser.start(a[0], "${a[2]}/profile", "Gate links")?
+            defer b.quit()
+            try { run(mut b, a[1], a[2], a[3])? }
+            catch { arterial.e2e.Problem { what } => { let _shot: Option<()> = try b.screenshot("${a[2]}/failed.png"); fail arterial.e2e.Problem { what: "$what. Errors: ${b.errors}. See ${a[2]}/failed.png" } }, _ => ? }
+            0
+        } catch {
+            arterial.e2e.Problem { what } => { std.sys.Stdio.eprintln("FAIL $what"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("FAIL $kind at $path"); 1 }
+        }
+    }
+}
+
+/// Goes inside the page's script. It counts direct connections and keeps the code that the sender draws.
+const LAB: str = r#"
+{
+    const lab = window.lab = {made:0, peers:new Set(), drawn:""};
+    const Peer = RTCPeerConnection;
+    window.RTCPeerConnection = class extends Peer {
+        constructor() { super({iceServers:[]}); lab.made++; lab.peers.add(this); }
+        close() { lab.peers.delete(this); super.close(); }
+    };
+    const draw = drawPairQR;
+    drawPairQR = (canvas,value) => { lab.drawn = value; draw(canvas,value); };
+    window.held = () => !!pendingTor;
+    window.line = () => !!torLine;
+    // The sender's own code. It offers a live link only from a website.
+    window.sendsLive = () => { $("liveShare").dataset.available = "true"; $("shortLink").click(); };
+}
+"#
+
+fn laboratory(source: str, tor: bool) -> str fails { arterial.e2e.Problem } {
+    if !tor { return arterial.e2e.rules.with_local_broker(arterial.e2e.rules.swap(source, "boot().catch(crash);", "$LAB boot().catch(crash);")?)? }
+    let page = arterial.e2e.rules.swap(arterial.e2e.gate_canvas.with_tor(source)?, "boot().catch(crash);", "$LAB boot().catch(crash);")?
+    // The stand-in has one address. That of an invite may not cost the community its own.
+    let page = arterial.e2e.rules.swap(page, "invite(seed) { return this.host(seed); }", "invite(seed) { this.before = own; return this.host(seed); }")?
+    arterial.e2e.rules.swap(page, "endInvite() { own = null;", "endInvite() { own = this.before;")?
+}
+
+@derive(Copy, Eq, Show)
+enum Way { Friend, Again, Phone, Live }
+@derive(Copy, Eq, Show)
+enum End { Approve, Decline, Leave }
+
+fn holds(mut b: arterial.e2e.Browser, js: str) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    try { b.wait_for("the gate", js, 15_000)?; true } catch { arterial.e2e.Problem { .. } => false }
+}
+fn is(mut b: arterial.e2e.Browser, js: str) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } { b.eval(js)?.as_bool() ?? false }
+fn turns_to(mut b: arterial.e2e.Browser, tab: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } { b.switch_tab(tab); b.foreground()? }
+fn has(mut b: arterial.e2e.Browser, kind: str, name: str) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    holds(mut b, "nativeProbe.controls().some(c => c.kind===${arterial.e2e.quote(kind)} && c.name===${arterial.e2e.quote(name)})")?
+}
+fn reads(mut b: arterial.e2e.Browser, text: str) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    for _ in 0..60 { if arterial.e2e.native.reads(mut b, text)? { return true }; b.idle(150)? }
+    false
+}
+
+/// Ada's tab makes a community on the canvas and shows a link of this kind. Returns the link.
+fn offers(mut b: arterial.e2e.Browser, url: str, way: Way, tor: bool) -> str needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    arterial.e2e.gate_canvas.load(mut b, url)?
+    if arterial.e2e.native.control(mut b, "field", "Community name")?.is_none() { arterial.e2e.native.click(mut b, "Create")? }
+    arterial.e2e.gate_canvas.names(mut b)?
+    if tor { arterial.e2e.native.click(mut b, arterial.e2e.gate_canvas.TOR, "", "radio")? }
+    arterial.e2e.native.fill(mut b, "Choose a password", PASS)?
+    arterial.e2e.native.click(mut b, "Create community")?
+    if tor {
+        let _ = arterial.e2e.native.usable(mut b, "button", "Continue while connecting", "", 30_000)?
+        let _ = b.eval("sky.ready(true); 0")?
+    }
+    arterial.e2e.gate_canvas.desktop(mut b)?
+    if !(way is .Phone) {
+        b.click("#inviteSomeone")?
+        b.type_into("#guest", "Dee")?
+        b.click("#makeInvite")?
+        b.wait_for("an invite", "document.querySelector('#inviteName').textContent==='Invite Dee'")?
+    }
+    match way {
+        .Phone => {
+            let _ = b.eval("document.querySelector('#links').open=true; 0")?
+            b.click("#linkDevice")?
+            b.click("#liveDevice")?
+            b.wait_for("the QR code", "lab.drawn")?
+            b.text("lab.drawn")?
+        }
+        .Live => {
+            let _ = b.eval("sendsLive(); 0")?
+            b.wait_for("the live link", "document.querySelector('#shortValue').value.includes('#live=')")?
+            b.text("document.querySelector('#shortValue').value")?
+        }
+        .Friend | .Again => {
+            if way is .Friend { b.click("#closeInvite")?; b.click("#inviteSomeone")?; b.click("#friendInvite")? } else { b.click("#shareSavedTor")? }
+            // A page from a file has no address to share, but its link is the same.
+            b.wait_for("the friend link", "/#friend=/.test(document.querySelector('#friendURL').value)")?
+            b.text("document.querySelector('#friendURL').value")?
+        }
+    }
+}
+
+/// Returns the first thing that was wrong, or nothing. `enter` also makes a profile from what came.
+fn meets(mut b: arterial.e2e.Browser, url: str, way: Way, end: End, tor: bool, enter: bool = false) -> str needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let phone = way is .Phone
+    let link = offers(mut b, url, way, tor)?
+    let ada = b.session.clone()
+    let _ = b.new_tab()?
+    let grace = b.session.clone()
+    b.foreground()?
+    // A link opens the page, and a code is pasted into it.
+    let parts = link.split("#")
+    let hash = if parts.len() == 2 { "#${parts[1]}" } else { "" }
+    arterial.e2e.gate_canvas.load(mut b, if phone { url.clone() } else { "$url$hash" })?
+    if !is(mut b, "!location.hash")? { return "the link stays in the address" }
+    if phone {
+        arterial.e2e.native.click(mut b, "Join")?
+        arterial.e2e.native.click(mut b, "Private invite", "", "field")?
+        arterial.e2e.native.paste(mut b, link)?
+    }
+    let ask = match way { .Phone => "Connect to desktop", .Live => "Retrieve private invite", .Friend => "Request to join", .Again => "Request invite" }
+    if !has(mut b, "button", ask)? { return "the link is not understood" }
+    if !is(mut b, "lab.made===0 && !window.sky")? { return "something started before the person asked" }
+    if way is .Friend {
+        arterial.e2e.native.click(mut b, "Your display name", "", "field")?
+        arterial.e2e.native.keys(mut b, "Grace")?
+    }
+    arterial.e2e.native.click(mut b, ask)?
+    if tor {
+        if !holds(mut b, "window.sky")? { return "the guest's Tor" }
+        let _ = b.eval("sky.ready(true); 0")?
+    }
+    if way is .Live && end is .Leave {
+        arterial.e2e.native.click(mut b, "Create")?
+        b.idle(800)?
+        return if arterial.e2e.native.control(mut b, "field", "Community name")?.is_some() { "" } else { "something came after the person left" }
+    }
+    if !(way is .Live) {
+        let approve = if phone { "Codes match · Approve" } else { "Words match · Approve" }
+        turns_to(mut b, ada)?
+        let theirs = if phone { "#desktopDigits" } else { "#friendWords" }
+        if !holds(mut b, "document.querySelector('$theirs').textContent.trim()")? { return "the words of the sender" }
+        let words = b.text("document.querySelector('$theirs').textContent")?
+        turns_to(mut b, grace)?
+        for part in words.split(if phone { " " } else { " · " }) { if !reads(mut b, part)? { return "the same words" } }
+        if tor {
+            if arterial.e2e.native.control(mut b, "button", approve)?.is_some() { return "the guest approves over Tor, where nothing is given away" }
+        } else if !has(mut b, "button", approve)? { return "the guest cannot approve" }
+        // One person alone connects nothing: the sender first with a friend, and the guest first with a phone.
+        let theirs_first = way is .Friend
+        for own in [!theirs_first, theirs_first] {
+            if own {
+                turns_to(mut b, grace)?
+                if !tor { arterial.e2e.native.click(mut b, approve)? }
+            } else {
+                if !(end is .Approve) { continue }
+                turns_to(mut b, ada)?
+                b.click(if phone { "#approveDevice" } else { "#friendAction" })?
+            }
+            if own == !theirs_first && !tor {
+                b.idle(700)?
+                for tab in [ada.clone(), grace.clone()] { b.switch_tab(tab); if !is(mut b, "lab.made===0")? { return "a direct connection before both approved" } }
+            }
+        }
+        if !(end is .Approve) {
+            let title = if phone { "Couldn’t connect" } else { "Invite interrupted" }
+            if end is .Decline {
+                turns_to(mut b, ada)?
+                b.click(if phone { "#closeDevice" } else { "#friendCancel" })?
+                turns_to(mut b, grace)?
+                if !reads(mut b, title)? { return "the guest hears of the end" }
+            } else {
+                turns_to(mut b, grace)?
+                arterial.e2e.native.click(mut b, if phone { "Cancel pairing" } else { "Cancel" })?
+                turns_to(mut b, ada)?
+                let own = if phone { "#devicesTitle" } else { "#friendTitle" }
+                if !holds(mut b, "document.querySelector('$own').textContent==='$title'")? { return "the other side hears that the guest left" }
+                turns_to(mut b, grace)?
+                if !has(mut b, "field", "Private invite")? { return "the form comes back" }
+            }
+            for tab in [ada.clone(), grace.clone()] { b.switch_tab(tab); if !holds(mut b, "lab.made===0")? { return "a direct connection after the end" } }
+            if !holds(mut b, "!held() && !line()")? { return "Tor stays on" }
+            return ""
+        }
+        turns_to(mut b, grace)?
+    }
+    if !reads(mut b, if phone { "Linking as Ada" } else if way is .Friend { "Joining as Grace" } else { "Joining as Dee" })? { return if phone { "the profile" } else { "the invite" } }
+    if tor && !holds(mut b, "held()")? { return "Tor stays for the community" }
+    // The receipt arrived, so the sender knows.
+    if !(way is .Live) {
+        turns_to(mut b, ada)?
+        let (at, done) = if phone { ("#devicesTitle", "Profile transferred") } else { ("#friendTitle", "Invite delivered") }
+        if !holds(mut b, "document.querySelector('$at').textContent==='$done'")? { return "the sender hears that it came" }
+        turns_to(mut b, grace)?
+    }
+    if !holds(mut b, "lab.peers.size===0")? { return "the direct connection stays" }
+    if !enter { return "" }
+    arterial.e2e.native.fill(mut b, "Choose a password", GUEST_PASS)?
+    arterial.e2e.native.click(mut b, if phone { "Save profile and open" } else { "Join community" })?
+    arterial.e2e.gate_canvas.desktop(mut b)?
+    if tor && !is(mut b, "line() && !held()")? { return "the community takes the Tor client over" }
+    arterial.e2e.gate_canvas.load(mut b, url)?
+    arterial.e2e.native.fill(mut b, "Your password", GUEST_PASS)?
+    arterial.e2e.native.click(mut b, "Unlock desktop")?
+    if tor {
+        let _ = arterial.e2e.native.usable(mut b, "button", "Continue while connecting", "", 30_000)?
+        arterial.e2e.native.click(mut b, "Continue while connecting")?
+    }
+    arterial.e2e.gate_canvas.desktop(mut b)?
+    ""
+}
+
+fn run(mut b: arterial.e2e.Browser, page: str, dir: str, part: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let source = arterial.e2e.rules.any_script(std.text.from_utf8_lossy(std.sys.Fs.read(page)?))?
+    if part == "broken" {
+        for (name, tor, way, end, rule, without, caught) in [
+            ("willing", false, Way.Friend, End.Approve, "if (!told && !answer.over()) meeting.shown();", "meeting.shown(); step(14);", "a direct connection before both approved")
+            ("unseen", false, .Phone, .Approve, "if (!told && !answer.over()) meeting.shown();", "", "the profile")
+            ("deaf", true, .Friend, .Leave, "if (line) tor.client.close(line);", "", "the other side hears that the guest left")
+            ("lost", true, .Friend, .Approve, "holdTor(tor,held[0] || linked);", "", "Tor stays for the community")
+        ] {
+            let wrong = meets(mut b, arterial.e2e.gate_canvas.saved(laboratory(arterial.e2e.rules.swap(source, rule, without)?, tor)?, dir, name)?, way, end, tor)?
+            if wrong != caught { fail arterial.e2e.Problem { what: "the broken copy '$name' was to fail at '$caught' and not at '$wrong'" } }
+            std.sys.Stdio.eprintln("ok   the broken copy '$name' is caught")
+        }
+        return
+    }
+    let tor = part == "tor"
+    let url = arterial.e2e.gate_canvas.saved(laboratory(source, tor)?, dir, part)?
+    let all: Vec<(Way, End, bool)> = match part {
+        "friend" => [(.Friend, .Approve, true), (.Friend, .Decline, false), (.Friend, .Leave, false)]
+        "phone" => [(.Phone, .Approve, true), (.Phone, .Decline, false), (.Phone, .Leave, false)]
+        "live" => [(.Live, .Approve, true), (.Live, .Leave, false)]
+        "tor" => [(.Friend, .Approve, true), (.Again, .Approve, false), (.Phone, .Approve, false), (.Phone, .Decline, false), (.Friend, .Leave, false)]
+        _ => fail arterial.e2e.Problem { what: "no part $part" }
+    }
+    for (way, end, enter) in all {
+        let wrong = meets(mut b, url, way, end, tor, enter)?
+        if wrong != "" {
+            let seen = std.text.join(arterial.e2e.native.drawn(mut b)?.map({ w => w.text.clone() }), " | ")
+            fail arterial.e2e.Problem { what: "$part, $way, $end: $wrong. The canvas shows: $seen" }
+        }
+        std.sys.Stdio.eprintln("ok   $part, $way, $end")
+    }
+    if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "a page reported an error" } }
+    if !b.requested.all({ u => u.starts_with("file://") || u.starts_with("data:") || u.starts_with("blob:") || u == "about:blank" }) { fail arterial.e2e.Problem { what: "the page asked for something: ${b.requested}" } }
+}

@@ -1,0 +1,213 @@
+/// The window where a member writes a small Blood app and runs it. Its app is apart from the community: nothing here
+/// is saved, sent or read from the profile. The page runs the evaluator in a worker that keeps nothing between two
+/// calls, so the source, the state of the app and the number of the call all live here.
+namespace arterial.web
+
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum Progress { Idle, Running, Ready, Error, Stopped }
+
+/// What the page has to do. A new run ends the one before it, so only the last order counts.
+@derive(bind.Pack)
+pub enum GuestOrder { Run { id: u64, state: u64, event: u64, source: str }, Stop }
+
+/// The call whose answer is awaited. A `fresh` one starts the app, and a candidate tries edited source against the current state.
+@derive(Copy, bind.Pack)
+priv struct Call { id: u64, fresh: bool }
+
+@derive(bind.Pack)
+pub struct Workshop {
+    pub stage: Progress = .Idle
+    /// Which text the editor shows, as an index into `SAMPLES`. The page keeps a draft of each.
+    sample: u64 = 0
+    /// What runs, which the text in the editor may have left behind.
+    source: str = ""
+    owner: u64 = 0
+    candidate: Option<str> = .None
+    /// Keep an edit diagnostic while buttons of the last working program still run.
+    rejected: bool = false
+    state: u64 = 0
+    frame: Option<Vec<GuestNode>> = .None
+    call: Option<Call> = .None
+    /// No number is used twice, so that a late answer never passes for another.
+    calls: u64 = 0
+    trouble: str = ""
+    remarks: Vec<Remark> = []
+    order: Option<GuestOrder> = .None
+}
+
+pub fn Workshop.take_order(mut w: Workshop) -> Option<GuestOrder> { std.mem.replace(mut w.order, .None) }
+
+priv fn Workshop.ask(mut w: Workshop, event: u64, fresh: bool) {
+    w.calls += 1
+    w.call = .Some(Call { id: w.calls, fresh })
+    w.order = .Some(.Run { id: w.calls, state: w.state, event, source: w.candidate.clone() ?? w.source.clone() })
+    w.stage = .Running
+    if w.rejected { return }
+    w.trouble = ""
+    w.remarks = []
+}
+
+/// Ends whatever runs, and leaves an empty stage. The page is always told: a worker outlives a refused source and a
+/// trap, and stopping none does no harm.
+priv fn Workshop.end(mut w: Workshop, stage: Progress) {
+    w.candidate = .None
+    w.rejected = false
+    w.order = .Some(.Stop)
+    w.call = .None
+    w.frame = .None
+    w.state = 0
+    w.trouble = ""
+    w.remarks = []
+    w.stage = stage
+}
+
+priv fn Workshop.failed(mut w: Workshop, trouble: str, remarks: Vec<Remark> = []) {
+    w.stage = .Error
+    w.trouble = trouble.clone()
+    w.remarks = [r.clone() for r in remarks]
+}
+
+priv fn source_problem(source: str) -> Option<str> {
+    if source.trim().is_empty() { return .Some("There is nothing to run yet. Write an app, or choose an example.") }
+    if source.len() > MAX_SOURCE { return .Some("This source is too long. The limit is ${size_text(MAX_SOURCE)}.") }
+    .None
+}
+
+/// Starts an app from the beginning.
+priv fn Workshop.start(mut w: Workshop, source: str, owner: u64) {
+    w.end(.Idle)
+    if source_problem(source) is .Some(problem) { w.failed(problem); return }
+    w.source = source.clone()
+    w.owner = owner
+    w.ask(0, true)
+}
+
+/// A different example is a separate draft, even while the previous one runs.
+pub fn Workshop.live(w: Workshop) -> bool { w.owner == w.sample && (w.frame.is_some() || w.call.is_some()) }
+
+pub fn Workshop.reloading(w: Workshop) -> bool { w.candidate.is_some() }
+
+priv fn Workshop.cancel_edit(mut w: Workshop) {
+    if w.candidate.is_none() { return }
+    w.candidate = .None
+    w.call = .None
+    w.order = .Some(.Stop)
+    w.stage = .Ready
+}
+
+priv fn Workshop.reload(mut w: Workshop, source: str) {
+    if !w.live() || w.busy() { return }
+    w.rejected = false
+    if source == w.source { w.stage = .Ready; w.trouble = ""; w.remarks = []; return }
+    if source_problem(source) is .Some(problem) { w.rejected = true; w.failed(problem); return }
+    w.candidate = .Some(source.clone())
+    w.ask(0, false)
+}
+
+/// Only a button that is on the stage can be pressed, and only between two calls.
+priv fn Workshop.press(mut w: Workshop, event: u64) {
+    let .Some(nodes) = w.frame else { return }
+    if w.call.is_some() || !nodes.any({ n => n is .Button { event: e, .. } && e == event }) { return }
+    w.ask(event, false)
+}
+
+/// A button of the window.
+pub fn Workshop.act(mut w: Workshop, action: str, arg: str) {
+    match action {
+        "apps-run" => w.start(arg, w.sample)
+        "apps-edited" => w.cancel_edit()
+        "apps-reload" => w.reload(arg)
+        "apps-reset" => if !w.source.is_empty() { let source = w.source.clone(); w.start(source, w.owner) }
+        "apps-stop" => if w.can_stop() { w.end(.Stopped) }
+        "apps-press" => if (try std.num.parse_u64(arg)).ok() is .Some(event) { w.press(event) }
+        "apps-example" => for i in 0..SAMPLES.len() { if SAMPLES[i].0 == arg { w.cancel_edit(); w.sample = i } }
+        _ => {}
+    }
+}
+
+/// The window is closed. The page still has the drafts.
+pub fn Workshop.close(mut w: Workshop) {
+    w.end(.Idle)
+    w.source = ""
+}
+
+/// The answer to call `id`: 0 with what the evaluator wrote, or how the worker ended without one. False if nobody
+/// waits for it any more.
+pub fn Workshop.done(mut w: Workshop, id: u64, outcome: u32, bytes: [u8]) -> bool {
+    let .Some(call) = w.call else { return false }
+    if call.id != id { return false }
+    w.call = .None
+    let candidate = std.mem.replace(mut w.candidate, .None)
+    match outcome {
+        0 => match GuestAnswer.read(bytes) {
+            .Some(.Frame { next, nodes }) => {
+                if candidate is .Some(source) { w.source = source.clone() }
+                w.state = next
+                w.frame = .Some(nodes)
+                w.stage = if w.rejected { .Error } else { .Ready }
+            }
+            .Some(.Trouble { status, remarks }) => w.failed(trouble_words(status), remarks)
+            .None => w.failed("The answer of the evaluator could not be read, so it was not shown.")
+        }
+        3 => w.failed("Your app ran out of time, so it was stopped.")
+        4 => w.failed("The evaluator could not start in this browser. Reload the page and try again.")
+        _ => w.failed("The evaluator could not finish. Your app may need too much memory. Make the source shorter or simpler, then press Run.")
+    }
+    if w.stage is .Error && candidate.is_some() { w.rejected = true }
+    true
+}
+
+priv fn trouble_words(status: u32) -> str {
+    match status {
+        1 => "Blood refused this source."
+        2 => "This is valid Blood, but it can’t run here."
+        3 => "Your app stopped by itself."
+        4 => "Your app took too many steps, so it was stopped."
+        5 => "Your app passed a limit."
+        _ => "The layout is not complete. Every ui.row() and ui.col() needs its ui.end(), and an action is never 0."
+    }
+}
+
+/// The text to edit. It repaints only when another one is chosen: what is typed stays with the page. It has no
+/// `maxlength`, which would cut a paste without a word. Run says when it is too long.
+pub fn editor(s: Shell, owner: str, mut m: arterial.view.Markup) {
+    let chosen = s.workshop.sample
+    m.raw("<div class='samples' role='group' aria-label='Source'>")
+    for i in 0..SAMPLES.len() {
+        let (key, name, _) = SAMPLES[i]
+        let current = if i == chosen { " aria-current='true'" } else { "" }
+        m.raw("<button id='app-sample-$key' data-act='apps-example' data-arg='$key'$current>$name</button>")
+    }
+    let (key, _, source) = SAMPLES[chosen]
+    m.raw("</div><label for='app-source'>Blood source</label><textarea id='app-source' data-draft='$owner/apps/$key' spellcheck='false' autocapitalize='off' autocomplete='off' autocorrect='off' wrap='off' dir='ltr' aria-describedby='app-kept'>")
+    m.text(source)
+    m.raw("</textarea><p class='hint' id='app-kept'>Not saved. Copy what you want to keep.</p>")
+}
+
+/// The buttons, how it went, and what the app draws.
+pub fn staging(s: Shell, mut m: arterial.view.Markup) {
+    if !s.is_joined() || s.screen.showing(.Apps) is .Closed { return }
+    let w = s.workshop
+    let stop = if w.can_stop() { "" } else { " disabled" }
+    let reset = if w.source.is_empty() { " disabled" } else { "" }
+    // The head stays in view, so that a failed press is seen wherever the app is scrolled to.
+    m.raw("<div class='stage-head'><div class='tools'><button id='app-run' class='primary' data-act='apps-run' data-from='app-source'>Run</button><button id='app-stop' data-act='apps-stop'$stop>Stop</button><button id='app-reset' data-act='apps-reset'$reset>Reset</button>")
+    let state = match w.stage { .Idle => "idle", .Running => "running", .Ready => "ready", .Error => "error", .Stopped => "stopped" }
+    m.raw("<p id='app-status' role='status' tabindex='-1' data-state='$state'>${w.words()}</p></div>")
+    if w.stage is .Error {
+        m.raw("<div id='app-diagnostics' role='alert'><p>")
+        m.text(w.trouble)
+        m.raw("</p>")
+        for r in w.remarks {
+            m.raw("<pre>")
+            if r.line > 0 { m.raw("<b>Line ${r.line}, column ${r.column}</b>\n") }
+            m.text(r.text)
+            m.raw("</pre>")
+        }
+        m.raw("</div>")
+    }
+    m.raw("</div><section id='app-view' aria-label='Your app' aria-busy='${w.call.is_some()}'>")
+    if w.frame is .Some(nodes) { draw_guest(nodes, mut m) }
+    else if w.stage is .Idle | .Stopped { m.raw("<p class='empty'>Press Run to see your app here.</p>") }
+    m.raw("</section>")
+}

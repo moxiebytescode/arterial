@@ -1,0 +1,203 @@
+/// The module itself, in a worker of a real browser. Only there does it have its real stack and memory: the tests in
+/// runtime/evaluator run the same source natively, with far more of both. A browser starts a module only from
+/// JavaScript, so `PAGE` is that.
+namespace evaluator_browser
+
+const PAGE: str = r#"<!doctype html><script>
+const module = WebAssembly.compile(Uint8Array.from(atob("MODULE"), c => c.charCodeAt(0)));
+const script = URL.createObjectURL(new Blob([`
+  let module;
+  onmessage = async ({data}) => {
+    if (!module) { module = data; return postMessage("ready"); }
+    try {
+      const {memory,blood_alloc,evaluator_run} = (await WebAssembly.instantiate(module,{})).exports;
+      const source = new TextEncoder().encode(data), room = 65536;
+      const at = blood_alloc(source.length || 1,16) >>> 0, out = blood_alloc(room,16) >>> 0;
+      new Uint8Array(memory.buffer,at,source.length).set(source);
+      const begun = performance.now(), size = evaluator_run(at,source.length,4n,0n,out,room) >>> 0, ms = Math.round(performance.now() - begun);
+      const d = new DataView(memory.buffer,out,size);
+      const bytes = d.getUint32(20,true), status = d.getUint32(4,true);
+      const said = status ? d.getUint32(24,true) + ":" + d.getUint32(28,true) + " " + new TextDecoder().decode(new Uint8Array(memory.buffer,out + 36,d.getUint32(32,true))) : "";
+      if (size !== 24 + bytes || d.getUint32(0,true) !== 1) return postMessage("a damaged answer");
+      postMessage(status + " " + d.getBigUint64(8,true) + " " + d.getUint32(16,true) + "|" + ms + " ms, " + memory.buffer.byteLength / 1048576 + " MiB|" + said);
+    } catch (error) { postMessage("trap||" + error); }
+  };`]));
+let worker;
+const ask = data => new Promise((done,fail) => { worker.onmessage = e => done(e.data); worker.onerror = e => fail(Error(e.message)); worker.postMessage(data); });
+const run = async source => {
+  if (!worker) { worker = new Worker(script); await ask(await module); }
+  return ask(source);
+};
+</script>"#
+
+/// 16 MiB, as runtime/link sets it, and Blood's own 1 MiB: where the stack pointer starts, in the module's first global.
+const STACK: [u8; 8] = [127, 1, 65, 128, 128, 128, 8, 11]
+const SMALL_STACK: [u8; 8] = [127, 1, 65, 128, 128, 192, 0, 11]
+
+fn app(body: str) -> str { "fn app(state: u64, event: u64) -> u64 {\n$body\nstate }" }
+fn times(line: str, n: u64) -> str { std.text.repeat("$line\n", n) }
+
+const LOOP: str = "for i in 0..1 {}"
+
+const TOO_MANY: str = "1:1 A function has at most 256 loops and branches. Split this one."
+const TOO_LONG: str = "1:1 A function has at most 8192 words and signs. Split this one."
+const LET: str = "let b = false\nlet s = \"a\"\nlet xs = [1u64, 2]\nlet n = 1u64\n"
+
+/// A name, a source, the status, next state and number of records that ABI.md promises for state 4 and event 0, and the
+/// place and text of the first message, or how that begins.
+fn cases() -> Vec<(str, str, str, str)> {
+    let label = std.text.repeat("x", 1024)
+    // What the compiler keeps for every value that lives across a loop, at the most loops that a function may have.
+    let values = ""
+    let uses = ""
+    for i in 0..400 { values.push("let x$i = state + $i\n"); uses.push("f(x$i)\n") }
+    let four = app("")
+    for i in 0..4 { four.push("\nfn f$i() {\n${times(LOOP, 256)}}") }
+    // The three that need most, each close to both limits of a function, as often as a source can hold them.
+    let slices = app("")
+    for i in 0..4 { slices.push("\nfn f$i() {\n$LET${times("for i in 0..1 {n=xs[..].len\nn=xs[..].len}", 256)}}") }
+    let tests = app("")
+    for i in 0..4 { tests.push("\nfn f$i(event: u64) {\n$LET${times("b=event is 3", 256)}${times("n=xs[..].len", 700)}}") }
+    let elses = "${app("")}\nfn f(event: u64) {\n${times("let 1={event} else {return}", 256)}}"
+    // Many bodies, and the most operations that they may have together: eight uses of one function.
+    let closures = app("let v: Vec<u64> = [1]\n${times("v = v.map({ x => x + 1 })", 60)}ui.number(v[0])")
+    let line = "let a = [event${std.text.repeat(", event", 99)}]"
+    let copies = "fn g<T>(move x: T, event: u64) {\n${times(line, 39)}}\n${app("g(1u8, 1); g(1u16, 1); g(1u32, 1); g(1u64, 1); g(1i8, 1); g(1i16, 1); g(1i32, 1); g(1i64, 1)")}"
+    // The most bodies, and the most parts of types that a function may write: ABI.md counts them.
+    let chain = "fn c50<T>(move x: T) -> u64 { 1 }\n"
+    for i in 0..50 { chain.push("fn c$i<T>(move x: T) -> u64 { c${i + 1}(x) }\n") }
+    chain.push(app("c0(1u8); c0(1u16); c0(1u32); c0(1u64); c0(1i32)"))
+    let types = "let a1 = (event, event)\n"
+    for n in 1..11 { types.push("let a${n + 1} = (a$n, a$n)\n") }
+    types.push("${times("let b = [a11]", 13)}${times("let c = a3", 254)}${times("let c = (event, event)", 3)}")
+    let pairs = "let a0 = event\n"
+    // 3 + 2 + (4 + 8 + ... + 32768) is one more than 65536, so the 14th is refused.
+    for i in 0..24 { pairs.push("let a${i + 1} = (a$i, a$i)\n") }
+    [
+        ("a frame", "fn app(state: u64, event: u64) -> u64 { ui.heading(\"a\"); ui.button(\"b\", 2); state + 3 }", "0 7 2", "")
+        ("150 loops", app(times(LOOP, 150)), "0 4 0", "")
+        ("256 loops across 400 values", "${app("$values${times(LOOP, 256)}$uses")}\nfn f(x: u64) {}", "0 4 0", "")
+        ("128 loops in loops", app(times("for i in 0..1 { for j in 0..1 {} }", 128)), "0 4 0", "")
+        ("256 divisions behind a branch", app(times("if state > 9 { ui.number(state / event) }", 256)), "0 4 0", "")
+        ("four functions of 256 loops", four, "0 4 0", "")
+        ("four functions of 256 loops with slices", slices, "0 4 0", "")
+        ("four functions of 256 is with slices", tests, "0 4 0", "")
+        ("256 let else", elses, "0 4 0", "")
+        ("2043 statements", app("let x = 0u64\n${times("x += 1", 2043)}"), "0 4 0", "")
+        ("2044 statements", app("let x = 0u64\n${times("x += 1", 2044)}"), "5 4 1", TOO_LONG.clone())
+        ("3000 equal texts", app("$LET${times("b = \"a\" == s", 3000)}"), "5 4 1", TOO_LONG.clone())
+        ("5000 slices", app("$LET${times("n=xs[..].len", 5000)}"), "5 4 1", TOO_LONG.clone())
+        ("257 loops", app(times(LOOP, 257)), "5 4 1", TOO_MANY.clone())
+        ("1500 loops", app(times(LOOP, 1500)), "5 4 1", TOO_MANY.clone())
+        ("3500 loops that never run", app(times("while false {}", 3500)), "5 4 1", TOO_MANY.clone())
+        ("3800 branches", app(times("if event==1 {}", 3800)), "5 4 1", TOO_MANY.clone())
+        ("2500 is", app("let b = false\n${times("b = event is 3", 2500)}"), "5 4 1", TOO_MANY.clone())
+        ("257 let else", app(times("let 1 = event else { return 0 }", 257)), "5 4 1", TOO_MANY.clone())
+        ("4000 open brackets", app("let x = ${std.text.repeat("(", 4000)}1${std.text.repeat(")", 4000)}"), "1 4 1", "2:")
+        // The place is that of the last step, the same in every run. A jump has none, and then it is the function's.
+        ("no end", "${app("f()")}\nfn f() { while true {} }", "4 4 1", "4:22 The app took more than 100000 steps.")
+        ("no end in a step", app("let i = 0u64\nwhile true { i += 1 }"), "4 4 1", "3:14 The app took more than 100000 steps.")
+        ("no end in a jump", app("while true {}"), "4 4 1", "1:1 The app took more than 100000 steps.")
+        ("a huge array", app("let x = [event; 2097152]\nui.number(x[1])"), "5 4 1", "0:0 The app used too much memory.")
+        ("many arrays", app("for i in 0..1000 { let x = [event; 60000]; ui.number(x[1]) }"), "5 4 1", "0:0 The app used too much memory.")
+        ("32 full labels", app("for i in 0..32 { ui.text(\"$label\") }"), "0 4 32", "")
+        ("33 labels", app("for i in 0..32 { ui.text(\"$label\") }\nui.text(\"x\")"), "5 4 1", "0:0 All labels of a frame together have at most 32768 bytes.")
+        ("a source one byte too long", "${app("")}${std.text.repeat(" ", 65537 - app("").len())}", "5 4 1", "0:0 The source has at most 65536 bytes.")
+        ("lists, text and types", "struct P { name: str, n: u64 }\n${app("let all = [P { name: \"b\", n: 2 }, P { name: \"a\", n: 1 }].to_vec()\nall.sort_by({ x, y => x.n.cmp(y.n) })\nfor p in all { ui.text(\"$${p.name} $${p.n}\") }")}", "0 4 2", "")
+        ("60 closures", closures, "0 4 1", "")
+        ("eight uses of a long function", copies.clone(), "0 4 0", "")
+        ("a use too many", copies.replace("g(1u8, 1);", "g(1u8, 1); g(true, 1);"), "5 4 1", "42:1 This app is too large")
+        ("a type of 24 doublings", app(pairs), "5 4 1", "16:1 The types of this function are too large.")
+        ("256 bodies", chain.clone(), "0 4 0", "")
+        ("257 bodies", chain.replace("c0(1u8);", "c0(1u8); ui.end();"), "5 4 1", "52:1 An app has at most 256 bodies")
+        ("65536 parts of types", app("${types}let c = (event, event)\nlet c = (event, event)"), "0 4 0", "")
+        ("65537 parts of types", app("${types}${times("let c = [event]", 3)}"), "5 4 1", "285:1 The types of this function are too large.")
+        ("a type of 4096 parts", app("let a = (event, event)\n${times("let a = (a, a)", 10)}let a = [a]"), "0 4 0", "")
+        ("a type of 4097 parts", app("let a = (event, event)\n${times("let a = (a, a)", 10)}let a = [a]\nlet a = [a]"), "5 4 1", "1:1 A type has at most 4096 parts.")
+        ("a mistake", app("nothing"), "1 4 1", "2:1 rejected unbound_name: nothing")
+        ("a frame after all that", app("ui.text(\"b\")"), "0 4 1", "")
+    ].to_vec()
+}
+
+fn opened(mut b: arterial.e2e.Browser, dir: str, name: str, module: Vec<u8>) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let parts = PAGE.split("MODULE")
+    std.sys.Fs.write("$dir/$name.html", std.bytes.of_str("${parts[0]}${std.enc.base64_str(module, .Standard)}${parts[1]}"))?
+    b.visit("file://$dir/$name.html")?
+    b.wait_for("the page $name", "typeof run==='function' && location.href.endsWith('/$name.html')")?
+}
+
+/// The copy of `module` with Blood's own stack.
+fn small(module: Vec<u8>) -> Option<Vec<u8>> {
+    // The globals stand before all code.
+    for at in 0..module.len() - 8 {
+        if module[at..at + 8] != STACK[..] { continue }
+        let out = module.clone()
+        for i in 0u64..8 { out[at + i] = SMALL_STACK[i] }
+        return .Some(out)
+    }
+    .None
+}
+
+fn asked(mut b: arterial.e2e.Browser, source: str) -> Vec<str> needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.text("run(${arterial.e2e.quote(source)})")?.split("|")
+}
+
+/// What a module says when a call goes past the end of its stack.
+const PAST_THE_STACK: str = "trap  RuntimeError: memory access out of bounds"
+
+/// Whether the check sees a stack that is too small. Only that trap counts: a browser that is gone or silent fails here
+/// like anywhere else. The same browser runs the real module first and an ordinary app in the copy.
+fn small_stack(browser: str, module: Vec<u8>, dir: str) needs { std.sys.Clock, std.sys.Process, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let .Some(copy) = small(module) else { fail arterial.e2e.Problem { what: "the module has no stack of 16 MiB" } }
+    // Chrome's headless shell does not catch the fault that V8 makes of such an access, and loses the tab. V8 can also
+    // check each access itself, and then every Chrome reports the trap.
+    let strict = "$dir/strict-chrome"
+    std.sys.Fs.write(strict, std.bytes.of_str("#!/bin/sh\nexec '$browser' --js-flags=--wasm-enforce-bounds-checks \"$$@\"\n"))?
+    let made = std.sys.command("chmod")
+    made.args = ["+x", strict.clone()]
+    let _ = try { std.sys.Process.run(made)? } catch { std.sys.Nonzero { .. } => fail arterial.e2e.Problem { what: "chmod failed" }, _ => ? }
+    let b = arterial.e2e.Browser.start(strict, "$dir/strict", "Chrome with strict memory")?
+    defer b.quit()
+    let (_, plain, plain_want, _) = cases()[0].clone()
+    let (_, loops, loops_want, _) = cases()[1].clone()
+    for (name, bytes, source, want) in [
+        ("whole", module.clone(), loops.clone(), loops_want), ("small", copy.clone(), plain, plain_want), ("small-loops", copy, loops, PAST_THE_STACK.clone())
+    ] {
+        opened(mut b, dir, name, bytes)?
+        let got = asked(mut b, source)?
+        let said = if got[0] == "trap" { std.text.join(got, " ") } else { got[0].clone() }
+        if said != want { fail arterial.e2e.Problem { what: "the check of the stack, $name: expected $want, got $said" } }
+    }
+}
+
+fn run(browser: str, path: str, dir: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let module = std.sys.Fs.read(path)?
+    {
+        let b = arterial.e2e.Browser.start(browser, "$dir/profile", "Chrome")?
+        defer b.quit()
+        opened(mut b, dir, "evaluator", module)?
+        for (name, source, want, said) in cases() {
+            let got = asked(mut b, source)?
+            let right = got.len() == 3 && got[0] == want && if want.starts_with("0") { got[2] == "" } else { got[2].starts_with(said) }
+            if !right { fail arterial.e2e.Problem { what: "$name: expected $want $said, got ${std.text.join(got, " ")}" } }
+            std.sys.Stdio.eprintln("ok   $name: ${got[1]}")
+        }
+    }
+    small_stack(browser, module, dir)?
+    std.sys.Stdio.eprintln("ok   a copy with a stack of 1 MiB runs out of it at 150 loops")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let a = std.os.args()
+            if a.len() != 3 { fail arterial.e2e.Problem { what: "expected BROWSER MODULE DIR" } }
+            run(a[0], a[1], a[2])?
+            0
+        } catch {
+            arterial.e2e.Problem { what } => { std.sys.Stdio.eprintln("FAIL $what"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("FAIL $kind $path"); 1 }
+        }
+    }
+}

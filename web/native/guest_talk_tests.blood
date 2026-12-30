@@ -1,0 +1,209 @@
+/// `Porter` says what a guest's page may tell whoever holds the other end of a link, and what it may take from them. The
+/// other end can say anything, in any order. The bytes here were sealed by the browser functions of today's page.
+namespace arterial.native
+
+priv const TALK_HASH: str = "#friend=sCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk"
+priv const TALK_NAME: str = "Zoë \"Z\" \\ 😀 </b>"
+priv const TALK_INVITE: str = "[\"CAgICAgICAgICAgI\",\"SzGss5/tV5r9Jzrx8rBCFoJ3YGnwMyXBfIo7Br7GVexlLh0=\"]\n"
+
+priv fn talk_clock(ms: u64) -> GuestClock { GuestClock { now: 1000 + ms, wall: 50_000 + ms } }
+priv fn talk_raw() -> Vec<u8> { [i.to_u8() for i in 0..32u64] }
+/// An unreadable one fails every test after it.
+priv fn talk_link(text: str) -> GuestLink { GuestLink.read(text) ?? GuestLink { kind: .Live, onion: true, text: "", factor: [] } }
+priv fn talk_friend() -> GuestTalk {
+    let link = talk_link(TALK_HASH)
+    GuestTalk.open(link, TALK_NAME, talk_clock(0), Vec.filled<u8>(16, 3))
+}
+priv fn talk_good(goods: GuestGoods) -> Option<arterial.mailbox.Preview> {
+    if goods is .Invite(code) && code != "arterial-pair-2.abc" { return .None }
+    .Some(arterial.mailbox.Preview { community: "The Lab", name: TALK_NAME, volunteer: false, onion: false })
+}
+priv fn GuestTalk.hears(mut t: GuestTalk, move input: GuestInput, fill: u8) -> Vec<GuestOrder> { t.step(move input, talk_clock(10), Vec.filled<u8>(12, fill), talk_good) }
+
+test "a guest says what the page of today says, byte for byte" {
+    let t = talk_friend()
+    assert t.start(false) == [.MakeKey, .Tell(.Meeting { note: "Waiting for your friend…", title: "", time: "" })]
+    assert t.hears(.Key("cHVibGlj"), 0) == [.Introduce]
+    assert t.hears(.Open, 0) == [.Say("[\"Zoë \\\"Z\\\" \\\\ 😀 </b>\",\"cHVibGlj\"]\n")]
+    let asked = t.hears(.Heard("\"AQID\"\n"), 0)
+    assert asked == [.Unwrap { sealed: [1, 2, 3], label: "[\"friend-v1\",\"$TALK_HASH\",\"Zoë \\\"Z\\\" \\\\ 😀 </b>\",\"cHVibGlj\"]" }]
+    let compared = t.hears(.Unwrapped(.Some(talk_raw())), 7)
+    assert compared == [.Say("[\"BwcHBwcHBwcHBwcH\",\"fQ/HOBZzQjlc6xBGIJeRg5jgDCPl\"]\n"), .Tell(.Compare(["Grass", "Ember", "Copper"])), .Shown]
+    // Both have the key now, but this device's address waits for the person.
+    assert t.cover("offer", "v=0", Vec.filled<u8>(12, 6)).is_none() && t.uncover("offer", "[\"BgYGBgYGBgYGBgYG\",\"SmXdIeph6bNjESHoqtA4qeEi2A==\"]").is_none()
+    assert t.hears(.Agree, 0) == [.Agree]
+    assert t.cover("offer", "v=0", Vec.filled<u8>(12, 6)) == .Some("[\"BgYGBgYGBgYGBgYG\",\"SmXdIeph6bNjESHoqtA4qeEi2A==\"]")
+    assert t.uncover("offer", "[\"BgYGBgYGBgYGBgYG\",\"SmXdIeph6bNjESHoqtA4qeEi2A==\"]") == .Some("v=0")
+    // An offer cannot be passed off as an answer.
+    assert t.uncover("answer", "[\"BgYGBgYGBgYGBgYG\",\"SmXdIeph6bNjESHoqtA4qeEi2A==\"]").is_none()
+    // The invite comes in pieces.
+    assert t.hears(.Heard(TALK_INVITE[..20].clone()), 5).is_empty()
+    assert t.hears(.Heard(TALK_INVITE[20..].clone()), 5) == [.Say("[\"BQUFBQUFBQUFBQUF\",\"PlO7FMlL/47RcFaN2RdfCulq69pWOId4\"]\n"), .Tell(.Received("arterial-pair-2.abc"))]
+    // The receipt has time to leave, and a connection that ends meanwhile is no failure.
+    assert t.hears(.Lost(""), 0).is_empty() && t.step(.Tick, talk_clock(2000), Vec.filled<u8>(12, 0), talk_good) == [.End] && t.is_over()
+}
+
+test "a phone shows its code, takes a sealed profile and says that it came" {
+    let link = talk_link("art-pair-1.s.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+    let t = GuestTalk.open(link, "", talk_clock(0), Vec.filled<u8>(16, 3))
+    assert t.start(false) == [.MakeKey] && t.hears(.Key("cHVibGlj"), 0) == [.Introduce]
+    assert t.hears(.Open, 0) == [.Say("cHVibGlj\n"), .Tell(.Compare(["EFA1", "F375", "D761"])), .Shown]
+    assert t.cover("offer", "v=0", Vec.filled<u8>(12, 6)).is_none()
+    assert t.hears(.Heard("AQID\n"), 0) == [.Unwrap { sealed: [1, 2, 3], label: "" }]
+    assert t.hears(.Unwrapped(.Some(talk_raw())), 0).is_empty()
+    assert t.cover("offer", "v=0", Vec.filled<u8>(12, 6)).is_none() && t.hears(.Agree, 0) == [.Agree]
+    let .Some(sealed) = t.cover("offer", "v=0", Vec.filled<u8>(12, 6)) else { assert false; return }
+    assert t.uncover("offer", sealed) == .Some("v=0") && sealed.starts_with("BgYGBgYGBgYGBgYG.")
+    let out = std.bytes.Bytes.new()
+    let .Ok(_) = try std.crypto.aes_gcm_seal(talk_raw(), Vec.filled<u8>(12, 1), [], [9, 9], mut out) else { assert false; return }
+    assert t.hears(.Heard("AQID.AQEBAQEBAQEBAQEB.${std.enc.base64_str(out.into_vec(), .Standard)}\n"), 0) == [.Unwrap { sealed: [1, 2, 3], label: "" }]
+    let profile: Vec<u8> = []
+    let last = t.step(.Unwrapped(.Some(talk_raw())), talk_clock(20), Vec.filled<u8>(12, 0), { g => if g is .Profile(b) { profile = b.clone() }; talk_good(g) })
+    assert last == [.Say("received\n"), .Tell(.Invited(GateInvite { community: "The Lab", name: TALK_NAME, device: true }))] && profile == [9, 9]
+}
+
+test "a live link asks until the sender answers this very question" {
+    let link = talk_link("#live=${"07".repeat(32)}")
+    let t = GuestTalk.open(link, "", talk_clock(0), Vec.filled<u8>(16, 3))
+    let mine = "03".repeat(16)
+    assert t.start(false) == [.Introduce] && t.hears(.Open, 0) == [.Say("{\"challenge\":\"$mine\"}")]
+    assert t.hears(.Tick, 0).is_empty() && t.step(.Tick, talk_clock(4000), Vec.filled<u8>(12, 0), talk_good).len() == 1
+    let .Tell(.Meeting { note, .. }) = t.hears(.Up(false), 0)[0] else { assert false; return }
+    assert note.starts_with("Tor disconnected.")
+    for other in ["{\"challenge\":\"00\",\"code\":\"arterial-pair-2.abc\"}", "{\"challenge\":\"$mine\",\"code\":\"arterial-pair-2.x\"}", "[]", ""] { assert t.hears(.Heard(other.clone()), 0).is_empty() }
+    assert t.hears(.Heard("{\"challenge\":\"$mine\",\"code\":\"arterial-pair-2.abc\"}"), 0) == [.Tell(.Received("arterial-pair-2.abc")), .End]
+    let late = GuestTalk.open(t.link.clone(), "", talk_clock(0), Vec.filled<u8>(16, 3))
+    // The wall clock alone went on while the computer slept.
+    assert late.step(.Tick, GuestClock { now: 1001, wall: 2_000_000 }, Vec.filled<u8>(12, 0), talk_good) == [.Tell(.Uninvited("Invite unavailable. Ask for a new link or the full code.")), .End]
+}
+
+priv fn dials(mut t: GuestTalk, move i: GuestInput, ms: u64) -> bool { t.step(move i, talk_clock(ms), Vec.filled<u8>(12, 0), talk_good).any({ o => o is .Dial }) }
+
+test "a call over Tor is made again until it opens, and only once at a time" {
+    let text = "#friend=t${std.enc.base64_str([(i / 32 + 1).to_u8() for i in 0..96u64], .UrlNoPad)}"
+    let link = talk_link(text)
+    let t = GuestTalk.open(link, "Ada", talk_clock(0), Vec.filled<u8>(16, 3))
+    assert t.start(false).contains(.StartTor)
+    // Tor can be ready before the key.
+    assert !dials(mut t, .Up(true), 10) && dials(mut t, .Key("cHVibGlj"), 20)
+    assert !dials(mut t, .Placed(0), 30) && !dials(mut t, .Tick, 1000) && dials(mut t, .Tick, 3100)
+    assert !dials(mut t, .Placed(5), 3100) && !dials(mut t, .Tick, 9000)
+    assert !dials(mut t, .Line { what: 4, line: 5, text: "" }, 9000) && dials(mut t, .Tick, 12_100)
+    assert !dials(mut t, .Placed(6), 12_100) && !dials(mut t, .Up(false), 12_200) && !dials(mut t, .Tick, 20_000) && dials(mut t, .Up(true), 20_100)
+    assert !dials(mut t, .Placed(7), 20_100) && !dials(mut t, .Line { what: 1, line: 6, text: "" }, 20_200) && t.at is .Looking
+    assert t.step(.Line { what: 1, line: 7, text: "" }, talk_clock(20_300), Vec.filled<u8>(12, 0), talk_good).len() == 1
+    // Once somebody answered, a call that ends is over.
+    assert t.step(.Line { what: 3, line: 7, text: "" }, talk_clock(20_400), Vec.filled<u8>(12, 0), talk_good).len() == 2 && t.is_over()
+}
+
+/// `said` is what left the page in this step, and `shown` what the person got.
+@derive(Eq, Hash, Show)
+priv struct Porter { place: str, said: str, shown: str }
+
+@derive(Copy)
+priv struct PorterRule {}
+priv const PORTER_WORDS: [str; 11] = ["key", "open", "challenge", "right key", "wrong key", "agree", "invite", "forged", "stranger", "lost", "stop"]
+
+priv fn porter(place: str, said: str, shown: str) -> Option<Porter> { .Some(Porter { place: place.clone(), said: said.clone(), shown: shown.clone() }) }
+
+impl verify.Named<str> for PorterRule { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<Porter, str> for PorterRule {
+    fn init(_m: Self, mut out: Vec<Porter>) { out.push(Porter { place: "nobody", said: "", shown: "" }) }
+    fn actions(_m: Self, _s: Porter, mut out: Vec<str>) { for a in PORTER_WORDS { out.push(a.clone()) }; out.push("late") }
+    fn step(_m: Self, s: Porter, a: str) -> Option<Porter> {
+        if s.place == "over" { return porter("over", "", "") }
+        if s.place == "done" { return if a == "stop" || a == "late" { porter("over", "", "") } else { porter("done", "", "") } }
+        if a == "stop" { return porter("over", "", "") }
+        let over = porter("over", "", "ended")
+        if a == "late" || a == "lost" { return over }
+        match (s.place, a) {
+            ("nobody", "key") => porter("keyed", "", "")
+            // Without a key of our own there is nothing to say.
+            ("keyed", "open") => porter("asked", "name", "")
+            ("nobody", "open") | (_, "key") | (_, "open") => porter(s.place, "", "")
+            ("asked", "challenge") => porter("opening", "", "")
+            // A key belongs to a challenge. Nobody else can make us show words.
+            ("opening", "right key") => porter("comparing", "proof", "words")
+            ("opening", "wrong key") => over
+            (_, "right key") | (_, "wrong key") => porter(s.place, "", "")
+            // The address leaves only for somebody who was compared.
+            ("comparing", "agree") => porter("agreed", "agreement", "")
+            (_, "agree") => porter(s.place, "", "")
+            ("agreed", "invite") => porter("done", "receipt", "invite")
+            // Anything else that is said ends it.
+            _ => over
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum PorterSlip { Nothing, AnyName, NoClock, SaysOnAfter, AsksTwice, AgreesItself, TakesUnasked }
+priv struct PorterCheck { talk: GuestTalk, slip: PorterSlip, said: str, shown: str }
+
+impl verify.Sut<Porter, str> for PorterCheck {
+    fn reset(mut t: Self) { t.talk = talk_friend(); t.said = ""; t.shown = "" }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        t.said = ""
+        t.shown = ""
+        let before = t.talk.at
+        let input: GuestInput = match a {
+            "key" => .Key("cHVibGlj")
+            "open" => .Open
+            "challenge" => .Heard("\"AQID\"\n")
+            "right key" => .Unwrapped(.Some(talk_raw()))
+            "wrong key" => .Unwrapped(.None)
+            "invite" | "stranger" => .Heard(TALK_INVITE)
+            "forged" => .Heard(TALK_INVITE.replace("SzGs", "SzGt"))
+            "lost" => .Lost("")
+            "agree" => .Agree
+            "stop" => .Stop
+            _ => .Tick
+        }
+        let at = talk_clock(if a == "late" && !(t.slip is .NoClock) { 900_000 } else { 10 })
+        let slip = t.slip
+        let stranger = a == "stranger"
+        if slip is .AsksTwice && a == "open" && before is .Greeting { t.talk.at = .Looking }
+        if slip is .TakesUnasked && a == "invite" && before is .Comparing { t.talk.agreed = true }
+        let orders = t.talk.step(move input, at, Vec.filled<u8>(12, 7), { g =>
+            // The other side can seal an invite for somebody else.
+            if stranger && !(slip is .AnyName) { return .Some(arterial.mailbox.Preview { community: "The Lab", name: "Eve", volunteer: false, onion: false }) }
+            talk_good(g)
+        })
+        for o in orders {
+            match o {
+                .Say(words) => t.said = if words.starts_with("[\"Zoë") { "name" } else if t.talk.at is .Leaving { "receipt" } else { "proof" }
+                .Agree => t.said = "agreement"
+                .Tell(.Compare(_)) => t.shown = "words"
+                .Tell(.Received(_)) => t.shown = "invite"
+                .Tell(.Parted { .. }) => t.shown = "ended"
+                _ => {}
+            }
+        }
+        if slip is .AgreesItself && t.shown == "words" { t.talk.agreed = true }
+        if slip is .SaysOnAfter && a == "stop" && before is .Comparing { t.said = "proof" }
+    }
+    fn observe(t: Self) -> Porter {
+        let place = match t.talk.at {
+            .Looking => if t.talk.key.is_empty() { "nobody" } else { "keyed" }
+            .Greeting => if t.talk.busy { "opening" } else { "asked" }
+            .Comparing => if t.talk.agreed { "agreed" } else { "comparing" }, .Leaving => "done", .Over => "over"
+        }
+        Porter { place: place.clone(), said: t.said.clone(), shown: t.shown.clone() }
+    }
+}
+
+test "a guest shows words only after the challenge, and takes only the invite that was asked for" {
+    let spec = verify.spec<PorterRule, Porter, str>(PorterRule {})
+    let space = spec.explore(.{ name: "porter", deadlock: false })
+    assert space.states_len() == 13
+    let t = PorterCheck { talk: talk_friend(), slip: .Nothing, said: "", shown: "" }
+    spec.try_conform(space, mut t, .{ name: "porter" }).assert_proved()
+    for (what, slip) in [
+        ("an invite for somebody else is taken", PorterSlip.AnyName), ("a link never ends", .NoClock)
+        ("something is said after the person left", .SaysOnAfter), ("the name goes out twice", .AsksTwice)
+        ("the page agrees for the person", .AgreesItself), ("an invite is taken before the person agreed", .TakesUnasked)
+    ] {
+        t.slip = slip
+        verify.breaks(what, spec.try_conform(space, mut t, .{ name: "porter" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

@@ -2,14 +2,15 @@
 
 These results come from one Linux x86-64 virtual machine with 8 cores, Blood 0.0.24, Chrome for Testing 159.0.8154.112 and Firefox 162.0.2, both in headless mode.
 
-See [the experimental baseline](baseline.md) for the newer encrypted stores, browser peers, app permissions and Tor communities.
+Start with the [community guide](baseline.md) for user workflows. See [native browser coverage](native-ui-parity.md) for the canvas desktop and [GitHub checks](#github) for the release process.
 
 ## The delivery model
 
-`replay/model.blood` is a finite model of one item. It covers the transport policy, lost and late requests, retries without a limit, restarts of both apps, and revoked members. It calls no core or mailbox code. `blood test replay` does the following:
+`replay/model.blood` is a finite model of one item. It covers the transport policy, lost and late requests, retries without a limit, restarts of both apps, and members who are revoked and let back in. It calls no core or mailbox code. `blood test replay` does the following:
 
-- **Explores every state.** The model has 2,500 states, and its rules hold in all of them.
+- **Explores every state.** The model has 22,020 states, and its rules hold in all of them.
 - **Takes every transition on the real code.** Two real clients and the real mailbox run on a fake clock, network, and disk. After each step, the test compares them with the model.
+- **Keeps a refusal.** Somebody who was refused sends nothing until their app restarts, and after that only the question to come in. Once they are let in, a letter that waited goes out. Whether they were refused is read from the answers, not from what the client says or saves.
 - **Runs 100 seeded histories of 400 steps.** Each history has 12 messages, 6 of them with files. Requests overlap, get lost, arrive late, and repeat.
 - **Breaks the rules on purpose.** Each break must fail the check:
 
@@ -21,6 +22,10 @@ See [the experimental baseline](baseline.md) for the newer encrypted stores, bro
 | The recipient confirms before it saves | Model |
 | The sender treats silence as success | Model |
 | The node serves a revoked sender | Model |
+| A restarted app forgets that it was refused | Model and real code |
+| The app sends a letter again that it shows as refused | Model and real code |
+
+**A refused letter can still arrive in one case.** The sender gives up on one copy while it is still travelling, and is told for the next one that the recipient is gone. If the recipient is let back in and the first copy reaches the node after that, the node takes it. The recipient then sees the letter once, but the sender's app keeps showing it as refused, also after a restart. The node takes such a copy only while its time is at most 5 minutes from the node's clock. The model allows this one exception and no other, and two tests record it on the real code. The app has no way yet to remove somebody and let the same member back in, so only the tests get there.
 
 The replay found one bug in the mailbox. After a lost answer and a revoked recipient, a retry was told that an item the node already had was refused. The bug is fixed and has a regression test.
 
@@ -40,6 +45,112 @@ blood=.toolchain/blood-0.0.24/blood
 
 ### Exhaustive checks
 
+- **Windows** in `web/windows_tests.blood`. Five models, each replayed on the real shell and the style sheet it draws.
+  - *Order* follows three of the six apps through open, focus, minimize, close, the desktop button and turning into
+    a phone and back, in all 148 states and for two choices of three apps. It says which windows lie where, which has the
+    focus, what the dock marks and which single window a phone shows. The title of a window can be reached by the
+    keyboard exactly when the window can move. Broken copies keep a closed window, ignore a press on a window
+    behind, hand the focus to the next one, show every window on a phone, or show none after a minimize.
+  - *Steps* says where windows without a place of their own stand. Three open ones never share a step. A broken copy
+    counts the open windows instead, and gives one step twice.
+  - *Yard* puts one window on a coarse grid and walks it one cell at a time until something stops it. The shell
+    computes the same place at once. It covers moving, sizing, maximizing, a smaller and larger browser window, a phone
+    and a reload, in 2,610 states. Broken copies leave the desktop, use the place on a phone, forget it, or keep one that
+    was canceled. Another test pulls all eight edges every way.
+  - *Drag* says what the profile has while a hand holds a window and something else is saved: the place before,
+    because the hand can still take the window back. Broken copies save the place under the hand, or keep a canceled one.
+  - *Held key* says what the profile has while an arrow key repeats: the old place until the key is up or something
+    else is saved. Losing the focus counts as
+    the key coming up. Broken copies save at every repeat, never, or not when the focus is lost.
+
+  `e2e/windows.blood` (`windows`, in Chrome and Firefox) uses a real pointer and keys, and checks that Close empties every
+  app and Minimize keeps its contents. Nineteen broken copies of the page must each fail at their own step. Among them: two
+  steps in one place, a window measured while it opens at 97% of its size, a double press on an edge that maximizes,
+  and a save at every key repeat. The model in `e2e/window_keys.blood` gives the way of Tab and Shift+Tab through a title
+  bar and into the window behind, and the page takes all 12 transitions. Copies whose title cannot be reached, or whose window
+  does not come forward, are caught. A held arrow key must also be saved when Tab takes the focus
+  away before it comes up, and a copy that does not listen for that is caught. All this needs a page with the focus, and
+  the check fails without it. Firefox starts on a small `data:` page for that reason: on `about:blank` it puts the focus
+  into its address bar, and no page opened after that has it, not even in a visible window.
+
+  The page also saves a held key at `blur`, `visibilitychange` and `pagehide`. Both browsers send it these events by hand, one
+  at a time and before the key comes up. Each must start one write, and further events or the key coming up no other. Three
+  copies that miss one of the events are caught. Such an event shows that the page listens. It does not show that the write
+  ends when a browser really hides or closes the page.
+
+  The title and the edges can lie in selected text, which a browser would drag instead of the window. The model in
+  `e2e/window_text.blood` has 8 states and 28 transitions: the whole page is selected or not, and a pull of the title, an edge
+  or the text itself follows. The page takes them all. One broken copy lets the browser take the window's pointer, and
+  one stops every drag of text.
+
+  `e2e/compact.blood` is about small and low windows. It has five models of what must be in view and take a press, and one
+  tour through each step of each in the page. Style sheets with one rule broken must fail at the step and with the
+  words that the check names.
+  - *Small windows*: the list or the conversation in Chat, and the list or the details in Files, at 320 by 240, 320 by 520 and
+    960 by 560 pixels. 6 states for each app, and 8 broken copies. The width where one column ends is checked to the pixel.
+  - *Short screen*: a file offer and a room at 1280 by 800, 780 by 420 and 780 by 380, maximized or not, in 12 states and 54
+    transitions. Nothing is scrolled by the check. `alerts` runs it with two communities and 3 broken copies, and again
+    with one community, a longer file name and 1 broken copy.
+  - *Writing*: a message, one with a file picked, and a poll, at 320 by 240, 700 by 240 and 960 by 560, in 9 states and 30
+    transitions, with 3 broken copies. Chrome repeats the four steps on a phone held sideways, 844 by 390.
+  - *Filters*: the buttons of release 3 in a shared and in a private room, in 12 states and 60 transitions each, with 3
+    broken copies. All four must be in view after every repaint, and at least 60 pixels must stay for messages.
+  - Settings must be a column in the middle when maximized, also at 780 by 380, and scroll to every heading and control when not.
+
+  The tours alone: `blood test arterial.e2e -k "every step of"`. In a browser they are part of `windows`, `alerts` and
+  `updates`. Not covered: a file name so long that its card alone fills a low conversation, larger text, Directory and Pulse in
+  a low window, and a real phone. At 320 by 240 fewer than 60 pixels are left for messages while a poll is written.
+
+  A move is written to the encrypted profile in the background. The check waits for the end of that write before it
+  reloads, and a copy with a slow disk must pass too. Leaving the page before the write has ended can lose the last move,
+  and leaving with an arrow key down can lose the whole run of repeats. The profile then opens with the place before it,
+  and the check accepts only those two. Not covered: touch dragging,
+  placement after a switch of community, and all six apps in one model.
+- **Blood apps** in `web/apps_tests.blood`. Two models, each replayed on the real shell with answers written by hand as
+  `runtime/ABI.md` has them. They run neither the evaluator nor a browser.
+  - *BenchRule* says what is on the stage after every button, answer, failure and late answer. Broken copies count a
+    late answer, do not tell the worker to stop, lose the state, clear the screen after a failed press, leave
+    the worker of an app that failed when the window closes, or only minimize on Close.
+  - *Nesting* says in which groups every text stands, for all sequences of up to five calls. Broken copies close
+    groups too late or draw rows as columns.
+- **Calls that are cut off** in `e2e/cut_off.blood`, part of `windows`. When Firefox shuts down the process of a page that
+  was left, it ends the running script without even running `finally`. A call into Blood then never returns, and the
+  next event used to run into the workspace that it had taken out. The page now lets nothing enter Blood while a call has
+  not returned. The first event it turns away stops the page with the usual message, but in a task of its own, which a
+  page on its way out never reaches. The model has every order of events, calls, their ends and leaving. It proves
+  that Blood is never entered in the middle of a call, that a sound page turns nothing away, that a page on its way out
+  reports nothing, and that any other page says that it stopped. For the last one it assumes that events keep coming,
+  that tasks and leaving are not held up for ever, and that a page is kept after leaving at most once. Five broken rules
+  are caught: no flag, silence, a report at once, a flag that stays up and one that comes down too early. So are two broken
+  callers. A call that is turned away leaves the orders of an earlier call where the page reads them. One caller takes the
+  refusal for the answer 0 and follows those again, and the other takes a real 0 for a refusal.
+
+  The page takes five ways through the model. Firefox really ends two calls of a page that is left, and Chrome one of a page
+  that stays, with `Runtime.terminateExecution`. In both, an event comes from inside a call and a call fails, and the
+  profile opens again after each. A silent copy is caught in both, and one without the flag and one that reports at once
+  in Firefox. A leave counts as a cut only if no end is heard for 3 seconds after the call should have ended, and a later
+  one still takes it back. The callers that follow orders are the community link, the Tor dialer, its carrier, the tabs' connections
+  and the remembered device. Each is asked once with an answer and once with a refusal, with known answers in place of
+  Blood's. Nine copies with one wrong line are caught. Not covered: a script that Firefox ends in a page that stays, for
+  which there is no command.
+- **Half-saved calls** in `e2e/half_saved.blood`, part of `windows`. Blood writes into the page's memory, and all that a call
+  wrote is saved together when it returns. The page also saves by itself when a listing or a paired device is forgotten and
+  when keys change. After a call that never came back it now refuses to, and stops with the usual message. The model has calls
+  of two writes that finish, are cut off or fail, and both kinds of save in between. It proves that half a call never reaches the
+  disk, that a finished call does, and that a refusal is reported. Four broken rules are caught.
+
+  In the page a call is ended right after its first write: Chrome cuts it off, and in both browsers one fails there.
+  Forgetting a listing, Disconnect, withdrawing consent and a change of keys that waits for the disk must then leave the
+  disk as it was, and the profile must open again with everything. Whole calls and the same saves in a sound page must reach
+  the disk. A later call saves everything too, so a save of the page's own counts only if its write is queued before the
+  change returns. Copies without either guard, one that never saves by itself, one that leaves it to a later save and, in
+  Chrome, a silent one and one where only another refused call stops the page are caught. Not covered: a real security key,
+  and Forget for a paired device, which needs a broker. It shares its code with Disconnect.
+- **Opening again in the same tab** in `e2e/reopen.blood`, part of `windows`. Firefox can keep a page's profile lock for a moment
+  after the next page is ready, if the page that was left is still busy. The checks in `windows` wait up to 10 seconds for it before they press
+  Unlock. In Firefox a page that is left busy must keep its lock twice, and Unlock pressed without the wait must be refused
+  once. In both browsers the wait must fail while another tab has the profile, that tab must keep it, and Unlock must say so. The rule for two
+  tabs is in the model of `web/keys_tests.blood`.
 - **Live updates** in `web/updates_tests.blood`, `web/releases_tests.blood`, `web/release_site_tests.blood`
   and `view/migration_tests.blood`. A model that knows only numbers follows checks, late and forged answers,
   damaged files, releases that fail to start, to take the state or to draw, Tor profiles and restarts. It is
@@ -56,6 +167,17 @@ blood=.toolchain/blood-0.0.24/blood
   run. `web/reveal_tests.blood` opens notifications about a message and a poll that an earlier filter hides,
   with the real release 3 and state from release 2. Not covered: a release that loops forever, and a real
   website. See [updates.md](updates.md).
+- **Scenes**, which releases for the canvas desktop give in place of HTML, in `view/scene_tests.blood` and
+  `web/scene_updates_tests.blood`. For 2,208 conversations a scene has the same words, times, actions, button names,
+  pressed states and vote shares as the HTML of release 3, and a screen reader hears the same. Nine releases with one
+  of these wrong are noticed. A model with its own table of what can be done with a file and a poll checks what the page
+  offers. A page that takes any answer and one that keeps old buttons are caught.
+  A second model follows both kinds of pages, each with its own signed list. It has the wrong list served in its
+  place, the end of support, the chosen filter, rollback, and a release that cannot be shown and has none to go back to.
+  Pages that read the other kind's list, take a list for a newer page, start a release unread, leave an earlier answer
+  on screen, lose the choice, or do not notice that nothing can be shown are caught.
+  In `updates` a page with the real release 10 goes to a real release 11 (`e2e/eleventh`) and back when its scene is
+  bad. A copy that asks for the list for HTML is caught. That page has no canvas. What the canvas shows is not covered here.
 - **Live links** in `replay/live_link_tests.blood`. A model of who may be handed what, without formats or
   records, is replayed on real invites: before and after the first admin, made by an admin, for Tor, volunteer
   tickets, damaged and forged ones, and one above the size limit. The sender’s offer, its answer and the
@@ -92,6 +214,35 @@ blood=.toolchain/blood-0.0.24/blood
   measure Request to Tor ready. Count offers and distinguish an explicit empty pool from
   a broker error. The invitation and Save measurements use the driver's clock.
 
+- **Introductions in a Standard community** in `e2e/introduction.blood`. The model has two members who look for each other over
+  Tor and then connect directly. Each must ask. Tor may live only while its member looks, a broker may never be asked, and
+  a wait that ends must say so. Two devices that cannot reach each other directly must both hear of it and be able to try again.
+  Broken copies connect before consent, ask a broker when Tor breaks down or when the time is over, keep Tor after the
+  introduction or after a cancel, stay silent at the end, or stay stuck on a connection that failed.
+  The browser part `introduction` (Chrome and Firefox, in `./check`) takes every step of the model in two tabs of the real page. Only the
+  Tor client is a stand-in, so the test decides when both can meet. It runs the page as deployed, and a copy that also
+  knows a broker, which must stay unused. A member who reloads and asks again must reach the one who still waits. Friend invites and device links are checked as well: until
+  both people have said that the words or the codes match, in either order, neither tab may have made a direct connection. A refusal by either side, a late approval and a Tor that never comes must leave none.
+  A 15-minute link shows nothing to share until callers can find its address, says so when they no longer can, and brings the exact invite twice with no direct connection at all.
+  These links ask Tor for an address of one use, which leaves no record in the browser.
+  `web/check tor introduction` repeats this with two browser profiles on the private Tor network, in Chrome and Firefox. After the introduction it
+  kills the only volunteer and sends messages and a 400,000-byte file, so they cannot have used Tor. It then disconnects, tries again
+  without a volunteer, cancels, and connects with codes exchanged by hand. Public STUN addresses are recorded, never used, and fail the check.
+  `web/check tor links` does the same for the other two links. A 15-minute link starts with no volunteer, so nothing may be shown to
+  share until one is there and the address is published; it then brings the exact invite with no direct connection. A device link connects only after
+  phone and desktop have both approved.
+  Ten copies of the page with one rule taken out must each fail at their own step: another introducer, a broker when Tor breaks down, Tor
+  that stays, a public STUN server, an inviter, a guest, a desktop and a phone whose page each agrees by itself, a 15-minute link shown while nobody can find its address, and a guest who keeps Tor after one.
+
+- **Friend links on the native desktop** in `e2e/native_tor.blood`. Run `web/check tor "canvasmeet canvastor"` with the private
+  Snowflake fixture. Chrome and Firefox each open two profiles. The model tracks what each person sees, who has approved,
+  when a direct connection is allowed and which messages each person has read. Both people compare the same three words.
+  In `canvasmeet` either person can approve first. The other can still refuse. Once both approve and the guest joins,
+  they chat both ways over a direct connection with Tor closed. In `canvastor` only the inviter approves and the devices
+  must never connect directly. Each part checks a decline and a cancellation before joining.
+  The model tests include early connections, exposure on Tor, an invite after refusal, a lost cancellation and a missing
+  message. The browser checks also run altered pages that approve automatically or omit the guest’s cancellation.
+
 - **Link a device** in `replay/membership_tests.blood`. The phone model checks a valid creator transfer,
   a wrong network, a volunteer ticket, roster updates, management attempts and reopening. It catches a
   broken copy that makes the phone a second writer. A separate test follows an admin edit from both
@@ -106,7 +257,7 @@ blood=.toolchain/blood-0.0.24/blood
   in `web/keys_tests.blood` covers the shared availability rule and rejects a key taken from another profile.
   The simulated Tor case also checks reopening and message delivery. Offline coverage checks that no QR appears, pastes the encrypted code and rejects a wrong key.
   Run the scenario alone with
-  `build/baseline "$browser" "$PWD/build/arterial.html" "$dir" linktest` after building the browser fixtures.
+  `build/baseline "$browser" "$PWD/build/legacy.html" "$dir" linktest` after building the browser fixtures.
 
 - **Files** in `web/files_tests.blood`. The one-part model tracks consent, the return address, the hash list, a failed write, retry and reload. A separate check tries all 16 combinations of owner and reader access at publication and at download. It drives the real file request, authorization, sealing, storage and decoding code. Broken copies send without a request, send to a helper as well, keep a damaged part or count a failed write. The three-member browser check observes the third tab’s incoming traffic, profile writes and part store. It also forces a storage failure and retries. The preparation model in `web/web_tests.blood` changes conversations, folders, windows, communities and access before finishing. It catches copies that use the current view, change the selection, lose progress or expose a fingerprint. The browser holds the second part while the sender opens another chat and community, then checks the original offer and the new draft.
 - **A failed attachment** in `web/web_tests.blood`. The model follows two conversations and a second community while a file is saved,
@@ -420,6 +571,11 @@ requires that the five walks on the page take every action at every number of ma
 Standard community and a synthetic peer on its channel. A request may still carry the number of a change that is
 being saved. That number is only a hint, and the list itself stays back.
 
+The `tabs` part compares the dock with its own list of the five apps: name, order, state and description of each button, before
+unlock, after it, after Lock and after the next unlock. A copy of the page whose locked dock leaves out Apps must fail. So must a dock,
+locked or open, where Apps is missing, in another place, in the wrong state, or has a wrong or no description. What the dock opens
+is in the model of the app in front in `web/web_tests.blood`.
+
 `e2e/focus.blood`, also part of `web/check peers`, walks the page by the control that has the focus. After each step the focus
 must be on a named control: the one that replaced it, the one that opened a dialog, or the first field still empty. One copy
 forgets the focus when it paints and one when a dialog closes. Each must fail at its own step.
@@ -442,15 +598,17 @@ The same scenario checks the drawer on a phone, in `e2e/side.blood`. A model wit
 view) gives the expected result of each press, key, scroll and repaint. Both browsers take every transition at 320 × 740 with
 fourteen long rows, and at 320 × 568 with text about twice as large. After each step the drawer must stand at the right edge, Close and
 **Mark all as read** must be in reach, the first or last row must be in reach, and the conversation behind must not have moved. Closing must
-give the focus back to the bell. Six broken copies must each fail for their own reason: a bottom sheet, a header that scrolls away, a
-list that does not scroll, a page that moves behind the drawer, small targets and a forgotten focus. Chrome also checks reduced motion.
+give the focus back to the bell. Seven broken copies must each fail for their own reason: a bottom sheet, a header that scrolls away, a
+list that does not scroll, a page that moves behind the drawer, the same page with frames of 200 ms, small targets and a forgotten focus.
+After each turn of the wheel the check waits until nothing has scrolled for twelve of the page’s own frames, so the slow page is caught
+at the same step as the fast one. Chrome also checks reduced motion.
 
 Run `onion` and `alerts` in full headless Chrome as well as the headless shell when changing these checks.
 `switch_tab` only selects where the driver sends commands. Use `foreground` before measuring a resized panel or scrolling
 by wheel. Full Chrome can pause animation frames and wheel input in a hidden tab. Keep the tab hidden for the checks
 that exercise notifications while the user is away.
 
-The window and community access models in `web/web_tests.blood` and the approval model in
+The model of the app in front and the community access model in `web/web_tests.blood` and the approval model in
 `web/device_link_tests.blood` cover the underlying actions. For placement, the three-state Blood model
 in `e2e/panels.blood` covers raising and lowering the keyboard and turning the phone to landscape and
 back. Chrome’s `switching` scenario exercises these four transitions on Help, Add a community, Connections
@@ -466,7 +624,43 @@ These checks use browser emulation. Test Safari focus zoom and the keyboard on a
 `e2e/onion.blood`, part of both runs, drives the onion in the system bar. Only the Tor client is a stand-in, so two tabs meet through
 the page’s real connections. It checks each state, the elapsed time, the panel’s focus and Escape, and in Chrome the
 layout at 1280 and 360 pixels. One copy never refreshes, one repeats unchanged words to a screen reader, one ignores a lost
-volunteer and one sends Join before a peer has answered. Each must fail at its own step. Headless Firefox never focuses its window, so real key presses are tried only in Chrome.
+volunteer and one sends Join before a peer has answered. Each must fail at its own step. Real key presses are tried only in Chrome. In Firefox a click stands in for them.
+
+`e2e/apps.blood` writes Blood apps into the editor and runs them on the real evaluator, in both browsers. It has three
+parts. In `apps` and `faults` the programs carry a mark made during the check, so no page can have been built with them.
+Two lay themselves out differently, one of them with groups inside groups and helper functions that draw, and one has a type error.
+
+- `apps` follows a model with 69 states. It says what the editor, the output, Stop, Reset and the worker must be after
+  each step, and the page takes every transition: edits, runs, presses, a press that overflows, late answers, the time limit, Stop, Reset,
+  minimize, close and open. The check keeps answers back and fires the limit by hand, so no step depends on how fast the
+  computer is. The limit also ends one call in real time. Examples cover markup in an app and in a mistake, 64-bit states and events,
+  a loop that never ends, a phone, Lock, and that the page requests nothing.
+- `faults` runs eight broken copies. Each must fail at its own step: a worker that is not ended, no time limit, a
+  forgotten state, unescaped text, rows drawn as columns, a request during a run, Close that only minimizes, and
+  Lock that leaves the worker to the reload. The workers alive are counted once Lock has emptied the page and before it reloads,
+  because leaving a page ends its workers too.
+- `programs` runs every example as it ships, read from the editor, and the app that [Blood apps](blood-apps.md) shows. It
+  compares the whole output after each press. An app of 150 loops must run, and one that overflows must go on afterwards. It also checks what the model leaves out:
+  - 400 letters without a break fit inside a column in a row, 1000 and 360 pixels wide. With wrapping turned off the measurement must fail.
+  - A pressed button below the fold stays in place and keeps the focus. A copy that scrolls back to the top must fail.
+  - Run and Reset show the start of a tall app again, 1000 and 360 pixels wide. The check repeats the app's own first answer
+    before the browser can draw the empty stage, because drawing it moves the place anyway. A copy
+    that only measures the stage must fail at 360, where the editor scrolls along with the output.
+  - In a window 330 pixels high, closed far down, Apps opens at the editor. Only Firefox keeps the old place, so the copy without
+    this rule must fail there and pass in Chrome.
+  - A paste above the limit stays whole and is refused in words, for one-byte and three-byte characters. A copy that cuts it must fail.
+  - Close ends the idle worker of an app that failed to start and puts the focus on the launcher. A copy without each must fail.
+  - Two communities in one tab keep their own text, app and state, and Lock drops both. A copy with one shared text must fail.
+
+`e2e/guest.blood`, the part `guest`, follows the worker itself. Its model says which run is heard and when the worker ends.
+The page takes 5,127 ways through the model with a stand-in worker and clock, and eleven broken copies must fail. Then real apps
+run in a real worker. One that never comes back is ended by the 5-second limit, by Stop and by a newer run. A worker that
+is really busy also ends when the page stops after an error or is left, and in two broken copies it lives on. The worker gives up its
+network, storage and further scripts before it takes the evaluator, so it has none even in a page whose policy allows a
+server. A control copy keeps those functions and does connect.
+
+Not covered: the browser with its network switched off, a touch screen, and what an app may use of Blood beyond these
+programs. [The evaluator's format](../runtime/ABI.md) lists its limits.
 
 `web/check peers` also plants an inline script and an `onerror` handler in the finished page. Neither may run, because the
 page's policy names one script by its hash. In a copy without that rule both run, so the rule is what stops them. The edited
@@ -550,26 +744,38 @@ so there is no comparable full-suite baseline. Public Tor was outside this run.
 
 ### GitHub
 
+**Native preview** builds a desktop with a synthetic network. It checks signed updates, GitHub responses, Wasm migration and browser rendering. The [workflow](../.github/workflows/checks.yml) runs these checks separately from the [native browser scenarios](native-ui-parity.md).
+
+The [generation check](../web/native/check-generation) builds two edited copies in a temporary directory. One changes visible behavior. The other renames a field in the live state. The build clears `BLOOD_DB` in that directory so the compiler reads the edited sources. Identical outputs fail the check before activation. See [the update tests](updates.md#run-the-proof) for the signing and recovery cases.
+
 Every run checks secrets, scripts, types, lint, both Blood test modes and both
 browsers. Blood verdict reuse is off. Main saves compiled artifacts, pull requests
 can restore them, and version tags start from scratch.
 
-Replay, web and Tor tests compile in separate jobs. A fourth job lists every
+Replay, web and Tor tests compile in separate jobs. Each job selects exact test names so a native Tor test cannot also match the Tor package by substring. A fourth job lists every
 non-tape test and runs all remaining packages, including new ones. The Tests
 gate compares SHA-256 digests of sorted executed test names with the complete
 inventory. It requires zero cached verdicts, skips and refusals in each optimized
 job. The interpreter runs the tape tests separately.
 
-The build job runs the policy checks and packages the plain page with the three
-browser drivers. Each browser job verifies the archive digest before extracting
-it and runs its scenarios in a separate encrypted mount. Each line of
+The build job runs `web/check-build build/arterial.html` on the offline Blood desktop.
+It checks the native modules, script, drawing policy and evaluator, including copies with the HTML view
+selected or a module missing. The independent models in `web/native/drawing_tests.blood` and
+`web/network_tests.blood` catch a stale second layer and a public network allowed in CI.
+The archive contains this desktop, the `web/bundle legacy` fixture, update fixtures and four drivers.
+Each browser job verifies the archive digest and the extracted desktop digest, then runs in a separate
+encrypted mount. Baseline scenarios use `build/legacy.html`, including on localhost.
+The ordinary canvas page scenarios use the exact `build/arterial.html` whose digest goes to the draft job. Each line of
 `.github/browser-plan` starts a job. Jobs that need the localhost origin start one
-loopback server for their scenarios. More jobs can reduce
+loopback server for their scenarios. The words that begin with `canvas` are the
+groups of `e2e/native/parts`, which `e2e/native-run` runs on the native page. `canvasupdates`
+runs last and alone, because it uses the port of `updates`. More jobs can reduce
 elapsed time at the cost of more runner minutes and possible queueing.
 
 `e2e/pipeline_tests.blood` checks all browser and scenario combinations
 against the plan. Every supported pair occurs exactly once. Only Chrome runs
-the passkey check. Copies missing or repeating the direct connection scenario
+`passkeys` and `canvaskeys`. `e2e/native_parts_tests.blood` checks that every native part is in
+exactly one group. Copies missing or repeating the direct connection scenario
 must fail. GitHub runs the generated matrix with fail-fast disabled. The
 required Chrome and Firefox checks both wait for the entire matrix.
 
@@ -599,7 +805,7 @@ Use an isolated test network with a local MQTT WebSocket broker on 127.0.0.1:910
 
 ```sh
 sed 's|wss://broker.emqx.io:8084/mqtt|ws://127.0.0.1:9100/mqtt|' web/bundle >web/local-bundle
-sh web/local-bundle online build/index.html
+sh web/local-bundle legacy online build/index.html
 rm web/local-bundle
 .toolchain/blood-0.0.24/blood build arterial.e2e.baseline.main -o build/baseline
 # Serve build/index.html at http://127.0.0.1:8791/ in the lab.
@@ -607,4 +813,4 @@ build/baseline "$CHROME" "$PWD/build/index.html" "$(mktemp -d)" introductions
 ```
 Run the same scenario with `short` instead of `introductions` to verify live delivery, size and exact recovery before pairing.
 
-Use the browser driver scenario `build/baseline "$CHROME" "$PWD/build/arterial.html" "$(mktemp -d)" relay` to test two unpaired endpoints and a third volunteer browser. The test checks opt-in, delivery, forwarding counters and stopping. It does not emulate NAT.
+Use the browser driver scenario `build/baseline "$CHROME" "$PWD/build/legacy.html" "$(mktemp -d)" relay` to test two unpaired endpoints and a third volunteer browser. The test checks opt-in, delivery, forwarding counters and stopping. It does not emulate NAT.

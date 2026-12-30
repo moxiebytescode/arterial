@@ -1,0 +1,469 @@
+/// What the model in gate_model_tests.blood leaves out: words, secrets, order of things and room on the page.
+namespace arterial.native
+
+/// The gate on a page of its own, pressed by the names that a screen reader reads.
+struct Stand { gate: Gate, scene: ui.Scene<GateMsg>, shell: ui.FakeShell, wide: f32, dropped: u32 = 0 }
+
+fn draw_gate(t: Gate, mut v: ui.View<GateMsg>) { gate_view(t, mut v, v.vp()) }
+fn hear_gate(mut t: Gate, move m: GateMsg, move c: ui.Cmds<GateMsg>) -> ui.Cmds<GateMsg> { t.update(move m); move c }
+
+fn Stand.new(wide: f32) -> Stand {
+    let scene = ui.Scene.open<GateMsg>(256, wide, 3000.0)
+    scene.prefer(.Instant)
+    Stand { gate: Gate {}, scene: move scene, shell: ui.FakeShell {}, wide }
+}
+fn Stand.draw(mut t: Stand) {
+    t.scene.invalidate()
+    let _ = t.scene.step_with(t.gate, mut t.shell, ui.OutlineText {}, draw_gate)
+}
+/// Everything on the page that a screen reader names, in order.
+fn Stand.named(mut t: Stand) -> Vec<(ui.Id, str)> {
+    t.draw()
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let bytes: Vec<u8> = []
+    let gone: Vec<u64> = []
+    let _ = t.scene.a11y.pack_full(mut nodes, mut gone, mut bytes)
+    [(ui.Id { bits: n.id }, std.text.from_utf8_lossy(bytes.view_of()[n.label_at.to_u64()..n.label_at.to_u64() + n.label_len.to_u64()])) for n in nodes]
+}
+fn Stand.says(mut t: Stand, name: str) -> bool { t.named().any({ n => n.1 == name }) }
+/// Whether this can be read, over as many lines as it takes.
+fn Stand.reads(mut t: Stand, text: str) -> bool {
+    let all = ""
+    for (_, name) in t.named() { if !name.is_empty() { all.push(name); all.push(" ") } }
+    all.contains(text)
+}
+/// Presses what has this name, and answers whether it is there.
+fn Stand.press(mut t: Stand, name: str) -> bool {
+    let names = t.named()
+    let .Some(i) = names.find_index({ n => n.1 == name }) else { return false }
+    let .Some(r) = t.scene.rect_of(names[i].0) else { return false }
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    for e in [ui.Input.Move { x, y }, .Down { x, y }, .Up { x, y }] { t.scene.input_with(mut t.gate, e, draw_gate, hear_gate) }
+    t.draw()
+    true
+}
+/// What the browser is asked to do. `dropped` counts how often it is told to give up.
+fn Stand.orders(mut t: Stand) -> Vec<GateOrder> {
+    let out: Vec<GateOrder> = []
+    while t.gate.take_order() is .Some(ask) {
+        match move ask { .Also(o) | .Instead(o) => out.push(o), .Drop => t.dropped += 1 }
+    }
+    out
+}
+
+fn Stand.ready(wide: f32, move facts: GateFacts) -> Stand {
+    let t = Stand.new(wide)
+    let _ = t.orders()
+    t.gate.tell(.Ready(facts))
+    t.draw()
+    t
+}
+priv fn everything() -> GateFacts { GateFacts { can_use_keys: true, tor: .Some(.Public), by: "broker", friend_note: "Compare three words first.", phone_note: "Keep the desktop tab open.", live_note: "The broker sees your IP address.", approve_note: "You see each other’s IP address.", dial_note: "Connect to the creator now." } }
+
+/// Whether the frame has `text` anywhere: painted, as a name or as the value of a field.
+priv fn Stand.leaks(mut t: Stand, text: str) -> bool {
+    t.draw()
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let gone: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = t.scene.a11y.pack_full(mut nodes, mut gone, mut bytes)
+    std.text.from_utf8_lossy(bytes).contains(text) || std.text.from_utf8_lossy(t.scene.slab.v.decl.bytes).contains(text)
+}
+
+test "a password is in the frame only while the person shows it" {
+    let t = Stand.ready(500.0, everything())
+    t.gate.pass.set("correct horse battery")
+    assert !t.leaks("correct horse") && t.leaks("•••")
+    assert t.press("Show") && t.leaks("correct horse battery")
+    assert t.press("Hide") && !t.leaks("correct horse")
+    // Another tab never brings it back.
+    assert t.press("Show") && t.press("Unlock") && !t.leaks("correct horse")
+}
+
+test "a drawn password has to be kept, and typing over it makes it the person's own" {
+    let t = Stand.ready(500.0, GateFacts {})
+    t.gate.community.set("The Lab")
+    t.gate.name.set("Ada")
+    assert t.press("Generate password") && t.orders() == [GateOrder.Draw]
+    t.gate.tell(.Drawn("Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4Zm9vYmFyYmE"))
+    let _ = t.gate.take_spot()
+    assert t.press("Create community")
+    assert t.orders().is_empty()
+    assert t.reads("Save your generated password, then confirm you’ve saved it.")
+    assert t.gate.take_spot() == .Some(.Kept)
+    assert t.press("I saved this password") && t.press("Create community") && t.orders().len() == 1
+    t.gate.tell(.Failed("Could not read this profile."))
+    assert t.reads("Could not read this profile.") && !t.gate.pass.value().is_empty()
+    t.gate.update(.Pass(ui.FieldChange { operation: .Paste, selection: ui.FieldSelection {}, text: "correct horse battery" }))
+    assert !t.gate.generated && t.gate.pass.value() == "correct horse battery" && !t.says("I saved this password")
+    // It is not this browser's original password, so Unlock never offers it.
+    t.gate.tell(.Drawn("Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4Zm9vYmFyYmE"))
+    assert t.press("Unlock") && t.gate.pass.value().is_empty()
+    t.gate.tell(.Drawn("late"))
+    assert t.gate.pass.value().is_empty()
+}
+
+test "a drawn emoji counts twice, as a browser counts it" {
+    assert typed_len("é") == 1 && typed_len("👍") == 2 && typed_len("correct horse") == 13
+}
+
+test "a profile from another device can be saved with its own key, and with nothing else on the page to distract" {
+    let t = Stand.ready(500.0, everything())
+    t.gate.tell(.Pasted("arterial-device-1.abc"))
+    assert t.orders() == [GateOrder.Inspect("arterial-device-1.abc")] && t.gate.mode is .Join
+    t.gate.tell(.Locked)
+    assert t.gate.take_spot() == .Some(.LinkKey) && t.says("Unlock link")
+    t.gate.link_key.set(" 0123 ")
+    assert t.press("Unlock link") && t.orders() == [GateOrder.Unseal("0123")]
+    t.gate.tell(.Invited(GateInvite { community: "The Lab", name: "Ada", device: true }))
+    assert t.says("Finish linking this device") && t.says("Linking as Ada") && !t.says("Create") && !t.says("Unlock link")
+    assert t.press("Use an existing passkey")
+    let .Some(.Instead(.Enter(e))) = t.gate.take_order() else { assert false; return }
+    assert e.action == "device" && e.key is .Use && e.fresh && e.password.is_empty()
+    t.gate.tell(.Failed("This passkey already belongs to a profile here."))
+    assert t.press("Cancel") && t.orders() == [GateOrder.Forget] && !t.says("Linking as Ada") && t.says("Create")
+}
+
+test "what the camera, the box and the invite do to each other" {
+    let t = Stand.ready(500.0, everything())
+    assert t.press("Join") && t.press("Scan QR Code")
+    assert t.orders() == [GateOrder.Scan]
+    assert t.scene.surface(CAMERA_SLOT).is_some()
+    // Whoever leaves the tab no longer films.
+    assert t.press("Create") && t.orders().is_empty() && t.dropped == 1 && t.scene.surface(CAMERA_SLOT).is_none()
+    t.gate.tell(.Pasted("nonsense"))
+    assert t.orders() == [GateOrder.Inspect("nonsense")]
+    t.gate.tell(.Uninvited("This invite is not complete."))
+    assert t.reads("This invite is not complete.") && t.press("Join community") && t.orders().is_empty()
+    assert t.reads("Paste a complete personal invite from the creator or an admin.") && t.gate.take_spot() == .Some(.Ticket)
+    t.gate.tell(.Invited(GateInvite { community: "The Lab", name: "Grace", can_dial: true }))
+    assert t.says("Joining as Grace") && t.press("Connect to the creator now.") && t.gate.dial
+    assert t.press("Change") && !t.gate.dial && !t.says("Joining as Grace")
+    // An answer that comes after the person left the tab changes nothing.
+    assert t.press("Create")
+    t.gate.tell(.Invited(GateInvite { community: "The Lab", name: "Grace" }))
+    assert t.gate.invite.is_none()
+}
+
+test "an invite link opens Join as soon as the page has started, and a saved profile opens Unlock" {
+    let t = Stand.new(500.0)
+    t.gate.tell(.Pasted("arterial-rooms-1.abc"))
+    assert t.orders() == [GateOrder.Start] && t.says("Loading the app…")
+    t.gate.tell(.Doing { title: "Opening Arterial", detail: "Checking saved profiles…" })
+    assert t.says("Checking saved profiles…")
+    t.gate.tell(.Ready(GateFacts { joining: true, passwords: true }))
+    assert t.gate.mode is .Join && t.orders() == [GateOrder.Inspect("arterial-rooms-1.abc")]
+    for (passwords, keys, can, key) in [(true, false, true, false), (false, true, true, true), (true, true, true, false), (false, true, false, false)] {
+        let u = Stand.ready(500.0, GateFacts { passwords, keys, can_use_keys: can })
+        assert u.gate.mode is .Unlock && u.gate.key == key
+    }
+}
+
+test "two profiles with one name can be told apart" {
+    let t = Stand.ready(500.0, GateFacts { passwords: true })
+    t.gate.pass.set("correct horse battery")
+    assert t.press("Unlock desktop") && t.orders().len() == 1
+    t.gate.tell(.Found([GateProfile { id: "peer-v3/0000-11112222", name: "The Lab" }, GateProfile { id: "peer-v3/0000-33334444", name: "The Lab" }]))
+    assert t.gate.take_spot() == .Some(.Choice) && !t.says("Unlock desktop") && t.press("The Lab · 33334444")
+    let .Some(.Instead(.Enter(e))) = t.gate.take_order() else { assert false; return }
+    assert e.id == "peer-v3/0000-33334444" && !e.fresh
+}
+
+test "whoever chooses Tor reads what it cannot promise before the button" {
+    let t = Stand.ready(3000.0, everything())
+    let note = arterial.web.tor_note(.Public)
+    let lines = arterial.native.look.broken(note, (444.0 / arterial.native.look.Type.Small.width("m")).to_u64())
+    for l in lines { assert t.says(l) }
+    assert t.press("Standard. Devices connect directly. Tor can introduce them.") && !t.says(lines[0])
+}
+
+/// Whether the page says that this is a radio button, and that it is or is not the chosen one.
+priv fn Stand.chosen(mut t: Stand, name: str) -> Option<bool> {
+    let names = t.named()
+    let i = names.find_index({ n => n.1 == name })?
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let (gone, bytes): (Vec<u64>, Vec<u8>) = ([], [])
+    let _ = t.scene.a11y.pack_full(mut nodes, mut gone, mut bytes)
+    let n = nodes[nodes.find_index({ n => n.id == names[i].0.bits })?]
+    if n.role != ui.engine.Role.RadioButton.raw() { .None } else { .Some(n.flags & ui.CHECKED != 0) }
+}
+
+const STANDARD_ROUTE: str = "Standard. Devices connect directly. Tor can introduce them."
+const TOR_ROUTE: str = "Tor (experimental). Any device that can open this page."
+priv fn Stand.undecided(mut t: Stand) -> bool { t.chosen(STANDARD_ROUTE) == .Some(false) && t.chosen(TOR_ROUTE) == .Some(false) }
+
+test "a new form offers both routes and has chosen neither" {
+    let t = Stand.ready(600.0, everything())
+    assert t.undecided()
+    // A form that begins with either is caught.
+    for route in [arterial.web.Network.Standard, .Tor] {
+        let t = Stand.ready(600.0, everything())
+        t.gate.route = route
+        assert !t.undecided()
+    }
+    let t = Stand.ready(600.0, GateFacts {})
+    assert t.chosen(STANDARD_ROUTE).is_none() && t.chosen(TOR_ROUTE).is_none()
+    assert t.reads("Standard only. To create a Tor community, open a Tor-enabled copy in a new profile.")
+}
+
+/// Goes to Create on a page that opened with a saved profile.
+priv fn returned(tor: arterial.web.Reach) -> Stand {
+    let t = Stand.ready(600.0, GateFacts { passwords: true, can_use_keys: true, tor: .Some(tor) })
+    assert t.gate.mode is .Unlock
+    assert t.press("Create")
+    t
+}
+test "somebody with a saved profile who goes to Create finds both routes, and has chosen neither" {
+    for reach in [arterial.web.Reach.Public, .Private] {
+        let t = returned(reach)
+        assert t.undecided()
+        // A page that remembers the network of the saved profile and chooses it is caught.
+        for route in [arterial.web.Network.Standard, .Tor] {
+            let t = returned(reach)
+            t.gate.route = route
+            assert !t.undecided()
+        }
+    }
+}
+
+/// Each form that the gate can show, at the widths of a small phone, a phone and a window.
+priv fn Stand.forms(mut t: Stand, look: |mut Stand| -> ()) {
+    look(mut t)
+    t.gate.tell(.Drawn("Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4Zm9vYmFyYmE"))
+    t.gate.about = true
+    look(mut t)
+    assert t.press("Join")
+    look(mut t)
+    t.gate.tell(.Locked)
+    look(mut t)
+    t.gate.tell(.Invited(GateInvite { community: "The Laboratory for Very Long Community Names", name: "Grace", onion: true, device: true }))
+    look(mut t)
+    assert t.press("Cancel") && t.press("Unlock")
+    look(mut t)
+    assert t.press("Use a passkey or security key")
+    look(mut t)
+    t.gate.cover = .Form
+    t.gate.tell(.Pasted("x"))
+    t.gate.tell(.Pasted("#friend=tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+    look(mut t)
+    t.gate.meet = .Some(GateMeet { link: "", phone: false, named: true, tor: true, at: .Comparing, title: "Compare these words", note: "Read them.", time: "14:59 left on this link", parts: ["extraordinary", "misunderstanding", "stone"] })
+    look(mut t)
+    t.gate.cover = .Tor { detail: "Community saved on this device.", stage: "Looking for a Snowflake volunteer", retry: true, seconds: 65 }
+    look(mut t)
+}
+
+priv fn covers(a: ui.Rect, b: ui.Rect) -> bool {
+    a.x + a.w > b.x + 1.0 && b.x + b.w > a.x + 1.0 && a.y + a.h > b.y + 1.0 && b.y + b.h > a.y + 1.0
+}
+
+test "nothing on the page is wider than the page, or lies over something else" {
+    for wide in [320.0f32, 390.0, 500.0, 1280.0] {
+        let t = Stand.ready(wide, everything())
+        t.forms() { mut t =>
+            let boxes: Vec<ui.Rect> = []
+            for (id, name) in t.named() {
+                let .Some(r) = t.scene.rect_of(id) else { continue }
+                if name.is_empty() || r.w <= 0.0 { continue }
+                assert r.x >= 0.0 && r.x + r.w <= wide + 0.5
+                assert !boxes.any({ o => covers(o, r) })
+                boxes.push(ui.Rect { ..r })
+            }
+            assert boxes.len() >= 3
+        }
+    }
+}
+
+priv fn Stand.reaches(t: Stand, s: GateSpot) -> bool { t.scene.rect_of(gate_spot(ui.Id.root(), s)).is_some() }
+
+test "the keyboard has somewhere to go for every spot" {
+    let t = Stand.ready(500.0, everything())
+    for s in [GateSpot.Title, .Community, .Name, .Route, .Pass, .Go] { assert t.reaches(s) }
+    t.gate.tell(.Drawn("Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4Zm9vYmFyYmE"))
+    t.draw()
+    assert t.reaches(.Kept) && t.press("Join")
+    t.gate.tell(.Locked)
+    t.draw()
+    assert t.reaches(.Ticket) && t.reaches(.LinkKey)
+    t.gate.cover = .Tor { detail: "", stage: "", retry: false, seconds: 0 }
+    t.draw()
+    assert t.reaches(.Continue) && !t.reaches(.Pass)
+    t.gate.cover = .Form
+    t.gate.found = [GateProfile { id: "peer-v3/a", name: "The Lab" }]
+    t.draw()
+    assert t.reaches(.Choice)
+}
+
+test "what the gate asks and hears survives the trip to the browser" {
+    let entry = GateEntry { action: "create", key: .Make, fresh: true, password: "a \"quoted\" ünit", id: "", community: "The Lab", name: "Ada", ticket: "", onion: true, dial: false }
+    for o in [GateOrder.Start, .Enter(move entry), .Copy { text: "a\nb", id: 3 }, .Help("Privacy")] {
+        let back = (try std.json.decode<GateOrder>(std.json.encode(o))).ok()
+        assert back is .Some(b) && b == o
+    }
+    // The browser part writes these by hand.
+    for (n, text) in [
+        (GateNews.Drawn("x"), "{\"Drawn\":{\"0\":\"x\"}}"), (.Locked, "\"Locked\""), (.Found([GateProfile { id: "a", name: "b" }]), "{\"Found\":{\"0\":[{\"id\":\"a\",\"name\":\"b\"}]}}"), (.Opened { tor: true }, "{\"Opened\":{\"tor\":true}}"), (.Ready(GateFacts { keys: true, tor: .Some(.Public) }), "{\"Ready\":{\"0\":{\"joining\":false,\"passwords\":false,\"keys\":true,\"can_use_keys\":false,\"tor\":\"Public\",\"touch\":false,\"by\":\"\",\"friend_note\":\"\",\"phone_note\":\"\",\"live_note\":\"\",\"approve_note\":\"\",\"dial_note\":\"\"}}}")
+    ] {
+        let back = (try std.json.decode<GateNews>(std.json.encode(n))).ok()
+        assert back is .Some(b) && b == n
+        assert std.json.encode(n) == text
+    }
+}
+
+test "a friend link asks for a name, shows three words, and brings the invite into Join" {
+    let t = Stand.ready(390.0, everything())
+    t.gate.tell(.Pasted("#friend=sabc"))
+    assert t.orders().is_empty() && t.reads("This link is incomplete or needs another build.") && t.gate.meet.is_none()
+    let link = "#friend=sAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    t.gate.tell(.Pasted("https://chat.example/#friend=sAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+    assert t.orders().is_empty() && t.reads("Compare three words first.")
+    assert t.reads("Request an invite") && t.reads("Only join someone you trust.") && t.gate.ticket.value().is_empty()
+    assert t.gate.take_spot() == .Some(.MeetName)
+    // Nothing is sent before the person asks for it, and nobody goes in without a name.
+    assert t.press("Request to join") && t.orders().is_empty() && t.reads("Enter your display name.")
+    t.gate.guest.set(" Grace ")
+    assert t.press("Request to join") && t.orders() == [GateOrder.Meet { link, name: "Grace" }] && !t.says("Request to join")
+    t.gate.tell(.Meeting { note: "Waiting for your friend…", title: "", time: "14:59 left on this link" })
+    assert t.says("Waiting for your friend…") && t.gate.meet is .Some(with) && with.time == "14:59 left on this link"
+    t.gate.tell(.Compare(["amber", "river", "stone"]))
+    assert t.reads("Compare these words") && t.reads("amber") && t.reads("stone") && t.reads("Read all three words in order.")
+    // This device's address goes to the other one only after this press, and the page says so beside it.
+    assert t.orders().is_empty() && t.reads("You see each other’s IP address.") && t.press("Words match · Approve")
+    assert t.orders() == [GateOrder.Agree] && t.reads("Keep this open while they approve.") && t.reads("amber") && !t.says("Words match · Approve")
+    // The form behind it does not listen.
+    t.gate.update(.Go)
+    t.gate.update(.Mode(.Create))
+    assert t.orders().is_empty() && t.gate.mode is .Join
+    t.gate.tell(.Received("arterial-pair-2.abc"))
+    assert t.gate.meet.is_none() && t.orders() == [GateOrder.Inspect("arterial-pair-2.abc")]
+}
+
+test "a phone compares its code, and Cancel gives up everything under way" {
+    let t = Stand.ready(390.0, everything())
+    assert t.press("Join") && t.press("Scan QR Code")
+    let _ = t.orders()
+    let code = "art-pair-1.s.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    t.gate.tell(.Pasted(code.clone()))
+    assert !t.gate.scanning && t.reads("Link to your desktop") && t.press("Connect to desktop")
+    assert t.orders() == [GateOrder.Meet { link: code.clone(), name: "" }]
+    t.gate.tell(.Compare(["1234", "5678"]))
+    assert t.reads("1234") && t.reads("5678") && t.says("Codes match · Approve") && t.reads("approve here and on your desktop")
+    assert t.press("Cancel pairing") && t.orders() == [GateOrder.Forget] && t.gate.meet.is_none()
+    // It ended by itself: only the way back is left.
+    t.gate.tell(.Pasted(code.clone()))
+    t.gate.tell(.Parted { title: "Pairing expired", words: "Scan a new QR code." })
+    assert t.reads("Pairing expired") && !t.says("Connect to desktop") && !t.reads("1234") && t.press("Back to Join") && t.gate.meet.is_none()
+    // The profile of the other device goes to the form.
+    t.gate.tell(.Pasted(code.clone()))
+    t.gate.tell(.Invited(GateInvite { community: "The Lab", name: "Ada", device: true }))
+    assert t.gate.meet.is_none() && t.reads("Finish linking this device")
+}
+
+test "a live link is fetched only when the person asks" {
+    let t = Stand.ready(390.0, everything())
+    let link = "#live=${"ab".repeat(32)}"
+    t.gate.tell(.Pasted(link.clone()))
+    assert t.orders().is_empty() && t.reads("The broker sees your IP address.") && t.gate.ticket.value().is_empty()
+    let ask = GateOrder.Meet { link: link.clone(), name: "" }
+    assert t.press("Retrieve private invite") && t.orders() == [ask.clone()] && t.says("Waiting for the sender…")
+    t.gate.tell(.Uninvited("Invite unavailable."))
+    assert t.says("Invite unavailable.") && t.press("Retrieve private invite") && t.orders() == [ask]
+    t.gate.tell(.Pasted("arterial-rooms-1.abc"))
+    assert !t.says("Retrieve private invite")
+}
+
+test "a name is as long as a member record takes" {
+    let t = Stand.ready(500.0, everything())
+    t.gate.update(.Name(ui.FieldChange { operation: .Paste, selection: ui.FieldSelection {}, text: "Ada Lovelace, Countess of Lovelace and more" }))
+    assert t.gate.name.value == "Ada Lovelace, Countess of Lovela"
+}
+
+test "a wrong link key can be typed again" {
+    let t = Stand.ready(500.0, everything())
+    t.gate.update(.Mode(.Join))
+    t.gate.tell(.Locked)
+    let _ = t.gate.take_spot()
+    assert t.reads("Never send the key with the code.")
+    t.gate.link_key.set("0000")
+    assert t.press("Unlock link") && t.orders() == [GateOrder.Unseal("0000")]
+    t.gate.tell(.Shut)
+    assert t.reads("Could not unlock. Check the link key or paste the code again.") && t.gate.take_spot() == .Some(.LinkKey) && t.press("Unlock link")
+}
+
+test "a link that this copy cannot follow says so, and Help gives the keyboard back" {
+    let t = Stand.ready(500.0, GateFacts { by: "" })
+    for (link, words) in [("#friend=sAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "This link is incomplete or needs another build."), ("art-pair-1.s.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "This device link cannot open in this build."), ("#live=${"ab".repeat(32)}", "Invite unavailable.")] {
+        t.gate.tell(.Pasted(link.clone()))
+        assert t.orders().is_empty() && t.gate.meet.is_none() && t.reads(words)
+    }
+    // An introducer is no use for a link that needs Tor.
+    t.gate.facts.by = "broker"
+    t.gate.tell(.Pasted("#friend=tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+    assert t.gate.meet.is_none()
+    let _ = t.gate.take_spot()
+    assert t.press("How do invites work?") && t.orders() == [GateOrder.Help("Invites")] && t.gate.take_spot().is_none()
+    t.gate.help_closed()
+    assert t.gate.take_spot() == .Some(.Help(.Invites)) && t.reaches(.Help(.Invites))
+    t.gate.help_closed()
+    assert t.gate.take_spot().is_none()
+}
+
+/// Everything that a screen reader may be told to say now.
+priv fn Stand.news(mut t: Stand) -> Vec<str> { t.draw(); [n.text.clone() for n in arterial.native.look.news(t.scene.slab.v.decl)] }
+priv fn Stand.tells(mut t: Stand, secret: str) -> bool { t.news().any({ n => n.contains(secret) }) }
+
+test "no password, link key or invite is ever announced, not even while it is shown" {
+    let (word, key, code) = ("correct horse battery", "abababababababab", "arterial-pair-2.secret")
+    for mode in [GateMode.Create, .Join, .Unlock] {
+        let t = Stand.ready(500.0, GateFacts {})
+        t.gate.update(.Mode(mode))
+        t.gate.community.set("The Lab")
+        t.gate.name.set("Ada")
+        if mode is .Join { t.gate.tell(.Pasted(code.clone())); t.gate.tell(.Invited(GateInvite { community: "The Lab", name: "Ada" })) }
+        t.gate.pass.set(word)
+        t.gate.pass.show(true)
+        assert t.leaks(word) && !t.tells(word) && !t.tells(code) && t.gate.secrets().contains(word)
+        t.gate.update(.Go)
+        assert t.gate.entering.is_some() && !t.news().is_empty() && !t.tells(word) && !t.tells(code) && t.gate.secrets().contains(word)
+        t.gate.tell(.Failed("Could not read this profile."))
+        assert t.tells("Could not read this profile.") && !t.tells(word)
+    }
+    let t = Stand.ready(500.0, everything())
+    t.gate.update(.Generate)
+    t.gate.tell(.Drawn(word.clone()))
+    assert t.gate.pass.value() == word && !t.tells(word)
+    // The link key of another device, and the links to somebody.
+    t.gate.tell(.Pasted("art-device-1.abc"))
+    t.gate.tell(.Locked)
+    t.gate.link_key.set(key)
+    t.gate.link_key.show(true)
+    assert !t.tells(key) && t.gate.secrets().contains(key)
+    t.gate.tell(.Shut)
+    assert !t.news().is_empty() && !t.tells(key)
+    for link in ["art-pair-1.s.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "#live=${"ab".repeat(32)}"] {
+        t.gate.tell(.Pasted(link.clone()))
+        assert !t.tells(link) && t.gate.secrets().contains(link)
+    }
+    // And one that came while a profile is being opened.
+    t.gate.update(.Mode(.Unlock))
+    t.gate.pass.set(word)
+    t.gate.update(.Go)
+    t.gate.tell(.Pasted(code.clone()))
+    assert t.gate.entering.is_some() && !t.tells(code) && t.gate.secrets().contains(code)
+    t.gate.tell(.Found([]))
+    assert t.gate.mode is .Join && t.gate.ticket.value() == code && t.gate.problem.starts_with("No profile opened")
+    // A gate that did say one is caught, here and by the loop.
+    t.gate.pass.set(word)
+    t.gate.problem = "Your password is $word"
+    let herald = Herald.new()
+    let _ = herald.hear(1, [], [])
+    let said = herald.hear(1, [arterial.native.look.News { id: ui.Id.root(), text: t.gate.problem.clone() }], t.gate.secrets())
+    assert t.tells(word) && said.is_empty()
+}
+
+test "a new form tells a screen reader nothing by itself, and what a press brought is said" {
+    let t = Stand.new(400.0)
+    t.gate.tell(.Ready(GateFacts {}))
+    assert t.gate.hint == "Save your password. It can’t be recovered." && t.reads(t.gate.hint) && t.news().is_empty()
+    t.gate.tell(.Drawn("a synthetic password"))
+    assert t.tells("password manager")
+}

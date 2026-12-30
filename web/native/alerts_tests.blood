@@ -1,0 +1,177 @@
+/// The drawer and the profile menu, compared with what the page shows for the same shell.
+namespace arterial.native
+
+priv const ALERT_NOON: u64 = 1_800_000_000_000
+
+priv fn alert_item(n: u64, from: arterial.Id, text: str) -> arterial.Item {
+    arterial.Item {
+        key: arterial.ItemKey { from_id: from, id: side_key("item $n").to_id() }, peer: from, order: 100 + n, at_ms: ALERT_NOON - n * 90_000_000, text: text.clone(), file: .None, state: .Received
+    }
+}
+
+/// Two conversations, a file offer and a poll, from two people. One name is as hostile as names get.
+priv fn alerts_page(w: f32, h: f32) -> SidePage fails { arterial.port.Unavailable, std.Malformed } {
+    let p = SidePage.open("alerts", w, h)?
+    let club = side_key("Rowing club")
+    let cards = [arterial.Entry.certify(arterial.Identity.from_seed(side_key(n)), n, club) for n in ["Grace <b>Hopper</b> & sons", "Lin"]]
+    side_send(p.store, mut p.on.s, .Reply { tag: 2, bytes: arterial.pack(arterial.Answer.People(cards.clone())) })
+    if std.mem.replace(mut p.on.s.client, .None) is .Some(c) {
+        let (grace, lin) = (cards[0].id, cards[1].id)
+        c.items.push(alert_item(1, grace, "Shall we <i>row</i> on Sunday? ${"The river is high and the boats are ready. ".repeat(8)}"))
+        c.items.push(alert_item(2, lin, "First"))
+        c.items.push(alert_item(3, lin, "Second"))
+        let offer = alert_item(4, grace, "")
+        offer.file = .Some(arterial.File { id: side_key("file").to_id(), name: "tide-table.pdf", size: 81_920, root: side_key("root"), ask: true })
+        c.items.push(offer)
+        p.on.s.client = .Some(c)
+    }
+    p.look()
+    p
+}
+
+test "the drawer shows every row of the page, in its order, and asks for the same" {
+    let sizes: [(f32, f32); 3] = [(320.0, 480.0), (390.0, 760.0), (720.0, 700.0)]
+    for (w, h) in sizes {
+        let whole = alerts_page(w, SIDE_TALL)?
+        let p = alerts_page(w, h)?
+        let html = p.on.s.render(.Alerts)
+        assert side_acts(html).count({ a => a.0 == "alert-open" }) == 3
+        // Long words of a message end after two lines here and after two on the page, which style.css cuts.
+        let missing = whole.misses(html).filter({ x => !x.contains("The river is high") && x != "New:" })
+        side_same(missing, [], "missing")
+        side_same(whole.untitled(html), [], "headings")
+        assert whole.shows("Shall we <i>row</i> on Sunday?") && whole.shows("2 new messages")
+        let asked: Vec<(str, str)> = [(a.1.clone(), a.2.clone()) for a in whole.asks() if a.1 != "alerts-close"]
+        assert asked == side_acts(html)
+        assert p.press("Close notifications") == .Some(("alerts-close", ""))
+        for c in p.controls() { if c.name.contains("Lin") && c.name.starts_with("New") { assert c.name.contains("Second") && c.name.contains("2 new messages") } }
+        side_same(p.faults(), [], "faults")
+        // Once read, nothing says that it is new.
+        whole.act("alerts-read")
+        whole.look()
+        assert !whole.controls().any({ c => c.name.starts_with("New") || c.name == "Mark all as read" })
+        side_same(whole.misses(whole.on.s.render(.Alerts)).filter({ x => !x.contains("The river is high") }), [], "missing")
+    }
+}
+
+test "an empty drawer says so, and one of a community that let nobody in is not there" {
+    let p = SidePage.open("alerts", 380.0, 500.0)?
+    p.look()
+    side_same(p.misses(p.on.s.render(.Alerts)), [], "missing")
+    assert p.shows("Nothing new")
+    assert p.controls().any({ c => c.name == "Browser notifications: off" })
+    side_same(p.faults(), [], "faults")
+    p.on.s = side_shell(side_store(), "Rowing club", false)?
+    p.look()
+    assert p.controls().is_empty() && !p.shows("Nothing new")
+}
+
+priv fn SidePage.behind(mut p: SidePage) -> bool {
+    p.on.heard = []
+    p.step(100, ui.engine.EV_DOWN, 0, 190 * 16, 300 * 16)
+    p.step(100, ui.engine.EV_UP, 0, 190 * 16, 300 * 16)
+    p.look()
+    p.on.heard.any({ m => m.0 == "behind" })
+}
+
+test "a press between the rows does not reach what lies behind" {
+    let p = SidePage.open("behind", 380.0, 500.0)?
+    p.look()
+    assert !p.behind()
+    // Without the drawer the same press does.
+    p.on.s.client = .None
+    p.look()
+    assert p.behind()
+}
+
+test "the profile menu shows what the page does, and Unlock keys only to those who have keys" {
+    for listed in [false, true] {
+        for keys in [false, true] {
+            let p = SidePage.open("profile", 230.0, 400.0)?
+            if std.mem.replace(mut p.on.s.client, .None) is .Some(c) { c.listed = listed; p.on.s.client = .Some(c) }
+            p.on.p.keys = keys
+            p.look()
+            let html = p.on.s.render(.Account)
+            side_same(p.misses(html).filter({ x => keys || x != "Unlock keys" }), [], "missing")
+            let asked: Vec<(str, str)> = [(a.1.clone(), a.2.clone()) for a in p.asks()]
+            let want: Vec<(str, str)> = side_acts(html)
+            // The page finds these three by their ids.
+            want.push(("dialog-add", ""))
+            if keys { want.push(("dialog-keys", "")) }
+            want.push(("help", "Profiles"))
+            assert asked == want
+    side_same(p.faults(), [], "faults")
+        }
+    }
+}
+
+test "the profile menu leads to Settings whenever Settings opens, and to Directory only for a member" {
+    for (joined, removed) in [(false, false), (true, false), (false, true)] {
+        let p = SidePage.open("profile", 230.0, 400.0)?
+        p.on.s = side_shell(side_store(), "Rowing club", joined)?
+        if removed && std.mem.replace(mut p.on.s.client, .None) is .Some(c) { c.link = .Removed; p.on.s.client = .Some(c) }
+        p.look()
+        let asked = [a.1.clone() for a in p.asks()]
+        let want: Vec<str> = []
+        if joined { want.push("publish") }
+        // Somebody who was removed before they came in has no windows.
+        if !removed { want.push("dock") }
+        want.push("dialog-add")
+        want.push("help")
+        side_same(asked, want, "joined $joined, removed $removed")
+        side_same(p.faults(), [], "faults")
+        // What it offers has something to show.
+        if !removed {
+            p.on.pane = "settings"
+            p.on.size = ui.Size { w: 230.0, h: 400.0 }
+            p.look()
+            assert p.shows("PULSE ANIMATION") && p.controls().any({ c => c.name == "Pause animation" || c.name == "Resume animation" })
+        }
+    }
+}
+
+test "on a phone every button of the drawer and of the menu has room for a finger" {
+    for phone in [true, false] {
+        let drawer = alerts_page(320.0, SIDE_TALL)?
+        let menu = SidePage.open("profile", 300.0, 500.0)?
+        menu.on.p.keys = true
+        let both = [drawer, menu]
+        for p in mut both {
+            p.on.s.screen.phone = phone
+            p.look()
+            assert p.controls().len() >= 5
+            let low = [c.name.clone() for c in p.controls() if c.at.h < 43.9 || c.at.w < 43.9]
+            if phone { side_same(low, [], p.on.pane) } else { assert !low.is_empty() }
+            side_same(p.faults(), [], "faults")
+        }
+    }
+}
+
+test "a time has its date unless it is today, by the clock of the member" {
+    let p = Side { now_ms: ALERT_NOON }
+    // 2027-01-15 08:00 in UTC.
+    assert p.time_text(ALERT_NOON) == "08:00" && p.time_text(ALERT_NOON - 8 * 3_600_000 - 1) == "14 Jan 2027, 23:59"
+    // An hour further east since 25 October 2026 at 01:00, and two before that.
+    p.ahead = [(0, 120), (1_792_890_000_000, 60)]
+    assert p.time_text(ALERT_NOON) == "09:00"
+    assert p.time_text(1_792_889_999_000) == "25 Oct 2026, 02:59" && p.time_text(1_792_890_000_000) == "25 Oct 2026, 02:00"
+    p.ahead = [(0, -570)]
+    assert p.time_text(ALERT_NOON) == "22:30" && p.time_text(ALERT_NOON - 86_400_000) == "13 Jan 2027, 22:30"
+    // Somebody else's clock can say anything.
+    assert p.time_text(18_446_744_073_709_551_615).ends_with(p.time_text(18_446_744_073_709_551_615).split(", ")[1])
+}
+
+test "a signed release has one notice and a readable, dismissible row leading to Settings" {
+    let p = SidePage.open("alerts", 320.0, 480.0)?
+    let report = arterial.web.ReleaseReport { part: .Desktop, result: .Available, target: 2, running: 1 }
+    p.on.n.releases([report])
+    p.look()
+    assert !p.shows("Nothing new")
+    assert p.press("New: Desktop release 2 available. Install it in Settings. Open Updates in Settings") == .Some(("notice-updates", "desktop"))
+    assert p.press("Dismiss: Desktop release 2 available. Install it in Settings.") == .Some(("notice-drop", "desktop"))
+    assert p.press("Mark all as read") == .Some(("alerts-read", ""))
+    p.on.pane = "notices"
+    p.look()
+    assert p.shows(report.words()) && side_news(p).is_empty()
+    assert p.press("Dismiss update notices") == .Some(("notice-updates-close", ""))
+}

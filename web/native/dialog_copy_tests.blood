@@ -1,0 +1,169 @@
+/// What the dialogs say about a copy. The clipboard can take its time, and by then another text may be on screen.
+namespace arterial.native
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CopyWord { None, Good, Bad }
+/// `box` is the text on screen. For an invite 2 is its live link, which can end by itself. `waits` for the answer to its newest copy. `bare` when a refusal put it on screen.
+@derive(Copy, Eq, Hash, Show)
+priv struct Copies { box: u32, waits: bool, word: CopyWord, bare: bool }
+@derive(Copy, Eq, Show)
+priv enum CopyDeed { Go(u32), End, Replace, Copy, Yes, No, LateYes, LateNo }
+
+/// `reveals`: the text is hidden until somebody asks for it or the clipboard refuses it.
+@derive(Copy)
+priv struct CopyRules { boxes: u32, reveals: bool }
+impl verify.Named<CopyDeed> for CopyRules { fn action_name(_m: Self, a: CopyDeed) -> str { "$a" } }
+impl verify.Model<Copies, CopyDeed> for CopyRules {
+    fn init(_m: Self, mut out: Vec<Copies>) { out.push(Copies { box: 0, waits: false, word: .None, bare: false }) }
+    fn actions(m: Self, _s: Copies, mut out: Vec<CopyDeed>) {
+        for box in 0..m.boxes { out.push(.Go(box)) }
+        for a in [CopyDeed.End, .Replace, .Copy, .Yes, .No, .LateYes, .LateNo] { out.push(a) }
+    }
+    fn step(m: Self, s: Copies, a: CopyDeed) -> Option<Copies> {
+        .Some(match a {
+            .Go(box) => Copies { box, waits: false, word: .None, bare: false }
+            // What is left is the invite's own link.
+            .End => if m.reveals && s.box == 2 { Copies { box: 0, waits: false, word: .None, bare: false } } else { s }
+            .Replace => Copies { box: if m.reveals && s.box == 2 { 0 } else { s.box }, waits: false, word: .None, bare: false }
+            .Copy => Copies { waits: true, ..s }
+            .Yes => if s.waits { Copies { waits: false, word: .Good, ..s } } else { s }
+            .No => if s.waits { Copies { waits: false, word: .Bad, bare: s.bare || m.reveals && s.box != 2, ..s } } else { s }
+            // These answer a copy that was not the last, or of a text that has gone.
+            .LateYes | .LateNo => s
+        })
+    }
+}
+
+/// Mixed: the page brings back the number of the newest copy with every answer. Keeps: the wait goes on under another text.
+/// Stays: what was said about a live link is still there after its end.
+@derive(Copy, Eq, Show)
+priv enum CopySlip { None, Mixed, Keeps, Stays }
+priv struct CopyDesk { links: bool, slip: CopySlip, d: Dialogs, now: Moment, box: u32, texts: u32, last: DialogOrder, late: DialogOrder }
+
+priv fn copy_desk(links: bool, slip: CopySlip) -> CopyDesk {
+    let t = CopyDesk { links, slip, d: Dialogs {}, now: Moment { mono: 5, wall: 5 }, box: 0, texts: 0, last: DialogOrder { act: "" }, late: DialogOrder { act: "" } }
+    t.restart()
+    t
+}
+priv fn CopyDesk.place(t: CopyDesk) -> DialogPlace {
+    let p = place_of(false)
+    p.invites = [1, 2]
+    p.listing = "listing${t.texts}"
+    p.ticket = "ticket${t.texts}"
+    p
+}
+priv fn CopyDesk.press(mut t: CopyDesk, name: str, arg: str = "") { t.d.act("$DIALOG$name", arg, t.now) }
+priv fn CopyDesk.copying(t: CopyDesk) -> u32 { if t.links { t.d.links.copying } else if t.box == 2 { t.d.invite.live_copying } else { t.d.invite.copying } }
+/// The page has read the invite that the dialog asked for.
+priv fn CopyDesk.read(mut t: CopyDesk) {
+    let (run, slot) = (t.d.invite.run, t.d.invite.slot)
+    t.d.tell(DialogNews { what: "invitation", run, slot, text: "private${t.texts}", name: "2" }, t.now)
+}
+priv fn CopyDesk.offer(mut t: CopyDesk) {
+    let run = t.d.links.run
+    t.d.tell(DialogNews { what: "link-mine", run, text: "offer${t.texts}" }, t.now)
+}
+priv fn CopyDesk.go(mut t: CopyDesk, box: u32) {
+    t.box = box
+    if !t.links {
+        t.press("invite-format", if box == 1 { "code" } else { "link" })
+        if box != 2 { return }
+        t.press("invite-live")
+        let run = t.d.invite.live_run
+        t.d.tell(DialogNews { what: "live", run, text: "07" }, t.now)
+        return
+    }
+    let part = match box { 0 => "directories", 1 => "backup", _ => "pair" }
+    // The line closes a part that is open.
+    if t.d.links.part == part { t.press("link-part", part) }
+    t.press("link-part", part)
+}
+priv fn CopyDesk.restart(mut t: CopyDesk) {
+    t.d = Dialogs {}
+    t.texts = 1
+    t.last = DialogOrder { act: "" }
+    t.late = DialogOrder { act: "" }
+    t.d.show(t.place(), t.now)
+    if t.links { t.press("links"); t.press("link-consent", "true"); t.offer() } else { t.press("saved"); t.read() }
+    t.go(0)
+    let _ = t.d.decisions()
+}
+priv fn CopyDesk.answer(mut t: CopyDesk, o: DialogOrder, on: bool) {
+    let run = if t.slip is .Mixed && t.copying() != 0 { t.copying() } else { o.run }
+    t.d.tell(DialogNews { what: "copied", run, tag: o.tag.clone(), on }, t.now)
+}
+impl verify.Sut<Copies, CopyDeed> for CopyDesk {
+    fn reset(mut t: Self) { t.restart() }
+    fn apply(mut t: Self, a: CopyDeed) fails { verify.Refused } {
+        let before = t.copying()
+        match a {
+            .Go(box) => t.go(box)
+            .End => if !t.links && t.box == 2 {
+                let (run, note) = (t.d.invite.live_run, t.d.invite.live_note.clone())
+                t.d.tell(DialogNews { what: "live-lost", run }, t.now)
+                if t.slip is .Stays { t.d.invite.live_note = note }
+                t.box = 0
+            }
+            .Replace => {
+                t.texts = 3 - t.texts
+                if !t.links {
+                    // Another member's invite, in the same form.
+                    t.press("invite-slot", if t.d.invite.slot == 1 { "2" } else { "1" })
+                    t.read()
+                    if t.box == 2 { t.box = 0 }
+                } else if t.box == 2 { t.offer() } else { t.d.show(t.place(), t.now) }
+            }
+            .Copy => {
+                t.press(if !t.links { if t.box == 2 { "invite-copy-live" } else { "invite-copy" } } else { match t.box { 0 => "link-copy-listing", 1 => "link-copy-ticket", _ => "link-copy" } })
+                for ask in t.d.decisions() {
+                    let .Also(o) = ask else { continue }
+                    if o.act == "copy" { t.late = t.last.clone(); t.last = o.clone() }
+                }
+            }
+            .Yes => { let o = t.last.clone(); if before != 0 { t.answer(o, true) } }
+            .No => { let o = t.last.clone(); if before != 0 { t.answer(o, false) } }
+            // Without a copy that waits, the last one is itself too late.
+            .LateYes => { let o = if before != 0 { t.late.clone() } else { t.last.clone() }; t.answer(o, true) }
+            .LateNo => { let o = if before != 0 { t.late.clone() } else { t.last.clone() }; t.answer(o, false) }
+        }
+        if t.slip is .Keeps && (a is .Go(_) | .Replace) { if t.links { t.d.links.copying = before } else if t.box == 2 { t.d.invite.live_copying = before } else { t.d.invite.copying = before } }
+        let _ = t.d.decisions()
+    }
+    fn observe(t: Self) -> Copies {
+        let said = if t.links { t.d.links.copied.clone() } else if t.box == 2 || !t.d.invite.live_note.is_empty() { t.d.invite.live_note.clone() } else { t.d.invite.said.clone() }
+        Copies {
+            box: t.box, waits: t.copying() != 0, bare: !t.links && t.d.invite.shown
+            word: if said.is_empty() { .None } else if said.starts_with("Copied") { .Good } else { .Bad }
+        }
+    }
+}
+priv fn copy_proof(links: bool, slip: CopySlip) -> verify.Proof<CopyDeed> needs { std.test.Asserts } {
+    let spec = verify.spec<CopyRules, Copies, CopyDeed>(CopyRules { boxes: 3, reveals: !links })
+    let space = spec.explore(.{ name: "copies", deadlock: false })
+    let t = copy_desk(links, slip)
+    spec.try_conform(space, mut t, .{ name: "copies" })
+}
+
+test "what is said about a copy is about the text on screen, and a late refusal reveals no other" {
+    for links in [false, true] { copy_proof(links, .None).assert_proved() }
+}
+
+test "the copy model notices mixed answers, a copy waited for under another text and words about a link that ended" {
+    for links in [false, true] { for slip in [CopySlip.Mixed, .Keeps] {
+        verify.breaks("$slip", copy_proof(links, slip), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    } }
+    verify.breaks("Stays", copy_proof(false, .Stays), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "a live link that has ended says nothing about its copy" {
+    let t = copy_desk(false, .None)
+    t.press("invite-live")
+    let run = t.d.invite.live_run
+    t.d.tell(DialogNews { what: "live", run, text: "07" }, t.now)
+    let _ = t.d.decisions()
+    t.press("invite-copy-live")
+    let copy = t.d.invite.live_copying
+    t.d.tell(DialogNews { what: "live-lost", run }, t.now)
+    t.d.tell(DialogNews { what: "copied", run: copy, tag: "invite-live", on: true }, t.now)
+    assert t.d.invite.live is .Ended && t.d.invite.said.is_empty() && t.d.invite.live_note.is_empty()
+}

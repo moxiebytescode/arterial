@@ -1,0 +1,160 @@
+/// What somebody can do before another member has answered, and after they were removed.
+namespace arterial.web
+
+/// `kept` says that the community let this member in, on this day or an earlier one, and has not refused them since. `open`
+/// is the window in front, `was` that they were ever let in, and `calm` the setting that Settings changes.
+@derive(Copy, Eq, Hash, Show)
+struct WaitDesk { joined: bool, removed: bool, kept: bool, was: bool, open: Option<Program>, calm: bool }
+@derive(Copy)
+struct WaitLaw {}
+const WAIT_OPENS: [(str, str, Program); 5] = [("show", "chat", .Chat), ("show", "directory", .Directory), ("dock", "Files", .Files), ("dock", "Settings", .Settings), ("dock", "Apps", .Apps)]
+/// What would reach the community, or read what it holds. The first two only turn to messages that are saved here.
+const WAIT_CLOSED: [(str, str); 9] = [("talk", "aa"), ("show", "contacts"), ("publish", "true"), ("poll-open", ""), ("poll", "x"), ("vote", "x"), ("files-new", "my"), ("alert-open", "x"), ("save", "x")]
+impl verify.Named<str> for WaitLaw { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<WaitDesk, str> for WaitLaw {
+    fn init(_m: Self, mut out: Vec<WaitDesk>) { out.push(WaitDesk { joined: false, removed: false, kept: false, was: false, open: .None, calm: false }) }
+    fn actions(_m: Self, s: WaitDesk, mut out: Vec<str>) {
+        for i in 0..5u64 { out.push("open $i") }
+        for a in ["motion", "minimize", "home", "remove", "unlock"] { out.push(a.clone()) }
+        if !s.removed { out.push("join") } else { out.push("late") }
+        // The community sees to these once somebody is in.
+        if !s.joined { for i in 0..9u64 { if i > 1 || !s.kept { out.push("try $i") } } }
+    }
+    fn step(_m: Self, before: WaitDesk, a: str) -> Option<WaitDesk> {
+        let s = before
+        let shut = s.removed && !s.joined
+        let words = a.split(" ")
+        match words[0] {
+            "open" => if !shut { s.open = .Some(WAIT_OPENS[(try std.num.parse_u64(words[1])).ok() ?? 0].2) }
+            "motion" => if !shut { s.calm = !s.calm }
+            "minimize" | "home" => if !shut { s.open = .None }
+            "join" => { s.joined = true; s.kept = true; s.was = true }
+            "remove" => { s.removed = true; s.joined = false; s.kept = false }
+            // The answer to an earlier question, on its way when the community refused. Nothing in it counts any more.
+            "late" => {}
+            // Closed and unlocked again, with nobody there. What was saved is all that is known.
+            "unlock" => { s.joined = false; s.removed = false; s.open = .None }
+            "try" => {}
+            _ => return .None
+        }
+        .Some(s)
+    }
+}
+/// Queued, listed, and how many messages.
+fn wait_held(s: Shell) -> (u64, bool, u64) { if s.client is .Some(c) { (c.queued(), c.listed, c.items.len()) } else { (99, false, 0) } }
+struct WaitDeskCheck { bench: Bench, first: str, late: arterial.Entry, shell: Shell, slip: str }
+/// Opens the profile from what is saved, as the page does after every unlock.
+fn WaitDeskCheck.unlock(mut t: WaitDeskCheck, invite: str) {
+    let .Some(s) = (try t.bench.start(invite)).ok() else { assert false; return }
+    t.shell = s
+    // What is saved decides before anything else runs: nobody who was refused is in, for however short a time.
+    let refused = provide { arterial.port.Store.InMemory(t.bench.store) } { ((try arterial.port.Store.get("refused")).ok() ?? .None).is_some() }
+    if refused { assert !t.shell.is_joined() && !t.shell.reads() && !t.shell.conversation(1).chat }
+    t.shell.await_connection()
+}
+fn WaitDeskCheck.force(mut t: WaitDeskCheck, joined: bool, link: arterial.Link) { if std.mem.replace(mut t.shell.client, .None) is .Some(c) { c.joined = joined; c.link = link; t.shell.client = .Some(c) } }
+/// The community answers the oldest question that is open: the one to join, or after that the first one for its people.
+fn WaitDeskCheck.answer(mut t: WaitDeskCheck, a: arterial.Answer) {
+    let tag: u64 = if t.shell.is_joined() { 2 } else { 1 }
+    if tag == 1 { assert (try t.bench.send(mut t.shell, .Tick)).is_ok() }
+    assert (try t.bench.reply(mut t.shell, tag, a)).is_ok()
+}
+impl verify.Sut<WaitDesk, str> for WaitDeskCheck {
+    fn reset(mut t: Self) { t.bench = Bench.new(); t.unlock(t.first.clone()) }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        let words = a.split(" ")
+        let i: u64 = if words.len() > 1 { (try std.num.parse_u64(words[1])).ok() ?? 0 } else { 0 }
+        match words[0] {
+            "join" => { if !t.shell.is_joined() { t.answer(.Joined { listed: false }) }; return }
+            "remove" => {
+                t.answer(.Refused(.Denied))
+                if t.slip == "a refusal leaves them in" { t.force(true, .Removed) }
+                return
+            }
+            "late" => {
+                if t.slip == "late answers count" { t.force(false, .Online) }
+                // Both that can be open: the first for messages, and the one to join.
+                assert (try t.bench.reply(mut t.shell, 3, .People([t.late.clone()]))).is_ok()
+                assert (try t.bench.reply(mut t.shell, 1, .Joined { listed: true })).is_ok()
+                if t.slip == "" { assert t.shell.client is .Some(c) && c.people.is_empty() && !c.listed }
+                return
+            }
+            "unlock" => {
+                provide { arterial.port.Store.InMemory(t.bench.store) } {
+                    if t.slip == "a refusal is forgotten" { assert (try arterial.port.Store.remove("refused")).is_ok() }
+                    if t.slip == "everybody was in before" { assert (try arterial.port.Store.put("joined", b"1")).is_ok() }
+                    if t.slip == "nobody was in before" { assert (try arterial.port.Store.remove("joined")).is_ok() }
+                }
+                t.unlock("")
+                return
+            }
+            _ => {}
+        }
+        let (name, arg): (str, str) = match words[0] {
+            "open" => (WAIT_OPENS[i].0.clone(), WAIT_OPENS[i].1.clone())
+            "motion" => ("dock", "motion"), "minimize" => ("window", "minimize"), "home" => ("home", "")
+            _ => (WAIT_CLOSED[i].0.clone(), WAIT_CLOSED[i].1.clone())
+        }
+        if t.slip == "removed members go on" && !t.shell.is_joined() && std.mem.replace(mut t.shell.client, .None) is .Some(c) { if c.link is .Removed { c.link = .Offline }; t.shell.client = .Some(c) }
+        if t.slip == "nothing opens" && !t.shell.is_joined() { return }
+        let before = wait_held(t.shell)
+        assert (try t.bench.send(mut t.shell, act(name, arg))).is_ok()
+        if words[0] == "try" { assert wait_held(t.shell) == before && t.shell.explorer.entries.is_empty() && t.shell.peer.is_none() }
+    }
+    fn observe(t: Self) -> WaitDesk {
+        let (joined, removed, kept) = if t.shell.client is .Some(c) { (c.joined, c.link is .Removed, c.kept) } else { (false, false, false) }
+        let shut = removed && !joined
+        assert t.shell.has_desk() == !shut
+        for (_, _, app) in WAIT_OPENS { assert t.shell.opens(app) == (joined || !shut && (app is .Settings | .Apps || app is .Chat && kept)) }
+        // The conversation, and with it every saved message, is described only for somebody who may read it.
+        assert t.shell.conversation(1).chat == (joined || kept)
+        let was = provide { arterial.port.Store.InMemory(t.bench.store) } { ((try arterial.port.Store.get("joined")).ok() ?? .None).is_some() }
+        WaitDesk { joined, removed, kept, was, open: t.shell.front.program(), calm: !t.shell.desk.motion }
+    }
+}
+fn wait_desk_replay(slip: str) -> verify.Proof<str> needs { std.test.Asserts } fails { arterial.port.Unavailable, std.Malformed } {
+    let spec = verify.spec<WaitLaw, WaitDesk, str>(WaitLaw {})
+    let space = spec.explore(.{ name: "waiting", deadlock: true })
+    let bench = Bench.new()
+    let first = invite("Ada").to_text()
+    let t = WaitDeskCheck { bench, shell: bench.start(first)?, first, late: card("Grace"), slip: slip.clone() }
+    spec.try_conform(space, mut t, .{ name: "waiting" })
+}
+test "somebody who waits opens windows, and reads what is saved if they were in before" { wait_desk_replay("")?.assert_proved() }
+test "a desk that is shut while waiting must be noticed" { verify.breaks("nothing opens", wait_desk_replay("nothing opens")?, .{ kind: .Some(.ConformDrift) }).assert_caught() }
+test "a removed member must not get the desk back" { verify.breaks("removed members go on", wait_desk_replay("removed members go on")?, .{ kind: .Some(.ConformDrift) }).assert_caught() }
+test "somebody who stays in after a refusal must be noticed" { verify.breaks("a refusal leaves them in", wait_desk_replay("a refusal leaves them in")?, .{ kind: .Some(.ConformDrift) }).assert_caught() }
+test "an answer that undoes a refusal must be noticed" { verify.breaks("late answers count", wait_desk_replay("late answers count")?, .{ kind: .Some(.ConformDrift) }).assert_caught() }
+test "a refusal that is forgotten when the profile closes must be noticed" { verify.breaks("a refusal is forgotten", wait_desk_replay("a refusal is forgotten")?, .{ kind: .Some(.ConformDrift) }).assert_caught() }
+test "reading before the first time in must be noticed" { verify.breaks("everybody was in before", wait_desk_replay("everybody was in before")?, .{ kind: .Some(.ConformDrift) }).assert_caught() }
+test "a member who comes back and cannot read must be noticed" { verify.breaks("nobody was in before", wait_desk_replay("nobody was in before")?, .{ kind: .Some(.ConformDrift) }).assert_caught() }
+
+test "nothing typed or opened while waiting reaches the community" {
+    // Before the first time in, and after an unlock with nobody there.
+    for back in [false, true] {
+        let b = Bench.new()
+        let s = b.joined("Grace")?
+        let grace = card("Grace").id
+        if back {
+            let _ = b.send(mut s, act("talk", grace.hex()))?
+            let _ = b.send(mut s, .Compose("see you at noon"))?
+            s = b.start("")?
+        } else if std.mem.replace(mut s.client, .None) is .Some(c) { c.kept = false; s.client = .Some(c) }
+        s.await_connection()
+        let before = wait_held(s)
+        let _ = b.send(mut s, act("talk", grace.hex()))?
+        let _ = b.send(mut s, .Compose("hello"))?
+        let _ = b.send(mut s, act("vote", "x"))?
+        let _ = b.send(mut s, .Prepared { target: .Folder("my"), reveal: true, copy: sample_copy("a", b"1") })?
+        assert wait_held(s) == before && s.explorer.entries.is_empty()
+        let told = [m.text.clone() for m in s.conversation(1).messages]
+        assert told == (if back { ["see you at noon"] } else { Vec<str>.new() })
+        if !back { continue }
+        // Another member is there again, and what is written now goes out.
+        let _ = b.send(mut s, .Tick)?
+        b.reply(mut s, 1, .Joined { listed: false })?
+        let _ = b.send(mut s, act("talk", grace.hex()))?
+        let _ = b.send(mut s, .Compose("hello"))?
+        assert s.conversation(1).messages.len() == told.len() + 1
+    }
+}

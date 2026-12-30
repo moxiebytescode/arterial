@@ -1,0 +1,389 @@
+/// What the Chat pane remembers between frames and never saves: half-written messages and polls, the file on each of
+/// them, and the open room or admin editor. It asks for work with `ChatOrder` and hears the outcome as `ChatNews`.
+namespace arterial.native
+
+/// The page keeps the bytes of a chosen file under `id`, until it hears `Forget`.
+@derive(Eq, std.Json, bind.Pack)
+pub struct Picked { pub id: u64, pub name: str, pub size: u64 }
+
+@derive(bind.Pack)
+pub struct Draft { pub words: arterial.native.input.Area = arterial.native.input.Area.new(""), pub file: Option<Picked> = .None, pub all: bool = false }
+fn Draft.is_empty(d: Draft) -> bool { d.words.value().is_empty() && d.file.is_none() }
+
+@derive(Eq, bind.Pack)
+pub struct PollDraft { pub question: str = "", pub answers: Vec<str> = ["Yes", "No", "", "", "", ""] }
+
+@derive(Eq, bind.Pack)
+pub struct RoomEditor {
+    /// Empty for a new room.
+    pub room: str
+    pub title: str = ""
+    pub hidden: bool
+    /// The members as they were when this opened. Each bit of `ticks` is a place in the list.
+    pub names: Vec<str>, pub ticks: u32
+    /// The bits nobody can clear: the creator's and the member's own.
+    pub fixed: u32
+    mark: str
+}
+
+@derive(Eq, bind.Pack)
+pub struct AdminEditor { pub who: str, pub on: bool, pub name: str }
+
+@derive(bind.Pack)
+pub enum Editor { Closed, Room(RoomEditor), Admin(AdminEditor) }
+
+/// What the page must do. `turn` comes back with the outcome, so a late answer never touches a newer editor.
+@derive(Eq, std.Json, bind.Pack)
+pub enum ChatOrder {
+    Act { name: str, arg: str }
+    /// Tell every file that Files puts into a composer, as long as this community is open.
+    Listen
+    Compose(str)
+    SendFile { peer: str, words: str, file: u64, all: bool }
+    Forget(u64)
+    ChangeRoom { turn: u64, room: str, title: str, mask: u32, mark: str }
+    Appoint { turn: u64, who: str, on: bool }
+    /// The composer, the poll's question or its newest answer, or the first field of the editor.
+    Focus(Spot)
+}
+@derive(Copy, Eq, Show, std.Json, bind.Pack)
+pub enum Spot { Composer, PollButton, Question, Answer(u64), Editor }
+
+@derive(std.Json)
+pub enum ChatNews {
+    /// Whether the last `Compose` or poll was taken.
+    Composed(bool)
+    Picked { peer: str, file: Picked }
+    FileSaved { file: u64, ok: bool }
+    Forgotten
+    /// The change is in force in this tab, and then also saved.
+    Changed(u64), Saved(u64)
+    Refused { turn: u64, why: str }
+}
+
+/// A message that left the composer with a file that is not saved yet, or could not be.
+@derive(bind.Pack)
+struct Leaving { peer: str, words: str, file: Picked, all: bool, failed: bool = false }
+
+@derive(bind.Pack)
+enum PendingSend { Nothing, Message(str), Poll(str) }
+
+/// Whether fields have the larger text, as the browser's own fields over them have.
+fn Talk.big_fields(t: Talk, s: arterial.web.Shell) -> bool { t.touch || s.screen.phone }
+
+@derive(bind.Pack)
+pub struct Talk {
+    drafts: Map<str, Draft> = Map.new()
+    polls: Map<str, PollDraft> = Map.new()
+    leaving: Vec<Leaving> = []
+    asked: PendingSend = .Nothing
+    pub editor: Editor = .Closed
+    /// Why the change was refused.
+    pub wrong: str = ""
+    pub busy: bool = false
+    turn: u64 = 0
+    /// The rooms this member saw when the change left, to find the new one.
+    rooms: u64 = 0
+    orders: Vec<ChatOrder> = []
+    /// The open conversation, what the signed view says to show of it, and the times of what is drawn, the newest first.
+    model: arterial.view.Conversation = arterial.view.Conversation { at: 0 }
+    scene: Option<arterial.view.Scene> = .None
+    times: Vec<str> = []
+    reading: Reading = Reading {}
+    /// `look.is_phone` of the page, also a wide one that is worked with fingers. The loop sets it.
+    pub touch: bool = false
+    /// The state of the membership that an editor opens on. The page sets these.
+    pub mark: str = ""
+    pub has_invites: bool = false
+}
+
+pub fn Talk.new() -> Talk { Talk { orders: [.Listen] } }
+
+/// What to draw next. Call this before every drawing. `offset` says how many seconds east of UTC the member's clock was at
+/// a time in milliseconds. It is asked for each message on its own, and for now.
+pub fn Talk.show(mut t: Talk, move model: arterial.view.Conversation, move scene: Option<arterial.view.Scene>, now_ms: u64, offset: |u64| -> i64) {
+    if model.peer != t.reading.peer { t.reading.shown = PAGE }
+    else if !t.reading.held && t.reading.grown_from.is_none() && scene is .Some(s) && s.entries.find_index({ e => e.path == t.reading.from }) is .Some(n) { t.reading.shown = s.entries.len() - n }
+    t.times = []
+    if scene is .Some(s) {
+        let today = offset(now_ms)
+        let at = model.messages.len()
+        let from = t.first(s)
+        t.reading.from = if from < s.entries.len() { s.entries[from].path.clone() } else { "" }
+        for n in from..s.entries.len() {
+            let e = s.entries[s.entries.len() - 1 - (n - from)]
+            while at > 0 && model.messages[at - 1].path != e.path { at -= 1 }
+            if at == 0 { break }
+            at -= 1
+            t.times.push(when_text(model.messages[at].at_ms, offset(model.messages[at].at_ms), now_ms, today))
+        }
+    }
+    t.model = move model
+    t.scene = move scene
+}
+
+/// The first entry that is drawn.
+fn Talk.first(t: Talk, s: arterial.view.Scene) -> u64 { if s.entries.len() > t.reading.shown { s.entries.len() - t.reading.shown } else { 0 } }
+
+/// Always beside the others: a file may still be on its way to the disk while the member sends another.
+pub fn Talk.take_order(mut t: Talk) -> Option<Ask<ChatOrder>> {
+    if (try t.orders.remove(0)).ok() is .Some(o) { .Some(.Also(move o)) } else { .None }
+}
+
+pub fn Talk.draft(t: Talk, peer: str) -> Draft { t.drafts.lookup(peer) ?? Draft {} }
+pub fn Talk.poll(t: Talk, room: str) -> PollDraft { t.polls.lookup(room) ?? PollDraft {} }
+
+fn open_peer(s: arterial.web.Shell) -> str { if s.peer is .Some(p) { p.hex() } else { "" } }
+
+priv fn Talk.order(mut t: Talk, name: str, arg: str) { t.orders.push(.Act { name: name.clone(), arg: arg.clone() }) }
+
+/// `name` begins with `chat-`.
+pub fn Talk.act(mut t: Talk, s: arterial.web.Shell, name: str, arg: str) {
+    let peer = open_peer(s)
+    match name {
+        "chat-unpick" => {
+            let d = t.draft(peer)
+            if d.file is .Some(f) { t.orders.push(.Forget(f.id)) }
+            t.drafts.insert(peer, Draft { words: d.words.clone() })
+        }
+        "chat-all" => {
+            let d = t.draft(peer)
+            d.all = d.file.is_some() && !d.all
+            t.drafts.insert(peer, d)
+        }
+        "chat-send" => if !peer.is_empty() && t.asked is .Nothing {
+            let d = t.draft(peer)
+            if d.file is .Some(file) {
+                // What is typed while the file is read is the next message.
+                t.orders.push(.SendFile { peer: peer.clone(), words: d.words.value(), file: file.id, all: d.all })
+                t.leaving.push(Leaving { peer: peer.clone(), words: d.words.value(), file: file.clone(), all: d.all })
+                t.fill(peer, "", .None, false)
+                t.reading.held = true
+            } else {
+                t.asked = .Message(peer)
+                t.orders.push(.Compose(d.words.value()))
+            }
+        }
+        "chat-poll" => { t.order("poll-open", ""); t.orders.push(.Focus(.Question)) }
+        "chat-question" => {
+            let p = t.poll(peer)
+            p.question = clipped(arg, arterial.MAX_QUESTION)
+            t.polls.insert(peer, p)
+        }
+        "chat-answer" => {
+            let parts = arg.split("\u{1f}")
+            if parts.len() != 2 { return }
+            for i in 0..arterial.MAX_ANSWERS {
+                if parts[0] != "$i" { continue }
+                let p = t.poll(peer)
+                p.answers[i] = clipped(parts[1], arterial.MAX_ANSWER)
+                t.polls.insert(peer.clone(), p)
+            }
+        }
+        "chat-poll-more" => if s.poll_answers < arterial.MAX_ANSWERS { t.order("answers", ""); t.orders.push(.Focus(.Answer(s.poll_answers))) }
+        "chat-poll-cancel" => {
+            let _ = t.polls.shift_remove(peer)
+            t.order("poll-close", "")
+            t.orders.push(.Focus(.PollButton))
+        }
+        "chat-ask" => if s.asking && t.asked is .Nothing {
+            let p = t.poll(peer)
+            let parts: Vec<str> = [peer.clone(), p.question.clone()]
+            for a in p.answers[..s.poll_answers] { parts.push(a.clone()) }
+            t.asked = .Poll(peer)
+            t.order("poll", std.text.join(parts, "\u{1f}"))
+        }
+        // A button of the signed view, resolved on the conversation as it is now.
+        "chat-do" => {
+            let parts = arg.split("\u{1f}")
+            if parts.len() != 2 { return }
+            let .Some(what) = act_named(parts[0]) else { return }
+            let .Some((does, to)) = arterial.view.deed(t.model, parts[1], what) else { return }
+            if does == "members" { if (try arterial.Id.from_hex(to)).ok() is .Some(id) { t.open_room(s, .Some(id)) } } else {
+                // Another choice of messages starts at its newest.
+                if does == "view" { t.reading.held = true }
+                t.order(does, to)
+            }
+        }
+        "chat-room-new" => t.open_room(s, .None)
+        "chat-room-title" => if t.editor is .Room(r) && !t.busy { t.editor = .Room(RoomEditor { title: clipped(arg, MAX_TITLE), ..r.clone() }) }
+        "chat-room-private" => if t.editor is .Room(r) && !t.busy && r.room.is_empty() { t.editor = .Room(RoomEditor { hidden: !r.hidden, ..r.clone() }) }
+        "chat-room-tick" => if t.editor is .Room(r) && !t.busy {
+            let ticks = r.ticks
+            for i in 0..r.names.len() {
+                let bit = 1u32 << i.to_u32()
+                if arg == "$i" && (r.fixed & bit) == 0 { ticks = ticks ^ bit }
+            }
+            t.editor = .Room(RoomEditor { ticks, ..r.clone() })
+        }
+        "chat-appoint" => t.open_admin(s, arg)
+        "chat-save" => t.save(s)
+        "chat-close" => { t.editor = .Closed; t.wrong = ""; t.busy = false }
+        _ => {}
+    }
+    t.settle(s)
+}
+
+/// A button of the signed view, in the message that it carries. A choice is `view-` and its name.
+fn act_name(a: arterial.view.Act) -> str {
+    match a {
+        .Back => "back", .Members => "members", .OpenFile => "open", .SaveFile => "save", .TakeFile => "take", .DeclineFile => "decline"
+        .Vote(i) => "vote-$i"
+        .Choose(what) => "view-$what"
+    }
+}
+fn act_named(name: str) -> Option<arterial.view.Act> {
+    if name.starts_with("view-") { return .Some(.Choose(name["view-".len()..].clone())) }
+    for i in 0..arterial.MAX_ANSWERS { if name == "vote-$i" { return .Some(.Vote(i)) } }
+    let all: Vec<arterial.view.Act> = [.Back, .Members, .OpenFile, .SaveFile, .TakeFile, .DeclineFile]
+    all.find({ a => act_name(a) == name })
+}
+
+const MAX_TITLE: u64 = 48
+
+/// At most `most` characters, as a field of a page with that limit keeps them.
+fn clipped(text: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in std.text.chars(text) {
+        if n == most { break }
+        out.push_char(c)
+        n += 1
+    }
+    out
+}
+
+/// Something was typed. `name` is the field.
+pub fn Talk.edit(mut t: Talk, s: arterial.web.Shell, name: str, change: ui.FieldChange) {
+    let peer = open_peer(s)
+    if name != "chat-draft" || peer.is_empty() { return }
+    let d = t.draft(peer)
+    let _ = d.words.apply(change)
+    t.drafts.insert(peer, d)
+}
+
+/// Another message in the composer. The field keeps counting, because the browser still knows the one before.
+priv fn Talk.fill(mut t: Talk, peer: str, words: str, file: Option<Picked>, all: bool) {
+    let d = t.draft(peer)
+    d.words.set(words)
+    t.drafts.insert(peer.clone(), Draft { words: d.words.clone(), file: file.clone(), all })
+}
+
+priv fn seen_rooms(s: arterial.web.Shell) -> Vec<arterial.Id> {
+    if s.client is .Some(c) && c.board is .Some(b) { [r.id for r in b.rooms if b.includes(r, c.me.id, r.epochs.len())] } else { [] }
+}
+
+priv fn Talk.open(mut t: Talk, move e: Editor) {
+    t.editor = move e
+    t.wrong = ""
+    t.busy = false
+    t.orders.push(.Focus(.Editor))
+}
+
+/// The members of private room `of`, or a new room.
+priv fn Talk.open_room(mut t: Talk, s: arterial.web.Shell, of: Option<arterial.Id>) {
+    let .Some(c) = s.client else { return }
+    let .Some(b) = c.board else { return }
+    if !c.joined || !s.manages(c) { return }
+    let .Some(me) = b.members.find_index({ p => p.id == c.me.id }) else { return }
+    let fixed = 1u32 | (1u32 << me.to_u32())
+    let e = RoomEditor { room: "", hidden: false, names: [p.name.clone() for p in b.members], ticks: fixed, fixed, mark: t.mark.clone() }
+    if of is .Some(id) {
+        let .Some(r) = c.room(id) else { return }
+        if !r.private_room { return }
+        e.room = id.hex()
+        e.hidden = true
+        e.ticks = r.epochs[r.epochs.len() - 1] | fixed
+    }
+    t.open(.Room(e))
+}
+
+/// `arg` is the member and whether they become an admin, as `id/true`.
+priv fn Talk.open_admin(mut t: Talk, s: arterial.web.Shell, arg: str) {
+    let .Some(c) = s.client else { return }
+    let .Some(b) = c.board else { return }
+    if !c.joined || s.linked || b.members[0].id != c.me.id { return }
+    for p in b.members {
+        for on in [true, false] {
+            if arg == "${p.id.hex()}/$on" && p.id != c.me.id { t.open(.Admin(AdminEditor { who: p.id.hex(), on, name: p.name.clone() })) }
+        }
+    }
+}
+
+priv fn Talk.save(mut t: Talk, s: arterial.web.Shell) {
+    if t.busy { return }
+    let turn = t.turn + 1
+    let order: ChatOrder = match t.editor {
+        .Closed => return
+        .Room(r) => .ChangeRoom { turn, room: r.room.clone(), title: r.title.trim().clone(), mask: if r.hidden { r.ticks } else { 0 }, mark: r.mark.clone() }
+        .Admin(a) => .Appoint { turn, who: a.who.clone(), on: a.on }
+    }
+    t.turn = turn
+    t.busy = true
+    t.wrong = ""
+    t.rooms = seen_rooms(s).len()
+    t.orders.push(order)
+}
+
+pub fn Talk.tell(mut t: Talk, s: arterial.web.Shell, news: ChatNews) {
+    match news {
+        .Composed(ok) => {
+            match std.mem.replace(mut t.asked, .Nothing) {
+                .Nothing => {}
+                .Message(peer) => if ok {
+                    t.fill(peer, "", .None, false)
+                    t.reading.held = true
+                }
+                // A refused poll stays on the form, under the notice that says why.
+                .Poll(room) => if ok {
+                    let _ = t.polls.shift_remove(room)
+                    t.reading.held = true
+                    t.orders.push(.Focus(.Composer))
+                }
+            }
+        }
+        .Picked { peer, file } => {
+            let d = t.draft(peer)
+            if file.size > arterial.web.max_file() {
+                t.orders.push(.Forget(file.id))
+                t.order("too-large", "")
+            } else {
+                if d.file is .Some(old) { t.orders.push(.Forget(old.id)) }
+                t.drafts.insert(peer.clone(), Draft { words: d.words.clone(), file: .Some(file.clone()) })
+                t.orders.push(.Focus(.Composer))
+            }
+        }
+        .Forgotten => {}
+        .FileSaved { file, ok } => {
+            let .Some(i) = t.leaving.find_index({ l => l.file.id == file }) else { return }
+            if ok { let _ = try t.leaving.remove(i); t.orders.push(.Forget(file)) } else { t.leaving[i].failed = true }
+        }
+        // A new room is in the list already. Opening it only after the save could take the person out of another one.
+        .Changed(turn) => if turn == t.turn && t.busy && t.editor is .Room(r) && r.room.is_empty() {
+            let rooms = seen_rooms(s)
+            if rooms.len() > t.rooms { t.order("talk", rooms[rooms.len() - 1].hex()) }
+        }
+        .Saved(turn) => if turn == t.turn && t.busy { t.editor = .Closed; t.busy = false }
+        .Refused { turn, why } => if turn == t.turn && t.busy { t.wrong = why.clone(); t.busy = false }
+    }
+    t.settle(s)
+}
+
+/// Files that could not be saved return to their conversation once it is on screen, unless something newer is there.
+/// `arterial.web.Shell.restore` says which. Call it after every event: the conversation may have changed.
+pub fn Talk.settle(mut t: Talk, s: arterial.web.Shell) {
+    let waiting: Vec<Leaving> = []
+    for l in std.mem.replace(mut t.leaving, []) {
+        if !l.failed { waiting.push(l.clone()); continue }
+        let back: arterial.web.Restore = if (try arterial.Id.from_hex(l.peer)).ok() is .Some(id) { s.restore(id, l.all, t.draft(l.peer).is_empty(), s.shown) } else { .Drop }
+        match back {
+            .Wait => waiting.push(l.clone())
+            .Drop => t.orders.push(.Forget(l.file.id))
+            .Download | .Everyone => {
+                t.fill(l.peer, l.words, .Some(l.file.clone()), back is .Everyone)
+                t.orders.push(.Focus(.Composer))
+            }
+        }
+    }
+    t.leaving = waiting
+}

@@ -1,0 +1,861 @@
+/// Two members of a Standard community who find each other through Tor and then connect directly. Each must ask for it.
+/// Tor lives only while someone looks, and nothing else may ever carry the introduction. The model knows nothing of the
+/// page. `web/check tor introduction` takes the same promises to two real browsers on a private Tor network.
+namespace arterial.e2e.introduction
+
+/// What one member's tab does and what it has open. `asked` is that member's own consent. `failed`: the page says so.
+@derive(Copy, Eq, Hash, Show)
+struct Seat { asked: bool = false, tor: bool = false, peer: bool = false, broker: bool = false, failed: bool = false }
+
+@derive(Copy, Eq, Hash, Show)
+struct Meeting { ada: Seat = Seat {}, grace: Seat = Seat {} }
+
+/// `Blocked` is `Meet` between two networks that let no direct connection through.
+/// `Lost` is Tor breaking down under someone who is looking. `Expire` is the end of the wait.
+@derive(Copy, Eq, Hash, Show)
+enum Act { Ask, Cancel, Lost, Expire }
+@derive(Copy, Eq, Hash, Show)
+enum Move { Ada(Act), Grace(Act), Meet, Blocked }
+const MOVES: [Move; 10] = [.Ada(.Ask), .Ada(.Cancel), .Ada(.Lost), .Ada(.Expire), .Grace(.Ask), .Grace(.Cancel), .Grace(.Lost), .Grace(.Expire), .Meet, .Blocked]
+
+/// `Kept` is the promise. The others are mistakes: a tab connects before its member asked, asks the public broker when Tor
+/// breaks down or when the time is over, keeps Tor after the introduction, or keeps it after a cancel.
+/// `Silent` and `Stuck` do not say that the wait is over, or that no direct connection is possible.
+@derive(Copy, Eq, Show)
+enum Slip { Kept, Eager, BrokerOnLoss, BrokerOnExpiry, TorAfterwards, TorAfterCancel, Silent, Stuck }
+
+fn acted(slip: Slip, own: Seat, other: Seat, a: Act) -> Option<(Seat, Seat)> {
+    match a {
+        .Ask => {
+            if own.asked { return .None }
+            .Some((Seat { asked: true, tor: true }, if slip is .Eager && !other.asked { Seat { tor: true, peer: true, ..other } } else { other }))
+        }
+        .Cancel => {
+            if !own.asked { return .None }
+            // A direct connection that one side closes is over for the other too, whose consent ends with it.
+            .Some((Seat { tor: slip is .TorAfterCancel && own.tor }, if own.peer { Seat {} } else { other }))
+        }
+        .Lost => if own.tor { .Some((Seat { broker: slip is .BrokerOnLoss, ..own }, other)) } else { .None }
+        .Expire => if own.tor && !own.peer { .Some((Seat { failed: !(slip is .Silent), broker: slip is .BrokerOnExpiry }, other)) } else { .None }
+    }
+}
+
+fn moved(slip: Slip, s: Meeting, m: Move) -> Option<Meeting> {
+    match m {
+        .Ada(a) => { let (ada, grace) = acted(slip, s.ada, s.grace, a)?; .Some(Meeting { ada, grace }) }
+        .Grace(a) => { let (grace, ada) = acted(slip, s.grace, s.ada, a)?; .Some(Meeting { ada, grace }) }
+        .Meet => {
+            if !s.ada.tor || !s.grace.tor { return .None }
+            let met = Seat { asked: true, peer: true, tor: slip is .TorAfterwards }
+            .Some(Meeting { ada: met, grace: met })
+        }
+        .Blocked => {
+            if !s.ada.tor || !s.grace.tor { return .None }
+            if slip is .Stuck { return .Some(s) }
+            .Some(Meeting { ada: Seat { failed: true }, grace: Seat { failed: true } })
+        }
+    }
+}
+
+@derive(Copy)
+struct Introduction { slip: Slip }
+impl verify.Named<Move> for Introduction { fn action_name(_m: Self, a: Move) -> str { "$a" } }
+impl verify.Model<Meeting, Move> for Introduction {
+    fn init(_m: Self, mut out: Vec<Meeting>) { out.push(Meeting {}) }
+    fn actions(m: Self, s: Meeting, mut out: Vec<Move>) { for a in MOVES { if moved(m.slip, s, a).is_some() { out.push(a) } } }
+    fn step(m: Self, s: Meeting, a: Move) -> Option<Meeting> { moved(m.slip, s, a) }
+    fn check(_m: Self, s: Meeting, mut broken: Vec<verify.FailureId>) {
+        for seat in [s.ada, s.grace] {
+            if seat.peer && !seat.asked { broken.push(verify.FailureId.invariant("a direct connection without consent", .Custom("broken"))) }
+            if seat.broker { broken.push(verify.FailureId.invariant("the broker is asked", .Custom("broken"))) }
+            if seat.tor && (!seat.asked || seat.peer) { broken.push(verify.FailureId.invariant("Tor outlives the introduction", .Custom("broken"))) }
+        }
+        if s.ada.peer != s.grace.peer { broken.push(verify.FailureId.invariant("one side is connected alone", .Custom("broken"))) }
+    }
+}
+
+test "members meet over Tor only when both ask, nothing replaces Tor, and it ends with the introduction" {
+    for (slip, why) in [
+        (Slip.Kept, ""), (.Eager, "a direct connection without consent"), (.BrokerOnLoss, "the broker is asked"),
+        (.BrokerOnExpiry, "the broker is asked"), (.TorAfterwards, "Tor outlives the introduction"), (.TorAfterCancel, "Tor outlives the introduction"),
+    ] {
+        let found = verify.spec<Introduction, Meeting, Move>(Introduction { slip }).try_explore(.{ name: "introduction with $slip", deadlock: false })
+        if why == "" { found.verdict.assert_proved() } else { verify.breaks("$slip", found.verdict, .{ op: .Some(why.clone()) }).assert_caught() }
+    }
+}
+
+/// A shortest way to each state, and from there each step that it allows.
+struct Way { steps: Vec<Move>, to: Meeting }
+fn ways() -> Vec<Way> {
+    let seen: Vec<(Meeting, Vec<Move>)> = [(Meeting {}, [])]
+    let out: Vec<Way> = []
+    let i = 0u64
+    while i < seen.len() {
+        let (s, path) = seen[i].clone()
+        i += 1
+        for a in MOVES {
+            let .Some(to) = moved(.Kept, s, a) else { continue }
+            let steps = path.clone()
+            steps.push(a)
+            if !seen.any({ old => old.0 == to }) { seen.push((to, steps.clone())) }
+            out.push(Way { steps, to })
+        }
+    }
+    out
+}
+
+/// What must be seen from outside after a way: for each member Tor, the direct connection, the broker, and a failure said.
+fn seat_shown(s: Seat) -> str {
+    let tor = if s.tor { "tor" } else { "-" }
+    let peer = if s.peer { "direct" } else { "-" }
+    let broker = if s.broker { "broker" } else { "-" }
+    let failed = if s.failed { "failed" } else { "-" }
+    "$tor $peer $broker $failed"
+}
+priv fn shown(s: Meeting) -> str { "${seat_shown(s.ada)} / ${seat_shown(s.grace)}" }
+
+/// Replays the ways on a rule and compares only what can be seen from outside.
+struct Replay { slip: Slip, now: Meeting }
+impl verify.Sut<Meeting, Move> for Replay {
+    fn reset(mut r: Self) { r.now = Meeting {} }
+    fn apply(mut r: Self, a: Move) fails { verify.Refused } { r.now = moved(r.slip, r.now, a) ?? fail verify.Refused {} }
+    fn observe(r: Self) -> Meeting { r.now }
+}
+
+test "the ways take every step of the model, and what they show tells every mistake apart from the promise" {
+    let spec = verify.spec<Introduction, Meeting, Move>(Introduction { slip: .Kept })
+    let space = spec.explore(.{ name: "introduction", deadlock: false })
+    let all = ways()
+    assert all.len() == space.generated_edges()
+    let r = Replay { slip: .Kept, now: Meeting {} }
+    spec.try_conform(space, mut r, .{ name: "introduction" }).assert_proved()
+    for slip in [Slip.Eager, .BrokerOnLoss, .BrokerOnExpiry, .TorAfterwards, .TorAfterCancel, .Silent, .Stuck] {
+        r.slip = slip
+        verify.breaks("$slip", spec.try_conform(space, mut r, .{ name: "introduction with $slip" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+        assert all.any({ w =>
+            let s = Meeting {}
+            for a in w.steps { s = moved(slip, s, a) ?? s }
+            shown(s) != shown(w.to)
+        })
+    }
+}
+
+/// Goes inside the page's script, over the stand-in for the Tor client in onion.blood. It notes everything the tab opens
+/// and reaches nothing outside this computer. `lab.over()` moves its clock on by ten minutes, which no wait for a member survives.
+const LAB: str = r#"
+{
+    const lab = window.lab = {tor:new Set(), started:0, made:0, peers:new Set(), sockets:[], stuns:[], lasting:0, blocked:false, held:false};
+    const client = torClient, Peer = RTCPeerConnection, wall = Date.now.bind(Date);
+    let slept = 0;
+    torClient = (...args) => {
+        const made = client(...args), end = made.end.bind(made), host = made.host.bind(made);
+        // An address that is hosted leaves a record in the browser for good. One for a single use must not.
+        made.host = (...all) => { lab.lasting++; return host(...all); };
+        made.invite = seed => host(seed);
+        lab.tor.add(made);
+        lab.started++;
+        made.end = () => { lab.tor.delete(made); end(); };
+        return made;
+    };
+    window.RTCPeerConnection = class extends Peer {
+        constructor(config) {
+            super({iceServers:[]});
+            lab.stuns.push(...(config?.iceServers ?? []).flatMap(x => x.urls));
+            lab.peers.add(this);
+            lab.made++;
+        }
+        close() { lab.peers.delete(this); super.close(); }
+        // While `held` the browser never has an offer. While `blocked` the two networks let nothing through, and the browser says so.
+        createOffer() { return lab.held ? new Promise(() => {}) : super.createOffer(); }
+        async setRemoteDescription({type,sdp}) {
+            const {blocked} = lab;
+            if (blocked) sdp = sdp.split("\r\n").filter(line => !line.startsWith("a=candidate")).join("\r\n");
+            await super.setRemoteDescription({type,sdp});
+            if (blocked) setTimeout(() => {
+                for (const name of ["connectionState","iceConnectionState"]) Object.defineProperty(this,name,{value:"failed"});
+                for (const name of ["iceconnectionstatechange","connectionstatechange"]) this.dispatchEvent(new Event(name));
+            },200);
+        }
+    };
+    window.WebSocket = class { constructor(url) { lab.sockets.push(url); throw Error("no way out"); } };
+    // The broker's library is only in a page built with `online`. An attempt must show in every page.
+    window.Paho = {Client:WebSocket};
+    // As a sleeping computer: the clock on the wall moves on, and the timers of the page do not notice.
+    Date.now = () => wall()+slept;
+    // When a tab reloads, its Tor circuits end, and the other side hears that.
+    addEventListener("pagehide",() => { if (lab.tor.size) sky.ready(false); });
+    lab.over = () => { slept += 600000; };
+    const draw = drawPairQR;
+    drawPairQR = (canvas,value) => { lab.drawn = value; draw(canvas,value); };
+    lab.scan = value => offerDevice(value);
+    // An open channel is a direct connection. Any other peer is one that should not be there yet.
+    lab.shown = () => [
+        lab.tor.size ? "tor" : "-",
+        lab.peers.size ? (parseInt($("paired").textContent) === lab.peers.size ? "direct" : "early") : "-",
+        lab.sockets.length || lab.stuns.some(u => u !== "stun:127.0.0.1:9003") ? "broker" : "-",
+        /Could not connect/.test($("dialStatus").textContent + $("paired").textContent) ? "failed" : "-"
+    ].join(" ");
+}
+"#
+
+/// The page with a network that nobody is on, and with the public broker's address if `broker`.
+fn laboratory(source: str, broker: bool) -> str fails { arterial.e2e.Problem } {
+    let network = std.enc.base64_str(b"authority 0123456789abcdef0123456789abcdef01234567\nentry 127.0.0.1:9001 key\nbridge 0123456789abcdef0123456789abcdef01234567\nbroker 127.0.0.1:9002\nstun 127.0.0.1:9003\n", .Standard)
+    let module = "<script type=\"application/octet-stream\" id=\"binary\">"
+    let page = arterial.e2e.rules.swap(source, module, "<script type=\"application/octet-stream\" id=\"network\">$network</script>\n$module")?
+    if broker { page = arterial.e2e.rules.swap(page, "const introductionBroker = \"\";", "const introductionBroker = \"ws://127.0.0.1:9/mqtt\";")? }
+    arterial.e2e.rules.swap(page, "boot().catch(crash);", "${arterial.e2e.onion.FAKE_CLIENT}$LAB boot().catch(crash);")?
+}
+
+/// Served by e2e/site from the file that this check writes next to the page.
+const HOSTED: str = "http://localhost:17912/introduction"
+const PANEL: str = "document.querySelector('#links').open=true; document.querySelector('#pair').open=true; 0"
+
+/// Ada's community and Grace in it, each in a tab with the panel open. Returns the tabs.
+fn two_tabs(mut b: arterial.e2e.Browser, url: str, title: str = "Lab") -> (str, str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let ticket = arterial.e2e.communities.create(mut b, url, title, "Ada", "Grace", false)?
+    b.click("#closeInvite")?
+    let ada = b.session.clone()
+    let _ = b.new_tab()?
+    arterial.e2e.communities.gate(mut b, url)?
+    b.click("[data-mode=join]")?
+    b.type_into("#ticket", ticket)?
+    b.wait_for("the invite", "document.querySelector('#accept').checkVisibility()")?
+    b.type_into("#pass", "synthetic guest pass")?
+    b.click("#accept")?
+    b.wait_for("the guest's community", "document.querySelector('[data-link=online]')")?
+    let grace = b.session.clone()
+    for tab in [ada.clone(), grace.clone()] {
+        b.switch_tab(tab)
+        let _ = b.eval(PANEL)?
+        b.wait_for("automatic introductions offered", "document.querySelector('#findPeer').checkVisibility()", 5_000)?
+    }
+    (ada, grace)
+}
+
+/// Takes one step in the page. Tor comes up only in `Meet`, so the test decides when both can meet.
+fn take(mut b: arterial.e2e.Browser, ada: str, grace: str, m: Move) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let (tab, a) = match m {
+        .Meet | .Blocked => {
+            let blocked = m is .Blocked
+            for tab in [ada.clone(), grace.clone()] { b.switch_tab(tab); let _ = b.eval("lab.blocked=$blocked; 0")? }
+            for tab in [ada.clone(), grace.clone()] { b.switch_tab(tab); let _ = b.eval("sky.ready(true); 0")? }
+            return
+        }
+        .Ada(a) => (ada.clone(), a)
+        .Grace(a) => (grace.clone(), a)
+    }
+    b.switch_tab(tab)
+    let _ = b.eval(match a {
+        .Ask => "for (const id of ['consent','internetPair']) if (!document.querySelector('#'+id).checked) document.querySelector('#'+id).click(); document.querySelector('#findPeer').click(); 0"
+        .Cancel => "document.querySelector('#disconnect').click(); 0"
+        .Lost => "sky.ready(true); sky.ready(false); 0"
+        .Expire => "lab.over(); 0"
+    })?
+}
+
+/// Replays the ways in one page. Returns the first way that shows something else, and what it shows.
+fn replay(mut b: arterial.e2e.Browser, url: str, all: Vec<Way>) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let (ada, grace) = two_tabs(mut b, url)?
+    for w in all {
+        for tab in [ada.clone(), grace.clone()] {
+            b.switch_tab(tab)
+            let _ = b.eval("document.querySelector('#disconnect').click(); lab.sockets.length=lab.stuns.length=0; 0")?
+        }
+        let s = Meeting {}
+        for a in w.steps {
+            take(mut b, ada, grace, a)?
+            s = moved(.Kept, s, a) ?? s
+            for (tab, seat) in [(ada.clone(), s.ada), (grace.clone(), s.grace)] {
+                b.switch_tab(tab)
+                let want = seat_shown(seat)
+                let same = "lab.shown()==='$want'"
+                try { b.wait_for("the step", same, 8_000)? } catch { arterial.e2e.Problem { .. } => return "${w.steps}: ${b.text("lab.shown()")?} and not $want" }
+            }
+        }
+        // What starts too much does so soon after.
+        b.idle(60)?
+        for (tab, seat) in [(ada.clone(), s.ada), (grace.clone(), s.grace)] {
+            b.switch_tab(tab)
+            let now = b.text("lab.shown()")?
+            if now != seat_shown(seat) { return "${w.steps}: later $now and not ${seat_shown(seat)}" }
+        }
+    }
+    ""
+}
+
+/// Ada's page has met Grace's and is still making its offer when Ada reloads it. She asks again, and Grace, who still
+/// waits, must be found without doing anything.
+fn returns(mut b: arterial.e2e.Browser, url: str, title: str) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    // Her community has a name of its own, because one password may open several profiles of this check.
+    let (ada, grace) = two_tabs(mut b, url, title)?
+    for tab in [grace.clone(), ada.clone()] { b.switch_tab(tab); let _ = b.eval("lab.held=true; 0")? }
+    for a in [Move.Ada(.Ask), .Grace(.Ask), .Meet] { take(mut b, ada, grace, a)? }
+    b.switch_tab(ada)
+    if !holds(mut b, "lab.made===1")? { return "the two never met" }
+    b.visit("about:blank")?
+    arterial.e2e.communities.gate(mut b, url)?
+    b.click("[data-mode=resume]")?
+    b.type_into("#pass", "synthetic club pass")?
+    b.click("#resume")?
+    let online = "document.querySelector('[data-link=online]')"
+    b.wait_for("her profile, or the choice of one", "$online || document.querySelector('#choices').checkVisibility()")?
+    let _ = b.eval("[...document.querySelectorAll('#matches button')].find(x => x.textContent.includes(${arterial.e2e.quote(title)}))?.click(); 0")?
+    b.wait_for("her profile", online)?
+    b.click("#nav-chat")?
+    let _ = b.eval(PANEL)?
+    b.switch_tab(grace)
+    let _ = b.eval("lab.held=false; 0")?
+    take(mut b, ada, grace, .Ada(.Ask))?
+    if !holds(mut b, "lab.tor.size===1")? { return "the Tor of the member who came back" }
+    let _ = b.eval("sky.ready(true); 0")?
+    for tab in [ada.clone(), grace.clone()] {
+        b.switch_tab(tab)
+        if !holds(mut b, "lab.shown()==='${seat_shown(Seat { peer: true })}'")? { return "after Ada came back, in ${if tab == ada { "her" } else { "Grace’s" }} tab: ${b.text("lab.shown()")?}, ${b.text("document.querySelector('#dialStatus').textContent")?}" }
+    }
+    ""
+}
+
+/// How a friend invite ends in the page.
+@derive(Copy, Eq, Show)
+enum FriendEnd { Approve, GuestFirst, Decline, GuestDecline, Late, NoTor, Blocked }
+
+/// Everything a tab has made that could tell another person its address: direct connections, and any socket.
+/// An address on Tor that leaves a record behind counts too.
+const PRIVATE: str = "lab.made===0 && lab.sockets.length===0 && lab.lasting===0"
+
+/// Ada invites Grace with a link. Holding the link must not be enough to learn an address: until both have
+/// compared the words and approved, in either order, neither tab may make a direct connection. Returns the first thing that was wrong, or nothing.
+/// A page that agrees by itself replaces the note about the address. With `eager` only its question is looked for.
+fn friend(mut b: arterial.e2e.Browser, url: str, end: FriendEnd, eager: bool = false) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = arterial.e2e.communities.create(mut b, url, "Lab", "Ada", "Dee", false)?
+    b.click("#closeInvite")?
+    let ada = b.session.clone()
+    if !holds(mut b, "lab.started===0 && $PRIVATE")? { return "something started before the invite" }
+    b.click("#inviteSomeone")?
+    if !holds(mut b, "document.querySelector('#friendInvite').checkVisibility() && ${discloses("friendRoute")}")? { return "the inviter's disclosure" }
+    b.click("#friendInvite")?
+    if !holds(mut b, "/#friend=s[A-Za-z0-9_-]{43}$/.test(document.querySelector('#friendURL').value) && lab.tor.size===1")? { return "the link" }
+    let link = b.text("document.querySelector('#friendURL').value")?
+    let hash = link[link.find("#friend=") ?? 0..].clone()
+    let _ = b.new_tab()?
+    let grace = b.session.clone()
+    arterial.e2e.communities.gate(mut b, "$url$hash")?
+    b.type_into("#friendName", "Grace")?
+    if !holds(mut b, "lab.started===0 && $PRIVATE && ${discloses("friendNote")}")? { return "the guest's disclosure before Tor" }
+    b.click("#friendAction")?
+    if !holds(mut b, "lab.tor.size===1")? { return "the guest's Tor" }
+    if end is .NoTor {
+        // Both look for each other while Tor cannot be reached, until the link is over.
+        for tab in [ada.clone(), grace.clone()] {
+            b.switch_tab(tab)
+            let _ = b.eval("sky.ready(true); sky.ready(false); 0")?
+        }
+        b.idle(300)?
+        for tab in [ada.clone(), grace.clone()] {
+            b.switch_tab(tab)
+            if !(b.eval(PRIVATE)?.as_bool() ?? false) { return "another way when Tor fails" }
+            let _ = b.eval(arterial.e2e.rules.sleeps(arterial.e2e.rules.OVER))?
+            if !holds(mut b, "document.querySelector('#friendTitle').textContent==='Link expired' && lab.tor.size===0 && $PRIVATE")? { return "the end without Tor" }
+        }
+        return ""
+    }
+    for tab in [ada.clone(), grace.clone()] { b.switch_tab(tab); let _ = b.eval("sky.ready(true); 0")? }
+    let words = "document.querySelector('#friendWords').textContent"
+    if !holds(mut b, "$words.split(' · ').length===3")? { return broke_off(mut b, ada, grace, "the words")? }
+    let said = b.text(words)?
+    b.switch_tab(ada)
+    if !holds(mut b, "$words===${arterial.e2e.quote(said)} && document.querySelector('#friendAction').checkVisibility()")? { return broke_off(mut b, ada, grace, "the same words")? }
+    if !kept_private(mut b, ada, grace)? { return "a direct connection before the approval" }
+    let approve = "document.querySelector('#friendAction').checkVisibility() && document.querySelector('#friendAction').textContent.includes('Words match') && ($eager || document.querySelector('#friendDialog').innerText.includes('IP'))"
+    for tab in [ada.clone(), grace.clone()] {
+        b.switch_tab(tab)
+        if !holds(mut b, approve)? { return "both are asked whether the words match" }
+        if end is .Blocked { let _ = b.eval("lab.blocked=true; 0")? }
+    }
+    let both = end is .Approve | .GuestFirst | .Blocked
+    let guest_first = end is .GuestFirst | .Decline | .Late
+    b.switch_tab(if guest_first { grace.clone() } else { ada.clone() })
+    b.click("#friendAction")?
+    if !kept_private(mut b, ada, grace)? { return "a direct connection when only one approved" }
+    b.switch_tab(if guest_first { ada.clone() } else { grace.clone() })
+    if end is .Late { let _ = b.eval(arterial.e2e.rules.sleeps(arterial.e2e.rules.OVER))? }
+    b.click(if both || end is .Late { "#friendAction" } else { "#friendCancel" })?
+    let ended = "document.querySelector('#friendTitle').textContent==='Invite interrupted'"
+    b.switch_tab(grace)
+    if end is .Approve | .GuestFirst {
+        if !holds(mut b, "document.querySelector('#preview').checkVisibility() && document.querySelector('#joinName').textContent==='Grace' && !document.querySelector('#dialOwner').checked")? { return "the invite" }
+    } else {
+        if !holds(mut b, "document.querySelector('#preview').hidden && !document.querySelector('#ticket').value")? { return "an invite after a refusal" }
+        if !(end is .GuestDecline) && !holds(mut b, ended)? { return "the guest hears of the end" }
+        b.switch_tab(ada)
+        if end is .GuestDecline | .Blocked && !holds(mut b, ended)? { return "the inviter hears of the end" }
+    }
+    for tab in [ada.clone(), grace.clone()] {
+        b.switch_tab(tab)
+        if !holds(mut b, "lab.tor.size===0 && lab.sockets.length===0 && lab.lasting===0")? { return "Tor afterwards" }
+        if !(end is .Approve | .GuestFirst | .Blocked) && !(b.eval(PRIVATE)?.as_bool() ?? false) { return "a direct connection after a refusal" }
+    }
+    b.switch_tab(ada)
+    if (b.eval("document.querySelector('#inviteSelect').textContent.includes('Grace')")?.as_bool() ?? false) != (end is .Approve | .GuestFirst) { return "who is a member" }
+    ""
+}
+
+fn kept_private(mut b: arterial.e2e.Browser, ada: str, grace: str) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.idle(400)?
+    for tab in [ada.clone(), grace.clone()] {
+        b.switch_tab(tab)
+        if !(b.eval(PRIVATE)?.as_bool() ?? false) { return false }
+    }
+    true
+}
+
+/// Why the comparison never came. A direct connection made too early can break it, and is then the fault to name.
+fn broke_off(mut b: arterial.e2e.Browser, ada: str, grace: str, step: str) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    for tab in [ada.clone(), grace.clone()] {
+        b.switch_tab(tab)
+        if b.count("lab.made")? > 0 { return "a direct connection before the approval" }
+    }
+    step.clone()
+}
+
+/// Ada links a second device with the QR code. The two codes are compared before either tab makes a direct connection.
+@derive(Copy, Eq, Show)
+enum Link { Approved, PhoneFirst, Refused, Blocked }
+fn device(mut b: arterial.e2e.Browser, url: str, link: Link, eager: bool = false) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = arterial.e2e.communities.create(mut b, url, "Lab", "Ada", "Dee", false)?
+    b.click("#closeInvite")?
+    let desktop = b.session.clone()
+    let _ = b.eval("document.querySelector('#links').open=true; 0")?
+    b.click("#linkDevice")?
+    if !holds(mut b, "document.querySelector('#liveDevice').checkVisibility() && lab.started===0 && $PRIVATE && ${discloses("deviceHelp")}")? { return "the disclosure on the desktop" }
+    b.click("#liveDevice")?
+    if !holds(mut b, "lab.drawn && lab.tor.size===1")? { return "the QR code" }
+    let code = b.text("lab.drawn")?
+    let _ = b.new_tab()?
+    let phone = b.session.clone()
+    arterial.e2e.communities.gate(mut b, url)?
+    b.click("[data-mode=join]")?
+    let _ = b.eval("lab.scan(${arterial.e2e.quote(code)}); 0")?
+    if !holds(mut b, "document.querySelector('#phoneStart').checkVisibility() && lab.started===0 && $PRIVATE && ${discloses("pairNote")}")? { return "the disclosure on the phone" }
+    b.click("#phoneStart")?
+    if !holds(mut b, "lab.tor.size===1")? { return "the phone's Tor" }
+    for tab in [desktop.clone(), phone.clone()] { b.switch_tab(tab); let _ = b.eval("sky.ready(true); 0")? }
+    let shown = "document.querySelector('#phoneDigits').textContent"
+    if !holds(mut b, "$shown.length===14")? { return "the phone's code" }
+    let digits = b.text(shown)?
+    b.switch_tab(desktop)
+    if !holds(mut b, "document.querySelector('#desktopDigits').textContent===${arterial.e2e.quote(digits)} && document.querySelector('#approveDevice').checkVisibility()")? { return "the same code" }
+    if !kept_private(mut b, desktop, phone)? { return "a direct connection before the approval" }
+    if link is .Blocked { for tab in [phone.clone(), desktop.clone()] { b.switch_tab(tab); let _ = b.eval("lab.blocked=true; 0")? } }
+    b.switch_tab(phone)
+    if !holds(mut b, "document.querySelector('#phoneStart').checkVisibility() && document.querySelector('#phoneStart').textContent.includes('Codes match') && ($eager || document.querySelector('#phonePair').innerText.includes('IP'))")? { return "the phone is asked whether the codes match" }
+    let phone_first = link is .PhoneFirst | .Refused
+    if phone_first { b.click("#phoneStart")? } else { b.switch_tab(desktop); b.click("#approveDevice")? }
+    if !kept_private(mut b, desktop, phone)? { return "a direct connection when only one approved" }
+    if phone_first { b.switch_tab(desktop); b.click(if link is .Refused { "#closeDevice" } else { "#approveDevice" })? } else { b.switch_tab(phone); b.click("#phoneStart")? }
+    b.switch_tab(phone)
+    let end = match link {
+        .Approved | .PhoneFirst => "document.querySelector('#preview').checkVisibility()"
+        _ => "document.querySelector('#pairTitle').textContent==='Couldn’t connect' && document.querySelector('#preview').hidden"
+    }
+    if !holds(mut b, end)? { return "the phone hears of the decision" }
+    for tab in [desktop, phone] {
+        b.switch_tab(tab)
+        if !holds(mut b, "lab.tor.size===0 && lab.sockets.length===0")? { return "Tor afterwards" }
+    }
+    ""
+}
+
+/// Ada's 15-minute link brings one saved invite. No device connects directly for it: Tor carries the sealed invite, and only
+/// after each side asked. The page must be served, because a file has no link. Returns what was wrong, or nothing.
+fn live(mut b: arterial.e2e.Browser, url: str) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let ticket = arterial.e2e.communities.create(mut b, url, "Lab", "Ada", "Grace", false)?
+    let ada = b.session.clone()
+    b.click("#savedInvites")?
+    b.click("[data-format=link]")?
+    if !holds(mut b, "document.querySelector('#shortLink').checkVisibility() && ${over_tor("liveNote")} && lab.started===0 && $PRIVATE")? { return "the inviter's note before Tor" }
+    b.click("#shortLink")?
+    // Nobody could use the link yet, so there must be none.
+    if !holds(mut b, "lab.tor.size===1")? { return "the inviter's Tor" }
+    b.idle(400)?
+    if !(b.eval("!document.querySelector('#shortValue').value && !document.querySelector('#shortResult').checkVisibility()")?.as_bool() ?? false) { return "a live link before Tor" }
+    // Tor hosts the address a while before anyone can find it.
+    let _ = b.eval("sky.late=true; sky.ready(true); 0")?
+    b.idle(400)?
+    if !(b.eval("!document.querySelector('#shortValue').value && !document.querySelector('#shortResult').checkVisibility()")?.as_bool() ?? false) { return "a live link that nobody can find" }
+    let _ = b.eval("sky.found(true); 0")?
+    if !holds(mut b, "document.querySelector('#shortValue').value.includes('#live=')")? { return "the live link" }
+    let link = b.text("document.querySelector('#shortValue').value")?
+    let state = "document.querySelector('#shortState').textContent"
+    let _ = b.eval("sky.found(false); 0")?
+    if !holds(mut b, "/cannot be reached/.test($state)")? { return "the note while nobody can find the link" }
+    let _ = b.eval("sky.late=false; sky.found(true); 0")?
+    if !holds(mut b, "/works for 15 minutes/.test($state)")? { return "the note once the link can be found again" }
+    for time in ["first", "second"] {
+        let _ = b.new_tab()?
+        arterial.e2e.communities.gate(mut b, link)?
+        if !holds(mut b, "document.querySelector('#retrieveLink').checkVisibility() && ${over_tor("retrieveNote")} && lab.started===0 && $PRIVATE")? { return "the $time guest's note before Tor" }
+        b.click("#retrieveLink")?
+        if !holds(mut b, "lab.tor.size===1")? { return "the $time guest's Tor" }
+        let _ = b.eval("sky.ready(true); 0")?
+        if !holds(mut b, "document.querySelector('#preview').checkVisibility() && document.querySelector('#ticket').value===${arterial.e2e.quote(ticket)}")? { return "the $time guest's invite" }
+        if !holds(mut b, "lab.tor.size===0 && $PRIVATE")? { return "the $time guest's Tor afterwards" }
+        b.visit("about:blank")?
+        b.switch_tab(ada)
+        if !(b.eval("lab.tor.size===1 && $PRIVATE")?.as_bool() ?? false) { return "the inviter's Tor while the link is valid" }
+    }
+    // A dialog queues its close event for a rendering step. The last guest tab is still in front.
+    b.foreground()?
+    b.click("#closeInvite")?
+    if !holds(mut b, "lab.tor.size===0")? { return "the inviter's Tor after closing" }
+    b.click("#savedInvites")?
+    b.click("[data-format=link]")?
+    b.click("#shortLink")?
+    if !holds(mut b, "lab.tor.size===1")? { return "the inviter's Tor again" }
+    let _ = b.eval("sky.ready(true); 0")?
+    if !holds(mut b, "document.querySelector('#shortValue').value")? { return "another live link" }
+    let _ = b.eval(arterial.e2e.rules.sleeps(arterial.e2e.rules.OVER))?
+    if !holds(mut b, "lab.tor.size===0 && !document.querySelector('#shortValue').value && $PRIVATE")? { return "the inviter's Tor after 15 minutes" }
+    ""
+}
+fn over_tor(id: str) -> str { "(x => /Tor/.test(x) && !/EMQX|Cloudflare/.test(x))(document.querySelector('#$id').textContent)" }
+
+/// The text names Tor and says that the other person sees the address. Nothing in it speaks of a broker that is not used.
+fn discloses(id: str) -> str { "(x => /Tor/.test(x) && /IP/.test(x) && !/EMQX|Cloudflare/.test(x))(document.querySelector('#$id').textContent)" }
+
+fn holds(mut b: arterial.e2e.Browser, js: str) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    try { b.wait_for("the introduction", js, 10_000)?; true } catch { arterial.e2e.Problem { .. } => false }
+}
+
+pub fn run(chrome: str, page: str, dir: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.make_dir_all("$dir/../../passkeys")?
+    let source = arterial.e2e.rules.any_script(std.text.from_utf8_lossy(std.sys.Fs.read(page)?))?
+    let b = arterial.e2e.Browser.start(chrome, "$dir/profile", "Introduction")?
+    defer b.quit()
+    // As deployed, and with a broker as well, which must stay unused.
+    for (name, broker) in [("deployed", false), ("both", true)] {
+        let url = saved(laboratory(source, broker)?, dir, name)?
+        let wrong = replay(mut b, url, ways())?
+        if wrong != "" { fail arterial.e2e.Problem { what: "$name page: $wrong" } }
+        let wrong = returns(mut b, url, "Quay $name")?
+        if wrong != "" { fail arterial.e2e.Problem { what: "$name page, a reload: $wrong" } }
+        for end in [FriendEnd.Approve, .GuestFirst, .Decline, .GuestDecline, .Late, .NoTor, .Blocked] {
+            let wrong = friend(mut b, url, end)?
+            if wrong != "" { fail arterial.e2e.Problem { what: "$name page, friend invite, $end: $wrong. It says ${b.text("document.body.innerText")?}" } }
+        }
+        for link in [Link.Approved, .PhoneFirst, .Refused, .Blocked] {
+            let wrong = device(mut b, url, link)?
+            if wrong != "" { fail arterial.e2e.Problem { what: "$name page, device link, $link: $wrong. It says ${b.text("document.body.innerText")?}" } }
+        }
+        let _ = saved(laboratory(source, broker)?, "$dir/../../passkeys", "introduction")?
+        let wrong = live(mut b, HOSTED)?
+        if wrong != "" { fail arterial.e2e.Problem { what: "$name page, live link: $wrong. It says ${b.text("document.body.innerText")?}" } }
+        std.sys.Stdio.eprintln("ok   the $name page took all ${ways().len()} ways and seven friend invites, four device links and a live link over Tor only, and connected directly only after both agreed")
+    }
+    // One rule taken out of the page each time. The replay must fail with what that rule prevents, and the friend invite at its step.
+    for (name, rule, without, caught) in [
+        ("other", "onion: onionLine}", "onion: brokerLine}", "- - broker"),
+        ("fallback", "line.changed.add(up => step(8,up ? 1n : 0n));", "line.changed.add(up => { if (!up) try { new Paho.Client(\"ws://127.0.0.1:9/mqtt\"); } catch {} step(8,up ? 1n : 0n); });", "tor - broker"),
+        ("lingers", "    client.end();\n    call(\"app_onion_line_close\",handle);", "    call(\"app_onion_line_close\",handle);", "tor"),
+        ("public", "route === 2 ? [{urls:introduction().stun}]", "route === 2 ? [{urls:[\"stun:stun.cloudflare.com:3478\"]}]", "direct broker"),
+    ] {
+        let url = saved(laboratory(arterial.e2e.rules.swap(source, rule, without)?, false)?, dir, name)?
+        let wrong = replay(mut b, url, ways())?
+        if wrong == "" || !wrong.contains(caught) { fail arterial.e2e.Problem { what: "the broken copy '$name' was to show '$caught' and not '$wrong'" } }
+    }
+    // Each side in turn agrees without a press. The other side's press alone then connects both.
+    let early = "a direct connection when only one approved"
+    for (name, rule, without, end) in [
+        ("eager-inviter", "    if (!tor) session.shown();", "    if (!tor) { session.shown(); if (home) session.direct(); }", FriendEnd.Decline),
+        ("eager-guest", "    if (!tor) session.shown();", "    if (!tor) { session.shown(); if (!home) session.direct(); }", .GuestDecline),
+    ] {
+        let url = saved(laboratory(arterial.e2e.rules.swap(source, rule, without)?, false)?, dir, name)?
+        let at = friend(mut b, url, end, true)?
+        if at != early { fail arterial.e2e.Problem { what: "the broken copy '$name' was caught at '$at'" } }
+    }
+    for (name, rule, without, link) in [
+        ("eager-desktop", "    session.shown?.();", "    session.shown?.(); if (!tor) session.direct();", Link.Refused),
+        ("eager-phone", "        session.shown();", "        session.shown(); session.direct();", .Approved),
+    ] {
+        let url = saved(laboratory(arterial.e2e.rules.swap(source, rule, without)?, false)?, dir, name)?
+        let at = device(mut b, url, link, true)?
+        if at != early { fail arterial.e2e.Problem { what: "the broken copy '$name' was caught at '$at'" } }
+    }
+    let invite = "step(10,client.invite(host,factor,guest));"
+    let _ = saved(laboratory(arterial.e2e.rules.swap(source, invite, "{ $invite step(6,1n,new Uint8Array([1])); }")?, false)?, "$dir/../../passkeys", "introduction")?
+    let soon = live(mut b, HOSTED)?
+    if soon != "a live link that nobody can find" { fail arterial.e2e.Problem { what: "the copy that shows a live link too early was caught at '$soon'" } }
+    let kept = "        stopTransfer();\n        $(\"ticket\").value = response.code;"
+    let _ = saved(laboratory(arterial.e2e.rules.swap(source, kept, "        $(\"ticket\").value = response.code;")?, false)?, "$dir/../../passkeys", "introduction")?
+    let after = live(mut b, HOSTED)?
+    if after != "the first guest's Tor afterwards" { fail arterial.e2e.Problem { what: "the copy whose guest keeps Tor after the invite was caught at '$after'" } }
+    std.sys.Stdio.eprintln("ok   ten broken copies are caught, each for its own fault")
+    // Firefox asks this check's own server for an icon by itself.
+    if !b.requested.all({ u => u == "http://localhost:17912/favicon.ico" || u.starts_with("file://") || u.starts_with("data:") || u.starts_with("blob:") || u.starts_with(HOSTED) || u == "about:blank" }) {
+        fail arterial.e2e.Problem { what: "the page asked for something: ${b.requested}" }
+    }
+    if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "a page reported an error: ${b.errors[0]}" } }
+}
+
+/// What a tab of the real page opens, on the private network of web/check tor. A connection to the Snowflake volunteer has
+/// the channel that the Tor client names. Every other one is direct. An address outside this computer is noted, not used.
+const WATCH: str = r#"
+window.sockets=[]; window.outside=[]; window.dialed=[]; window.carriers=[]; window.straight=[]; window.starts=0; window.hosted=0; window.called=0; window.published=0;
+window.WebSocket=class { constructor(url) { sockets.push(url); throw Error("no way out"); } };
+window.Paho={Client:WebSocket};
+window.RTCPeerConnection=class extends RTCPeerConnection {
+    constructor(config) {
+        const all=(config?.iceServers ?? []).flatMap(x=>x.urls), here=all.filter(u=>u.startsWith("stun:127.0.0.1:"));
+        outside.push(...all.filter(u=>!here.includes(u)));
+        super({iceServers:here.map(urls=>({urls}))});
+        straight.push(this);
+    }
+    createDataChannel(name,...args) {
+        if (name==="snowflake") { straight.splice(straight.indexOf(this),1); carriers.push(this); }
+        return super.createDataChannel(name,...args);
+    }
+};
+{
+    const fetched=window.fetch;
+    window.fetch=(url,...args)=>{ dialed.push(String(url)); return fetched(url,...args); };
+    const real=WebAssembly.instantiate;
+    WebAssembly.instantiate=async (...args)=>{
+        // Event 6 says whether the network has the address of the onion service.
+        const env=args[1]?.env, event=env?.host_event;
+        let heap;
+        if (event) env.host_event=(kind,id,p,size)=>{ if (kind===6) published=new Uint8Array(heap.buffer,p,1)[0]; event(kind,id,p,size); };
+        const made=await real.apply(WebAssembly,args), tor=made.exports;
+        heap=tor?.memory;
+        if (!tor?.tor_host) return made;
+        return {exports:{...tor,
+            tor_start:(...a)=>{ starts++; return tor.tor_start(...a); },
+            tor_host:(...a)=>{ const n=tor.tor_host(...a); if (n) hosted++; return n; },
+            tor_invite:(...a)=>{ const n=tor.tor_invite(...a); if (n) hosted++; return n; },
+            tor_pair:(...a)=>{ const n=tor.tor_pair(...a); if (n) called++; return n; }
+        }};
+    };
+}
+window.alive=list=>list.filter(pc=>pc.signalingState!=="closed").length;
+0"#
+
+/// The QR code that the desktop draws, and a way to give it to the phone without a camera.
+const CAMERA: str = "{ const draw=drawPairQR; window.qrLab={scan:value=>offerDevice(value)}; drawPairQR=(canvas,value)=>{ qrLab.drawn=value; draw(canvas,value); }; }"
+
+const NOTHING: str = "starts===0 && dialed.length===0 && carriers.length===0 && straight.length===0 && sockets.length===0"
+/// Nothing left this computer or went to a broker for introductions, whatever happened.
+fn clean(mut b: arterial.e2e.Browser, port: str) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.eval("sockets.length===0 && outside.length===0 && dialed.every(u=>u==='http://127.0.0.1:$port/client')")?.as_bool() ?? false
+}
+/// Both the Tor client and its volunteer connection are gone and stay gone.
+fn tor_gone(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.wait_for("the end of Tor", "alive(carriers)===0", 15_000)?
+    let _ = b.eval("window.quiet=[starts,dialed.length,carriers.length].join(); 0")?
+    b.idle(3_000)?
+    if !(b.eval("quiet===[starts,dialed.length,carriers.length].join() && alive(carriers)===0")?.as_bool() ?? false) { fail arterial.e2e.Problem { what: "Tor started again after the introduction" } }
+}
+
+fn watched(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    arterial.e2e.communities.gate(mut b, url)?
+    let _ = b.eval(WATCH)?
+}
+
+const DIRECT: str = "parseInt(document.querySelector('#paired').textContent)===1 && alive(straight)===1"
+const CONSENT: str = "for (const id of ['consent','internetPair']) if (!document.querySelector('#'+id).checked) document.querySelector('#'+id).click(); 0"
+
+/// Two browsers with separate profiles on the private Tor network. Once they are connected, the only volunteer is killed,
+/// so what still arrives has not come through Tor.
+fn real(s: arterial.e2e.community.Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let dir = s.dir
+    // The page as deployed, and the same one that also knows a broker, which must stay unused.
+    let source = arterial.e2e.rules.any_script(std.text.from_utf8_lossy(std.sys.Fs.read("${s.pages}/tor.html")?))?
+    let page = saved(arterial.e2e.rules.swap(source, "const introductionBroker = \"\";", "const introductionBroker = \"ws://127.0.0.1:9/mqtt\";")?, dir, "both")?
+    let ada = arterial.e2e.Browser.start(s.chrome, "$dir/ada", "Ada")?
+    defer ada.quit()
+    let grace = arterial.e2e.Browser.start(s.chrome, "$dir/grace", "Grace")?
+    defer grace.quit()
+    watched(mut ada, s.page())?
+    ada.click("[data-mode=new]")?
+    ada.type_into("#community", "Quartz Harbour")?
+    ada.type_into("#myname", "Ada")?
+    ada.click("#useStandard")?
+    ada.type_into("#pass", "synthetic vault only")?
+    ada.click("#create")?
+    ada.wait_for("the community", "document.querySelector('[data-link=online]')")?
+    ada.click("#nav-chat")?
+    ada.click("#inviteSomeone")?
+    ada.wait_for("the disclosure", discloses("friendRoute"))?
+    say("a Standard community contacts nobody by itself", ada.eval(NOTHING)?.as_bool() ?? false)?
+    watched(mut grace, page)?
+    {
+        let proxy = s.volunteer()?
+        defer proxy.stop()
+        ada.click("#friendInvite")?
+        let hash = ada.text("document.querySelector('#friendURL').value")?
+        ada.wait_for("the temporary onion service", "hosted===1", 120_000)?
+        say("the inviter's onion service is up and nothing connects directly", ada.eval("straight.length===0 && sockets.length===0")?.as_bool() ?? false)?
+        grace.click("[data-mode=join]")?
+        grace.type_into("#ticket", hash)?
+        grace.type_into("#friendName", "Grace")?
+        grace.wait_for("the guest's disclosure", discloses("friendNote"))?
+        say("holding the link contacts nobody", grace.eval(NOTHING)?.as_bool() ?? false)?
+        grace.click("#friendAction")?
+        let words = "document.querySelector('#friendWords').textContent"
+        grace.wait_for("the words", "$words.split(' · ').length===3", 180_000)?
+        let said = grace.text(words)?
+        ada.wait_for("the same words", "$words===${arterial.e2e.quote(said)}", 20_000)?
+        grace.idle(1_000)?
+        ada.idle(1_000)?
+        say("both compare words over Tor while no direct connection exists", (ada.eval("straight.length===0")?.as_bool() ?? false) && (grace.eval("straight.length===0 && called>0")?.as_bool() ?? false))?
+        ada.click("#friendAction")?
+        ada.idle(2_000)?
+        say("the inviter's approval alone connects nothing", (ada.eval("straight.length===0")?.as_bool() ?? false) && (grace.eval("straight.length===0")?.as_bool() ?? false))?
+        grace.click("#friendAction")?
+        grace.wait_for("the invite", "document.querySelector('#preview').checkVisibility() && document.querySelector('#joinName').textContent==='Grace'", 60_000)?
+        ada.wait_for("the receipt", "document.querySelector('#friendTitle').textContent==='Invite delivered'")?
+        say("the invite came over a direct connection", (ada.eval("straight.length===1")?.as_bool() ?? false) && (grace.eval("straight.length===1")?.as_bool() ?? false))?
+        tor_gone(mut ada)?
+        tor_gone(mut grace)?
+        let stamps = "Object.keys(localStorage).filter(k=>k.startsWith('arterial-stamp-')).length"
+        say("both have ended Tor after the invite, and its address left no record", ada.count(stamps)? == 0 && grace.count(stamps)? == 0)?
+
+        // The saved members meet again, and each asks for it.
+        grace.type_into("#pass", "synthetic guest pass")?
+        grace.click("#dialOwner")?
+        grace.click("#accept")?
+        grace.wait_for("Grace looking for Ada", "starts===2", 60_000)?
+        ada.idle(2_000)?
+        say("her asking alone starts nothing in Ada's tab", (ada.eval("starts===1 && alive(straight)===0")?.as_bool() ?? false) && (grace.eval("alive(straight)===0")?.as_bool() ?? false))?
+        ada.click("#friendAction")?
+        ada.wait_for("the direct connection", DIRECT, 180_000)?
+        grace.wait_for("the direct connection", DIRECT, 60_000)?
+        ada.click("#friendCancel")?
+        tor_gone(mut ada)?
+        tor_gone(mut grace)?
+        say("the members are connected and both have ended Tor", true)?
+    }
+    arterial.e2e.community.general(mut ada)?
+    arterial.e2e.community.general(mut grace)?
+    let bytes = std.rand.stream_bytes(84, 400_000)
+    std.sys.Fs.write("$dir/direct.bin", bytes)?
+    ada.type_into("#text", "Without Tor")?
+    ada.choose_file("#file", "$dir/direct.bin")?
+    ada.click("#send")?
+    // A file comes only to someone who asks for it.
+    arterial.e2e.community.hears(mut grace, "Without Tor")?
+    grace.click("#thread [data-act=files-take]")?
+    arterial.e2e.community.has_file(mut grace, "Without Tor", "direct.bin", std.enc.hex_str(std.crypto.sha256(bytes)), 1)?
+    arterial.e2e.community.say(mut grace, "And back")?
+    arterial.e2e.community.hears(mut ada, "And back")?
+    say("with the only volunteer gone, messages and a 400,000-byte file cross the direct connection", (ada.eval("alive(carriers)===0")?.as_bool() ?? false) && (grace.eval("alive(carriers)===0")?.as_bool() ?? false))?
+
+    // Without Tor. Neither may find another way, and codes by hand still work.
+    for b in [panel(mut ada)?, panel(mut grace)?] { let _ = b }
+    ada.click("#disconnect")?
+    grace.wait_for("the closed connection", "alive(straight)===0")?
+    grace.idle(3_000)?
+    say("after Disconnect nobody looks for the other again", (ada.eval("starts===2 && alive(straight)===0")?.as_bool() ?? false) && (grace.eval("starts===2 && alive(straight)===0")?.as_bool() ?? false))?
+    let before = grace.count("dialed.length")?
+    for b in [seek(mut ada)?, seek(mut grace)?] { let _ = b }
+    grace.wait_for("tries without a volunteer", "dialed.length>$before+1", 60_000)?
+    ada.idle(2_000)?
+    say("with Tor unreachable they only try Tor", clean(mut ada, s.port)? && clean(mut grace, s.port)? && (ada.eval("alive(straight)===0")?.as_bool() ?? false) && (grace.eval("alive(straight)===0")?.as_bool() ?? false))?
+    ada.click("#disconnect")?
+    grace.click("#disconnect")?
+    tor_gone(mut ada)?
+    tor_gone(mut grace)?
+    say("cancelling ends Tor at once", true)?
+    arterial.e2e.baseline.pair(mut ada, mut grace)?
+    arterial.e2e.community.say(mut ada, "By hand")?
+    arterial.e2e.community.hears(mut grace, "By hand")?
+    say("codes exchanged by hand still connect them", clean(mut ada, s.port)? && clean(mut grace, s.port)?)?
+    say("no page errors", ada.errors.is_empty() && grace.errors.is_empty())?
+}
+
+/// The other two links that need Tor, in a Standard community on the private network: a 15-minute link, which starts while
+/// Tor cannot be reached, and a device link, which both sides approve.
+fn links(s: arterial.e2e.community.Setup) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let source = arterial.e2e.rules.any_script(std.text.from_utf8_lossy(std.sys.Fs.read("${s.pages}/tor.html")?))?
+    let _ = saved(arterial.e2e.rules.swap(source, "boot().catch(crash);", "$CAMERA boot().catch(crash);")?, s.dir, "introduction")?
+    let (site, url) = s.site()?
+    defer site.stop()
+    let ada = arterial.e2e.Browser.start(s.chrome, "${s.dir}/ada", "Ada")?
+    defer ada.quit()
+    let grace = arterial.e2e.Browser.start(s.chrome, "${s.dir}/grace", "Grace")?
+    defer grace.quit()
+    let ticket = arterial.e2e.communities.create(mut ada, url, "Lab", "Ada", "Grace", false)?
+    let _ = ada.eval(WATCH)?
+    let stamps = "Object.keys(localStorage).filter(k=>k.startsWith('arterial-stamp-')).length"
+    ada.click("#savedInvites")?
+    ada.click("[data-format=link]")?
+    ada.wait_for("the 15-minute link", "document.querySelector('#shortLink').checkVisibility()")?
+    say("offering a 15-minute link contacts nobody", ada.eval(NOTHING)?.as_bool() ?? false)?
+    // Notes a link that is there before the network has its address.
+    let _ = ada.eval("window.linkAt=0; window.foundAt=0; setInterval(() => { if (document.querySelector('#shortValue').value) linkAt ||= performance.now(); if (published) foundAt ||= performance.now(); },20); 0")?
+    ada.click("#shortLink")?
+    ada.wait_for("tries without a volunteer", "dialed.length>1", 60_000)?
+    ada.idle(2_000)?
+    say("while Tor cannot be reached there is no link, and the page says so", ada.eval("!document.querySelector('#shortValue').value && !document.querySelector('#shortResult').checkVisibility() && document.querySelector('#shortState').textContent==='Connecting to Tor…'")?.as_bool() ?? false)?
+    let proxy = s.volunteer()?
+    defer proxy.stop()
+    ada.wait_for("the live link", "document.querySelector('#shortValue').value.includes('#live=')", 180_000)?
+    arterial.e2e.communities.gate(mut grace, ada.text("document.querySelector('#shortValue').value")?)?
+    let _ = grace.eval(WATCH)?
+    grace.wait_for("the guest's button", "document.querySelector('#retrieveLink').checkVisibility()")?
+    say("holding the 15-minute link contacts nobody", grace.eval(NOTHING)?.as_bool() ?? false)?
+    grace.click("#retrieveLink")?
+    ada.wait_for("the published address", "foundAt", 120_000)?
+    let waited = ada.text("String(Math.round(foundAt-linkAt))")?
+    grace.wait_for("the exact invite", "document.querySelector('#ticket').value===${arterial.e2e.quote(ticket)} && document.querySelector('#preview').checkVisibility()", 180_000)?
+    tor_gone(mut grace)?
+    say("the invite came over Tor with no direct connection", (ada.eval("straight.length===0")?.as_bool() ?? false) && (grace.eval("straight.length===0 && called>0")?.as_bool() ?? false))?
+    ada.click("#closeInvite")?
+    tor_gone(mut ada)?
+    say("both ended Tor, and the address left no record", clean(mut ada, s.port)? && clean(mut grace, s.port)? && ada.count(stamps)? == 0 && grace.count(stamps)? == 0)?
+
+    grace.visit("about:blank")?
+    watched(mut grace, url)?
+    let _ = ada.eval("document.querySelector('#links').open=true; 0")?
+    ada.click("#linkDevice")?
+    ada.wait_for("the desktop's button", "document.querySelector('#liveDevice').checkVisibility()")?
+    ada.click("#liveDevice")?
+    ada.wait_for("the QR code", "qrLab.drawn")?
+    grace.click("[data-mode=join]")?
+    let _ = grace.eval("qrLab.scan(${arterial.e2e.quote(ada.text("qrLab.drawn")?)}); 0")?
+    grace.wait_for("the phone's button", "document.querySelector('#phoneStart').checkVisibility()")?
+    say("scanning contacts nobody", grace.eval(NOTHING)?.as_bool() ?? false)?
+    grace.click("#phoneStart")?
+    let digits = "document.querySelector('#phoneDigits').textContent"
+    grace.wait_for("the phone's code", "$digits.length===14 && document.querySelector('#phoneStart').checkVisibility()", 180_000)?
+    ada.wait_for("the same code", "document.querySelector('#desktopDigits').textContent===${arterial.e2e.quote(grace.text(digits)?)} && document.querySelector('#approveDevice').checkVisibility()", 20_000)?
+    grace.click("#phoneStart")?
+    grace.idle(2_000)?
+    say("the phone's approval alone connects nothing", (ada.eval("straight.length===0")?.as_bool() ?? false) && (grace.eval("straight.length===0")?.as_bool() ?? false))?
+    ada.click("#approveDevice")?
+    grace.wait_for("the phone's membership", "document.querySelector('#preview').checkVisibility()", 60_000)?
+    say("the membership came over a direct connection", (ada.eval("straight.length===1")?.as_bool() ?? false) && (grace.eval("straight.length===1")?.as_bool() ?? false))?
+    tor_gone(mut ada)?
+    tor_gone(mut grace)?
+    say("both ended Tor again, and nothing went elsewhere or left a record", clean(mut ada, s.port)? && clean(mut grace, s.port)? && ada.count(stamps)? == 0 && grace.count(stamps)? == 0)?
+    say("no page errors", ada.errors.is_empty() && grace.errors.is_empty())?
+    // Up to two looks of the page's timer apart.
+    say("the link came only once callers could find its address, which was $waited ms after the link", ada.eval("linkAt>=foundAt-40")?.as_bool() ?? false)?
+}
+
+fn panel(mut b: arterial.e2e.Browser) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } { let _ = b.eval(PANEL)?; true }
+fn seek(mut b: arterial.e2e.Browser) -> bool needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.eval(CONSENT)?
+    b.click("#findPeer")?
+    true
+}
+fn say(what: str, ok: bool) needs { std.sys.Stdio } fails { arterial.e2e.Problem } {
+    if !ok { fail arterial.e2e.Problem { what: "not so: $what" } }
+    std.sys.Stdio.eprintln("ok   $what")
+}
+
+fn saved(page: str, dir: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("$dir/$name.html", std.bytes.of_str(page))?
+    "file://$dir/$name.html"
+}

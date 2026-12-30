@@ -24,39 +24,44 @@ pub const FIRST_CHECK_MS: u64 = 4000
 
 /// What the script has to fetch. It answers with the same `attempt`, and Blood hears no other.
 @derive(Eq, Show)
-pub enum UpdateFetch { List(u64), Module { attempt: u64, name: str, size: u64 } }
+pub enum UpdateFetch { List { attempt: u64, name: str }, Module { attempt: u64, name: str, size: u64 } }
 
 @derive(Copy, Eq, Show)
 pub enum Reached { Nothing, Unsigned, Signed }
 
-@derive(Eq, Show)
+@derive(Eq, Show, bind.Pack)
 priv enum Doing { Idle, Asking, Loading(Offer) }
 
-@derive(Copy, Eq, Show)
-priv enum Said { Nothing, Unreachable, Unsigned, Unreadable, Older, Checked, Damaged, Failed(u64), Updated(u64), Returned(u64) }
+@derive(Copy, Eq, Show, bind.Pack)
+priv enum Said { Nothing, Limited, Unreachable, Unsigned, Unreadable, Older, Checked, Damaged, Failed(u64), Updated(u64), Returned(u64) }
 
 /// Tor profiles never ask, because the website would see the person's address. Before a profile is open its kind is
 /// unknown, so nothing asks either.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 priv enum Kind { Unknown, Standard, Tor }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, bind.Pack)
 priv struct Loaded { slot: u32, about: arterial.view.About }
 
-/// Saved in the profile as `updates`, so that an older list or a lower floor cannot come back after a restart.
-@derive(Copy, Eq, std.Json)
+/// Saved in the profile under `Views.kept_as`, so that an older list or a lower floor cannot come back after a restart.
+@derive(Copy, Eq, std.Json, bind.Pack)
 priv struct Kept { by_itself: bool, revision: u64, floor: u64 }
 
-priv struct Drawn { model: str, html: str }
+/// `answer` is what the release said. A page that draws scenes keeps what it read in that, too.
+@derive(bind.Pack)
+priv struct Drawn { model: str, answer: str, scene: Option<arterial.view.Scene> = .None, spoken: Option<arterial.view.Spoken> = .None }
 
 pub struct Views {
     /// Whether this copy of the page names a website and a key.
     on: bool
+    /// The one interface that this page can show: HTML or scenes. It never changes while the page is open.
+    speaks: u64 = arterial.view.INTERFACE
     kind: Kind = .Unknown
     running: Loaded
     built_in: u64
     older: Option<Loaded> = .None
     list: Option<ReleaseList> = .None
+    pub list_attempt: u64 = 0
     kept: Kept = Kept { by_itself: true, revision: 0, floor: 1 }
     /// Releases that failed in this page.
     failed: Vec<u64> = []
@@ -65,7 +70,10 @@ pub struct Views {
     /// Someone pressed Update. It holds until the newest release that fits is running, or one fails.
     wanted: bool = false
     due_ms: u64 = 0
+    github: bool = false, retry_ms: u64 = 0
+    desktop: DesktopStep = .Off, desktop_status: str = ""
     said: Said = .Nothing
+    reports: Vec<ReleaseReport> = []
     news: str = ""
     warned: u64 = 0
     drawn: [Option<Drawn>; 2] = [.None, .None]
@@ -75,11 +83,12 @@ priv fn about(slot: u32) -> Option<arterial.view.About> needs { Modules } {
     (try std.json.decode<arterial.view.About>(Modules.about(slot)?)).ok()
 }
 
-/// `slot` has the release that is built into the page.
-pub fn Views.start(slot: u32, on: bool) -> Option<Views> needs { Modules } {
+/// `slot` has the release that is built into the page. `speaks` is arterial.view.INTERFACE for a page that shows HTML,
+/// and arterial.view.SCENES for one that draws by itself.
+pub fn Views.start(slot: u32, on: bool, speaks: u64 = arterial.view.INTERFACE) -> Option<Views> needs { Modules } {
     let known = about(slot)?
-    if known.interface != arterial.view.INTERFACE { return .None }
-    .Some(Views { on, running: Loaded { slot, about: known }, built_in: known.release })
+    if known.interface != speaks { return .None }
+    .Some(Views { on, speaks, running: Loaded { slot, about: known }, built_in: known.release })
 }
 
 /// A community of the profile opened. `order` is its first position that this person has not seen.
@@ -89,18 +98,91 @@ pub fn Views.opened(mut v: Views, at: u64, order: u64, onion: bool) needs { Modu
     if v.older is .Some(o) { let _ = Modules.opened(o.slot, at, order) }
 }
 
-pub fn Views.asks(v: Views) -> bool { v.on && v.kind is .Standard }
+pub fn Views.tor_desktop(v: Views) -> bool { v.on && v.kind is .Tor && !(v.desktop is .Off) }
+pub fn Views.asks(v: Views) -> bool { (v.on && v.kind is .Standard) || v.tor_desktop() }
 
 /// The profile's own note, or nothing if there is none yet. A note that cannot be read is like none.
 pub fn Views.remember(mut v: Views, note: [u8]) {
     if (try std.json.decode<Kept>(std.text.from_utf8_lossy(note))).ok() is .Some(k) { if k.floor > 0 { v.kept = k } }
 }
 pub fn Views.note(v: Views) -> str { std.json.encode(v.kept) }
+/// The name of that note. A profile can be opened by both kinds of pages, and each keeps what its own list said.
+pub fn Views.kept_as(v: Views) -> str { if v.scenic() { "updates-scenes" } else { "updates" } }
+pub fn Views.scenic(v: Views) -> bool { v.speaks == arterial.view.SCENES }
 
 pub fn Views.release(v: Views) -> u64 { v.running.about.release }
 pub fn Views.ended(v: Views) -> bool { v.release() < v.kept.floor }
 
 priv fn Views.next(v: Views) -> Option<Offer> { v.list?.next(v.running.about, v.failed) }
+
+/// Check the desktop once the conversation release has settled, even when there was no scene list.
+/// Both checks share one GitHub release. With automatic updates off, applying needs a second press.
+@derive(Copy, Eq, Show, bind.Pack)
+priv enum DesktopStep { Off, Idle, Waiting, Importing, Checking, Available, Requested, Applying }
+
+pub fn Views.sources(mut v: Views, github: bool, desktop: bool) {
+    v.github = github
+    if desktop { v.desktop = .Idle }
+}
+
+priv fn Views.desktop_busy(v: Views) -> bool { v.desktop is .Checking | .Applying }
+
+@derive(Copy, Eq, Show)
+pub enum DesktopIntent { Discover, Manual, Automatic, Import }
+
+pub fn Views.desktop_request(mut v: Views) -> Option<DesktopIntent> {
+    if !v.asks() || !(v.doing is .Idle) || !(v.desktop is .Waiting | .Requested | .Importing) { return .None }
+    let intent: DesktopIntent = if v.desktop is .Importing { DesktopIntent.Import } else if v.desktop is .Requested { DesktopIntent.Manual } else if v.kept.by_itself { .Automatic } else { .Discover }
+    let apply = !(intent is .Discover | .Import)
+    v.desktop = if apply { .Applying } else { .Checking }
+    v.desktop_status = if apply { "Checking for desktop updates and applying any that fit…" } else { "Checking for desktop updates…" }
+    .Some(intent)
+}
+
+priv fn Views.report(mut v: Views, part: ReleasePart, result: ReleaseResult, target: u64, running: u64) {
+    if target == 0 || running == 0 { return }
+    let r = ReleaseReport { part, result, target, running }
+    if v.reports.contains(r) { return }
+    v.reports.retain({ old => old.part != part })
+    v.reports.push(r)
+}
+
+/// Only a verified offer has a target. A failed discovery (including a missing
+/// GitHub release) says nothing about installation.
+pub fn Views.desktop_answer(mut v: Views, status: str, release: u32, target: u32 = 0) {
+    if !v.desktop_busy() { return }
+    let applying = v.desktop is .Applying
+    let (to, now) = (target.to_u64(), release.to_u64())
+    match status {
+        "available" => if to > now { v.report(.Desktop, .Available, to, now) }
+        "updated" => if applying && to == now { v.report(.Desktop, .Installed, to, now) }
+        "restart-required" => v.report(.Desktop, .Restart, to, now)
+        "failed" | "interrupted" | "invalid" | "activation" => if applying && to > now { v.report(.Desktop, .Failed, to, now) }
+        _ => {}
+    }
+    // A failed recheck loses the pinned reader. Retire only the invitation to
+    // install, keeping completed outcomes and conversation notices intact.
+    if status != "available" {
+        v.reports.retain({ r => !(r.part is .Desktop && r.result is .Available) })
+    }
+    v.desktop = if status == "available" { .Available } else { .Idle }
+    v.desktop_status = match status {
+        "connecting" => "Tor isn’t connected. With automatic updates on, the desktop checks GitHub when Tor connects."
+        "offline" => "Tor isn’t connected. Try again when it connects, or import desktop files."
+        "empty" => "No local desktop update. Import the three signed release files."
+        "cancelled" => "Desktop update cancelled."
+        "busy" => "A file is still being saved. When it finishes, choose Check for updates."
+        "contended" => "The update timed out. Another window may be updating. Choose Check for updates again."
+        "interrupted" => "The Tor download was interrupted. Check for updates again when Tor is connected."
+        "invalid" => "The desktop update couldn’t be verified. No update was installed."
+        "activation" => "The verified desktop update couldn’t start. The current release is still running."
+        "available" => "A desktop update is available."
+        "updated" => "Updated the desktop to release $release."
+        "current" => "The desktop is up to date at release $release."
+        "restart-required" => "Open a newer copy of Arterial to finish the desktop update."
+        _ => "Couldn’t update the desktop. Try again later."
+    }
+}
 
 /// Time passed.
 pub fn Views.tick(mut v: Views, now: u64) -> Option<UpdateFetch> {
@@ -113,7 +195,18 @@ pub fn Views.tick(mut v: Views, now: u64) -> Option<UpdateFetch> {
 /// Someone pressed a button in Settings. `name` is what follows `update-`.
 pub fn Views.press(mut v: Views, name: str, now: u64) -> Option<UpdateFetch> {
     if !v.asks() { return .None }
+    if v.desktop_busy() && name != "auto" { return .None }
+    if v.tor_desktop() {
+        if name == "connected" {
+            if v.kept.by_itself && v.desktop is .Idle { return v.ask(now) }
+            return .None
+        }
+        if name == "import" { v.desktop = .Importing; return .None }
+        if name == "auto" { v.kept.by_itself = !v.kept.by_itself; return .None }
+        if name != "desktop" && name != "check" { return .None }
+    }
     match name {
+        "desktop" => { if v.desktop is .Available && v.doing is .Idle { v.desktop = .Requested }; .None }
         // A release that failed gets another chance when someone asks for it.
         "check" => { if v.doing is .Idle { v.failed = [] }; v.ask(now) }
         "now" => { v.wanted = true; v.go() }
@@ -127,10 +220,19 @@ pub fn Views.press(mut v: Views, name: str, now: u64) -> Option<UpdateFetch> {
 
 priv fn Views.ask(mut v: Views, now: u64) -> Option<UpdateFetch> {
     if !(v.doing is .Idle) { return .None }
+    if v.desktop_busy() { return .None }
+    if v.tor_desktop() {
+        v.desktop = .Waiting
+        v.due_ms = now + CHECK_MS
+        return .None
+    }
+    if now < v.retry_ms { v.said = .Limited; return .None }
+    if v.github { v.retry_ms = now + 60000 }
+    if !(v.desktop is .Off) { v.desktop = .Waiting }
     v.due_ms = now + CHECK_MS
     v.attempt += 1
     v.doing = .Asking
-    .Some(.List(v.attempt))
+    .Some(.List { attempt: v.attempt, name: list_name(v.speaks) })
 }
 
 /// The website's answer. Only a signed list from the pinned key says anything, and never an older one again.
@@ -140,14 +242,19 @@ pub fn Views.heard(mut v: Views, attempt: u64, reached: Reached, text: str) -> O
     v.said = match reached { .Nothing => .Unreachable, .Unsigned => .Unsigned, .Signed => .Unreadable }
     let wanted = std.mem.replace(mut v.wanted, false)
     if !(reached is .Signed) { return .None }
-    let .Some(l) = ReleaseList.parse(text) else { return .None }
+    let .Some(l) = ReleaseList.parse(text, v.speaks) else { return .None }
     if l.revision < v.kept.revision { v.said = .Older; return .None }
     v.said = .Checked
     v.wanted = wanted
     v.kept.revision = l.revision
     v.kept.floor = l.floor
     v.list = .Some(l.clone())
+    v.list_attempt = attempt
     let fetch = if v.wanted || v.kept.by_itself { v.go() } else { .None }
+    if fetch.is_none() {
+        if v.next() is .Some(o) { v.report(.Conversations, .Available, o.release, v.release()) }
+        else if !v.stuck() && l.offers[0].release > v.release() { v.report(.Conversations, .Restart, l.offers[0].release, v.release()) }
+    }
     if v.ended() && fetch.is_none() && v.warned != l.floor {
         v.warned = l.floor
         v.news = "This version of conversations has reached its end of support. It still works, and nothing is deleted. Settings says what to do."
@@ -158,6 +265,7 @@ pub fn Views.heard(mut v: Views, attempt: u64, reached: Reached, text: str) -> O
 /// Fetches the next release, if there is one.
 priv fn Views.go(mut v: Views) -> Option<UpdateFetch> {
     if !(v.doing is .Idle) { return .None }
+    if v.desktop_busy() { return .None }
     let .Some(o) = v.next() else { v.wanted = false; return .None }
     v.attempt += 1
     v.doing = .Loading(o.clone())
@@ -174,6 +282,7 @@ pub fn Views.fits(mut v: Views, attempt: u64, bytes: [u8]) -> bool {
     v.doing = .Idle
     v.wanted = false
     v.said = .Damaged
+    v.report(.Conversations, .Failed, o.release, v.release())
     false
 }
 
@@ -188,6 +297,7 @@ pub fn Views.started(mut v: Views, attempt: u64, slot: u32, model: str) -> Optio
         if slot != 0 { Modules.stop(slot) }
         v.failed.push(o.release)
         v.said = .Failed(o.release)
+        v.report(.Conversations, .Failed, o.release, v.release())
         // Another one may still fit.
         return if v.wanted || v.kept.by_itself { v.go() } else { .None }
     }
@@ -196,6 +306,7 @@ pub fn Views.started(mut v: Views, attempt: u64, slot: u32, model: str) -> Optio
     v.running = next
     v.drawn = [.None, .None]
     v.said = .Updated(o.release)
+    v.report(.Conversations, .Installed, o.release, v.release())
     v.news = "Conversations now use release ${o.release}: ${o.news}"
     if v.wanted || v.kept.by_itself { v.go() } else { .None }
 }
@@ -209,7 +320,7 @@ priv fn Views.prepared(v: Views, o: Offer, slot: u32, model: str) -> Option<Load
     if !Modules.take(slot, v.running.about.writes, state) { return .None }
     // What it would hand on must be readable too.
     if !Modules.take(slot, known.writes, Modules.save(slot)?) { return .None }
-    for pane in [arterial.view.THREAD, arterial.view.ANNOUNCE] { let _ = Modules.draw(slot, pane, model)? }
+    for pane in [arterial.view.THREAD, arterial.view.ANNOUNCE] { let _ = v.judged(pane, model, Modules.draw(slot, pane, model)?)? }
     .Some(Loaded { slot, about: known })
 }
 
@@ -224,6 +335,7 @@ priv fn Views.go_back(mut v: Views) -> bool needs { Modules } {
     v.wanted = false
     v.drawn = [.None, .None]
     v.said = .Returned(bad.about.release)
+    v.report(.Conversations, .Returned, bad.about.release, v.release())
     v.news = "Release ${bad.about.release} of conversations stopped, so release ${o.about.release} is back. Your messages are safe."
     true
 }
@@ -238,54 +350,126 @@ pub fn Views.act(mut v: Views, at: u64, arg: str) needs { Modules } {
     if !Modules.act(v.running.slot, at, arg) { let _ = v.go_back() }
 }
 
-pub fn Views.draw(mut v: Views, pane: u32, model: str) -> str needs { Modules } {
+/// What a release said, if this page may show it. Scenes are read here, so nothing else has to doubt them.
+priv fn Views.judged(v: Views, pane: u32, model: str, answer: str) -> Option<Drawn> {
+    let out = Drawn { model: model.clone(), answer: answer.clone() }
+    if v.speaks != arterial.view.SCENES { return .Some(out) }
+    let c = (try std.json.decode<arterial.view.Conversation>(model)).ok()?
+    if pane == arterial.view.ANNOUNCE { out.spoken = arterial.view.Spoken.read(answer, c)? }
+    else { out.scene = .Some(arterial.view.Scene.read(answer, c, model.len())?) }
+    .Some(out)
+}
+
+/// Fills `drawn` for this pane. A release that gives no answer, or one that this page may not show, has stopped.
+priv fn Views.look(mut v: Views, pane: u32, model: str) -> bool needs { Modules } {
     let i = pane.to_u64()
-    if v.drawn[i] is .Some(d) { if d.model == model { return d.html.clone() } }
+    if v.drawn[i] is .Some(d) { if d.model == model { return true } }
     for _ in 0..2 {
-        if Modules.draw(v.running.slot, pane, model) is .Some(html) {
-            v.drawn[i] = .Some(Drawn { model: model.clone(), html: html.clone() })
-            return html
+        if Modules.draw(v.running.slot, pane, model) is .Some(answer) {
+            if v.judged(pane, model, answer) is .Some(d) { v.drawn[i] = .Some(d); return true }
         }
         if !v.go_back() { break }
     }
-    if pane == arterial.view.ANNOUNCE { "" } else { "<p class='empty'>Conversations can’t be shown. Your messages are safe. When you are ready, open Arterial again.</p>" }
+    false
+}
+
+/// HTML for a pane. Only for a page that shows HTML: a scene has a person's words as they are.
+pub fn Views.draw(mut v: Views, pane: u32, model: str) -> str needs { Modules } {
+    if v.speaks == arterial.view.INTERFACE && v.look(pane, model) {
+        if v.drawn[pane.to_u64()] is .Some(d) { return d.answer.clone() }
+    }
+    if pane == arterial.view.ANNOUNCE { "" } else { "<p class='empty'>$CANNOT_SHOW</p>" }
+}
+
+/// What a page says in place of a conversation that no release can show.
+pub const CANNOT_SHOW: str = "Conversations can’t be shown. Your messages are safe. When you are ready, open Arterial again."
+
+/// The conversation for a page that draws scenes. It is read and fits `c`. Without one, say CANNOT_SHOW.
+/// The same conversation again costs no call to the release.
+pub fn Views.scene(mut v: Views, c: arterial.view.Conversation) -> Option<arterial.view.Scene> needs { Modules } {
+    if v.speaks != arterial.view.SCENES || !v.look(arterial.view.THREAD, std.json.encode(c)) { return .None }
+    if v.drawn[arterial.view.THREAD.to_u64()] is .Some(d) { d.scene.clone() } else { .None }
+}
+
+/// What a screen reader should hear now, or nothing. Say it when `order` changes.
+pub fn Views.spoken(mut v: Views, c: arterial.view.Conversation) -> Option<arterial.view.Spoken> needs { Modules } {
+    if v.speaks != arterial.view.SCENES || !v.look(arterial.view.ANNOUNCE, std.json.encode(c)) { return .None }
+    if v.drawn[arterial.view.ANNOUNCE.to_u64()] is .Some(d) { d.spoken.clone() } else { .None }
 }
 
 /// Something a person should know now, once.
 pub fn Views.tell(mut v: Views) -> str { std.mem.replace(mut v.news, "") }
 
-/// The part of Settings about it.
-pub fn Views.settings(v: Views) -> str {
-    let m = arterial.view.Markup.new()
+/// The part of Settings about it, for a page that draws by itself. `settings` has the same as HTML.
+@derive(Eq, Show, bind.Pack)
+pub struct Standing {
+    pub release: u64, pub from: str
+    pub reports: Vec<ReleaseReport> = []
+    /// Whether this page can check for updates. Without that, `why` says so and the rest is empty.
+    pub asks: bool, pub local_desktop: bool = false, pub why: str = ""
+    /// Empty unless the running release has reached its end of support. `ended` says so, and `advice` what to do.
+    pub ended: str = "", pub advice: str = ""
+    /// Announce it when it changes.
+    pub status: str = ""
+    pub source: str = "", pub desktop: str = "", pub install: bool = false
+    /// The next release that fits, and what it brings.
+    pub next: Option<(u64, str)> = .None
+    /// Something is being fetched, so neither `update-now` nor `update-check` can be pressed.
+    pub busy: bool = false, pub automatic: bool = false
+}
+
+pub fn Views.standing(v: Views) -> Standing {
     let now = v.release()
-    let from = if now == v.built_in { "It came with this page." } else { "It was loaded while this page was open." }
-    m.raw("<h3>Updates</h3><p id='view-release' data-release='$now' data-ended='${v.ended()}'>Conversations use release $now. $from</p>")
-    if !v.asks() {
-        let why = if v.on && v.kind is .Tor { "A Tor profile doesn’t check for updates, because the website would see your network address." }
+    let s = Standing { release: now, asks: v.asks(), from: if now == v.built_in { "It came with this page." } else { "It was loaded while this page was open." } }
+    if !s.asks {
+        s.why = if v.on && v.kind is .Tor { "A Tor profile doesn’t check for updates, because the website would see your network address." }
             else { "This copy of Arterial doesn’t check for updates." }
-        m.raw("<p>$why</p>")
-        return m.finish()
+        return s
     }
     let next = v.next()
     if v.ended() {
-        m.raw("<p id='view-ended'><strong>Release $now has reached its end of support.</strong> It still works, and nothing is deleted. ")
-        m.raw(if next.is_some() { "You can update here. Your messages, drafts and connections stay as they are." }
+        s.ended = "Release $now has reached its end of support."
+        let how = if next.is_some() { "You can update here. Your messages, drafts and connections stay as they are." }
             else if v.list.is_none() { "Check for updates to see what to do." }
             else if v.stuck() { "The update didn’t work in this page. Check again later, or open Arterial again when you are ready." }
-            else { "The next release needs a newer copy of this page. Finish what you are writing, then open Arterial again and unlock it. Your messages stay on this device." })
-        m.raw("</p>")
+            else { "The next release needs a newer copy of this page. Finish what you are writing, then open Arterial again and unlock it. Your messages stay on this device." }
+        s.advice = "It still works, and nothing is deleted. $how"
     }
-    m.raw("<p id='view-status' role='status'>${v.status()}</p>")
-    if next is .Some(o) {
-        m.raw("<p>Release ${o.release}: ")
-        m.text(o.news)
+    s.reports = v.reports.clone()
+    s.local_desktop = v.tor_desktop()
+    s.source = if s.local_desktop { "Automatic desktop checks run on opening and every six hours. They use GitHub Pages or Releases over Tor when configured, otherwise only local files. To import offline, select desktop.txt, desktop.wasm and desktop.assets together." }
+        else if v.github { "Updates come from GitHub Releases. Automatic checks run on opening and every six hours." }
+        else { "Automatic checks run on opening and every six hours." }
+    s.desktop = v.desktop_status.clone()
+    s.install = v.desktop is .Available
+    s.status = v.status()
+    if next is .Some(o) { s.next = .Some((o.release, o.news.clone())) }
+    s.busy = !(v.doing is .Idle) || v.desktop_busy()
+    s.automatic = v.kept.by_itself
+    s
+}
+
+pub fn Views.settings(v: Views) -> str {
+    let s = v.standing()
+    let m = arterial.view.Markup.new()
+    m.raw("<h3>Updates</h3><p id='view-release' data-release='${s.release}' data-ended='${v.ended()}'>Conversations use release ${s.release}. ${s.from}</p>")
+    if !s.asks {
+        m.raw("<p>${s.why}</p>")
+        return m.finish()
+    }
+    if !s.ended.is_empty() { m.raw("<p id='view-ended'><strong>${s.ended}</strong> ${s.advice}</p>") }
+    m.raw("<p>${s.source}</p>")
+    m.raw("<p id='view-status' role='status'>${s.status}</p>")
+    if s.next is .Some(n) {
+        m.raw("<p>Release ${n.0}: ")
+        m.text(n.1)
         m.raw("</p>")
     }
     m.raw("<div class='tools'>")
-    if next is .Some(o) && v.doing is .Idle { m.raw("<button id='update-now' class='primary' data-act='update-now'>Update to release ${o.release}</button>") }
-    let off = if v.doing is .Idle { "" } else { " disabled" }
+    if s.next is .Some(n) && !s.busy { m.raw("<button id='update-now' class='primary' data-act='update-now'>Update to release ${n.0}</button>") }
+    let off = if s.busy { " disabled" } else { "" }
     m.raw("<button id='update-check' data-act='update-check'$off>Check for updates</button>")
-    m.raw("<button id='update-auto' data-act='update-auto' aria-pressed='${v.kept.by_itself}'>Update automatically: ${if v.kept.by_itself { "on" } else { "off" }}</button></div>")
+    m.raw("<button id='update-auto' data-act='update-auto' aria-pressed='${s.automatic}'>Update automatically: ${if s.automatic { "on" } else { "off" }}</button></div>")
     m.finish()
 }
 
@@ -300,7 +484,8 @@ priv fn Views.status(v: Views) -> str {
     }
     match v.said {
         .Nothing => ""
-        .Unreachable => "The website didn’t answer. Nothing changed."
+        .Limited => "Please wait a minute between GitHub checks."
+        .Unreachable => if v.github { "Couldn’t get the conversation list from GitHub. Try again later." } else { "Couldn’t check for conversation updates. Try again later." }
         .Unsigned => "The answer wasn’t signed by the publisher of this copy, so it was ignored."
         .Unreadable => "This copy can’t read the answer, so it was ignored."
         .Older => "The website sent an older list than before, so it was ignored."
@@ -310,6 +495,63 @@ priv fn Views.status(v: Views) -> str {
         .Updated(n) => "Updated to release $n without reloading."
         .Checked => if v.next().is_some() { "An update is available." }
             else if v.list is .Some(l) && l.offers[0].release > v.release() { if v.stuck() { "The update didn’t work in this page." } else { "A newer release exists, but this page can’t load it." } }
-            else { "You have the newest release." }
+            else if v.desktop is .Off { "You have the newest release." }
+            else { "Conversations are up to date." }
+    }
+}
+
+impl bind.Pack for Views {
+    fn pack(x: Self, mut out: buf<u8>) {
+        bind.Pack.pack(x.on, mut out)
+        bind.Pack.pack(x.speaks, mut out)
+        bind.Pack.pack(x.kind, mut out)
+        bind.Pack.pack(x.running, mut out)
+        bind.Pack.pack(x.built_in, mut out)
+        bind.Pack.pack(x.older, mut out)
+        bind.Pack.pack(x.list, mut out)
+        bind.Pack.pack(x.list_attempt, mut out)
+        bind.Pack.pack(x.kept, mut out)
+        bind.Pack.pack(x.failed, mut out)
+        bind.Pack.pack(x.attempt, mut out)
+        bind.Pack.pack(x.doing, mut out)
+        bind.Pack.pack(x.wanted, mut out)
+        bind.Pack.pack(x.due_ms, mut out)
+        bind.Pack.pack(x.github, mut out)
+        bind.Pack.pack(x.retry_ms, mut out)
+        bind.Pack.pack(x.desktop, mut out)
+        bind.Pack.pack(x.desktop_status, mut out)
+        bind.Pack.pack(x.said, mut out)
+        bind.Pack.pack(x.reports, mut out)
+        bind.Pack.pack(x.news, mut out)
+        bind.Pack.pack(x.warned, mut out)
+        bind.Pack.pack(x.drawn[0], mut out)
+        bind.Pack.pack(x.drawn[1], mut out)
+    }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> Views fails { std.Malformed } {
+        Views {
+            on: bind.Pack.unpack(bytes, mut r)?
+            speaks: bind.Pack.unpack(bytes, mut r)?
+            kind: bind.Pack.unpack(bytes, mut r)?
+            running: bind.Pack.unpack(bytes, mut r)?
+            built_in: bind.Pack.unpack(bytes, mut r)?
+            older: bind.Pack.unpack(bytes, mut r)?
+            list: bind.Pack.unpack(bytes, mut r)?
+            list_attempt: bind.Pack.unpack(bytes, mut r)?
+            kept: bind.Pack.unpack(bytes, mut r)?
+            failed: bind.Pack.unpack(bytes, mut r)?
+            attempt: bind.Pack.unpack(bytes, mut r)?
+            doing: bind.Pack.unpack(bytes, mut r)?
+            wanted: bind.Pack.unpack(bytes, mut r)?
+            due_ms: bind.Pack.unpack(bytes, mut r)?
+            github: bind.Pack.unpack(bytes, mut r)?
+            retry_ms: bind.Pack.unpack(bytes, mut r)?
+            desktop: bind.Pack.unpack(bytes, mut r)?
+            desktop_status: bind.Pack.unpack(bytes, mut r)?
+            said: bind.Pack.unpack(bytes, mut r)?
+            reports: bind.Pack.unpack(bytes, mut r)?
+            news: bind.Pack.unpack(bytes, mut r)?
+            warned: bind.Pack.unpack(bytes, mut r)?
+            drawn: [bind.Pack.unpack(bytes, mut r)?, bind.Pack.unpack(bytes, mut r)?]
+        }
     }
 }

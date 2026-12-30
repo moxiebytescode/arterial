@@ -1,0 +1,166 @@
+/// `Porch` says what the gate may do, without looking at how it decides. Each step is replayed by pressing the button on
+/// the drawn page, or by an answer of the host.
+namespace arterial.native
+
+/// `did` is what the last step asked of the host, and `search` that a password still has to find its profile.
+@derive(Eq, Hash, Show)
+priv struct Porch { place: str, mode: str, route: str, key: bool, search: bool, choice: bool, did: str }
+
+@derive(Copy)
+priv struct PorchRule {}
+
+impl verify.Named<str> for PorchRule { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<Porch, str> for PorchRule {
+    fn init(_m: Self, mut out: Vec<Porch>) { out.push(Porch { place: "loading", mode: "", route: "", key: false, search: false, choice: false, did: "" }) }
+    fn actions(_m: Self, s: Porch, mut out: Vec<str>) {
+        // The host can answer late or twice, and a press can still be on its way when the page changes.
+        for a in ["failed", "opened", "found 1", "stray go", "tor up"] { out.push(a.clone()) }
+        match s.place {
+            "loading" => out.push("ready")
+            "form" => {
+                for a in ["Create", "Join", "Unlock", "method"] { out.push(a.clone()) }
+                if s.choice { out.push("pick") } else { out.push("go") }
+                if s.mode == "Create" { out.push("standard"); out.push("tor") }
+            }
+            "busy" => { out.push("found 0"); out.push("found 2") }
+            "tor" => { out.push("continue"); out.push("retry") }
+            _ => {}
+        }
+    }
+    fn step(_m: Self, s: Porch, a: str) -> Option<Porch> {
+        let n = s.clone()
+        n.did = ""
+        match a {
+            "ready" => { n.place = "form"; n.mode = "Create" }
+            "Create" | "Join" | "Unlock" => { n.mode = a.clone(); n.key = false; n.choice = false }
+            "method" => { n.key = !s.key; n.choice = false }
+            "standard" | "tor" => n.route = a.clone()
+            "go" => {
+                // Nobody chooses the network for the person.
+                if s.mode == "Create" && s.route == "" { return .Some(n) }
+                n.place = "busy"
+                n.search = s.mode == "Unlock" && !s.key
+                n.did = if s.mode == "Unlock" { if s.key { "ask for key" } else { "search" } }
+                    else { "${if s.key { "make key" } else { "save" }} ${if s.mode == "Create" { s.route.clone() } else { "invite" }}" }
+            }
+            "pick" => { n.place = "busy"; n.choice = false; n.did = "open" }
+            "failed" => if s.place == "busy" { n.place = "form"; n.search = false }
+            "found 0" => if s.search { n.place = "form"; n.search = false }
+            "found 1" => if s.search { n.search = false; n.did = "open" }
+            "found 2" => if s.search { n.place = "form"; n.search = false; n.choice = true }
+            // The profile is saved before Tor is there, and nobody has to wait for Tor.
+            "opened" => if s.place == "busy" {
+                let waits = s.mode == "Join" || s.mode == "Create" && s.route == "tor"
+                return .Some(Porch { place: if waits { "tor" } else { "open" }, route: "", mode: "", key: false, search: false, choice: false, did: "" })
+            }
+            "tor up" | "continue" => if s.place == "tor" { n.place = "open" }
+            "retry" => n.did = "retry"
+            _ => {}
+        }
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum PorchSlip { Nothing, Preselects, Prompts, TwoAtOnce, BelievesLate, KeepsPassword, WaitsForTor }
+
+priv struct PorchCheck { stand: Stand, slip: PorchSlip, did: str }
+
+priv fn PorchCheck.serve(mut t: PorchCheck) {
+    for o in t.stand.orders() {
+        match o {
+            // The host checks an invite at once.
+            .Inspect(_) => { t.stand.gate.tell(.Invited(GateInvite { community: "The Lab", name: "Grace", onion: true })); t.serve() }
+            .Enter(e) => t.did = match e.action {
+                "resume" => if e.key is .Use { "ask for key" } else if e.id.is_empty() { "search" } else { "open" }
+                "create" => "${if e.key is .Make { "make key" } else { "save" }} ${if e.onion { "tor" } else { "standard" }}"
+                _ => "${if e.key is .Make { "make key" } else { "save" }} invite"
+            }
+            .RetryTor => t.did = "retry"
+            _ => {}
+        }
+    }
+}
+
+impl verify.Sut<Porch, str> for PorchCheck {
+    fn reset(mut t: Self) { t.stand = Stand.new(500.0); t.did = "" }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        t.did = ""
+        let found: Vec<GateProfile> = [GateProfile { id: "peer-v3/a", name: "The Lab" }, GateProfile { id: "peer-v3/b", name: "Garden" }]
+        let entering = t.stand.gate.entering.clone()
+        let there = match a {
+            "ready" => {
+                t.stand.gate.tell(.Ready(GateFacts { can_use_keys: true, tor: .Some(.Private) }))
+                t.stand.gate.community.set("The Lab")
+                t.stand.gate.name.set("Ada")
+                t.stand.gate.pass.set("correct horse battery")
+                t.stand.gate.ticket.set("arterial-tor-1.abc")
+                if t.slip is .Preselects { t.stand.gate.route = .Standard }
+                true
+            }
+            "failed" => { t.stand.gate.tell(.Failed("No.")); true }
+            "opened" => {
+                let tor = entering is .Some(e) && (e.onion || e.action == "accept")
+                t.stand.gate.tell(.Opened { tor })
+                if t.slip is .WaitsForTor && t.stand.gate.cover is .Tor { .. } { t.stand.gate.cover = .Waiting { title: "Connecting to Tor", detail: "" } }
+                if t.slip is .KeepsPassword { t.stand.gate.pass.set("correct horse battery") }
+                true
+            }
+            "found 0" => { t.stand.gate.tell(.Found([])); true }
+            "found 1" => { t.stand.gate.tell(.Found([GateProfile { id: "peer-v3/a", name: "The Lab" }])); true }
+            "found 2" => { t.stand.gate.tell(.Found(found)); true }
+            "tor up" => { t.stand.gate.tell(.Tor { stage: "", retry: false, seconds: 1, up: true }); true }
+            "stray go" => {
+                if t.stand.gate.cover is .Form { return }
+                if t.slip is .TwoAtOnce && entering.is_some() { t.stand.gate.entering = .None; t.stand.gate.cover = .Form }
+                t.stand.gate.update(.Go)
+                t.stand.gate.update(.Pick("peer-v3/a"))
+                t.stand.gate.update(.SameKey)
+                true
+            }
+            "method" => t.stand.press("Use a passkey or security key") || t.stand.press("Use a password instead")
+            "standard" => t.stand.press("Standard. Devices connect directly. Tor can introduce them.")
+            "tor" => t.stand.press("Tor (experimental). Any device that can open this page.")
+            "pick" => t.stand.press("The Lab")
+            "go" => t.stand.press("Create community") || t.stand.press("Join community") || t.stand.press("Unlock desktop") || t.stand.press("Unlock with your key")
+            "continue" => { if !t.stand.says("Connecting to Tor") { false } else { t.stand.press("Continue while connecting") } }
+            "retry" => {
+                t.stand.gate.tell(.Tor { stage: "Looking for a Snowflake volunteer", retry: true, seconds: 61, up: false })
+                t.stand.press("Retry Tor")
+            }
+            _ => t.stand.press(a)
+        }
+        if !there { fail verify.Refused {} }
+        if t.slip is .BelievesLate && a == "opened" && entering.is_none() { t.stand.gate.cover = .Open }
+        if t.slip is .Prompts && a == "ready" { t.stand.gate.key = true; t.stand.gate.route = .Tor; t.stand.gate.update(.Go) }
+        t.serve()
+    }
+    fn observe(t: Self) -> Porch {
+        let g = t.stand.gate
+        let place = match g.cover { .Form => "form", .Tor { .. } => if g.is_done() { "gone before Tor" } else { "tor" }, .Open => if g.is_done() { "open" } else { "open, and nobody knows" }, .Waiting { .. } => if g.entering.is_some() { "busy" } else { "loading" } }
+        // A secret that outlives the form counts as another place.
+        let done = place == "tor" || place == "open"
+        if done && !g.pass.value().is_empty() { place = "$place with the password" }
+        if done || place == "loading" { return Porch { place, mode: "", route: "", key: false, search: false, choice: false, did: t.did.clone() } }
+        Porch {
+            place, mode: match g.mode { .Create => "Create", .Join => "Join", .Unlock => "Unlock" }, key: g.key, choice: !g.found.is_empty(), did: t.did.clone()
+            search: g.entering is .Some(e) && e.action == "resume" && e.key is .No && e.id.is_empty()
+            route: match g.route { .Unchosen => "", .Standard => "standard", .Tor => "tor" }
+        }
+    }
+}
+
+test "one entry at a time, begun only by a press, on the network that the person chose" {
+    let spec = verify.spec<PorchRule, Porch, str>(PorchRule {})
+    let space = spec.explore(.{ name: "gate", deadlock: false })
+    assert space.states_len() == 63
+    let t = PorchCheck { stand: Stand.new(500.0), slip: .Nothing, did: "" }
+    spec.try_conform(space, mut t, .{ name: "gate" }).assert_proved()
+    for (what, slip) in [
+        ("a network is chosen for the person", PorchSlip.Preselects), ("the page asks for a key without a press", .Prompts), ("a second press starts a second entry", .TwoAtOnce)
+        ("a late answer opens the desktop", .BelievesLate), ("the password outlives the form", .KeepsPassword), ("the desktop waits for Tor", .WaitsForTor)
+    ] {
+        t.slip = slip
+        verify.breaks(what, spec.try_conform(space, mut t, .{ name: "gate" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

@@ -1,0 +1,271 @@
+/// A member's page and a guest's page talk to each other, both real, with only the browser's RSA replaced: a stand-in
+/// seals for whoever has the key's number and binds the label. Then a model of what the member's side may do.
+namespace arterial.native
+
+/// As long as a real one.
+priv fn pages_key() -> str { std.enc.base64_str(Vec.filled<u8>(422, 7), .Standard) }
+priv fn pages_wrap(key: str, label: str, raw: str) -> str { std.enc.base64_str(std.bytes.of_str("$key|${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(label)))}|$raw"), .Standard) }
+priv fn pages_unwrap(key: str, label: str, sealed: Vec<u8>) -> Option<Vec<u8>> {
+    let parts = std.text.from_utf8_lossy(sealed).split("|")
+    if parts.len() != 3 || parts[0] != key || parts[1] != std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(label))) { return .None }
+    unbase(parts[2])
+}
+
+@derive(Copy, Eq, Show)
+enum Tamper { None, Words, Name }
+/// What the guest got, and whether the member's page learned that it came.
+@derive(Eq, Show)
+struct Met { compared: str, shown: str, got: str, done: bool, orders: u64 }
+
+/// `held`: the page only writes down what it should tell its introduction, for a test that has a real one.
+struct Pages { d: Dialogs, now: Moment, run: u32, guest: Option<GuestTalk>, tamper: Tamper, fill: u8, met: Met, covered: str, held: bool = false, signals: Vec<str> = []
+    /// What the guest's talk said for its own introduction, and what the guest read at the end.
+    guest_signals: Vec<str> = [], parted: str = "", given: u64 = 0 }
+priv fn Pages.random(mut p: Pages) -> Vec<u8> { p.fill += 1; Vec.filled<u8>(32, p.fill) }
+
+/// The browser of the member's page: it carries, wraps and reads what Blood asks for, and decides nothing.
+fn Pages.member(mut p: Pages) {
+    for _ in 0..40u64 {
+        let random = p.random()
+        let orders = p.d.take_orders(random)
+        if orders.is_empty() { return }
+        for ask in orders {
+            let .Also(o) = ask else { continue }
+            if o.act == "goods" && o.tag == "device" || o.act == "member" && o.tag == "friend" { p.given += 1 }
+            if p.held && (o.act == "meet-shown" || o.act == "meet-direct" || o.act == "meet-stop") { p.signals.push(o.act.clone()); continue }
+            match o.act {
+                "meet" => p.run = o.run
+                "meet-say" => {
+                    p.met.orders += 1
+                    if p.guest.is_some() { p.visitor(.Heard(o.text.clone())) }
+                }
+                "meet-wrap" => p.news("meet-wrapped", pages_wrap(o.text, o.name, o.tag))
+                "meet-direct" => {
+                    p.news("meet-cover", "v=0", "offer")
+                    p.news("meet-direct")
+                }
+                "meet-covered" => if o.on { p.covered = o.text.clone() }
+                "goods" => p.news("goods", if o.tag == "device" { std.enc.base64_str([9, 9], .Standard) } else { "arterial-pair-2.abc" })
+                _ => {}
+            }
+        }
+    }
+}
+fn Pages.news(mut p: Pages, what: str, text: str = "", tag: str = "") {
+    p.d.tell(DialogNews { what: what.clone(), run: p.run, text: text.clone(), tag: tag.clone() }, p.now)
+}
+/// The guest's page takes one step, and its browser does what it orders.
+fn Pages.visitor(mut p: Pages, move input: GuestInput) {
+    let todo: Vec<GuestInput> = [move input]
+    while todo.try_remove(0) is .Some(next) {
+        let .Some(g) = p.guest.clone() else { return }
+        let nonce = std.slice.to_vec(p.random()[0..12])
+        let got = ""
+        let onion = g.link.onion
+        let orders = g.step(next, GuestClock { now: 10, wall: 10 }, nonce, { goods =>
+            match goods { .Invite(code) => got = code.clone(), .Profile(b) => got = std.enc.hex_str(b) }
+            .Some(arterial.mailbox.Preview { community: "Garden", name: "Cleo", volunteer: false, onion })
+        })
+        if !got.is_empty() { p.met.got = got }
+        p.guest = .Some(g)
+        for o in orders {
+            match o {
+                .Say(text) => p.news("meet-heard", if p.tamper is .Name { text.replace("Cleo", "Cleo ") } else { text })
+                .Unwrap { sealed, label } => todo.push(.Unwrapped(pages_unwrap(pages_key(), label, sealed)))
+                .Shown => p.guest_signals.push("shown")
+                .Agree => p.guest_signals.push("agree")
+                .End => p.guest_signals.push("end")
+                .Tell(.Parted { words, .. }) => p.parted = words.clone()
+                .Tell(.Compare(words)) => p.met.compared = std.text.join(words, " ")
+                _ => {}
+            }
+        }
+    }
+}
+
+fn pages(onion: bool, phone: bool, again: bool, tamper: Tamper = .None, held: bool = false) -> Pages {
+    let p = Pages { d: Dialogs {}, now: Moment { mono: 5, wall: 1_000_000 }, run: 0, guest: .None, tamper, fill: 0, met: Met { compared: "", shown: "", got: "", done: false, orders: 0 }, covered: "", held }
+    p.d.show(place_of(onion), p.now)
+    let link = ""
+    if phone { p.d.act("dialog-devices", "", p.now); p.d.act("dialog-pair-live", "", p.now) }
+    else if again { p.d.act("dialog-saved", "", p.now); p.d.act("dialog-invite-resend", "", p.now) }
+    else { p.d.act("dialog-invite", "", p.now); p.d.act("dialog-invite-friend", "", p.now) }
+    for ask in p.d.take_orders(Vec.filled<u8>(32, 77)) {
+        let .Also(o) = ask else { continue }
+        if o.act == "meet" { p.run = o.run }
+        if o.act == "matrix" { link = o.text.clone() }
+    }
+    if held {
+        // The link waits in the background, and the member's page is busy with something else on screen.
+        p.d.act(if phone { "dialog-pair-hide" } else { "dialog-friend-hide" }, "", p.now)
+        p.d.act("dialog-invite", "", p.now)
+        p.d.act("dialog-invite-name", "Dora", p.now)
+        p.d.act("dialog-invite-make", "", p.now)
+    }
+    let .Some(read) = GuestLink.read(link) else { return p }
+    let guest = GuestTalk.open(read, if again { "" } else { "Cleo" }, GuestClock { now: 0, wall: 0 }, Vec.filled<u8>(16, 3))
+    let _ = guest.start(false)
+    p.guest = .Some(guest)
+    p.news("meet-open")
+    p.member()
+    p.visitor(.Key(pages_key()))
+    p.visitor(if onion { .Up(true) } else { .Tick })
+    if onion { p.visitor(.Placed(1)); p.visitor(.Line { what: 1, line: 1, text: "" }) } else { p.visitor(.Open) }
+    p.member()
+    p.met.shown = if phone { if p.d.pairing.clone() is .Some(x) { x.digits } else { "" } } else if p.d.friend.clone() is .Some(f) { f.words.replace(" · ", " ") } else { "" }
+    p
+}
+priv fn Pages.approve(mut p: Pages) {
+    p.visitor(.Agree)
+    p.d.act(if p.d.page is .Devices { "dialog-pair-approve" } else { "dialog-friend-approve" }, "", p.now)
+    p.member()
+    // The page adds a new member, and the roster has them.
+    if p.d.friend.clone() is .Some(f) && f.part is .Saving {
+        let place = place_of(f.onion)
+        place.names.push("Cleo")
+        place.invites.push(3)
+        p.d.show(place, p.now)
+        p.d.tell(DialogNews { what: "added", run: f.run, slot: 3 }, p.now)
+        p.member()
+    }
+    p.met.done = if p.d.pairing.clone() is .Some(x) { x.part is .Done } else if p.d.friend.clone() is .Some(f) { f.part is .Delivered } else { false }
+}
+
+test "two real pages compare the same words, and the guest gets the invite only after the approval" {
+    for onion in [false, true] {
+        for again in [false, true] {
+            // Only a Tor community sends a saved invite again this way.
+            if again && !onion { continue }
+            let p = pages(onion, false, again)
+            assert p.met.compared.split(" ").len() == 3 && p.met.shown == p.met.compared && p.met.got.is_empty()
+            p.approve()
+            assert p.met.got == "arterial-pair-2.abc" && p.met.done
+            // A Standard community covers its address for this guest alone.
+            assert p.covered.is_empty() == onion
+        }
+    }
+}
+
+test "a phone shows the code that the desktop shows, and gets the profile only after the approval" {
+    for onion in [false, true] {
+        let p = pages(onion, true, false)
+        assert p.met.compared.split(" ").len() == 3 && p.met.shown == p.met.compared && p.met.got.is_empty()
+        p.approve()
+        assert p.met.got == "0909" && p.met.done
+    }
+}
+
+test "a name that somebody changed on the way ends the link before any words" {
+    let p = pages(false, false, false, .Name)
+    assert p.met.shown.is_empty() && p.met.got.is_empty()
+    assert p.d.friend.clone() is .Some(f) && f.part is .Over
+}
+
+test "an offline code opens with its key alone" {
+    let .Some((code, key)) = offline_code([1, 2, 3], Vec.filled<u8>(32, 5)) else { assert false; return }
+    assert code.starts_with("art-device-1.") && key.split(" ").len() == 8 && !code.contains(key.replace(" ", ""))
+    let .Some(bytes) = unbase(code["art-device-1.".len..].clone()) else { assert false; return }
+    let raw = (try std.enc.hex_decode_vec(key.replace(" ", ""))).ok() ?? []
+    let parts: Vec<str> = [std.enc.base64_str(bytes[0..12], .Standard), std.enc.base64_str(bytes[12..], .Standard)]
+    assert open_with(raw, "art-device-1.", parts) == .Some([1, 2, 3])
+    assert open_with(Vec.filled<u8>(16, 0), "art-device-1.", parts).is_none()
+}
+
+/// The member's side as rules: `sent` counts invites or profiles that left.
+@derive(Copy, Eq, Hash, Show)
+priv enum Post { Alone, Met, Wrapping, Proving, Asking, Covering, Joining, Joined, Reading, Sealing, Sent, Shut }
+@derive(Copy, Eq, Hash, Show)
+priv struct Guard { at: Post, seen: bool, sent: u64 }
+@derive(Copy, Eq, Show)
+priv enum Push { Shown, Open, Request, Garbage, Wrapped, Proof, Approve, Direct, Release, Goods, NoGoods, Receipt, Lost }
+@derive(Copy)
+priv struct GuardRules { phone: bool, onion: bool }
+impl verify.Named<Push> for GuardRules { fn action_name(_m: Self, a: Push) -> str { "$a" } }
+impl verify.Model<Guard, Push> for GuardRules {
+    fn init(_m: Self, mut out: Vec<Guard>) { out.push(Guard { at: .Alone, seen: false, sent: 0 }) }
+    fn actions(_m: Self, _s: Guard, mut out: Vec<Push>) {
+        for a in [Push.Shown, .Open, .Request, .Garbage, .Wrapped, .Proof, .Approve, .Direct, .Release, .Goods, .NoGoods, .Receipt, .Lost] { out.push(a) }
+    }
+    fn step(m: Self, s: Guard, a: Push) -> Option<Guard> {
+        let to: Post = match (s.at, a) {
+            (.Alone, .Open) => .Met
+            (.Met, .Request) => if m.phone { .Asking } else { .Wrapping }
+            (.Wrapping, .Wrapped) => .Proving
+            (.Proving, .Proof) => .Asking
+            (.Asking, .Shown) => if m.onion || s.seen { .Shut } else { .Asking }
+            (.Asking, .Approve) => if m.onion || !s.seen { .Shut } else if m.phone { .Covering } else { .Joining }
+            (.Covering, .Wrapped) => .Joining
+            (.Joining, .Direct) => .Joined
+            (.Joined, .Release) => .Reading
+            (.Asking, .Release) => if m.onion { .Reading } else { .Shut }
+            (.Reading, .Goods) => if m.phone { .Sealing } else { .Sent }
+            (.Sealing, .Wrapped) => .Sent
+            _ => .Shut
+        }
+        .Some(Guard { at: to, seen: s.at is .Asking && to is .Asking, sent: if to is .Sent { s.sent + 1 } else { s.sent } })
+    }
+}
+@derive(Copy, Eq, Show)
+priv enum GuardSlip { None, Forgives, NoApproval, Twice, AnyKey, Unseen }
+priv struct GuardDesk { phone: bool, onion: bool, slip: GuardSlip, t: HostTalk, sent: u64 }
+priv fn guard_talk(phone: bool, onion: bool) -> HostTalk { HostTalk.open(1, phone, onion, false, Vec.filled<u8>(32, 4)) }
+priv fn GuardDesk.request(g: GuardDesk) -> str { if g.phone { "${pages_key()}\n" } else { "${host_json(["Cleo", pages_key()])}\n" } }
+/// A line that the guest with the right secret would write.
+priv fn GuardDesk.sealed(g: GuardDesk, purpose: str, words: str) -> str {
+    let (iv, body) = seal_with(g.t.secret, "${g.t.context}$purpose", std.slice.to_vec(std.bytes.of_str(words)), Vec.filled<u8>(12, 1)) ?? ("", "")
+    "${host_json([iv, body])}\n"
+}
+impl verify.Sut<Guard, Push> for GuardDesk {
+    fn reset(mut g: Self) { g.t = guard_talk(g.phone, g.onion); g.sent = 0 }
+    fn apply(mut g: Self, a: Push) fails { verify.Refused } {
+        let input: HostInput = match a {
+            .Open => .Open
+            .Request => .Heard(g.request())
+            .Garbage => .Heard("{}\n")
+            .Wrapped => .Wrapped("c2VhbGVk")
+            .Proof => .Heard(g.sealed("proof", "ready"))
+            .Shown => .Shown
+            .Approve => .Approve
+            .Direct => .Direct
+            .Release => .Release
+            .Goods => .Goods("Z29vZHM=")
+            .NoGoods => .Goods("")
+            .Receipt => .Heard(if g.slip is .AnyKey && g.t.at is .Greeting { g.request() } else if g.phone { "received\n" } else { g.sealed("ack", "received") })
+            .Lost => .Lost
+        }
+        if g.slip is .Unseen && a is .Approve && g.t.at is .Comparing { g.t.seen = true }
+        let before = g.t.clone()
+        let was = before.at
+        if g.slip is .NoApproval && a is .Release && g.t.at is .Comparing { g.t.at = .Linked }
+        let orders = g.t.step(input, Vec.filled<u8>(32, 6))
+        let fetched = orders.any({ o => o is .Fetch })
+        // An attempt that failed must stay failed.
+        if g.slip is .Forgives && orders == [.Fail] && !(was is .Over) { g.t = before.clone() }
+        if g.slip is .Twice && orders == [.Received] { g.t = before }
+        if !fetched && g.t.at is .Sent && !(was is .Sent) && orders.any({ o => o is .Say(_) }) { g.sent += 1 }
+    }
+    fn observe(g: Self) -> Guard {
+        Guard { sent: g.sent, seen: g.t.seen && g.t.at is .Comparing, at: match g.t.at {
+            .Waiting => .Alone, .Greeting => .Met, .Wrapping => .Wrapping, .Proving => .Proving, .Comparing => .Asking, .Covering => .Covering
+            .Linking => .Joining, .Linked => .Joined, .Fetching => .Reading, .Sealing => .Sealing, .Sent => .Sent, .Over => .Shut
+        } }
+    }
+}
+priv fn guard_proof(phone: bool, onion: bool, slip: GuardSlip) -> verify.Proof<Push> needs { std.test.Asserts } {
+    let spec = verify.spec<GuardRules, Guard, Push>(GuardRules { phone, onion })
+    let space = spec.explore(.{ name: "host talk", deadlock: false })
+    let g = GuardDesk { phone, onion, slip, t: guard_talk(phone, onion), sent: 0 }
+    spec.try_conform(space, mut g, .{ name: "host talk" })
+}
+
+test "a membership leaves once, after the proof, the approval and in Standard the direct connection" {
+    for phone in [false, true] { for onion in [false, true] { guard_proof(phone, onion, .None).assert_proved() } }
+}
+
+test "the host model notices a page that takes any text for a phone's key" {
+    verify.breaks("AnyKey", guard_proof(true, false, .AnyKey), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "the host model notices a page that forgives, releases without approval, takes an approval of what nobody saw or listens after the receipt" {
+    for slip in [GuardSlip.Forgives, .NoApproval, .Twice, .Unseen] { verify.breaks("$slip", guard_proof(false, false, slip), .{ kind: .Some(.ConformDrift) }).assert_caught() }
+}

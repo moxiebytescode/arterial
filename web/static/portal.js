@@ -229,7 +229,7 @@ function showInvite(index) {
   $("manual").open = false;
   stopFrames();
   $("guestLink").value = $("guestKey").value = "";
-  $("hostAuto").hidden = !introductionBroker || front.tor;
+  $("hostAuto").hidden = !introduction().by || front.tor;
   $("dialStatus").textContent = "";
   $("dialGuest").onclick = () => front.dial(index,true);
   $("inviteName").textContent = "Invite " + auth.names[index-1];
@@ -256,7 +256,7 @@ function manageInvites() {
     stopFrames();
     $("share").hidden = page !== 2;
     $("addGuest").hidden = page !== 1;
-    $("friendOption").hidden = !auth.manages || !auth.space || (!front.tor && !introductionBroker) || !!sendingDevice;
+    $("friendOption").hidden = !auth.manages || !auth.space || (!front.tor && !introduction().by) || !!sendingDevice;
     $("friendInvite").textContent = friend ? "Resume friend invite" : "Invite a friend";
     $("friendRoute").textContent = friendRoute(front.tor);
     $("inviteTitle").textContent = page === 2 ? "Invite ready" : "Invite someone";
@@ -396,7 +396,7 @@ function manageCommunities() {
 
 // Opens every community of the profile. The first one is on screen.
 function openProfile(ats, action) {
-  switcher = call("app_switcher",firstView,!!releaseSite);
+  switcher = call("app_switcher",firstView,!!releaseSite,drawsScenes,releaseSite?.url === "github",!!releaseSite?.desktopKey);
   if (!switcher) return stop("Conversations unavailable","The part of this page that shows conversations could not start. Reopen a verified copy.");
   const opened = ats.map(connect), [first] = opened;
   $("pass").value = "";
@@ -431,6 +431,7 @@ function openProfile(ats, action) {
     for (const home of homes.values()) home.close();
     stopped = true;
     clearBanners();
+    endGuests();
     document.body.replaceChildren();
     await Promise.all([durable,Promise.allSettled(Array.from(preparing.keys(),eraseParts))]);
     location.reload();
@@ -722,7 +723,7 @@ function inspectInvite(link = false) {
     return;
   }
   const {community,name,volunteer:hosting,onion} = JSON.parse(decoded(24));
-  $("joinAuto").hidden = !introductionBroker || hosting || onion || !value.startsWith("arterial-rooms-1.");
+  $("joinAuto").hidden = !introduction().by || hosting || onion || !value.startsWith("arterial-rooms-1.");
   $("joinCommunity").textContent = community;
   $("joinRole").textContent = deviceTicket ? "Linking as " : hosting ? "Volunteer mailbox" : "Joining as ";
   $("joinName").textContent = name;
@@ -754,7 +755,7 @@ let generated = false;
 function desktop() {
   $("status").textContent = "";
   $("people").append($("gate"));
-  for (const name of ["Chat","Directory","Files","Settings"]) {
+  for (const name of ["Chat","Directory","Files","Apps","Settings"]) {
     const el = document.createElement("button");
     el.disabled = true;
     el.title = "Open a community to use " + name;
@@ -874,30 +875,36 @@ function desktop() {
   };
   return mode;
 }
+// Gives the fragment. A live link is offered by the caller, since Blood has to run first.
 function readGuestLink() {
   const hash = location.hash;
-  if (hash !== "#join" && !hash.startsWith("#join=") && !hash.startsWith("#friend=") && !hash.startsWith("#live=")) return false;
+  if (hash !== "#join" && !hash.startsWith("#join=") && !hash.startsWith("#friend=") && !hash.startsWith("#live=")) return "";
   history.replaceState(null, "", location.href.split("#")[0]);
-  if (!$("gate")) return false;
-  offerLive(hash);
+  if (!$("gate")) return "";
   endFriend();
   $("ticket").value = hash.startsWith("#friend=") ? hash : inviteFromHash(hash);
+  return hash;
+}
+// Loads the cryptography, Blood and the conversation view. True if they run.
+async function startBlood() {
+  loading("Opening Arterial", "Starting encryption…");
+  try { await loadProvider(); }
+  catch (error) {
+    console.error(error);
+    stop("Encryption unavailable","The embedded cryptography could not start. Reopen a verified copy in a recent browser.");
+    return false;
+  }
+  loading("Opening Arterial", "Starting the workspace…");
+  wasm = (await WebAssembly.instantiate(await embeddedModule("binary"), {env})).exports;
+  wasm.__wasm_call_ctors?.();
+  firstView = await startView(await embeddedModule("view"));
   return true;
 }
 async function boot() {
   const joining = readGuestLink();
   const mode = desktop();
   $("gate").inert = true;
-  loading("Opening Arterial", "Starting encryption…");
-  try { await loadProvider(); }
-  catch (error) {
-    console.error(error);
-    return stop("Encryption unavailable","The embedded cryptography could not start. Reopen a verified copy in a recent browser.");
-  }
-  loading("Opening Arterial", "Starting the workspace…");
-  wasm = (await WebAssembly.instantiate(await embeddedModule("binary"), {env})).exports;
-  wasm.__wasm_call_ctors?.();
-  firstView = await startView(await embeddedModule("view"));
+  if (!await startBlood()) return;
   loading("Opening Arterial", "Checking saved profiles…");
   await openDatabase().catch(() => {});
   const [passwords, keys, available] = await Promise.all([
@@ -910,14 +917,21 @@ async function boot() {
   $("keySupport").hidden = available;
   $("standardOnly").hidden = !!torNetwork;
   $("routes").hidden = !torNetwork;
+  for (const {id,text} of introduction().places ?? []) $(id).textContent = text;
+  if (joining) offerLive(joining);
   call("app_tor",utf8.encode(torNetwork));
   $("torNote").textContent = decoded(15);
   $("gate").dataset.preferKey = keys && !passwords && available ? "yes" : "no";
-  call("app_landing", Number(joining), Number(known));
+  call("app_landing", Number(!!joining), Number(known));
   $("status").textContent = known ? "Profile locked" : "";
   mode(decoded(15));
   // A guest link selects Join once. Locking this tab must return to Unlock.
-  addEventListener("hashchange", () => { if (readGuestLink()) mode("join"); });
+  addEventListener("hashchange", () => {
+    const link = readGuestLink();
+    if (!link) return;
+    offerLive(link);
+    mode("join");
+  });
   loading();
   $("gate").inert = false;
   for (const id of ["create","accept","resume","volunteer"]) $(id).onclick = () => enter(id);

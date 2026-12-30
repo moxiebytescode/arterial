@@ -1,0 +1,127 @@
+/// Opens rows of the drawer over the real Chat and Files, and says by name what the keyboard is on afterwards. The names
+/// are what somebody would expect to come next.
+namespace arterial.native
+
+priv fn first_of(scene: ui.Scene<Msg>, ids: Vec<ui.Id>) -> str {
+    for want in ids {
+        for id in scene.slab.v.decl.id {
+            if id == want && scene.a11y.node(id) is .Some(n) && n.role is .Button | .TextField { return scene.a11y.speak(id).split("\n")[0].split(", ")[0].clone() }
+        }
+    }
+    "nowhere"
+}
+/// Opens the row about `about`. `late` asks with the conversation that was open before.
+priv fn opened(mut g: Glass, about: str, late: bool = false) -> str {
+    let .Some(topic) = alert_topic(g.p.s, about) else { return "no row" }
+    let before = g.p.t.clone()
+    g.p.press("alert-open", about)
+    g.look()
+    first_of(g.ui.win, alert_focus(g.p.s, if late { before } else { g.p.t }, topic, chat_pane(g.ui.win, "pane"), ui.Id.root()))
+}
+
+/// Grace offers a file and asks something in #general, and writes to Ada alone.
+priv fn full_of_news() -> ChatPage fails { arterial.port.Unavailable, std.Malformed } {
+    let p = ChatPage.open()?
+    p.arrive("Grace", card("Grace").id, .Received, "Hello", .None)
+    p.arrive("Grace", place("general"), .Received, "", attached("plan.pdf", true))
+    p.arrive("Grace", place("general"), .Received, "", .None)
+    if std.mem.replace(mut p.s.client, .None) is .Some(c) {
+        c.acts.insert(c.items[2].key, .Poll(arterial.Poll { id: place("poll"), question: "Row on Sunday?", answers: ["Yes", "No"] }))
+        p.s.client = .Some(c)
+    }
+    p
+}
+
+test "a notification leads the keyboard to the message field, the first answer or the first button" {
+    let first = full_of_news()?
+    let .Some(c) = first.s.client else { assert false; return }
+    let rows = first.s.alerts(c)
+    assert rows.len() == 3
+    for (w, h) in [(300.0f32, 480.0f32), (900.0, 640.0)] {
+        for a in rows {
+            let g = Glass.open(first, w, h)
+            let name = opened(mut g, a.topic.id())
+            let right = match a.title { "Poll" => name.contains("Yes"), "File offer" => name.contains("Accept") && name.contains("plan.pdf"), _ => name == "Message to Grace" }
+            if !right { std.test.fail_msg("$w, ${a.title}: $name") }
+        }
+    }
+    // Asked too early, it does not find the poll.
+    let g = Glass.open(first, 900.0, 640.0)
+    let .Some(poll) = rows.find({ a => a.title == "Poll" }) else { assert false; return }
+    assert opened(mut g, poll.topic.id(), true) == "Message to # general"
+    assert opened(mut g, "nothing") == "no row"
+}
+
+test "a notification of a download leads to what can be done with the file, and else to the way back" {
+    for w in [400.0f32, 1000.0] {
+        let .Some(g) = FilesGlass.open("Ada", ["Ada", "Grace"], .Files, w, 900.0) else { assert false; return }
+        g.act("files-dir", "my")
+        g.bring_in("draft.txt", b"hello")
+        assert g.press("draft.txt")
+        let about = arterial.web.Topic.File(arterial.ItemKey { from_id: person_card("Grace").id, id: person_key("x").to_id() })
+        let ids = alert_focus(g.shell, Talk.new(), about, ui.Id.root(), ui.Id.root())
+        let name = first_of(g.scene, ids)
+        if name != "Share in Chat" { std.test.fail_msg("$w: $name") }
+        // Without anything to do there is still the button that closes it.
+        assert first_of(g.scene, [ids[ids.len() - 1]]) == "Close details"
+    }
+}
+
+/// A banner can put away an ordinary dialog. Waiting can continue only in
+/// the same community. A save or a comparison must finish first.
+@derive(Copy, Eq, Hash, Show)
+priv enum BannerWork { Reading, Adding, Saving, Editing, Pairing, Comparing, Inviting, Sending }
+
+@derive(Copy, Eq, Show)
+priv struct BannerCase { work: BannerWork, switch: bool }
+@derive(Copy)
+priv struct BannerRule {}
+impl verify.Named<BannerCase> for BannerRule { fn action_name(_m: Self, a: BannerCase) -> str { "$a" } }
+impl verify.Model<bool, BannerCase> for BannerRule {
+    fn init(_m: Self, mut out: Vec<bool>) { out.push(false) }
+    fn actions(_m: Self, _s: bool, mut out: Vec<BannerCase>) {
+        for work in [BannerWork.Reading, .Adding, .Saving, .Editing, .Pairing, .Comparing, .Inviting, .Sending] {
+            for switch in [false, true] { out.push(BannerCase { work, switch }) }
+        }
+    }
+    fn step(_m: Self, _s: bool, a: BannerCase) -> Option<bool> {
+        .Some(match a.work {
+            .Reading | .Adding => true
+            .Pairing | .Inviting => !a.switch
+            .Saving | .Editing | .Comparing | .Sending => false
+        })
+    }
+}
+
+priv struct BannerCheck { allowed: bool = false, broken: bool = false }
+impl verify.Sut<bool, BannerCase> for BannerCheck {
+    fn reset(mut t: Self) { t.allowed = false }
+    fn apply(mut t: Self, a: BannerCase) fails { verify.Refused } {
+        let d = Dialogs.new()
+        let chat = Talk.new()
+        match a.work {
+            .Reading => {}
+            .Adding | .Saving => { d.page = .Add; d.adding.busy = a.work is .Saving }
+            .Editing => chat.busy = true
+            .Pairing | .Comparing => {
+                d.page = .Devices
+                d.pairing = .Some(Pairing { run: 1, onion: false, since: Moment {}, part: if a.work is .Pairing { .Waiting } else { .Comparing } })
+            }
+            .Inviting | .Sending => {
+                d.page = .Friend
+                d.friend = .Some(FriendInvite { run: 1, onion: false, since: Moment {}, existing: 0, part: if a.work is .Inviting { .Waiting } else { .Sending } })
+            }
+        }
+        t.allowed = banner_ready(d, chat, a.switch && !t.broken)
+    }
+    fn observe(t: Self) -> bool { t.allowed }
+}
+
+test "a browser notification cannot interrupt a save or cancel a pending link" {
+    let spec = verify.spec<BannerRule, bool, BannerCase>(BannerRule {})
+    let space = spec.explore(.{ name: "browser notification" })
+    let t = BannerCheck {}
+    spec.try_conform(space, mut t, .{ name: "dialog guards" }).assert_proved()
+    t.broken = true
+    verify.breaks("changing community cancels a link", spec.try_conform(space, mut t, .{ name: "lost link" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}

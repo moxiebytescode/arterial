@@ -1,0 +1,90 @@
+/// Where the keyboard is on the desktop. A window comes forward when the keyboard goes into it, and when something opens
+/// or closes, the keyboard goes where the page before sent it.
+namespace arterial.native
+
+/// Where the keyboard has to go once that is drawn.
+@derive(Copy, Eq, Show)
+priv enum DeskGoal { Window(arterial.web.Program), Dock(arterial.web.Program), Over, Back }
+
+/// What `follow` saw the last time. `back` had the keyboard before something was laid over the windows.
+struct DeskEye { seat: u64 = 0, front: Option<arterial.web.Program> = .None, over: Over = .Nothing, focus: ui.Id = ui.Id.none(), back: ui.Id = ui.Id.none(), goal: Option<DeskGoal> = .None, tries: u64 = 0 }
+
+/// `front` is to be routed as a message, and `focus` gets the keyboard.
+pub struct DeskMove { pub front: Option<Msg> = .None, pub focus: Option<ui.Id> = .None }
+
+/// How many frames a goal may take to be drawn.
+priv const DESK_PATIENCE: u64 = 4
+
+priv fn desk_part(under: ui.Id, part: str) -> ui.Id { under.child("desktop").child(part).child("box") }
+priv fn desk_window_id(under: ui.Id, app: arterial.web.Program) -> ui.Id { desk_part(under, "stage").child("window-${app.label()}") }
+priv fn desk_bar_id(under: ui.Id, key: str) -> ui.Id { desk_part(under, "bar").child("parts").child(key).child("action") }
+
+/// Whether a control lies in a part of the last frame.
+priv fn desk_within(scene: ui.Scene<Msg>, id: ui.Id, part: ui.Id) -> bool {
+    let tree = scene.slab.v.decl
+    let (.Some(from), .Some(goal)) = (tree.find(id), tree.find(part)) else { return false }
+    let at = from
+    while at != ui.NO_NODE { if at == goal { return true }; at = tree.parent[at.to_u64()] }
+    false
+}
+priv fn desk_there(scene: ui.Scene<Msg>, id: ui.Id) -> bool { !id.is_none() && scene.slab.v.decl.find(id).is_some() }
+/// The first control of a part that Tab goes to. What catches the presses of a window is none.
+priv fn desk_first_in(scene: ui.Scene<Msg>, part: ui.Id) -> Option<ui.Id> {
+    let shield = part.child("frame").child("shield")
+    for t in scene.routing.displayed.tabs { let id = ui.Id { bits: t.owner.key }; if id != shield && desk_within(scene, id, part) { return .Some(id) } }
+    .None
+}
+
+/// After each step, when its messages have run. `under` is the box that `desktop` and `desktop_over` were drawn in.
+pub fn Desktop.follow(mut d: Desktop, s: arterial.web.Shell, scene: ui.Scene<Msg>, under: ui.Id) -> DeskMove {
+    let out = DeskMove {}
+    let (front, focus) = (s.front.program(), scene.focused())
+    let was = d.eye.clone()
+    d.eye = DeskEye { seat: d.seat, front, over: d.over.clone(), focus, back: was.back, goal: was.goal, tries: was.tries }
+    if focus != was.focus && scene.focus_visible() {
+        for c in d.spans { if desk_part(under, "communities").child("whole").child("view").child("list").child("community-${c.id}").child("action") == focus { d.reveal(c.id) } }
+        if d.held.is_none() { for p in s.screen.placed(front) {
+            if front != .Some(p.app) && desk_within(scene, focus, desk_window_id(under, p.app)) { out.front = d.front_first(s, p.app) }
+        } }
+    }
+    let goal: Option<DeskGoal> = .None
+    if d.over != was.over {
+        if d.over is .Nothing { goal = .Some(.Back) }
+        else {
+            if was.over is .Nothing { d.eye.back = focus }
+            // The menu lies right after its button, so the keyboard stays there.
+            if !(d.over is .Menu) { goal = .Some(.Over) }
+        }
+    }
+    if was.seat == d.seat && front != was.front {
+        if front is .Some(app) { if !desk_within(scene, focus, desk_window_id(under, app)) { goal = .Some(.Window(app)) } }
+        else if was.front is .Some(app) { goal = .Some(.Dock(app)) }
+    }
+    if goal.is_some() { d.eye.goal = goal; d.eye.tries = 0 }
+    let .Some(now) = d.eye.goal else { return out }
+    // Help keeps the keyboard from what lies behind it, also in the last picture that has it.
+    if d.over is .Nothing && desk_there(scene, under.child("over")) { return out }
+    d.eye.tries += 1
+    let found: Option<ui.Id> = match now {
+        .Window(app) => {
+            let w = desk_window_id(under, app)
+            let title = w.child("frame").child("title").child("handle").child("action")
+            // A phone has no title bar to hold.
+            if desk_there(scene, title) { .Some(title) } else { desk_first_in(scene, w) }
+        }
+        .Dock(app) => {
+            // The heart in the bar opens Pulse.
+            let id = if app is .Pulse { desk_bar_id(under, "connection") } else { desk_part(under, "dock").child("launchers").child("nav-${app.label()}").child("action") }
+            if desk_there(scene, id) { .Some(id) } else { .None }
+        }
+        .Over => desk_first_in(scene, under.child("over").child("place"))
+        .Back => {
+            let id = if desk_there(scene, was.back) && !desk_within(scene, was.back, under.child("over")) { was.back }
+                else { desk_bar_id(under, match was.over { .Alerts => "bell", .Tor => "tor", .Help(_) => "help", _ => "me" }) }
+            if desk_there(scene, id) { .Some(id) } else { .None }
+        }
+    }
+    if found.is_some() || d.eye.tries >= DESK_PATIENCE { d.eye.goal = .None }
+    out.focus = found
+    out
+}

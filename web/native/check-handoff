@@ -1,0 +1,50 @@
+#!/bin/sh
+# Whether a page may be handed out as a preview: it draws on the canvas, has exactly the Tor network of CONF, so that
+# Create offers Standard and Tor, and asks no online broker. Uses build/embed and Node without rebuilding the page.
+#   web/native/check-handoff [--built] PAGE CONF [public] [updates github|https://moxiebytescode.github.io/arterial/updates/ VIEW.pub.pem desktop DESKTOP.pub.pem]
+# --built also compares each part with the current build in this checkout.
+set -eu
+built=
+if [ "${1:-}" = --built ]; then built=yes; shift; fi
+page=$1 network=$2
+shift 2
+word=
+if [ "${1:-}" = public ]; then word=public; shift; fi
+root=$(cd "$(dirname "$0")/../.." && pwd)
+fail() { echo "check-handoff: $1" >&2; exit 1; }
+connect=$("$root/build/embed" network "$network" $word)
+grep -q '^const drawsScenes = true;$' "$page" && grep -q 'id="surface"' "$page" || fail "this is not the native page"
+[ "$(grep '^const introductionBroker = ' "$page")" = 'const introductionBroker = "";' ] || fail "the page knows an online broker"
+[ "$(grep -c '^<script type="application/octet-stream" id="tor">.' "$page")" = 1 ] || fail "the page has no Tor client, so it offers only Standard"
+inside=$(sed -n 's/^<script type="application\/octet-stream" id="network">\(.*\)<\/script>$/\1/p' "$page")
+[ -n "$inside" ] || fail "the page has no network, so it offers only Standard"
+[ "$inside" = "$(base64 <"$network" | tr -d '\n')" ] || fail "the page has another network"
+"$root/web/native/check-drawing" "$page" 2>/dev/null || fail "the page may draw with WebGPU without testing layers"
+site=null
+also=
+if [ "$#" -gt 0 ]; then
+  [ "$#" = 5 ] && [ "$1" = updates ] && { [ "$2" = github ] || [ "$2" = https://moxiebytescode.github.io/arterial/updates/ ]; } && [ "$4" = desktop ] ||
+    fail "expected updates github|https://moxiebytescode.github.io/arterial/updates/ VIEW.pub.pem desktop DESKTOP.pub.pem"
+  view=$("$root/build/embed" site "$2" "$3")
+  desktop=$("$root/build/embed" site "$2" "$5")
+  [ "$view" != "$desktop" ] || fail "use separate desktop and conversation keys"
+  site=$(printf '{url:"%s",key:"%s",desktopKey:"%s"}' "$2" "${view#* }" "${desktop#* }")
+  if [ "$2" = github ]; then
+    connect="$connect https://api.github.com/repos/moxiebytescode/arterial/releases/ https://raw.githubusercontent.com/moxiebytescode/arterial/refs/tags/"
+  else
+    connect="$connect $2"
+  fi
+  also="default-src 'none'; img-src data: blob:; media-src blob:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; "
+fi
+[ "$(grep '^const releaseSite = ' "$page")" = "const releaseSite = $site;" ] || fail "unexpected update site or keys"
+# Recompute the script hash even if the build inputs are no longer here.
+node - "$page" "$also" "$connect" <<'JS' || fail "the page may connect somewhere else or run another script"
+const html = require("node:fs").readFileSync(process.argv[2],"utf8");
+const parts = html.split('<script type="module">'), end = "</script></body></html>\n";
+if (parts.length !== 2 || !html.endsWith(end)) process.exit(1);
+const hash = require("node:crypto").createHash("sha256").update(parts[1].slice(0,-end.length)).digest("base64");
+const policy = `<meta http-equiv="Content-Security-Policy" content="${process.argv[3]}script-src 'sha256-${hash}' 'wasm-unsafe-eval'; connect-src ${process.argv[4]}; worker-src blob:; base-uri 'none'">`;
+if (!html.includes(policy) || html.split('http-equiv="Content-Security-Policy"').length !== 2) process.exit(1);
+JS
+if [ -n "$built" ]; then "$root/web/native/check-build" "$page" "$connect" "$network"; fi
+echo "ok: Standard and Tor, ${word:-test} network, no online broker"

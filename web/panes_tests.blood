@@ -1,0 +1,181 @@
+/// The facts that the page and the native desktop both draw: the one notice on screen, and the counts in Pulse. The
+/// models know what a member should read and nothing about how it is worked out.
+namespace arterial.web
+
+/// What is waiting to be read. `said` and `caught` can come together, when a device returns while something is said.
+@derive(Copy, Eq, Hash, Show)
+struct Board { gone: bool = false, lost: bool = false, said: bool = false, caught: bool = false, seen: Reads = .Nothing }
+
+@derive(Copy, Eq, Hash, Show)
+enum Reads { Nothing, Gone, Lost, Said, Caught }
+
+@derive(Copy, Eq, Hash, Show)
+enum Pin { Ends, Loses, Says, Returns, Dismiss }
+
+/// The end of a membership outranks everything and stays. Each other notice waits its turn, and goes only when it was
+/// on screen and somebody dismissed it.
+fn posted(b: Board, a: Pin) -> Board {
+    let n = b
+    match a {
+        .Ends => n.gone = true
+        .Loses => n.lost = true
+        .Says => n.said = true
+        .Returns => n.caught = true
+        .Dismiss => match b.seen { .Nothing | .Gone => {}, .Lost => n.lost = false, .Said => n.said = false, .Caught => n.caught = false }
+    }
+    n.seen = if n.gone { .Gone } else if n.lost { .Lost } else if n.said { .Said } else if n.caught { .Caught } else { .Nothing }
+    n
+}
+
+@derive(Copy)
+struct Posting {}
+impl verify.Named<Pin> for Posting { fn action_name(_m: Self, a: Pin) -> str { "$a" } }
+impl verify.Model<Board, Pin> for Posting {
+    fn init(_m: Self, mut out: Vec<Board>) { out.push(Board {}) }
+    fn actions(_m: Self, _s: Board, mut out: Vec<Pin>) { for a in [Pin.Ends, .Loses, .Says, .Returns, .Dismiss] { out.push(a) } }
+    fn step(_m: Self, s: Board, a: Pin) -> Option<Board> { .Some(posted(s, a)) }
+}
+
+struct BoardCheck { bench: Bench, shell: Shell, slip: str = "" }
+
+fn BoardCheck.catch_up(mut t: BoardCheck, on: Option<arterial.CatchUp>) {
+    if std.mem.replace(mut t.shell.client, .None) is .Some(c) { c.catch_up = on; t.shell.client = .Some(c) }
+}
+
+impl verify.Sut<Board, Pin> for BoardCheck {
+    fn reset(mut t: Self) {
+        t.bench = Bench.new()
+        if (try t.bench.joined("Grace")).ok() is .Some(s) { t.shell = s } else { assert false }
+        t.shell.notice = ""
+    }
+    fn apply(mut t: Self, a: Pin) fails { verify.Refused } {
+        match a {
+            .Ends => t.shell.gone = "You are out."
+            .Loses => t.shell.lost = ["An invite did not count."]
+            .Says => t.shell.notice = "Saved."
+            .Returns => t.catch_up(.Some(.Late))
+            .Dismiss => {
+                // The buttons of the notice. Only the page can say that the list was read.
+                let on = t.shell.bulletin()
+                if t.slip == "one press clears all" { t.shell.lost = []; t.shell.notice = ""; t.catch_up(.None); return }
+                match on {
+                    .Lost(_) => t.shell.lost = []
+                    .Said(_) => { let _ = (try t.bench.send(mut t.shell, act("dismiss", ""))).ok() }
+                    .CaughtUp { .. } => { let _ = (try t.bench.send(mut t.shell, act("caught-up", ""))).ok() }
+                    .Nothing | .Gone(_) => {}
+                }
+            }
+        }
+    }
+    fn observe(t: Self) -> Board {
+        let html = t.shell.render(.Notice)
+        let (seen, mark) = match t.shell.bulletin() {
+            .Nothing => (Reads.Nothing, "")
+            .Gone(why) => { assert why == "You are out."; (Reads.Gone, "gone") }
+            .Lost(lines) => { assert lines == ["An invite did not count."]; (Reads.Lost, "lost") }
+            .Said(words) => { assert words == "Saved."; (Reads.Said, "notice") }
+            .CaughtUp { words, devices } => { assert words.contains("a week or more") && devices == 1; (Reads.Caught, "catch-up") }
+        }
+        // The page shows that notice and no other.
+        assert html.split("data-testid=").len() - 1 == (if mark == "" { 0u64 } else { 1 }) && html.contains(mark)
+        Board {
+            gone: !t.shell.gone.is_empty(), lost: !t.shell.lost.is_empty(), said: !t.shell.notice.is_empty()
+            caught: if t.shell.client is .Some(c) { c.catch_up is .Some(_) } else { false }, seen
+        }
+    }
+}
+
+test "one notice shows at a time, the weightiest first, and a press clears only the one that was read" {
+    let spec = verify.spec<Posting, Board, Pin>(Posting {})
+    let space = spec.explore(.{ name: "notice board", deadlock: true })
+    let b = Bench.new()
+    let t = BoardCheck { bench: b, shell: b.joined("Grace")? }
+    spec.try_conform(space, mut t, .{ name: "bulletin" }).assert_proved()
+    t.slip = "one press clears all"
+    verify.breaks(t.slip, spec.try_conform(space, mut t, .{ name: "bulletin" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+@derive(Copy, Eq, Hash, Show)
+enum Follow { All, Grace, Lab }
+
+/// How far each message got: at most one of each kind in a conversation. A vote is never a message.
+@derive(Copy, Eq, Hash, Show)
+struct Mail { grace: [bool; 4] = [false; 4], lab: [bool; 4] = [false; 4], vote: bool = false, on: Follow = .All }
+
+@derive(Copy, Eq, Hash, Show)
+enum MailAct { Grace(u64), Lab(u64), Vote, Follow(Follow), Directory }
+
+@derive(Copy)
+struct Mailing {}
+impl verify.Named<MailAct> for Mailing { fn action_name(_m: Self, a: MailAct) -> str { "$a" } }
+impl verify.Model<Mail, MailAct> for Mailing {
+    fn init(_m: Self, mut out: Vec<Mail>) { out.push(Mail {}) }
+    fn actions(_m: Self, s: Mail, mut out: Vec<MailAct>) {
+        for i in 0..4u64 { if !s.grace[i] { out.push(.Grace(i)) }; if !s.lab[i] { out.push(.Lab(i)) } }
+        if !s.vote { out.push(.Vote) }
+        for f in [Follow.Grace, .Lab] { if s.on != f { out.push(.Follow(f)) } }
+        if !(s.on is .All) { out.push(.Directory) }
+    }
+    fn step(_m: Self, s: Mail, a: MailAct) -> Option<Mail> {
+        let n = s
+        match a { .Grace(i) => n.grace[i] = true, .Lab(i) => n.lab[i] = true, .Vote => n.vote = true, .Follow(f) => n.on = f, .Directory => n.on = .All }
+        .Some(n)
+    }
+}
+
+/// What the four numbers should be, from the model alone.
+fn Mail.counts(m: Mail) -> [u64; 4] {
+    let out: [u64; 4] = [0; 4]
+    for i in 0..4u64 {
+        if m.grace[i] && !(m.on is .Lab) { out[i] += 1 }
+        if m.lab[i] && !(m.on is .Grace) { out[i] += 1 }
+    }
+    out
+}
+
+fn mail_item(peer: arterial.Id, order: u64, state: arterial.ItemState) -> arterial.Item {
+    let key = arterial.ItemKey { from_id: card("Grace").id, id: secret("mail $order").to_id() }
+    arterial.Item { key, peer, order, at_ms: 0, text: "x", file: .None, state }
+}
+
+test "Pulse counts each message of the conversation it follows once, by how far it got, and no votes" {
+    let space = verify.spec<Mailing, Mail, MailAct>(Mailing {}).explore(.{ name: "pulse counts", deadlock: false })
+    let b = Bench.new()
+    let s = b.joined("Grace")?
+    b.enter(mut s, "lab")
+    let .Some(joined) = std.mem.replace(mut s.client, .None) else { assert false; return }
+    let blank = joined.items.clone()
+    let states: [arterial.ItemState; 4] = [.Received, .Sent, .Queued, .Broken]
+    let (direct, lab) = (card("Grace").id, secret("lab").to_id())
+    let wrong: u64 = 0
+    let n: u64 = 0
+    for at in 0..space.states_len() {
+        let .Some(m) = space.get_cloned(at) else { assert false; return }
+        let c = joined.clone()
+        c.items = blank.clone()
+        c.acts = Map.new()
+        for i in 0..4u64 {
+            if m.grace[i] { c.items.push(mail_item(direct, i, states[i])) }
+            if m.lab[i] { c.items.push(mail_item(lab, 4 + i, states[i])) }
+        }
+        if m.vote {
+            let v = mail_item(lab, 9, .Received)
+            c.acts.insert(v.key, .Vote(arterial.Vote { author: direct, poll: lab, choice: 0, turn: 1 }))
+            c.items.push(v)
+        }
+        s.app = if m.on is .All { .Directory } else { .Chat }
+        s.peer = .Some(if m.on is .Lab { lab } else { direct })
+        let f = s.pulse_facts(c)
+        let want = m.counts()
+        assert [f.tally.received, f.tally.sent, f.tally.queued, f.tally.failed] == want
+        assert f.title == (match m.on { .All => .None, .Grace => .Some("Grace"), .Lab => .Some("# lab") })
+        let count = want[0] + want[1] + want[2] + want[3]
+        let failed = if want[3] == 0 { "" } else { " · ${want[3]} failed" }
+        assert f.summary() == "Online · $count ${if count == 1 { "message" } else { "messages" }} · ${want[2]} queued$failed"
+        // A count that forgot which conversation it follows would be caught here.
+        s.app = .Directory
+        if s.pulse_facts(c).tally != f.tally { wrong += 1 }
+        n += 1
+    }
+    assert n > 1000 && wrong > 0
+}

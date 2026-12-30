@@ -1,0 +1,164 @@
+/// A page with a list and a question, as a screen reader gets it. The model knows rows and answers. It knows no nodes,
+/// marks or rectangles.
+namespace arterial.native.input
+
+const THINGS: u64 = 3
+
+/// The rows from `from` on are drawn, two at most, of `rows` in all. `near` is the answer, once there is one.
+@derive(Copy, Eq, Hash, Show)
+struct Shelf { rows: u64, from: u64, near: Option<bool>, dialog: bool }
+@derive(Copy, Eq, Show)
+enum Deed { More, Fewer, Down, Up, Near, Far, Dialog }
+
+/// What is read, in order: `(text or button)`, `<answer>`, with a star at the chosen one, and `^` for a dialog.
+fn told_shelf(s: Shelf) -> str {
+    if s.dialog { return "^(Leave?)^list Who[^1/1:^(Yes);]" }
+    let out = "(Things)"
+    if s.from < s.rows {
+        out.push("list Things[")
+        for n in s.from..std.num.min<u64>(s.rows, s.from + 2) { out.push("${n + 1}/${s.rows}:(Row $n)(Drop $n);") }
+        out.push("]")
+    } else { out.push("(Nothing)") }
+    out.push("choice How far{<Near${if s.near == .Some(true) { "*" } else { "" }}><Far${if s.near == .Some(false) { "*" } else { "" }}>}(End)")
+    out
+}
+
+@derive(Copy)
+struct Shelving {}
+impl verify.Named<Deed> for Shelving { fn action_name(_m: Self, a: Deed) -> str { "$a" } }
+impl verify.Model<Shelf, Deed> for Shelving {
+    fn init(_m: Self, mut out: Vec<Shelf>) { out.push(Shelf { rows: 2, from: 0, near: .None, dialog: false }) }
+    fn actions(_m: Self, s: Shelf, mut out: Vec<Deed>) {
+        out.push(.Dialog)
+        if s.dialog { return }
+        if s.rows < THINGS { out.push(.More) }
+        if s.rows > s.from { out.push(.Fewer) }
+        if s.from + 2 < s.rows { out.push(.Down) }
+        if s.from > 0 { out.push(.Up) }
+        out.push(.Near)
+        out.push(.Far)
+    }
+    fn step(_m: Self, s: Shelf, a: Deed) -> Option<Shelf> {
+        .Some(match a {
+            .More => Shelf { rows: s.rows + 1, ..s }
+            .Fewer => Shelf { rows: s.rows - 1, ..s }
+            .Down => Shelf { from: s.from + 1, ..s }
+            .Up => Shelf { from: s.from - 1, ..s }
+            .Near => Shelf { near: .Some(true), ..s }
+            .Far => Shelf { near: .Some(false), ..s }
+            .Dialog => Shelf { dialog: !s.dialog, ..s }
+        })
+    }
+}
+
+struct Shelves { app: Shelf, slip: str }
+fn draw_shelf(s: Shelves, mut v: ui.View<Deed>) {
+    let plain = v.style(ui.Style {})
+    v.stack("desk", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.text("title", "Things", plain)
+            // One row is in view, the other one is scrolled out.
+            v.scroll("rows", ui.Box { w: .Fixed { pt: 300.0 }, h: .Fixed { pt: 30.0 } }) { mut v =>
+                if s.slip == "a list that counts what is drawn" { list(mut v, "Things") } else { list(mut v, "Things", s.app.from, s.app.rows) }
+                for n in s.app.from..std.num.min<u64>(s.app.rows, s.app.from + 2) {
+                    v.row("row-$n", ui.Box { h: .Fixed { pt: 30.0 } }) { mut v =>
+                        if s.slip != "a row like any other box" || n != 2 { item(mut v) }
+                        v.button_box("open", "Row $n", .Fixed { pt: 90.0 }, .Fixed { pt: 30.0 }, plain, .More)
+                        v.button_box("drop", "Drop $n", .Fixed { pt: 90.0 }, .Fixed { pt: 30.0 }, plain, .Fewer)
+                    }
+                }
+                // Words that say so are no list.
+                if s.app.from >= s.app.rows { v.text("none", "Nothing", plain) }
+                // Nothing in it can be read, so nobody hears of it.
+                v.row("line", ui.Box { h: .Fixed { pt: 1.0 } }) { mut v => item(mut v) }
+            }
+            v.col("far", ui.Box {}) { mut v =>
+                radios(mut v, "How far")
+                for (label, near) in [("Near", true), ("Far", false)] {
+                    v.button_box(label, label, .Fixed { pt: 90.0 }, .Fixed { pt: 30.0 }, plain, if near { .Near } else { .Far })
+                    let on = s.app.near == .Some(near)
+                    if s.slip == "answers that are switches" && s.app.near.is_some() { v.describe_switch(on) } else { v.describe_radio(on) }
+                }
+            }
+            // A row outside any list is none.
+            v.row("last", ui.Box {}) { mut v => item(mut v); v.text("end", "End", plain) }
+        }
+        if s.app.dialog {
+            let over = v.style(ui.Style { overlay: true })
+            v.col("veil", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.5 }) }) }) { mut v =>
+                v.describe_dialog()
+                v.text("ask", "Leave?", over)
+                v.col("who", ui.Box {}) { mut v =>
+                    list(mut v, "Who")
+                    v.col("one", ui.Box {}) { mut v => item(mut v); v.button("yes", "Yes", .Dialog) }
+                }
+            }
+        }
+    }
+}
+
+struct Reader { ui: ui.web.Surface<Deed>, app: Shelves, now: u64, head: u64 }
+fn Reader.new(slip: str) -> Reader {
+    let r = Reader { ui: ui.web.Surface.open<Deed>(400.0, 300.0, true), app: Shelves { app: Shelf { rows: 2, from: 0, near: .None, dialog: false }, slip: slip.clone() }, now: 0, head: 0 }
+    r.draw()
+    r
+}
+fn Reader.draw(mut r: Reader) {
+    r.now += 20000000
+    r.ui.win.invalidate()
+    let h = r.ui.step_with(mut r.app, r.now, 0, 0, 0, 0, { s, mut v => draw_shelf(s, mut v) }, { mut _s, move _m, move c => c })
+    semantics(mut r.ui, mut h)
+    r.head = h.controls.to_u64()
+}
+fn Reader.told(r: Reader) -> str {
+    let names = std.bytes.of_str("")
+    for b in r.ui.win.a11y.curr.name_bytes() { names.push(b) }
+    let out = ""
+    let ends: Vec<str> = []
+    if r.head != r.ui.controls.len() { return "another number of entries" }
+    for c in r.ui.controls {
+        let name = words(names.view_of(), c.label_at, c.label_len)
+        if c.role == CLOSE { out.push(ends.pop() ?? "?"); continue }
+        if c.role == STATE { continue }
+        if c.flags & ui.web.CTRL_OVERLAY != 0 { out.push("^") }
+        match c.role {
+            3 => { out.push("list $name["); ends.push("]") }
+            4 => { out.push("${c.pos_in_set}/${c.set_size}:"); ends.push(";") }
+            0 => { out.push("choice $name{"); ends.push("}") }
+            12 => out.push("<$name${if c.flags & ui.CHECKED != 0 { "*" } else { "" }}>")
+            6 | 7 => out.push("($name)")
+            _ => out.push("other $name")
+        }
+    }
+    if ends.is_empty() { out } else { "$out and no end" }
+}
+impl verify.Sut<Shelf, Deed> for Reader {
+    fn reset(mut r: Self) { r = Reader.new(r.app.slip) }
+    fn apply(mut r: Self, a: Deed) fails { verify.Refused } {
+        r.app.app = (Shelving {}).step(r.app.app, a) ?? r.app.app
+        r.draw()
+    }
+    /// The page that somebody who hears this would think of.
+    fn observe(r: Self) -> Shelf {
+        let heard = r.told()
+        for rows in 0..THINGS + 1 { for from in 0..rows + 1 { for near in [Option<bool>.None, .Some(true), .Some(false)] { for dialog in [false, true] {
+            let s = Shelf { rows, from, near, dialog }
+            // Behind a dialog there is nothing to tell the pages apart by.
+            if told_shelf(s) == heard && (dialog || from < rows || from == r.app.app.from && rows == r.app.app.rows) { return if dialog && r.app.app.dialog { r.app.app } else { s } }
+        } } } }
+        Shelf { rows: 99, from: 0, near: .None, dialog: false }
+    }
+}
+
+test "rows and answers belong together, are counted, and end where they end" {
+    let r = Reader.new("")
+    side(r.told(), "(Things)list Things[1/2:(Row 0)(Drop 0);2/2:(Row 1)(Drop 1);]choice How far{<Near><Far>}(End)")
+    let spec = verify.spec<Shelving, Shelf, Deed>(Shelving {})
+    let space = spec.explore(.{ name: "shelf", deadlock: true })
+    spec.try_conform(space, mut r, .{ name: "shelf" }).assert_proved()
+    for slip in ["a list that counts what is drawn", "a row like any other box", "answers that are switches"] {
+        let wrong = Reader.new(slip)
+        verify.breaks(slip, spec.try_conform(space, mut wrong, .{ name: "shelf" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+fn side(found: str, want: str) needs { std.test.Asserts } { if found == want { assert true } else { std.test.fail_msg("found $found\ninstead of $want") } }

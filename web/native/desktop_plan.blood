@@ -1,0 +1,250 @@
+/// Where the parts of the desktop lie, and what a hand does to its windows.
+namespace arterial.native
+
+@derive(std.Json, bind.Pack)
+pub struct TorHop { pub role: str, pub relay: str }
+@derive(std.Json, bind.Pack)
+pub struct TorCircuit { pub purpose: str, pub building: bool, pub hops: Vec<TorHop> }
+
+/// What only the page knows. `typing` is a phone's keyboard, up for the composer.
+@derive(bind.Pack)
+pub struct Facts { pub update_count: u64 = 0, pub clock: str = "", pub coarse: bool = false, pub typing: bool = false, pub onion: Option<arterial.web.OnionWords> = .None
+    /// Of a Tor community that is not connected: how far the attempt is, and whether `tor-retry` would start another one.
+    pub stage: str = "", pub retry: bool = false
+    pub circuits: Vec<TorCircuit> = []
+}
+
+/// What lies over the windows, one at a time. Help has its topic.
+@derive(Eq, Show, bind.Pack)
+pub enum Over { Nothing, Menu, Alerts, Tor, Help(str) }
+
+/// One per tab. `held` is the community whose window is under the hand, and `seat` the one on screen. `along` is how far
+/// the list of a phone is pushed to the left.
+pub struct Desktop {
+    vp: ui.Size = ui.Size { w: 0.0, h: 0.0 }, phone: bool = false, coarse: bool = false, plan: Plan = Plan {}
+    held: Option<u64> = .None, seat: u64 = 0, pub over: Over = .Nothing
+    pub circuits_open: bool = false
+    priv along: f32 = 0.0, priv spans: Vec<Span> = [], priv finger: Option<Finger> = .None, priv eye: DeskEye = DeskEye {}
+}
+
+/// Where a community lies in the list of a phone.
+@derive(Copy)
+struct Span { id: u64, x: f32, w: f32 }
+/// A finger on that list, and where the list was then. It chooses a community unless it moved.
+@derive(Copy)
+struct Finger { along: f32, moved: bool }
+
+const NOWHERE: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+
+/// The parts, none over another. One that is not there has no size. `icon` is the side of a drawing in the dock.
+struct Plan { bar: ui.Rect = NOWHERE, seats: ui.Rect = NOWHERE, stage: ui.Rect = NOWHERE, dock: ui.Rect = NOWHERE, icon: f32 = 0.0 }
+
+const BAR: f32 = 48.0
+
+/// What the parts depend on besides the size.
+@derive(Copy)
+struct Mood { desk: bool, phone: bool, typing: bool }
+
+fn Plan.of(vp: ui.Size, seats: u64, m: Mood) -> Plan {
+    let phone = m.phone
+    let hidden = phone && m.typing
+    let bar: f32 = if hidden { 0.0 } else { BAR }
+    let some = seats > 1 && !hidden
+    let side: f32 = if some && !phone { 184.0 } else { 0.0 }
+    let row: f32 = if some && phone { 44.0 } else { 0.0 }
+    let icon: f32 = if phone { 28.0 } else if vp.h <= 530.0 { 25.0 } else if vp.h <= 790.0 { 40.0 } else { std.num.min<f32>(48.0, vp.h * 0.057) }
+    let dock: f32 = if hidden || !m.desk { 0.0 } else if phone { 59.0 } else { icon + BENEATH + 2.0 * dock_pad(vp.h) + DOCK_GAP }
+    let below = std.num.max<f32>(0.0, vp.h - bar - row)
+    dock = std.num.min<f32>(dock, below)
+    Plan {
+        bar: ui.Rect.new(0.0, 0.0, vp.w, bar)
+        seats: if !some { NOWHERE } else if phone { ui.Rect.new(0.0, bar, vp.w, row) } else { ui.Rect.new(0.0, bar, side, below) }
+        stage: ui.Rect.new(side, bar + row, std.num.max<f32>(0.0, vp.w - side), below - dock)
+        dock: if dock == 0.0 { NOWHERE } else { ui.Rect.new(side, vp.h - dock, std.num.max<f32>(0.0, vp.w - side), dock) }
+        icon
+    }
+}
+
+/// The name and the mark under a drawing in the dock.
+const BENEATH: f32 = 26.0
+/// Between the dock and the lower edge of the screen.
+const DOCK_GAP: f32 = 10.0
+fn dock_pad(height: f32) -> f32 { if height <= 790.0 { 3.0 } else { 6.0 } }
+
+/// The same while no profile is open. There is only Help then.
+pub fn Desktop.fit_alone(mut d: Desktop, vp: ui.Size, facts: Facts) {
+    d.vp = vp
+    d.phone = vp.w <= 720.0 || facts.coarse && vp.h <= 500.0
+    d.coarse = facts.coarse
+    d.plan = Plan {}
+}
+
+priv fn at_right(vp: ui.Size, most: f32, top: f32, off: f32) -> ui.Rect {
+    let wide = std.num.min<f32>(most, vp.w)
+    ui.Rect.new(std.num.max<f32>(0.0, vp.w - wide - off), top, wide, vp.h - top)
+}
+
+/// The adjacent Tor and Connections controls share the same dropdown position.
+fn connection_place(vp: ui.Size, phone: bool, bar: f32) -> ui.Rect {
+    if phone { return at_right(vp, std.num.min<f32>(448.0, vp.w * 0.94), bar, 0.0) }
+    let r = at_right(vp, std.num.min<f32>(340.0, vp.w - 32.0), bar + 8.0, 16.0)
+    ui.Rect.new(r.x, r.y, r.w, std.num.max<f32>(0.0, r.h - 16.0))
+}
+
+/// Where the thing over the windows lies. The menu may be lower than this. On a phone a strip stays
+/// free beside the menu and Help to put them away, and the alerts have the whole screen.
+fn Desktop.over_place(d: Desktop) -> ui.Rect {
+    let (w, h, bar) = (d.vp.w, d.vp.h, d.plan.bar.h)
+    match d.over {
+        .Nothing => NOWHERE
+        .Menu => if d.phone { at_right(d.vp, std.num.min<f32>(448.0, w * 0.94), bar, 0.0) } else { at_right(d.vp, 230.0, bar, 10.0) }
+        .Tor => connection_place(d.vp, d.phone, bar)
+        .Alerts => if d.phone { ui.Rect.new(0.0, 0.0, w, h) } else { at_right(d.vp, 390.0, bar, 0.0) }
+        .Help(_) => if d.phone { at_right(d.vp, std.num.min<f32>(448.0, w * 0.94), 0.0, 0.0) } else {
+            let (wide, high) = (std.num.min<f32>(730.0, w * 0.94), std.num.min<f32>(550.0, h * 0.92))
+            ui.Rect.new((w - wide) / 2.0, (h - high) / 2.0, wide, high)
+        }
+    }
+}
+
+/// Before each step. Tells the community on screen how much room its windows have.
+pub fn Desktop.fit(mut d: Desktop, mut s: arterial.web.Shell, window: arterial.web.Window, vp: ui.Size, facts: Facts) {
+    d.fit_alone(vp, facts)
+    // Its button is there only while a Tor community is on screen.
+    if d.over is .Tor && facts.onion.is_none() { d.over = .Nothing }
+    if !(d.over is .Tor) { d.circuits_open = false }
+    d.plan = Plan.of(vp, window.seats.len(), .{ desk: s.has_desk(), phone: d.phone, typing: facts.typing })
+    s.screen.measure(d.plan.stage.w.to_i64(), d.plan.stage.h.to_i64(), d.phone)
+    let came = d.seat != window.front
+    d.seat = window.front
+    if d.phone || d.held != .Some(d.seat) { d.held = .None }
+    d.spans = []
+    if !d.phone { d.along = 0.0; d.finger = .None; return }
+    let x: f32 = LIST_EDGE
+    for c in window.seats {
+        let w = desk_seat_wide(c, window.mark(c.id))
+        d.spans.push(Span { id: c.id, x, w })
+        x += w
+    }
+    if came { d.reveal(d.seat) } else { d.push_to(d.along) }
+}
+
+pub fn Desktop.new() -> Desktop { Desktop {} }
+
+/// The community on screen gives way to another one. A window under the hand stays where it is. Call it with the
+/// community that leaves, and treat what it returns as what `act` returns, for that community.
+pub fn Desktop.leave(mut d: Desktop, mut s: arterial.web.Shell) -> Option<Msg> {
+    if std.mem.replace(mut d.held, .None).is_none() { return .None }
+    s.screen.drop(true)
+    .Some(.Act { name: "desk-save", arg: "" })
+}
+
+// The list of communities on a phone
+
+const LIST_EDGE: f32 = 6.0
+/// "+ Add" keeps this much at the right.
+const LIST_ADD: f32 = 72.0
+
+fn desk_seat_words(c: arterial.web.Seat, mark: str, room: f32) -> (str, str) { (arterial.native.look.fitted(c.name, .Strong, room), arterial.native.look.fitted("as ${c.me}$mark", .Tiny, room)) }
+/// What an unread count takes beside the name.
+fn desk_seat_badge(c: arterial.web.Seat) -> f32 { if c.unread == 0 { 0.0 } else { 34.0 } }
+priv fn desk_seat_wide(c: arterial.web.Seat, mark: str) -> f32 {
+    let (name, below) = desk_seat_words(c, mark, 176.0 - desk_seat_badge(c))
+    std.num.max<f32>(arterial.native.look.Type.Strong.width(name), arterial.native.look.Type.Tiny.width(below)) + 24.0 + desk_seat_badge(c)
+}
+
+priv fn Desktop.push_to(mut d: Desktop, along: f32) {
+    let all = if d.spans.is_empty() { 0.0 } else { let l = d.spans[d.spans.len() - 1]; l.x + l.w }
+    d.along = std.num.max<f32>(0.0, std.num.min<f32>(along, all - (d.vp.w - LIST_ADD)))
+}
+
+/// Brings a community wholly into view, and a corner of its neighbors, because a browser's Tab goes only to what is there.
+fn Desktop.reveal(mut d: Desktop, id: u64) {
+    let .Some(s) = d.spans.find({ s => s.id == id }) else { return }
+    let view = d.vp.w - LIST_ADD
+    let along = std.num.max<f32>(d.along, s.x + s.w + PEEK - view)
+    d.push_to(std.num.min<f32>(along, s.x - PEEK))
+}
+const PEEK: f32 = 24.0
+
+priv fn desk_whole_number(text: str) -> Option<i64> { (try std.num.parse_i64(text)).ok() }
+
+/// Where the hand is, in whole pixels, as `desk-press` and `desk-drag` take it.
+fn desk_spot(x: f32, y: f32) -> str { "${x.to_i64()} ${y.to_i64()}" }
+
+priv fn desk_place_of(s: arterial.web.Shell, app: arterial.web.Program) -> Option<arterial.web.Bounds> {
+    if s.screen.placed(s.front.program()).find({ p => p.app == app }) is .Some(p) { .Some(p.at) } else { .None }
+}
+
+/// What has to happen before a message from the pane of `app`: a window behind the others comes forward.
+pub fn Desktop.front_first(_d: Desktop, s: arterial.web.Shell, app: arterial.web.Program) -> Option<Msg> {
+    if s.front.program() == .Some(app) || !(s.screen.showing(app) is .Open) { .None } else { .Some(.Act { name: "window", arg: "front ${app.label()}" }) }
+}
+
+/// Whether a message goes to `act` first. While the menu is open every one does, because any choice closes it.
+pub fn Desktop.takes(d: Desktop, name: str) -> bool {
+    name.starts_with("desk-") || d.over is .Menu || ["alerts", "alerts-close", "notice-updates", "alert-open", "tor", "help", "help-close"].any({ n => n == name })
+}
+
+/// Runs a message that `takes` it. What it returns goes to `Shell.handle`, but `desk-save` asks for
+/// `Shell.save_windows`.
+pub fn Desktop.act(mut d: Desktop, mut s: arterial.web.Shell, name: str, arg: str) -> Option<Msg> {
+    let words = arg.split(" ")
+    let save: Msg = .Act { name: "desk-save", arg: "" }
+    match name {
+        "desk-front" => if arterial.web.Program.named(arg) is .Some(app) { return d.front_first(s, app) }
+        "desk-press" => if words.len() == 4 && arterial.web.Program.named(words[0]) is .Some(app) && desk_whole_number(words[2]) is .Some(x) && desk_whole_number(words[3]) is .Some(y) {
+            if desk_place_of(s, app) is .Some(at) { d.held = if s.screen.grab(app, words[1], x, y, at) { .Some(d.seat) } else { .None } }
+            return d.front_first(s, app)
+        }
+        "desk-drag" => if d.held.is_some() && words.len() == 2 && desk_whole_number(words[0]) is .Some(x) && desk_whole_number(words[1]) is .Some(y) { s.screen.drag(x, y) }
+        "desk-drop" => {
+            if std.mem.replace(mut d.held, .None).is_none() { return .None }
+            s.screen.drop(arg == "keep")
+            if arg == "keep" { return .Some(move save) }
+        }
+        "desk-nudge" => if words.len() == 3 && arterial.web.Program.named(words[0]) is .Some(app) && desk_place_of(s, app) is .Some(at) {
+            let _ = s.screen.nudge(app, words[1], words[2] == "size", at)
+            return d.front_first(s, app)
+        }
+        "desk-settle" => return .Some(move save)
+        // How far the wheel turned, and a finger on the list: "down", "move" and how far, or "up" and on whom.
+        "desk-along" => if desk_whole_number(arg) is .Some(by) { d.push_to(d.along + by.to_f32()) }
+        "desk-finger" => match words[0] {
+            "down" => d.finger = .Some(Finger { along: d.along, moved: false })
+            "move" => if d.finger is .Some(f) && words.len() == 2 && desk_whole_number(words[1]) is .Some(by) {
+                let moved = f.moved || by > 6 || by < -6
+                d.finger = .Some(Finger { along: f.along, moved })
+                if moved { d.push_to(f.along - by.to_f32()) }
+            }
+            "up" => if std.mem.replace(mut d.finger, .None) is .Some(f) && !f.moved && words.len() == 2 { return .Some(.Act { name: "community", arg: words[1].clone() }) }
+            _ => d.finger = .None
+        }
+        "desk-menu" => d.over = if d.over is .Menu { .Nothing } else { .Menu }
+        "desk-over" | "alerts-close" | "help-close" => d.over = .Nothing
+        "alerts" => d.over = if d.over is .Alerts { .Nothing } else { .Alerts }
+        "tor" => d.over = if d.over is .Tor { .Nothing } else { .Tor }
+        "desk-circuits" => if d.over is .Tor { d.circuits_open = !d.circuits_open }
+        "help" => d.over = .Help(arg.clone())
+        // A row that leads somewhere, or a choice in the menu. Nothing may cover the place it leads to.
+        _ => { d.over = .Nothing; return .Some(.Act { name: name.clone(), arg: arg.clone() }) }
+    }
+    .None
+}
+
+/// Pointer capture ends at a canvas handoff. Screen packs the visible
+/// bounds without a grip, so held and finger both start empty here.
+impl bind.Pack for Desktop {
+    fn pack(x: Self, mut out: buf<u8>) {
+        bind.Pack.pack(x.over, mut out)
+        bind.Pack.pack(x.circuits_open, mut out)
+        bind.Pack.pack(x.seat, mut out)
+    }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> Desktop fails { std.Malformed } {
+        Desktop {
+            over: bind.Pack.unpack(bytes, mut r)?
+            circuits_open: bind.Pack.unpack(bytes, mut r)?
+            seat: bind.Pack.unpack(bytes, mut r)?
+        }
+    }
+}

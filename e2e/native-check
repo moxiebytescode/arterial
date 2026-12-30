@@ -1,0 +1,48 @@
+#!/bin/sh
+# Checks the harness for canvas pages against its own small page: every part, in Chrome and Firefox, at the same time.
+# Arguments name some parts or groups of e2e/native/parts. Without any, the group `canvas` runs.
+# Parts that begin with `page` open the page that `web/native/bundle` made, which PAGE names. `page-updates` and its
+# copies open the one in SITE, see e2e/native-run. A part that e2e/native/parts has only for Chrome runs only there.
+# CHROME and FIREFOX name the browsers. Without FIREFOX only Chrome runs, and it says so.
+set -eu
+cd "$(dirname "$0")/.."
+unset BLOOD_DB
+blood=.toolchain/blood-0.0.24/blood
+chrome=${CHROME:-$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || true)}
+[ -x "$chrome" ] || { echo "native-check: set CHROME to a Chrome binary" >&2; exit 1; }
+firefox=${FIREFOX:-$(command -v firefox || true)}
+[ -n "$firefox" ] || echo "native-check: no Firefox found, so its part did not run" >&2
+if [ "$#" -eq 0 ]; then
+  while IFS= read -r part; do
+    set -- "$@" "$part"
+  done <<PARTS
+$(awk '$2=="canvas" { for (i=3;i<=NF;i++) print $i }' e2e/native/parts)
+PARTS
+fi
+# Synthetic profiles only. Every run has a directory of its own.
+dir=$(mktemp -d)
+"$blood" build arterial.e2e.native.main -o "$dir/native-check"
+[ -z "$firefox" ] || [ -x build/firefox-pipe ] || "$blood" build arterial.e2e.firefox.main -o build/firefox-pipe
+jobs=
+later=
+failed=0
+for browser in "$chrome" "$firefox"; do
+  [ -n "$browser" ] || continue
+  for part; do
+    if [ "$browser" = "$firefox" ] && grep -Eq "^Chrome (.* )?$part( |\$)" e2e/native/parts; then
+      echo "native-check: $part runs only in Chrome" >&2
+      continue
+    fi
+    # These share one port, so they run one after another.
+    case $part in page-updates* | canvasupdates) later="$later $part"; continue ;; esac
+    e2e/native-run "$dir/native-check" "$browser" "$dir" "$part" &
+    jobs="$jobs $!"
+  done
+  if [ -n "$later" ]; then
+    [ -x build/passkey-site ] || "$blood" build arterial.e2e.site.main -o build/passkey-site
+    for part in $later; do e2e/native-run "$dir/native-check" "$browser" "$dir" "$part" || failed=1; done
+    later=
+  fi
+done
+for job in $jobs; do wait "$job" || failed=1; done
+exit "$failed"

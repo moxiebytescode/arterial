@@ -101,9 +101,10 @@ test "joining turns into the directory once the node agrees" {
     let _ = b.send(mut s, .Tick)?
     b.reply(mut s, 1, .Joined { listed: false })?
     assert s.render(.Status).contains("data-joined='true'")
-    assert s.render(.People).contains("You are not listed")
+    let _ = b.send(mut s, act("show", "directory"))?
+    assert s.render(.Inside(.Directory)).contains("You are not listed")
     b.reply(mut s, 2, .People([card("Ada"), card("Grace")]))?
-    let page = s.render(.People)
+    let page = s.render(.Inside(.Directory))
     assert page.contains("You are listed")
     assert page.contains("data-name='Grace'")
     assert !page.contains("data-name='Ada'")
@@ -121,7 +122,8 @@ test "a hostile name and message are shown as text everywhere" {
     let b = Bench.new()
     let s = b.joined(HOSTILE)?
     let peer = card(HOSTILE).id
-    assert s.render(.People).contains("data-name='$ESCAPED'")
+    let _ = b.send(mut s, act("show", "directory"))?
+    assert s.render(.Inside(.Directory)).contains("data-name='$ESCAPED'")
     let _ = b.send(mut s, act("talk", peer.hex()))?
     let copy = sample_copy(HOSTILE, b"hello")
     assert b.send(mut s, .Prepared { target: .Chat { peer, words: HOSTILE }, copy, reveal: false })? is .Composed
@@ -141,9 +143,9 @@ test "a queued message is counted while offline and survives reopening" {
     let _ = b.send(mut s, .Lost(3))?
     assert s.render(.Status).contains("Offline, 1 queued")
     let _ = b.send(mut s, act("dock", "Pulse"))?
-    assert s.render(.Dock).contains(" · 1 message · 1 queued")
+    assert s.render(.Inside(.Pulse)).contains(" · 1 message · 1 queued")
     let _ = b.send(mut s, act("home", ""))?
-    assert s.render(.Dock).is_empty()
+    assert s.render(.Inside(.Pulse)).is_empty()
     let again = b.start("")?
     assert again.app is .Chat
     let _ = b.send(mut again, act("talk", card("Grace").id.hex()))?
@@ -271,16 +273,19 @@ impl verify.Sut<bool, SessionAction> for SessionCheck {
                 assert (try b.reply(mut t.shell, 1, .Joined { listed: false })).is_ok()
             }
             .Chat | .Files => {
-                let before = t.shell.desk
                 let event = if a is .Chat { act("show","chat") } else { act("dock","Files") }
                 assert (try b.send(mut t.shell, event)).is_ok()
-                if !t.shell.is_joined() { assert t.shell.desk == before }
+                // Its window opens, and keeps to itself what the community has not confirmed. Somebody who was in before reads
+                // what is saved.
+                let app: Program = if a is .Chat { .Chat } else { .Files }
+                assert t.shell.front.program() == .Some(app) && t.shell.opens(app) == (t.shell.is_joined() || app is .Chat)
+                if !t.shell.is_joined() { assert t.shell.render(.People).contains("gate") && t.shell.render(.Inside(app)).is_empty() }
             }
         }
     }
     fn observe(t: Self) -> bool { t.shell.render(.Nav).contains("nav-chat") }
 }
-test "one fresh workspace connection enables all apps on each open" {
+test "one fresh workspace connection enables what reaches the community on each open" {
     let spec = verify.spec<SessionRule, bool, SessionAction>(SessionRule {})
     let space = spec.explore(.{ name: "workspace session", deadlock: true })
     assert space.generated_edges() == 7
@@ -302,7 +307,7 @@ impl verify.Named<str> for Windows {
 impl verify.Model<str, str> for Windows {
     fn init(_m: Self, mut out: Vec<str>) { out.push("Desktop") }
     fn actions(_m: Self, _s: str, mut out: Vec<str>) {
-        for a in ["Chat", "Directory", "Files", "Settings", "Pulse", "Home", "Reload"] { out.push(a.clone()) }
+        for a in ["Chat", "Directory", "Files", "Settings", "Pulse", "Apps", "Home", "Reload"] { out.push(a.clone()) }
     }
     fn step(_m: Self, s: str, a: str) -> Option<str> {
         // The heartbeat is the only way into Pulse, and the way out.
@@ -343,7 +348,7 @@ impl verify.Sut<str, str> for WindowCheck {
     fn observe(t: Self) -> str {
         let nav = t.shell.render(.Nav)
         assert !nav.contains("id='nav-Pulse'")
-        for label in ["Desktop", "Chat", "Directory", "Files", "Settings", "Pulse"] {
+        for label in ["Desktop", "Chat", "Directory", "Files", "Settings", "Pulse", "Apps"] {
             if nav.contains("data-front='$label'") { return label.clone() }
         }
         "missing"
@@ -353,7 +358,7 @@ impl verify.Sut<str, str> for WindowCheck {
 test "unlock and home expose the desktop, only the chosen app comes forward" {
     let spec = verify.spec<Windows, str, str>(Windows {})
     let space = spec.explore(.{ name: "desktop windows", deadlock: true })
-    assert space.states_len() == 6 && space.generated_edges() == 42
+    assert space.states_len() == 7 && space.generated_edges() == 56
     let bench = Bench.new()
     let t = WindowCheck { bench, shell: bench.joined("Grace")?, broken: false, stuck: false }
     spec.try_conform(space, mut t, .{ name: "windows" }).assert_proved()
@@ -483,7 +488,7 @@ test "a poll is one card with buttons, counts and names, and votes stay out of t
     let .Some(after) = s.client else { assert false; return }
     assert after.items.len() == 3 && s.unread(general) == 0
     let _ = b.send(mut s, act("dock", "Pulse"))?
-    assert s.render(.Dock).contains(" · 1 message · 1 queued")
+    assert s.render(.Inside(.Pulse)).contains(" · 1 message · 1 queued")
     let again = b.start("")?
     b.enter(mut again, "general")
     assert read(again).contains("1 vote · Sending your vote")
@@ -653,7 +658,7 @@ test "imports require a live session, validate the active folder and keep hostil
     assert s.explorer.entries.is_empty()
     for _ in 0..2 { let _ = b.send(mut s, .Prepared { target: .Folder("my"), reveal: true, copy: sample_copy(HOSTILE, b"") })? }
     assert s.explorer.entries.len() == 2 && s.explorer.entries[0].name != s.explorer.entries[1].name
-    assert s.render(.Dock).contains(ESCAPED) && !s.render(.Dock).contains("<img")
+    assert s.render(.Inside(.Files)).contains(ESCAPED) && !s.render(.Inside(.Files)).contains("<img")
     let _ = b.send(mut s, .Prepared { target: .Folder("missing"), reveal: true, copy: sample_copy("stale", b"1") })?
     assert s.explorer.entries[2].parent == "my" && s.notice.contains("My Files")
     s.await_connection()
@@ -790,7 +795,7 @@ impl verify.Sut<OpenState,str> for OpenCheck {
     fn observe(t: Self) -> OpenState {
         if t.s.front is .Chat { return .Talking }
         if t.s.explorer.picking.is_some() { return .Picking }
-        let page = t.s.render(.Dock)
+        let page = t.s.render(.Inside(.Files))
         assert t.s.explorer.selected == t.key && page.contains("id='file-preview'") && page.contains(">Save encrypted<")
         .Opened
     }
@@ -812,7 +817,7 @@ test "a code stands beside a name only when two people share it" {
     let b = Bench.new()
     let s = b.joined("Grace")?
     let _ = b.send(mut s, act("show", "directory"))?
-    assert !s.render(.People).contains("<code>")
+    assert !s.render(.Inside(.Directory)).contains("<code>")
     let _ = b.send(mut s, act("talk", card("Grace").id.hex()))?
     assert !read(s).contains("<code>")
     if std.mem.replace(mut s.client, .None) is .Some(c) {
@@ -823,7 +828,7 @@ test "a code stands beside a name only when two people share it" {
     }
     assert read(s).contains("<code>")
     let _ = b.send(mut s, act("show", "directory"))?
-    assert s.render(.People).split("<code>").len() == 3
+    assert s.render(.Inside(.Directory)).split("<code>").len() == 3
 }
 
 /// Each action opens a fresh page or dialog. The oracle fixes the expected
@@ -948,7 +953,7 @@ test "create and join commit the selected transport even before Tor connects" {
 }
 
 test "help only renders known topics for the current build and never launches an app" {
-    for name in ["Desktop","Chat","Directory","Files","Pulse","Settings","Invites","Connection","Privacy","Profiles"] {
+    for name in ["Desktop","Chat","Directory","Files","Pulse","Apps","Settings","Invites","Connection","Privacy","Profiles"] {
         let html = help_page(name, .Some(.Private))
         assert html.contains("data-help='$name' aria-current='page'")
         assert html.contains("id='topicName'>$name</h2>")
@@ -1080,7 +1085,7 @@ priv fn directory_of(members: [str], admins: [str]) -> str fails { arterial.port
     }
     s.admins = [card(n).id for n in admins]
     let _ = b.send(mut s, act("show", "directory"))?
-    s.render(.People)
+    s.render(.Inside(.Directory))
 }
 
 test "everyone sees who the admins are, and only the creator can choose them" {

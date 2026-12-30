@@ -17,17 +17,20 @@ function openPeers() {
   const peers = call("app_peers_open",now());
   const joined = new Map();
   const orders = [];
+  // A refused call gave no orders. Any that wait here are those of a call that is not done.
+  const ask = (...args) => {
+    const answer = call(...args);
+    if (answer !== false) obey();
+    return answer;
+  };
   let busy = false, closed = false;
   function step(what, about = 0n, bytes = empty, at = 0n) {
     if (closed || stopped) return;
-    call("app_peers",peers,at,what,about,bytes,now(),random(32));
-    obey();
+    ask("app_peers",peers,at,what,about,bytes,now(),random(32));
   }
   function pass(at, seat, large, {id,reply,rev,bytes}) {
     if (closed || stopped) return false;
-    const taken = !!call("app_peers_send",peers,at,seat,large,!!reply,utf8.encode(id),utf8.encode(rev),bytes,now());
-    obey();
-    return taken;
+    return !!ask("app_peers_send",peers,at,seat,large,!!reply,utf8.encode(id),utf8.encode(rev),bytes,now());
   }
   function left(home, id, whole) {
     home.leaving.get(id)?.(whole);
@@ -103,20 +106,17 @@ function openPeers() {
         forget(id) {
           if (closed || stopped) return;
           left(home,id,false);
-          call("app_peers_forget",peers,at,utf8.encode(id),now());
-          obey();
+          ask("app_peers_forget",peers,at,utf8.encode(id),now());
         },
         admit() {
           if (closed || stopped) return;
-          call("app_peers_admit",peers,at,now());
-          obey();
+          ask("app_peers_admit",peers,at,now());
         },
         // What the onion says now, or nothing once this is closed. It only looks.
         onion: () => !closed && call("app_peers_onion",peers,at,Number(tor.paused),now()) ? JSON.parse(decoded(24)) : null,
         close() {
           if (!joined.delete(at)) return;
-          call("app_peers_leave",peers,at);
-          obey();
+          ask("app_peers_leave",peers,at);
           if (joined.size) return;
           closed = true;
           tabPeers = null;

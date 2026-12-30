@@ -1,0 +1,184 @@
+/// Unlock keys and adding a community: nothing is asked of the browser twice, and an old answer says nothing new.
+namespace arterial.native
+
+@derive(Copy, Eq, Hash, Show)
+priv enum SafePrompt { None, Create, Remove }
+@derive(Copy, Eq, Hash, Show)
+priv struct Safe { keys: u32, open: bool, asking: bool, busy: SafePrompt, prompts: u32 }
+@derive(Copy, Eq, Show)
+priv enum SafeDeed { Open, Close, Add, Remove, Keep, Sure, Done, Refused, Stale, Switch }
+@derive(Copy)
+priv struct SafeRules { keys: u32 }
+impl verify.Named<SafeDeed> for SafeRules { fn action_name(_m: Self, a: SafeDeed) -> str { "$a" } }
+impl verify.Model<Safe, SafeDeed> for SafeRules {
+    fn init(m: Self, mut out: Vec<Safe>) { out.push(Safe { keys: m.keys, open: false, asking: false, busy: .None, prompts: 0 }) }
+    fn actions(_m: Self, _s: Safe, mut out: Vec<SafeDeed>) {
+        for a in [SafeDeed.Open, .Close, .Add, .Remove, .Keep, .Sure, .Done, .Refused, .Stale, .Switch] { out.push(a) }
+    }
+    fn check(_m: Self, s: Safe, mut broken: Vec<verify.FailureId>) {
+        if s.keys == 0 && s.prompts > 0 { broken.push(verify.FailureId.invariant("a password profile asks for a key", .Custom("broken"))) }
+    }
+    fn step(_m: Self, before: Safe, a: SafeDeed) -> Option<Safe> {
+        let s = Safe { prompts: 0, ..before }
+        let idle = s.open && s.busy is .None
+        .Some(match a {
+            .Open => if s.keys == 0 { s } else { Safe { open: true, asking: false, ..s } }
+            // A key that the browser is about to save would be forgotten.
+            .Close => if idle { Safe { open: false, ..s } } else { s }
+            .Add => if idle && s.keys == 1 { Safe { asking: false, busy: .Create, prompts: 1, ..s } } else { s }
+            .Remove => if idle && s.keys == 2 { Safe { asking: true, ..s } } else { s }
+            .Keep => if idle { Safe { asking: false, ..s } } else { s }
+            .Sure => if idle && s.asking { Safe { asking: false, busy: .Remove, prompts: 1, ..s } } else { s }
+            .Done => match s.busy { .Create => Safe { keys: 2, busy: .None, ..s }, .Remove => Safe { keys: 1, busy: .None, ..s }, .None => s }
+            .Refused => Safe { busy: .None, ..s }
+            .Stale => s
+            .Switch => Safe { open: false, ..s }
+        })
+    }
+}
+@derive(Copy, Eq, Show)
+priv enum SafeSlip { None, Mixed, Unasked }
+priv struct SafeDesk { keys: u32, slip: SafeSlip, d: Dialogs, now: Moment, run: u32, old: u32, busy: SafePrompt, prompts: u32 }
+priv fn SafeDesk.place(t: SafeDesk, keys: u32) -> DialogPlace { let p = place_of(false); p.keys = keys; p }
+priv fn SafeDesk.restart(mut t: SafeDesk) {
+    t.d = Dialogs {}
+    t.d.show(t.place(t.keys), t.now)
+    let _ = t.d.decisions()
+    t.run = 0
+    t.old = 0
+    t.busy = .None
+    t.prompts = 0
+}
+priv fn SafeDesk.press(mut t: SafeDesk, name: str) { t.d.act("$DIALOG$name", "", t.now) }
+impl verify.Sut<Safe, SafeDeed> for SafeDesk {
+    fn reset(mut t: Self) { t.restart() }
+    fn apply(mut t: Self, a: SafeDeed) fails { verify.Refused } {
+        t.prompts = 0
+        match a {
+            .Open => t.press("keys")
+            .Close => t.press("close")
+            .Add => t.press("key-add")
+            .Remove => { t.press("key-remove"); if t.slip is .Unasked { t.press("key-sure") } }
+            .Keep => t.press("key-keep")
+            .Sure => t.press("key-sure")
+            .Done => { t.d.tell(DialogNews { what: "keys", run: t.run, slot: if t.busy is .Create { 2 } else { 1 } }, t.now); t.busy = .None }
+            .Refused => { t.d.tell(DialogNews { what: "refused", run: t.run, text: "No." }, t.now); t.busy = .None }
+            .Stale => t.d.tell(DialogNews { what: "keys", run: if t.slip is .Mixed { t.run } else { t.old }, slot: 1 }, t.now)
+            .Switch => { let p = t.place(t.d.place.keys); t.d.hide(t.now); t.d.show(p, t.now) }
+        }
+        for ask in t.d.decisions() {
+            let .Also(o) = ask else { continue }
+            t.prompts += 1
+            t.old = t.run
+            t.run = o.run
+            t.busy = if o.act == "key-add" { .Create } else { .Remove }
+        }
+    }
+    fn observe(t: Self) -> Safe {
+        Safe { keys: t.d.place.keys, open: t.d.page is .Keys, asking: t.d.keys.asking, busy: if t.d.keys.busy { t.busy } else { .None }, prompts: t.prompts }
+    }
+}
+priv fn safe_proof(keys: u32, slip: SafeSlip) -> verify.Proof<SafeDeed> needs { std.test.Asserts } {
+    let spec = verify.spec<SafeRules, Safe, SafeDeed>(SafeRules { keys })
+    let space = spec.explore(.{ name: "unlock keys", deadlock: false })
+    let t = SafeDesk { keys, slip, d: Dialogs {}, now: Moment { mono: 5, wall: 5 }, run: 0, old: 0, busy: .None, prompts: 0 }
+    t.restart()
+    spec.try_conform(space, mut t, .{ name: "unlock keys" })
+}
+
+test "the browser asks for a key once per press, a key goes only after the warning, and a password has no keys" {
+    for keys in 0..3u32 { safe_proof(keys, .None).assert_proved() }
+}
+
+test "the key model notices a removal without the warning and an answer to an earlier prompt" {
+    for slip in [SafeSlip.Mixed, .Unasked] { verify.breaks("$slip", safe_proof(2, slip), .{ kind: .Some(.ConformDrift) }).assert_caught() }
+}
+
+// Adding a community. Two invites, of which the words on screen must speak of the one in the field.
+@derive(Copy, Eq, Hash, Show)
+priv struct Form { open: bool, create: bool, text: u32, seen: u32, saving: bool, saved: u32 }
+@derive(Copy, Eq, Show)
+priv enum FormDeed { Open, Close, Type(u32), Seen(u32), Create, Join, Save, EnterTicket, EnterTitle, EnterName, Done, Refused, Switch }
+@derive(Copy)
+priv struct FormRules {}
+impl verify.Named<FormDeed> for FormRules { fn action_name(_m: Self, a: FormDeed) -> str { "$a" } }
+impl verify.Model<Form, FormDeed> for FormRules {
+    fn init(_m: Self, mut out: Vec<Form>) { out.push(Form { open: false, create: false, text: 0, seen: 0, saving: false, saved: 0 }) }
+    fn actions(_m: Self, _s: Form, mut out: Vec<FormDeed>) {
+        for a in [FormDeed.Open, .Close, .Type(1), .Type(2), .Seen(1), .Seen(2), .Create, .Join, .Save, .EnterTicket, .EnterTitle, .EnterName, .Done, .Refused, .Switch] { out.push(a) }
+    }
+    fn step(_m: Self, before: Form, a: FormDeed) -> Option<Form> {
+        let s = Form { saved: 0, ..before }
+        let idle = s.open && !s.saving
+        let empty = Form { open: false, create: false, text: 0, seen: 0, saving: false, saved: 0 }
+        // 3 is a community of one's own.
+        let save = if !idle { s } else if s.create { Form { saving: true, saved: 3, ..s } } else if s.text > 0 { Form { saving: true, saved: s.text, ..s } } else { s }
+        .Some(match a {
+            .Open => if s.saving { Form { open: true, ..s } } else { Form { open: true, ..empty } }
+            .Close => if idle { Form { open: false, ..s } } else { s }
+            .Type(n) => if idle { Form { text: n, seen: 0, ..s } } else { s }
+            .Seen(n) => if s.text == n && !s.create { Form { seen: n, ..s } } else { s }
+            .Create => if idle { Form { create: true, ..s } } else { s }
+            .Join => if idle { Form { create: false, ..s } } else { s }
+            .Save => save
+            // The names are only on screen when a community is made, and a pasted invite never goes by itself.
+            .EnterTitle | .EnterName => if s.create { save } else { s }
+            .EnterTicket => s
+            .Done => if s.saving { empty } else { s }
+            .Refused => Form { saving: false, ..s }
+            .Switch => Form { open: false, ..s }
+        })
+    }
+}
+priv struct FormDesk { d: Dialogs, now: Moment, blind: bool, eager: bool, deaf: bool, saved: u32 }
+priv fn FormDesk.press(mut t: FormDesk, name: str, arg: str = "") { t.d.act("$DIALOG$name", arg, t.now) }
+priv fn FormDesk.restart(mut t: FormDesk) { t.d = Dialogs {}; t.d.show(place_of(false), t.now); let _ = t.d.decisions(); t.saved = 0 }
+priv fn FormDesk.news(mut t: FormDesk, what: str, tag: str = "") { let run = t.d.adding.run; t.d.tell(DialogNews { what: what.clone(), run, tag: tag.clone(), text: tag.clone(), name: "Ada" }, t.now) }
+/// Enter in a field that is on screen.
+priv fn FormDesk.enter(mut t: FormDesk, key: str, create: bool) {
+    if t.d.page is .Add && t.d.adding.create == create { dialog_enter(mut t.d, "adding", key, !t.deaf) }
+}
+impl verify.Sut<Form, FormDeed> for FormDesk {
+    fn reset(mut t: Self) { t.restart() }
+    fn apply(mut t: Self, a: FormDeed) fails { verify.Refused } {
+        t.saved = 0
+        match a {
+            .Open => t.press("add")
+            .Close => t.press("close")
+            .Type(n) => { t.press("add-ticket", "invite$n"); t.press("add-name", "Ada") }
+            // The slip takes any answer for one about the text in the field.
+            .Seen(n) => { let tag = if t.blind && !t.d.adding.ticket.is_empty() { t.d.adding.ticket.clone() } else { "invite$n" }; t.news("add-seen", tag) }
+            .Create => { t.press("add-mode", "create"); t.press("add-title", "Meadow"); t.press("add-name", "Ada") }
+            .Join => { t.press("add-mode", "join"); t.press("add-name", "Ada") }
+            .EnterTitle => t.enter("title-field", true)
+            .EnterName => t.enter("name-field", true)
+            .EnterTicket => t.enter("ticket", false)
+            .Save => { t.press("add-save"); if t.eager { t.d.adding.busy = false; t.press("add-save") } else { t.press("add-save") } }
+            .Done => t.news("add-done")
+            .Refused => t.news("refused")
+            .Switch => { t.d.hide(t.now); t.d.show(place_of(false), t.now) }
+        }
+        for ask in t.d.decisions() { if ask is .Also(o) && o.act == "add" { t.saved += if o.tag == "create" { 3 } else if o.text == "invite1" { 1 } else { 2 } } }
+    }
+    fn observe(t: Self) -> Form {
+        let a = t.d.adding
+        let n: u32 = match a.ticket { "invite1" => 1, "invite2" => 2, _ => 0 }
+        let seen: u32 = if a.seen.is_empty() { 0 } else if a.seen.starts_with("invite1") { 1 } else { 2 }
+        Form { open: t.d.page is .Add, create: a.create, text: n, seen, saving: a.busy, saved: t.saved }
+    }
+}
+priv fn form_proof(blind: bool, eager: bool, deaf: bool = false) -> verify.Proof<FormDeed> needs { std.test.Asserts } {
+    let spec = verify.spec<FormRules, Form, FormDeed>(FormRules {})
+    let space = spec.explore(.{ name: "add a community", deadlock: false })
+    let t = FormDesk { d: Dialogs {}, now: Moment { mono: 5, wall: 5 }, blind, eager, deaf, saved: 0 }
+    t.restart()
+    spec.try_conform(space, mut t, .{ name: "add a community" })
+}
+
+test "a community is added once, and the words speak of the invite in the field" { form_proof(false, false).assert_proved() }
+
+test "the form model notices an answer about another invite, a second save and a lost Enter" {
+    verify.breaks("words about another invite", form_proof(true, false), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    verify.breaks("Enter does nothing", form_proof(false, false, true), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    verify.breaks("saved twice", form_proof(false, true), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}

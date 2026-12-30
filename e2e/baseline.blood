@@ -6,7 +6,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host } {
         try {
             let a = std.os.args()
-            if a.len() != 4 { fail arterial.e2e.Problem { what: "expected CHROME PAGE DIR peers|local|introductions|relay|interop|rooms|tabs|direct|devices|rules|signatures|durability|revision|communities|switching|isolation|alerts|admins|passkeys|keyless|scripts|focus|onion|drafts|updates" } }
+            if a.len() != 4 { fail arterial.e2e.Problem { what: "expected CHROME PAGE DIR peers|local|introductions|relay|interop|rooms|tabs|direct|devices|rules|signatures|durability|revision|communities|switching|isolation|alerts|admins|passkeys|keyless|scripts|focus|windows|onion|drafts|updates|apps|programs|faults|guest|introduction" } }
             if a[3] == "passkeys" { passkey_test(a[0],a[2])?; arterial.e2e.keys.run(a[0],a[1],a[2])?; return 0 }
             if a[3] == "scripts" { scripts(a[0],a[1],a[2])?; return 0 }
             if a[3] == "communities" || a[3] == "switching" {
@@ -25,8 +25,12 @@ pub fn main() -> u8 {
                 return 0
             }
             if a[3] == "onion" { arterial.e2e.onion.run(a[0], a[1], "${a[2]}/onion")?; return 0 }
+            if a[3] == "introduction" { arterial.e2e.introduction.run(a[0], a[1], "${a[2]}/introduction")?; return 0 }
             if a[3] == "drafts" { arterial.e2e.drafts.run(a[0], a[1], "${a[2]}/drafts")?; return 0 }
             if a[3] == "updates" { arterial.e2e.updates.run(a[0], a[1], "${a[2]}/site")?; return 0 }
+            if a[3] == "windows" { arterial.e2e.windows.run(a[0], a[1], "${a[2]}/windows")?; return 0 }
+            if a[3] == "guest" { arterial.e2e.guest.run(a[0], a[1], "${a[2]}/guest")?; return 0 }
+            if a[3] == "apps" || a[3] == "programs" || a[3] == "faults" { arterial.e2e.apps.run(a[0], a[1], "${a[2]}/${a[3]}", a[3])?; return 0 }
             if a[3] == "focus" { arterial.e2e.focus.run(a[0], a[1], "${a[2]}/focus")?; return 0 }
             if a[3] == "introductions" || a[3] == "short" {
                 introductions(Lab { chrome: a[0].clone(), url: "http://127.0.0.1:8791/", dir: a[2].clone() }, a[3] == "short")?
@@ -110,8 +114,24 @@ fn exchange(mut src: arterial.e2e.Browser, mut dst: arterial.e2e.Browser)
     needs { std.sys.Clock } fails { arterial.e2e.Problem } {
     src.wait_for("pairing code", "document.querySelector('#outgoing').value.length>0")?
     let code = src.text("document.querySelector('#outgoing').value")?
-    dst.type_into("#incoming", code)?
-    dst.click("#apply")?
+    apply_code(mut dst, code)?
+}
+
+/// Keep the paste and Apply in one browser task. A later focus change must not send the code to Chat.
+/// Check the actual input before pressing the button, and never retry an offer that may already have been used.
+fn apply_code(mut dst: arterial.e2e.Browser, code: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let paste = r#"((code) => {
+        const field = document.querySelector('#incoming'), apply = document.querySelector('#apply');
+        if (!field || !apply || apply.disabled || !code || field.value) return 'not ready';
+        field.focus();
+        if (document.activeElement !== field) return 'focus lost';
+        if (!document.execCommand('insertText',false,code) || field.value !== code) return 'incomplete paste';
+        apply.click();
+        return 'applied';
+    })"#
+    let result = dst.text("$paste(${arterial.e2e.quote(code)})")?
+    if result != "applied" { fail arterial.e2e.Problem { what: "${dst.name}: pairing code $result" } }
+    dst.wait_for("pairing code accepted", "!document.querySelector('#incoming').value")?
 }
 
 fn pair(mut a: arterial.e2e.Browser, mut b: arterial.e2e.Browser)
@@ -272,12 +292,50 @@ fn direct(s: Lab) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys
     std.sys.Stdio.eprintln("ok   two members paired directly with no volunteer")
 }
 
+/// The dock as a person finds it, kept apart from the two lists in the page that draw it. A new app needs a line here.
+const DOCK: [(str, str); 5] = [
+    ("Chat", "Rooms and direct messages"), ("Directory", "Find people and list your profile"), ("Files", "Organize and share files")
+    ("Apps", "Write and run small Blood apps"), ("Settings", "Animation, browser notifications, file limit and community key")
+]
+
+/// True in the page if every button of the dock has its place, its name, its description and the right state. A locked
+/// one cannot be pressed and says why.
+fn dock(unlocked: bool) -> str {
+    let want = ""
+    for (name, purpose) in DOCK { want = "$want|${if unlocked { "$name on $purpose" } else { "$name off Open a community to use $name" }}" }
+    "[...document.querySelectorAll('#nav button')].map(b=>'|'+b.querySelector('span').firstChild.data+(b.disabled?' off ':' on ')+(b.getAttribute('aria-description')??b.title)).join('')==='$want'"
+}
+
+/// Each fault is put into the dock on the screen, seen and taken back before the page can draw again.
+fn dock_faults(mut b: arterial.e2e.Browser, unlocked: bool) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let words = if unlocked { "aria-description" } else { "title" }
+    for (fault, change, back) in [
+        ("Apps is missing", "app.remove()", "next.before(app)"), ("Apps comes last", "next.after(app)", "next.before(app)")
+        ("Apps has the wrong state", "app.disabled=!app.disabled", "app.disabled=!app.disabled")
+        ("Apps has a bad description", "app.setAttribute('$words','Organize and share files')", "app.setAttribute('$words',said)")
+        ("Apps has no description", "app.removeAttribute('$words')", "app.setAttribute('$words',said)")
+    ] {
+        let seen = b.text("(() => { const app=[...document.querySelectorAll('#nav button')][3], next=app.nextElementSibling, said=app.getAttribute('$words'); $change; const wrong=!(${dock(unlocked)}); $back; return wrong+' '+(${dock(unlocked)}); })()")?
+        if seen != "true true" { fail arterial.e2e.Problem { what: "the check of the dock misses that $fault, unlocked $unlocked: $seen" } }
+    }
+}
+
 fn local_tabs(s: Lab) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
     fails { arterial.e2e.Problem, std.sys.IoError } {
     let b = arterial.e2e.Browser.start(s.chrome, "${s.dir}/local", "Local tabs")?
     defer b.quit()
+    if s.url.starts_with("file://") {
+        // The page draws the locked dock itself, from its own list. A copy that leaves Apps out must be noticed.
+        let source = arterial.e2e.rules.any_script(std.text.from_utf8_lossy(std.sys.Fs.read(s.url["file://".len()..])?))?
+        let short = arterial.e2e.rules.swap(source, "\"Files\",\"Apps\",\"Settings\"]", "\"Files\",\"Settings\"]")?
+        std.sys.Fs.write("${s.dir}/no-apps.html", std.bytes.of_str(short))?
+        b.visit("file://${s.dir}/no-apps.html")?
+        b.wait_for("the copy without Apps", "document.body?.dataset.ready==='yes' && document.querySelector('#nav button')")?
+        if b.eval(dock(false))?.as_bool() ?? true { fail arterial.e2e.Problem { what: "a locked dock without Apps passes" } }
+    }
     b.visit(s.url)?
-    b.wait_for("desktop", "document.body?.dataset.ready==='yes' && document.querySelectorAll('#nav button:disabled').length===4")?
+    b.wait_for("desktop", "document.body?.dataset.ready==='yes' && ${dock(false)}")?
+    dock_faults(mut b, false)?
     // Exercise the default flow on a host without Web Crypto PQ operations.
     let _ = b.eval(r#"(() => {
         for (const name of ['encapsulateBits','decapsulateBits']) Object.defineProperty(crypto.subtle,name,{value:undefined});
@@ -293,7 +351,7 @@ fn local_tabs(s: Lab) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std
     let _ = b.eval("document.querySelectorAll('#nav button').forEach(button=>button.click())")?
     b.wait_for("single workspace prompt", "!document.querySelector('#vault') && document.querySelector('#welcome').textContent==='Open Arterial' && !document.querySelector('#nav [data-act]')")?
     b.click("#openHelp")?
-    b.wait_for("help before unlock", "document.querySelector('#guide').open && document.querySelector('#topicName').textContent==='Desktop' && document.querySelectorAll('#nav button:disabled').length===4")?
+    b.wait_for("help before unlock", "document.querySelector('#guide').open && document.querySelector('#topicName').textContent==='Desktop' && ${dock(false)}")?
     b.click("#closeHelp")?
     b.click("[data-mode=join]")?
     b.type_into("#ticket","incomplete")?
@@ -321,8 +379,9 @@ fn local_tabs(s: Lab) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std
     b.wait_for("post-quantum default", "document.querySelector('#desktop') && !document.querySelector('#brand').textContent")?
     b.wait_for("creator online without a volunteer", "document.querySelector('[data-link=online]')")?
     b.wait_for("creation progress clears", "window.sawCreation && document.querySelector('#loading').hidden")?
-    b.wait_for("all apps available", "document.querySelectorAll('#nav button:enabled').length===4 && !document.querySelector('#gate')")?
-    b.wait_for("dock only", "!document.querySelector('#shortcuts') && document.querySelectorAll('#nav button[aria-description]').length===4 && !document.querySelector('#desktop').checkVisibility()")?
+    b.wait_for("all apps available", "${dock(true)} && !document.querySelector('#gate')")?
+    dock_faults(mut b, true)?
+    b.wait_for("dock only", "!document.querySelector('#shortcuts') && !document.querySelector('#desktop').checkVisibility()")?
     b.click("#nav-Files")?
     b.wait_for("only Files is visible", "!document.querySelector('main').checkVisibility() && document.querySelector('[data-app=Files]') && document.querySelector('#restore-file').checkVisibility()")?
     b.click("[data-arg=new]")?
@@ -336,7 +395,7 @@ fn local_tabs(s: Lab) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std
     let _ = b.eval("document.querySelector('#file-value').value='Project notes.txt'")?
     b.click("#file-confirm")?
     b.click("#lock")?
-    b.wait_for("solo locked", "document.querySelector('#gate')")?
+    b.wait_for("solo locked", "document.querySelector('#gate') && ${dock(false)}")?
     if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "desktop error while locking" } }
     b.visit("about:blank")?
     b.wait_for("close solo vault", "location.href==='about:blank'")?
@@ -345,7 +404,7 @@ fn local_tabs(s: Lab) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std
     b.wait_for("return to Unlock", "document.querySelector('#resume').checkVisibility()")?
     b.type_into("#pass", password)?
     b.click("#resume")?
-    b.wait_for("automatic profile unlock", "document.querySelector('[data-link=online]')")?
+    b.wait_for("automatic profile unlock", "document.querySelector('[data-link=online]') && ${dock(true)}")?
     b.click("#nav-Files")?
     b.click(".entry[title=Research]")?
     b.click("[data-arg=list]")?
@@ -367,7 +426,7 @@ fn local_tabs(s: Lab) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std
     b.switch_tab(original)
     b.click("#nav-directory")?
     invite_later(mut b)?
-    b.wait_for("solo layout retained in background", "document.querySelector('#open-export') && !document.querySelector('#restore-file').checkVisibility()")?
+    b.wait_for("solo layout retained in background", "document.querySelector('#open-export') && document.querySelector('[data-front=Directory] #nav-Files[data-open=open]')")?
     let guest = b.text("document.querySelector('#guestKey').value")?
     let link = b.text("location.protocol==='file:' ? location.href.split('#')[0]+'#join='+encodeURIComponent(document.querySelector('#guestKey').value).replace('.', '%2E') : document.querySelector('#guestLink').value")?
     b.wait_for("private fragment", "location.protocol==='file:' ? !document.querySelector('#guestLink').value : document.querySelector('#guestLink').value===location.origin+location.pathname+'#join='+encodeURIComponent(document.querySelector('#guestKey').value).replace('.', '%2E')")?
@@ -538,6 +597,8 @@ fn room_tabs(s: Lab) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.
     b.visit("about:blank")?
     b.wait_for("Dee closed", "location.href==='about:blank'")?
     b.switch_tab(grace)
+    // Short windows hide the member list. Set the viewport on Grace’s tab, where we read it.
+    b.resize(1280, 800)?
     b.wait_for("signed roster update", "document.querySelector('.room-heading').innerText.includes('Dee')")?
     let bytes = std.rand.stream_bytes(83, 300047)
     std.sys.Fs.write("${s.dir}/room.bin",bytes)?
@@ -845,6 +906,29 @@ fn device_files(s: Lab, mut laptop: arterial.e2e.Browser, mut phone: arterial.e2
     std.sys.Stdio.eprintln("ok   each device fetched files for itself, also from the owner's second device with the first closed")
 }
 
+/// A shortened paste must never reach Apply. A queued focus change must not interrupt the next real paste.
+fn check_paste(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.eval(PREPARE)?
+    let _ = b.eval(r#"(() => {
+        const field = document.querySelector('#incoming');
+        field.addEventListener('input', () => { field.value = field.value.slice(0,-1); }, {once:true});
+    })()"#)?
+    let cut = try apply_code(mut b, "sample")
+    if !(cut.err() is .Some(arterial.e2e.Problem { what }) && what == "${b.name}: pairing code incomplete paste") {
+        fail arterial.e2e.Problem { what: "a truncated pairing code was not caught" }
+    }
+    // The driver stopped before Apply. Now deliberately press it and require the page itself to refuse.
+    arterial.e2e.communities.truth(mut b, "shortened code was left unsubmitted", "document.querySelector('#incoming').value==='sampl' && !document.querySelector('#paired').value.includes('Cannot pair')")?
+    b.click("#apply")?
+    b.wait_for("refusal of a truncated code", "document.querySelector('#paired').value.includes('Cannot pair') && !document.querySelector('#outgoing').value")?
+    let _ = b.eval(r#"(() => {
+        const field = document.querySelector('#incoming');
+        field.value = '';
+        field.blur();
+        field.addEventListener('focus', () => queueMicrotask(() => document.querySelector('#text').focus()), {once:true});
+    })()"#)?
+}
+
 fn devices(s: Lab) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
     fails { arterial.e2e.Problem, std.sys.IoError } {
     let ada = arterial.e2e.Browser.start(s.chrome, "${s.dir}/ada", "Ada")?
@@ -902,7 +986,9 @@ fn devices(s: Lab) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sy
     let returning_phone = offer(mut phone)?
     finish_open(mut tablet, "resume")?
     let returning_tablet = offer(mut tablet)?
+    check_paste(mut ada)?
     accept_offer(mut phone, mut ada, returning_phone)?
+    arterial.e2e.communities.truth(mut ada, "no pairing code in Chat", "!document.querySelector('#text').value")?
     phone.click("#nav-chat")?
     phone.click("[data-testid=contact]")?
     arterial.e2e.once(mut phone, "While away", false)?
@@ -1126,6 +1212,11 @@ fn linked_phone(s: Lab, page: str, tor: bool = true) needs { std.sys.Clock, std.
     arterial.e2e.communities.truth(mut b, "a request to approve stays in front", "document.querySelector('#devicesDialog').matches(':modal') && document.querySelector('#desktopDigits').textContent==='$digits'")?
     b.click("#approveDevice")?
     b.switch_tab(recipient)
+    // Without Tor the phone's address goes to the desktop, so its owner approves as well.
+    if !tor {
+        b.wait_for("the phone's own approval", "document.querySelector('#phoneStart').checkVisibility()")?
+        b.click("#phoneStart")?
+    }
     b.wait_for("approved identity", "document.querySelector('#modes').hidden && document.querySelector('#accept').textContent==='Save profile and open' && document.querySelector('#joinName').textContent==='Ada' && !document.querySelector('#preview').hidden && !document.querySelector('#joinRoute').hidden===$tor")?
     if !b.firefox {
         let _ = b.call("Emulation.setDeviceMetricsOverride", "{\"width\":375,\"height\":667,\"deviceScaleFactor\":1,\"mobile\":true}")?
@@ -1272,6 +1363,11 @@ fn friend_invite(mut b: arterial.e2e.Browser, url: str, tor: bool, end: FriendEn
     }
     b.click("#friendAction")?
     b.switch_tab(guest)
+    // Without Tor the guest's address goes to the inviter, so the guest approves as well.
+    if !tor {
+        b.wait_for("the guest's own approval", "document.querySelector('#friendAction').checkVisibility()")?
+        b.click("#friendAction")?
+    }
     b.wait_for("approved guest preview", "!document.querySelector('#friendDialog').open && !document.querySelector('#preview').hidden && document.querySelector('#joinName').textContent==='River' && !document.querySelector('#joinRoute').hidden===$tor && !document.querySelector('#modes').hidden")?
     if !tor { b.click("#dialOwner")? }
     b.type_into("#pass", "synthetic friend password")?

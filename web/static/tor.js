@@ -6,19 +6,21 @@ const PORT = 80;
 
 // The tab has one Tor client. Opening a saved Tor profile starts it for all its communities.
 // `changed` runs whenever Tor becomes ready or is lost. web/static/peers.js sets `heard(what, line,
-// bytes)`, which gets the events 1 to 5 and 7 of tor/wasm/exports.blood, and 0 once a second.
+// bytes)`, which gets the events 1 to 5 and 7 of tor/wasm/exports.blood, and 0 once a second. `found` gets event 6.
 let torLine = null;
 function newTorLine(carrier) {
-  const line = {up:false,paused:false,carrier,changed:new Set(),heard() {}};
+  const line = {up:false,paused:false,carrier,changed:new Set(),heard() {},found() {}};
   line.client = torClient(torNetwork,carrier,ready => {
     line.up = ready;
     line.paused = false;
     for (const hears of line.changed) hears(ready);
   },(kind,id,data) => {
+    if (kind === 6) return line.found(kind,id,data);
     if (!line.invite?.receive(kind,id,data)) line.heard(kind,id,data);
   }, paused => {
     line.paused = paused;
     line.onPause?.();
+    line.desktopAvailability?.();
   });
   return line;
 }
@@ -60,6 +62,7 @@ function torOpen(changed) {
 function torEnd() {
   const line = torLine;
   torLine = null;
+  line?.desktopAvailability?.();
   line?.client.end();
 }
 
@@ -78,6 +81,63 @@ async function saveRelayRecord(profile,bytes) {
   if (profile === vault && !stopped) await recordPart(relayRecord,0,record);
 }
 
+// One HTTPS request at a time. Wasm repeats the URL and size checks,
+// owns TLS and consumes its stream events without exposing a raw exit.
+function torReleaseReader(ask) {
+  let active;
+  function bound(url) {
+    if (!releaseSite?.desktopKey || typeof url !== "string" || url.length > 256) return 0;
+    const pages = "https://moxiebytescode.github.io/arterial/updates/";
+    if (releaseSite.url === pages) {
+      if (url === pages+"desktop.txt") return 2048;
+      return url === pages+"desktop.wasm" || url === pages+"desktop.assets" ? 64 << 20 : 0;
+    }
+    if (releaseSite.url !== "github") return 0;
+    if (url === "https://api.github.com/repos/moxiebytescode/arterial/releases/latest") return 1 << 20;
+    const asset = /^https:\/\/api\.github\.com\/repos\/moxiebytescode\/arterial\/releases\/assets\/([1-9][0-9]*)$/;
+    const raw = /^https:\/\/raw\.githubusercontent\.com\/moxiebytescode\/arterial\/refs\/tags\/arterial-assets-([1-9][0-9]*)\/desktop\.(txt|wasm|assets)$/;
+    const match = asset.exec(url) || raw.exec(url);
+    if (!match || !Number.isSafeInteger(Number(match[1]))) return 0;
+    return match[2] === "txt" ? 2048 : 64 << 20;
+  }
+  function read(url,most,signal) {
+    return new Promise((resolve,reject) => {
+      if (signal?.aborted || stopped) throw new DOMException("Tor read cancelled","AbortError");
+      if (active || !Number.isSafeInteger(most) || most <= 0 || most > bound(url))
+        throw new DOMException("Invalid Tor release request","DataError");
+      const id = ask("tor_github",utf8.encode(url),most,random(32),BigInt(Date.now()));
+      if (!id) throw new DOMException("Tor unavailable","NetworkError");
+      const timeout = setTimeout(() => finish("NetworkError"),180000);
+      active = {id,finish,cancel};
+      signal?.addEventListener("abort",cancel,{once:true});
+      function cancel() { finish("AbortError"); }
+      function finish(error,status,bytes) {
+        if (active?.id !== id) return;
+        active = null;
+        clearTimeout(timeout);
+        signal?.removeEventListener("abort",cancel);
+        ask("tor_close",id);
+        if (error) reject(new DOMException("Tor release read failed",error));
+        else if (stopped || signal?.aborted) reject(new DOMException("Tor read cancelled","AbortError"));
+        else if (status < 100 || status > 599 || bytes.length > most)
+          reject(new DOMException("Invalid Tor release response","DataError"));
+        else resolve({status,bytes});
+      }
+    });
+  }
+  return {
+    read,
+    cancel() { active?.cancel(); },
+    receive(kind,id,data) {
+      // 10 and 11 are transport and protocol errors. HTTP status events
+      // queued just before cancellation also stay out of the peer handler.
+      if (kind < 10) return false;
+      if (active?.id === id) active.finish(kind === 10 ? "NetworkError" : kind === 11 ? "DataError" : null,kind,data);
+      return true;
+    }
+  };
+}
+
 // Runs the Blood Tor client in this tab over a carrier, and knows no other way out. web/reconnect.blood
 // decides when to try again. A lost carrier ends every connection. The caller decides what to send again.
 function torClient(config, carrier, changed, heard, paused) {
@@ -90,7 +150,8 @@ function torClient(config, carrier, changed, heard, paused) {
     clearTimeout(timer);
     const entropy = crypto.getRandomValues(new Uint32Array(1))[0];
     const wait = call("app_dialer",dialer,what,n,BigInt(Math.ceil(performance.now())),entropy);
-    if (stopped) return live?.drop();
+    // Refused, so field 30 still has the order of an earlier call.
+    if (wait === false || stopped) return live?.drop();
     if (wait >= 0) timer = setTimeout(step,wait,0);
     const [order,which] = decoded(30).split(" ");
     if (order) stage = order;
@@ -105,7 +166,7 @@ function torClient(config, carrier, changed, heard, paused) {
     }
   }
   function attempt(n) {
-    let tor, handle, gone = false;
+    let tor, handle, snapshot, generation, gone = false;
     const profile = vault;
     // Disk and the volunteer race. Deliver the result once both the client and
     // the read are ready. Blood ignores it once directory requests are decided.
@@ -138,12 +199,13 @@ function torClient(config, carrier, changed, heard, paused) {
         return result;
       } catch { lost(); }
     }
+    const releases = torReleaseReader((...args) => self.ask(...args));
     function event(kind,id,data) {
       if (gone) return;
       if (kind === 8) return saveRelayRecord(profile,data).catch(() => {});
       if (kind === 0) return step(2,n);
       if (kind === 4 && !id) return lost();
-      if (kind !== 6) heard(kind,id,data);
+      if (!releases.receive(kind,id,data)) heard(kind,id,data);
     }
     async function start() {
       // Blood saves the stamp of a descriptor while it runs, so this needs a store that answers at once.
@@ -158,11 +220,15 @@ function torClient(config, carrier, changed, heard, paused) {
         },
         host_relay: (p,size) => { link.send(bytes(p,size).slice()); },
         host_event: (k,i,p,size) => {
+          // Only tor_circuits replies synchronously. Never forward it to a peer or storage.
+          if (k === 9) { snapshot = JSON.parse(text.decode(bytes(p,size))); return; }
           const data = bytes(p,size).slice();
           queueMicrotask(() => event(k,i,data));
         }
       };
-      tor = (await WebAssembly.instantiate(await embeddedModule("tor"),{env:imports})).exports;
+      const loading = embeddedModule("tor");
+      generation = modules.get("tor");
+      tor = (await WebAssembly.instantiate(await loading,{env:imports})).exports;
       if (gone) return;
       tor.__wasm_call_ctors?.();
       handle = invoke("tor_start",utf8.encode(config),random(32),now());
@@ -171,11 +237,12 @@ function torClient(config, carrier, changed, heard, paused) {
       savedRelays = undefined;
     }
     const link = carrier({
-      opened: () => step(1,n),
+      opened: () => { if (!gone) step(1,n); },
       // The relay speaks only after the client does.
-      bytes: data => { if (!handle || !invoke("tor_receive",handle,data,now())) lost(); },
-      pause: () => { if (handle && !gone) invoke("tor_adrift",handle); if (usable()) paused(true); },
+      bytes: data => { if (gone) return; if (!handle || !invoke("tor_receive",handle,data,now())) lost(); },
+      pause: () => { releases.cancel(); if (handle && !gone) invoke("tor_adrift",handle); if (usable()) paused(true); },
       resume: () => {
+        if (gone) return;
         if (!handle || !invoke("tor_replace",handle)) return lost();
         if (usable()) paused(false);
       },
@@ -183,13 +250,25 @@ function torClient(config, carrier, changed, heard, paused) {
     });
     const self = {
       lost,
+      readRelease:releases.read,
+      refresh() {
+        if (generation && generation !== modules.get("tor")) lost();
+      },
       start: () => { start().catch(lost); },
-      tick() { link.tick(); if (handle && !gone && !invoke("tor_receive",handle,empty,now())) lost(); },
+      tick() { if (gone) return; link.tick(); if (handle && !gone && !invoke("tor_receive",handle,empty,now())) lost(); },
       drop() {
         if (gone) return;
         gone = true;
+        releases.cancel();
         if (current === self) current = null;
         link.close();
+      },
+      circuits() {
+        if (!usable()) return [];
+        // A missing or unreadable diagnostic must never tell the dialer the link failed.
+        try { tor.tor_circuits?.(handle); return snapshot ?? []; }
+        catch { return []; }
+        finally { snapshot = undefined; }
       },
       ask: (name, ...args) => usable() ? invoke(name,handle,...args) : 0
     };
@@ -198,12 +277,21 @@ function torClient(config, carrier, changed, heard, paused) {
   step(0);
   const rest = everySecond(() => {
     step(0);
+    // Pairing owns its transport through receipt or cancellation. A held
+    // caller may also become the profile line after the upgrade.
+    if (torLine?.client === client && !torLine.invite) live?.refresh();
     live?.tick();
     if (stopped) rest();
     else heard(0);
   });
   const ask = (...args) => current?.ask(...args) || 0;
-  return {
+  const client = {
+    async readRelease(...args) {
+      if (!current || torLine?.client !== client || torLine.paused || torLine.invite) throw new DOMException("Tor unavailable","NetworkError");
+      return current.readRelease(...args);
+    },
+    refresh: () => live?.refresh(),
+    circuits: () => current?.circuits() ?? [],
     get stage() {
       if (ended || current) return "";
       if (stage === "drop") return "Waiting before the next attempt";
@@ -233,4 +321,5 @@ function torClient(config, carrier, changed, heard, paused) {
       step(4);
     }
   };
+  return client;
 }

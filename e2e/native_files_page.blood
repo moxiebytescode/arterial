@@ -1,0 +1,332 @@
+/// Files on the real page: a folder with a text and a picture. The rule below is the person's. After each step they look
+/// at the picture of the page, and it must show what the rule says: the entries, and the text or the colours of a preview.
+/// Then a file is saved in both ways and brought back, and the empty folder must stand in the middle.
+namespace arterial.e2e.native_files_page
+
+pub const PART: str = "page-files"
+
+@derive(Copy, Eq, Hash, Show)
+enum Seen { None, Text, Picture }
+/// What the folder holds, and which of the two is open beside it.
+@derive(Copy, Eq, Hash, Show)
+struct Folder { text: bool, picture: bool, open: Seen }
+const EMPTY: Folder = Folder { text: false, picture: false, open: .None }
+
+@derive(Copy, Eq, Show)
+enum Step { AddText, AddPicture, Nothing, ShowText, ShowPicture, Close, Delete }
+const STEPS: [Step; 7] = [.AddText, .AddPicture, .Nothing, .ShowText, .ShowPicture, .Close, .Delete]
+fn named(a: Step) -> str { match a { .AddText => "AddText", .AddPicture => "AddPicture", .Nothing => "Nothing", .ShowText => "ShowText", .ShowPicture => "ShowPicture", .Close => "Close", .Delete => "Delete" } }
+
+fn after(s: Folder, a: Step) -> Option<Folder> {
+    match a {
+        // What was brought in is open.
+        .AddText => if s.text { .None } else { .Some(Folder { text: true, open: .Text, ..s }) }
+        .AddPicture => if s.picture { .None } else { .Some(Folder { picture: true, open: .Picture, ..s }) }
+        // The chooser was closed without a choice.
+        .Nothing => .Some(s)
+        .ShowText => if s.text && !(s.open is .Text) { .Some(Folder { open: .Text, ..s }) } else { .None }
+        .ShowPicture => if s.picture && !(s.open is .Picture) { .Some(Folder { open: .Picture, ..s }) } else { .None }
+        .Close => if s.open is .None { .None } else { .Some(Folder { open: .None, ..s }) }
+        .Delete => match s.open {
+            .None => .None
+            .Text => .Some(Folder { text: false, open: .None, ..s })
+            .Picture => .Some(Folder { picture: false, open: .None, ..s })
+        }
+    }
+}
+
+@derive(Copy)
+struct Keeping {}
+impl verify.Named<Step> for Keeping { fn action_name(_m: Self, a: Step) -> str { named(a) } }
+impl verify.Model<Folder, Step> for Keeping {
+    fn init(_m: Self, mut out: Vec<Folder>) { out.push(EMPTY) }
+    fn actions(_m: Self, s: Folder, mut out: Vec<Step>) { for a in STEPS { if after(s, a).is_some() { out.push(a) } } }
+    fn step(_m: Self, s: Folder, a: Step) -> Option<Folder> { after(s, a) }
+}
+
+/// Every step of the rule once, each by the shortest way to one not taken yet.
+fn tour() -> Vec<Step> {
+    let steps: Vec<Step> = []
+    let taken: Vec<(Folder, Step)> = []
+    let s = EMPTY
+    loop {
+        let known: Vec<(Folder, Vec<Step>)> = [(s, [])]
+        let i = 0u64
+        let found: Option<Vec<Step>> = .None
+        while found.is_none() && i < known.len() {
+            let (at, way) = known[i].clone()
+            for a in STEPS {
+                let .Some(next) = after(at, a) else { continue }
+                let more = way.clone()
+                more.push(a)
+                if !taken.contains((at, a)) { found = .Some(move more); break }
+                if !known.any({ k => k.0 == next }) { known.push((next, move more)) }
+            }
+            i += 1
+        }
+        let .Some(way) = found else { return steps }
+        for a in way {
+            if !taken.contains((s, a)) { taken.push((s, a)) }
+            steps.push(a)
+            s = after(s, a) ?? s
+        }
+    }
+}
+
+test "the tour of Files takes every step of its rule" {
+    let space = verify.spec<Keeping, Folder, Step>(Keeping {}).explore(.{ name: "a folder on the page", deadlock: true })
+    let taken: Vec<(Folder, Step)> = []
+    let s = EMPTY
+    for a in tour() {
+        assert after(s, a).is_some()
+        if !taken.contains((s, a)) { taken.push((s, a)) }
+        s = after(s, a) ?? s
+        assert !(s.open is .Text && !s.text) && !(s.open is .Picture && !s.picture)
+    }
+    assert space.states_len() == 8 && taken.len() == space.generated_edges()
+}
+
+/// The one colour of the picture, which nothing on the desktop has: how much of it, and the box around it.
+@derive(Copy, std.Json, Show)
+struct Patch { n: f64, w: f64, h: f64 }
+
+const NOTE: str = "note.txt"
+const DOT: str = "dot.png"
+const WORDS: str = "Plain <b>words</b> 7"
+const VOID: str = "This folder is empty"
+
+/// What is wrong with what a person sees, or nothing.
+fn fault(words: Vec<arterial.e2e.native.Words>, all: Vec<arterial.e2e.native.Control>, p: Patch, s: Folder) -> str {
+    for (name, here) in [(NOTE, s.text), (DOT, s.picture)] {
+        let entries = all.filter({ c => c.kind == "button" && c.name.starts_with("$name, ") }).len()
+        if entries != (if here { 1u64 } else { 0u64 }) { return "$entries entries are called $name" }
+        if here && !words.any({ w => w.text.trim() == name }) { return "nobody can read $name" }
+    }
+    if words.any({ w => w.text.contains(WORDS) }) != (s.open is .Text) { return if s.open is .Text { "the text is not shown" } else { "the text is still shown" } }
+    if !(s.open is .Picture) && p.n > 0.0 { return "the picture is still shown" }
+    // Twice as wide as high, and filled.
+    if s.open is .Picture && (p.n < 1000.0 || p.n < p.w * p.h * 0.9 || (p.w - 2.0 * p.h).abs() > 0.1 * p.w) { return "the picture is not shown whole" }
+    let void = !s.text && !s.picture
+    if words.any({ w => w.text.contains(VOID) }) != void { return "the words about an empty folder are wrong" }
+    if void && s.open is .None { centred(words, all) } else { "" }
+}
+
+fn button(all: Vec<arterial.e2e.native.Control>, name: str) -> Option<arterial.e2e.native.Control> {
+    let found = all.find({ c => c.kind == "button" && c.name == name })?
+    .Some(found.clone())
+}
+
+/// Whether the title, each line and the button of the empty folder stand in the middle of the place between the sides.
+/// The places are at its left in a wide window and above it on a phone. The two views end 16 or 10 points before its right.
+fn centred(words: Vec<arterial.e2e.native.Words>, all: Vec<arterial.e2e.native.Control>) -> str {
+    let (.Some(mine), .Some(view), .Some(first)) = (button(all, "My Files"), button(all, "List view"), button(all, "Import a file")) else { return "the parts around an empty folder are missing" }
+    let wide = mine.y > view.y || mine.x + mine.w < view.x - 400.0
+    let (left, right) = if wide { (mine.x + mine.w + 10.0, view.x + view.w + 16.0) } else { (mine.x - 8.0, view.x + view.w + 10.0) }
+    let middle = (left + right) / 2.0
+    if (first.x + first.w / 2.0 - middle).abs() > 3.0 { return "the button of the empty folder is not in the middle" }
+    let lines = 0u64
+    for w in words {
+        // What stands between the title and the button.
+        if !w.text.contains(VOID) && !(w.x > left && w.x + w.w < right && w.y + w.h < first.y && w.y > first.y - 60.0) { continue }
+        lines += 1
+        if (w.x + w.w / 2.0 - middle).abs() > 4.0 { return "“${w.text}” is ${w.x + w.w / 2.0 - middle} from the middle" }
+    }
+    if lines < 2 { "the empty folder says too little" } else { "" }
+}
+
+priv fn word(text: str, x: f64, y: f64, w: f64) -> arterial.e2e.native.Words { arterial.e2e.native.Words { text: text.clone(), x, y, w, h: 14.0, ink: "", cut: 0.0 } }
+priv fn stand_in(name: str, x: f64, y: f64, w: f64) -> arterial.e2e.native.Control {
+    arterial.e2e.native.Control { kind: "button", name: name.clone(), value: "", about: "", x, y, w, h: 30.0, enabled: true, inside: true, free: true, pressed: "", expanded: "", secret: false, readonly: false }
+}
+test "each way to show a folder wrong is found" {
+    let none = Patch { n: 0.0, w: 0.0, h: 0.0 }
+    let dot = Patch { n: 7200.0, w: 120.0, h: 60.0 }
+    let around: Vec<arterial.e2e.native.Control> = [stand_in("My Files", 10.0, 80.0, 166.0), stand_in("List view", 1142.0, 80.0, 32.0), stand_in("Import a file", 628.0, 500.0, 120.0)]
+    let said: Vec<arterial.e2e.native.Words> = [word(VOID, 588.0, 420.0, 200.0), word("Import a file from", 598.0, 460.0, 180.0)]
+    assert fault(said, around, none, EMPTY) == ""
+    for i in 0..2 {
+        let moved = said.clone()
+        moved[i].x -= 20.0
+        assert fault(moved, around, none, EMPTY).contains("from the middle")
+    }
+    assert fault(said, around, dot, EMPTY) == "the picture is still shown"
+    let with = around.clone()
+    with.push(stand_in("$NOTE, 20 bytes", 200.0, 130.0, 126.0))
+    let text = Folder { text: true, picture: false, open: .Text }
+    let good: Vec<arterial.e2e.native.Words> = [word(NOTE, 210.0, 200.0, 60.0), word(WORDS, 900.0, 200.0, 150.0)]
+    assert fault(good, with, none, text) == ""
+    assert fault(good, around, none, text) == "0 entries are called $NOTE"
+    assert fault([word(NOTE, 210.0, 200.0, 60.0)], with, none, text) == "the text is not shown"
+    assert fault(good, with, none, Folder { open: .None, ..text }) == "the text is still shown"
+    with.push(stand_in("$DOT, 1 KB", 340.0, 130.0, 126.0))
+    let both = Folder { text: true, picture: true, open: .Picture }
+    let names: Vec<arterial.e2e.native.Words> = [word(NOTE, 210.0, 200.0, 60.0), word(DOT, 350.0, 200.0, 60.0)]
+    assert fault(names, with, dot, both) == ""
+    for bad in [none, Patch { h: 120.0, ..dot }, Patch { n: 3000.0, ..dot }] { assert fault(names, with, bad, both) == "the picture is not shown whole" }
+}
+
+fn problem(b: arterial.e2e.Browser, what: str) -> arterial.e2e.Problem { arterial.e2e.Problem { what: "${b.name}: $what" } }
+
+/// Reads the colour in a picture that the browser took. What is saved is kept for the check and not put on a disk, and
+/// the page's question before a save gets the answer `yes`.
+const EYES: str = r##"(async () => {
+  const c = new OffscreenCanvas(120,60), g = c.getContext("2d");
+  g.fillStyle = "#ff00c8"; g.fillRect(0,0,120,60);
+  const png = new Uint8Array(await (await c.convertToBlob()).arrayBuffer());
+  const blobs = new Map(), url = URL.createObjectURL;
+  URL.createObjectURL = blob => { const at = url.call(URL,blob); blobs.set(at,blob); return at; };
+  HTMLAnchorElement.prototype.click = function () { filesCheck.saved.push({name:this.download,blob:blobs.get(this.href)}); };
+  globalThis.confirm = words => { filesCheck.questions++; return filesCheck.yes; };
+  globalThis.filesCheck = {png,saved:[],questions:0,yes:false,
+    async patch(shot) {
+      const image = await createImageBitmap(new Blob([Uint8Array.from(atob(shot),x => x.charCodeAt(0))]));
+      const o = new OffscreenCanvas(image.width,image.height), ctx = o.getContext("2d"), s = image.width / innerWidth;
+      ctx.drawImage(image,0,0);
+      const d = ctx.getImageData(0,0,image.width,image.height).data;
+      let n = 0, l = 1e9, r = -1, t = 1e9, b = -1;
+      for (let i=0; i<d.length; i+=4) if (d[i]>240 && d[i+1]<16 && Math.abs(d[i+2]-200)<16) {
+        const x = i / 4 % image.width, y = Math.floor(i / 4 / image.width);
+        n++; l = Math.min(l,x); r = Math.max(r,x); t = Math.min(t,y); b = Math.max(b,y);
+      }
+      return JSON.stringify({n:n / s / s,w:n ? (r - l + 1) / s : 0,h:n ? (b - t + 1) / s : 0});
+    },
+  };
+  return true;
+})()"##
+
+fn patch(mut b: arterial.e2e.Browser) -> Patch needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let shot = if b.firefox { b.call("browsingContext.captureScreenshot", "{\"context\":${arterial.e2e.quote(b.session)}}")? } else { b.call("Page.captureScreenshot", "{\"format\":\"png\"}")? }
+    let .Some(data) = shot.get_view("data") else { fail problem(b, "no picture") }
+    let told = b.text("filesCheck.patch(${arterial.e2e.quote(data.as_str() ?? "")})")?
+    (try std.json.decode<Patch>(told)).ok() ?? fail problem(b, "the colours came to $told")
+}
+
+/// Waits until a person sees what the rule says.
+fn settles(mut b: arterial.e2e.Browser, s: Folder, when: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    // A busy computer needs seconds to start the program or to take one picture. Being right ends this at once.
+    let until = std.sys.Clock.now() + 20_000_000_000
+    loop {
+        let wrong = fault(arterial.e2e.native.read(mut b)?, arterial.e2e.native.controls(mut b)?, patch(mut b)?, s)
+        if wrong == "" { return }
+        if std.sys.Clock.now() > until { fail problem(b, "after $when: $wrong") }
+        b.idle(100)?
+    }
+}
+
+/// Presses a button that asks for a file, and answers with `what`, which is JavaScript for its bytes. Empty cancels.
+fn choose(mut b: arterial.e2e.Browser, button: str, name: str, what: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let known = arterial.e2e.native.asked(mut b)?.len()
+    arterial.e2e.native.click(mut b, button)?
+    let n = arterial.e2e.native.asked_directly(mut b, "files", known)?
+    let _ = b.eval(if what.is_empty() { "document.querySelector('input[type=file][hidden]:last-of-type').dispatchEvent(new Event('cancel')); 0" }
+        else { "nativeProbe.answer($n,[[${arterial.e2e.quote(name)},$what]]); 0" })?
+}
+
+fn show(mut b: arterial.e2e.Browser, name: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let .Some(c) = arterial.e2e.native.controls(mut b)?.find({ c => c.name.starts_with("$name, ") }) else { fail problem(b, "no entry is called $name") }
+    arterial.e2e.native.click(mut b, c.name)?
+}
+
+fn take(mut b: arterial.e2e.Browser, a: Step) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    match a {
+        .AddText => choose(mut b, "Import", NOTE, arterial.e2e.quote(WORDS))?
+        .AddPicture => choose(mut b, "Import", DOT, "filesCheck.png")?
+        .Nothing => { choose(mut b, "Import", "", "")?; b.idle(200)? }
+        .ShowText => show(mut b, NOTE)?
+        .ShowPicture => show(mut b, DOT)?
+        .Close => arterial.e2e.native.click(mut b, "Close details")?
+        .Delete => {
+            arterial.e2e.native.click(mut b, "Delete")?
+            arterial.e2e.native.wait_text(mut b, "Delete from My Files?")?
+            arterial.e2e.native.click(mut b, "Delete")?
+        }
+    }
+}
+
+/// Saves the open text. Only a yes gives a readable copy, and the encrypted one comes back as it was.
+fn save(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    arterial.e2e.native.click(mut b, "Save an unencrypted copy")?
+    b.wait_for("the question before an unencrypted copy", "filesCheck.questions===1")?
+    b.idle(500)?
+    if b.count("filesCheck.saved.length")? != 0 { fail problem(b, "a copy was saved after a no") }
+    let _ = b.eval("filesCheck.yes = true; 0")?
+    arterial.e2e.native.click(mut b, "Save an unencrypted copy")?
+    b.wait_for("the copy", "filesCheck.saved.length===1")?
+    let plain = b.text("filesCheck.saved[0].blob.text().then(t => filesCheck.saved[0].name + ' ' + t)")?
+    if plain != "$NOTE $WORDS" { fail problem(b, "the copy holds $plain") }
+    arterial.e2e.native.click(mut b, "Save encrypted")?
+    b.wait_for("the encrypted copy", "filesCheck.saved.length===2")?
+    let sealed = b.text("filesCheck.saved[1].blob.text().then(t => filesCheck.saved[1].name.endsWith('.arterial') && !t.includes('words') ? 'sealed' : filesCheck.saved[1].name)")?
+    if sealed != "sealed" { fail problem(b, "the encrypted copy can be read, or is called $sealed") }
+    take(mut b, .Delete)?
+    settles(mut b, EMPTY, "deleting what was saved")?
+    choose(mut b, "Open encrypted, an .arterial copy", "copy.arterial", "filesCheck.saved[1].blob")?
+    settles(mut b, Folder { text: true, open: .Text, ..EMPTY }, "opening the encrypted copy")?
+    take(mut b, .Delete)?
+    choose(mut b, "Open encrypted, an .arterial copy", "broken.arterial", "'no copy at all'")?
+    arterial.e2e.native.wait_text(mut b, "Cannot open this encrypted file.")?
+}
+
+const SHIFT: str = "{ const own = CanvasRenderingContext2D.prototype.fillText; CanvasRenderingContext2D.prototype.fillText = function (t,x,...rest) { return own.call(this,t,String(t).includes('folder is empty') ? x - 60 : x,...rest); }; } 0"
+/// Copies of the page that must be caught, each with what gives it away.
+pub const FAULTS: [(str, str, str, str); 4] = [
+    ("crooked", "", "", "from the middle")
+    ("lost", "await writeFile(at,file,document.body,\"import\",dir);", "", "after AddText: 0 entries are called note.txt")
+    ("silent", "      answer.preview(bytes);", "", "after AddText: the text is not shown")
+    ("blank", "nativePicture.draw(ink,x,y,w,h)", "0", "after AddPicture: the picture is not shown whole")
+]
+
+/// Breaks the page of a part before it is opened, if the part asks for that.
+pub fn prepare(path: str, part: str) needs { std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    for (name, old, new, _) in FAULTS {
+        if part != "$PART-$name" || old.is_empty() { continue }
+        let source = arterial.e2e.rules.any_script(std.text.from_utf8_lossy(std.sys.Fs.read(path)?))?
+        std.sys.Fs.write(path, std.bytes.of_str(arterial.e2e.rules.swap(source, old, new)?))?
+    }
+}
+
+fn walk(mut b: arterial.e2e.Browser, crooked: bool) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.eval(EYES)?
+    if crooked { let _ = b.eval(SHIFT)? }
+    arterial.e2e.native.hold(mut b)?
+    arterial.e2e.native.click(mut b, "Files", "Files")?
+    arterial.e2e.native.click(mut b, "Maximize")?
+    let s = EMPTY
+    settles(mut b, s, "opening Files")?
+    arterial.e2e.native.sound(mut b)?
+    // A window of a phone's width has its places above.
+    arterial.e2e.native.resize(mut b, 400, 880, 2)?
+    settles(mut b, s, "narrowing the window")?
+    arterial.e2e.native.resize(mut b, 1200, 880, 2)?
+    settles(mut b, s, "widening it again")?
+    for a in tour() {
+        take(mut b, a)?
+        s = after(s, a) ?? fail problem(b, "the tour leaves the rule at $a")
+        settles(mut b, s, named(a))?
+    }
+    // The tour may end with something in the folder.
+    for (here, a) in [(s.picture, Step.ShowPicture), (s.text, Step.ShowText)] {
+        if !here { continue }
+        if after(s, a) is .Some(next) { take(mut b, a)?; s = next; settles(mut b, s, named(a))? }
+        take(mut b, .Delete)?
+        s = after(s, .Delete) ?? s
+        settles(mut b, s, "tidying up")?
+    }
+    take(mut b, .AddText)?
+    settles(mut b, Folder { text: true, open: .Text, ..EMPTY }, "bringing in a text to save")?
+    arterial.e2e.native.laid_out(mut b)?
+    save(mut b)?
+}
+
+/// `page-files` for the page itself, or `page-files-FAULT` for a copy that must be caught. A community is open.
+pub fn judge(mut b: arterial.e2e.Browser, part: str) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    if part == PART { walk(mut b, false)?; return "Files takes in, shows, saves and deletes a text and a picture, and an empty folder is in the middle" }
+    for (name, _, _, sign) in FAULTS {
+        if part != "$PART-$name" { continue }
+        let what = try { walk(mut b, name == "crooked")?; "" } catch { arterial.e2e.Problem { what } => what }
+        if what.is_empty() { fail problem(b, "the $name copy got through") }
+        if !what.contains(sign) { fail problem(b, "the $name copy failed elsewhere: $what") }
+        return "the $name copy of Files is caught"
+    }
+    fail problem(b, "no part $part")
+}

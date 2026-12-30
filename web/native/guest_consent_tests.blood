@@ -1,0 +1,182 @@
+/// `Consent` says when a guest's device and the one that lets it in may learn each other's address: once both people said
+/// yes to a code that both could see. The gate, GateHost and an `Introduction` on each side are the real ones, joined as
+/// web/native/js/gate.js joins them. gate_test.js holds gate.js to that. The other person's page is a stand-in.
+namespace arterial.native
+
+/// `page` is what the guest reads. `told` and `heard` are whose address left: the guest's and the other's. `end` is what
+/// the other person learned of the end. `early` is a press before there was a code, which must not count later.
+@derive(Eq, Hash, Show)
+priv struct Consent { page: str, early: bool = false, yes: bool = false, told: bool = false, heard: bool = false, end: str = "" }
+
+@derive(Copy)
+priv struct ConsentRule {}
+impl verify.Named<str> for ConsentRule { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<Consent, str> for ConsentRule {
+    fn init(_m: Self, mut out: Vec<Consent>) { out.push(Consent { page: "waiting" }) }
+    fn actions(_m: Self, s: Consent, mut out: Vec<str>) {
+        // A press can be on its way before the code is there.
+        for a in ["guest says yes", "guest cancels"] { out.push(a.clone()) }
+        if s.page == "waiting" { out.push("both see the code") }
+        if (s.page == "code" || s.page == "agreed") && s.end == "" {
+            if !s.yes { out.push("the other says yes") }
+            out.push("the other declines")
+            if s.told { out.push("no way between them") }
+        }
+    }
+    fn step(_m: Self, s: Consent, a: str) -> Option<Consent> {
+        let n = s.clone()
+        let met = s.page == "code" || s.page == "agreed"
+        match a {
+            "both see the code" => n.page = "code"
+            "guest says yes" => if s.page == "code" { n.page = "agreed" } else if s.page == "waiting" { n.early = true }
+            "the other says yes" => n.yes = true
+            "guest cancels" => { n.page = "form"; if met && s.end == "" { n.end = "left" } }
+            "the other declines" => { n.page = "ended"; n.end = "own" }
+            _ => { n.page = "unreachable"; n.end = "unreachable" }
+        }
+        if n.page == "agreed" && n.yes { n.told = true; n.heard = true }
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ConsentSlip { Nothing, AgreesItself, Remembers, SkipsShown, TalksOn, LosesWhy }
+
+/// `post` is what is on its way: whether to the guest, and the message.
+priv struct ConsentCheck {
+    slip: ConsentSlip, gate: Gate, host: GateHost, mine: arterial.web.Introduction, theirs: arterial.web.Introduction
+    post: Vec<(bool, str)>, there: bool = false, early: bool = false, yes: bool = false, told: bool = false, heard: bool = false, end: str = ""
+}
+
+priv fn consent_check(slip: ConsentSlip) -> ConsentCheck {
+    ConsentCheck { slip, gate: Gate {}, host: GateHost.new(), mine: arterial.web.Introduction.open(false, .Compare, "guest"), theirs: arterial.web.Introduction.open(true, .Compare, "other"), post: [] }
+}
+
+/// What the other side seals with the key that it wrapped for this code.
+priv fn consent_seal(kind: str, words: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let _ = (try std.crypto.aes_gcm_seal(talk_raw(), Vec.filled<u8>(12, 9), std.bytes.of_str("link $kind"), std.bytes.of_str(words), mut out)).is_ok()
+    "${std.enc.base64_str(Vec.filled<u8>(12, 9), .Standard)}.${std.enc.base64_str(out.into_vec(), .Standard)}"
+}
+
+priv fn ConsentCheck.talk(mut t: ConsentCheck, what: u32, data: [u8]) {
+    let text = provide { DeskKeys() } { t.host.step(what, 0, data, talk_clock(10), [], Vec.filled<u8>(12, 1)) }
+    let .Ok(orders) = try std.json.decode<Vec<GuestOrder>>(text) else { t.end = "unreadable $text"; return }
+    for o in orders { t.carry(o) }
+}
+priv fn ConsentCheck.carry(mut t: ConsentCheck, o: GuestOrder) {
+    match o {
+        .MakeKey => t.talk(5, std.bytes.of_str("cHVibGlj"))
+        .Introduce => t.guest(.Tick)
+        .Say(words) => t.guest(.Text(words.clone()))
+        .Unwrap { .. } => t.talk(8, talk_raw())
+        .Shown => {
+            if t.slip is .SkipsShown { return }
+            t.guest(.Shown)
+            if t.slip is .AgreesItself || t.slip is .Remembers && t.early { t.gate.update(.Agree); t.serve() }
+        }
+        .Agree => t.guest(.Agree)
+        .Tell(news) => { t.gate.tell(news.clone()); t.serve() }
+        .End => t.guest(.Stop)
+        _ => {}
+    }
+}
+/// gate.js with one order of the gate.
+priv fn ConsentCheck.serve(mut t: ConsentCheck) {
+    while t.gate.take_order() is .Some(ask) {
+        let order = match move ask { .Also(o) | .Instead(o) => o, .Drop => continue }
+        match order {
+            .Meet { link, name } => {
+                let .Some(road) = t.host.meet(link, name, true, talk_clock(0), Vec.filled<u8>(16, 3)) else { return }
+                let .Ok(orders) = try std.json.decode<Vec<GuestOrder>>(road.orders) else { return }
+                for o in orders { t.carry(o) }
+            }
+            .Agree => t.talk(14, [])
+            .Forget => {
+                let _ = provide { DeskKeys() } { t.host.answer(std.bytes.of_str("\"Forget\""), [], Vec.filled<u8>(32, 4)) }
+                if !(t.slip is .TalksOn) { t.talk(13, []) }
+            }
+            _ => {}
+        }
+    }
+}
+priv fn ConsentCheck.guest(mut t: ConsentCheck, move i: arterial.web.IntroInput) {
+    for o in t.mine.step(move i, 300_000) {
+        match o {
+            .Say(m) => t.post.push((false, m.clone()))
+            .Met => t.talk(6, [])
+            .Text(words) => t.talk(7, std.bytes.of_str(words))
+            .Answer(sealed) => {
+                let read = t.host.cover(true, "offer", sealed, []) == .Some("their address")
+                let own = t.host.cover(false, "answer", "my address", Vec.filled<u8>(12, 4))
+                if read && own is .Some(words) { t.told = true; t.guest(.Described(words.clone())) } else { t.guest(.Stop) }
+            }
+            .Fail(how) => t.talk(12, std.bytes.of_str(if how is .Unreachable && !(t.slip is .LosesWhy) { how.words() } else { "" }))
+            _ => {}
+        }
+    }
+}
+priv fn ConsentCheck.other(mut t: ConsentCheck, move i: arterial.web.IntroInput) {
+    for o in t.theirs.step(move i, 300_000) {
+        match o {
+            .Say(m) => t.post.push((true, m.clone()))
+            // The guest's key came, so the code is on that screen.
+            .Text(_) => t.other(.Shown)
+            .Offer => { t.heard = true; t.other(.Described(consent_seal("offer", "their address"))) }
+            .Fail(how) => t.end = match how { .Left => "left", .Unreachable => "unreachable", _ => "own" }
+            _ => {}
+        }
+    }
+}
+/// Nothing arrives before the other page is there.
+priv fn ConsentCheck.deliver(mut t: ConsentCheck) {
+    while t.there && !t.post.is_empty() {
+        let .Ok((mine, m)) = try t.post.remove(0) else { return }
+        if mine { t.guest(.Heard(m)) } else { t.other(.Heard(m)) }
+    }
+}
+
+impl verify.Sut<Consent, str> for ConsentCheck {
+    fn reset(mut t: Self) {
+        t = consent_check(t.slip)
+        t.serve()
+        t.gate.tell(.Ready(GateFacts { tor: .Some(.Public), by: "onion" }))
+        t.gate.tell(.Pasted(HOST_PHONE))
+        t.serve()
+        t.gate.update(.Meet)
+        t.serve()
+    }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        match a {
+            "both see the code" => { t.there = true; t.other(.Tick) }
+            "guest says yes" => { t.early = t.early || t.gate.meet is .Some(w) && w.at is .Waiting; t.gate.update(.Agree); t.serve() }
+            "the other says yes" => { t.yes = true; t.other(.Text("AQID\n")); t.other(.Agree) }
+            "guest cancels" => { t.gate.update(.Part); t.serve() }
+            "the other declines" => t.other(.Stop)
+            _ => t.guest(.Broken)
+        }
+        t.deliver()
+    }
+    fn observe(t: Self) -> Consent {
+        let page = match t.gate.meet {
+            .None => "form"
+            .Some(w) => match w.at { .Asking => "asking", .Waiting => "waiting", .Comparing => "code", .Agreed => "agreed", .Over => if w.note.contains("cannot reach each other") { "unreachable" } else { "ended" } }
+        }
+        Consent { page: page.clone(), early: t.early, yes: t.yes, told: t.told, heard: t.heard, end: t.end.clone() }
+    }
+}
+
+test "no address leaves before both people said yes to a code that they saw, and each hears how it ended" {
+    let spec = verify.spec<ConsentRule, Consent, str>(ConsentRule {})
+    let space = spec.explore(.{ name: "consent", deadlock: false })
+    let t = consent_check(.Nothing)
+    spec.try_conform(space, mut t, .{ name: "consent" }).assert_proved()
+    assert space.states_len() == 34
+    for (what, slip) in [
+        ("the page agrees for the person", ConsentSlip.AgreesItself), ("a press before the code counts", .Remembers), ("nobody says that the code is shown", .SkipsShown)
+        ("a talk goes on after Cancel", .TalksOn), ("the reason is lost", .LosesWhy)
+    ] {
+        let t = consent_check(slip)
+        verify.breaks(what, spec.try_conform(space, mut t, .{ name: "consent" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

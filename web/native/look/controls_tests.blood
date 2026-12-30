@@ -1,0 +1,486 @@
+/// Controls as a browser gets them from `ui.web`: what a press sends, what each control is called and which state it has,
+/// and what the surface draws.
+namespace arterial.native.look
+
+@derive(Copy, Eq, Show)
+priv enum Note { Sent }
+
+/// Ways to get a control wrong.
+@derive(Copy, Eq, Show)
+priv enum Slip { None, StillSends, NotAButton, OnlySaysCurrent, NeverTicked, BoxOnCanvas, OneLineOfNews, NoName, SmallCode, NarrowOnly, QuietWhenClosed, NoEllipsis }
+
+/// The page that a field is on, and whether it is one for code.
+@derive(Copy, Eq, Hash, Show)
+priv struct Page { width: u64, touch: bool, code: bool }
+
+@derive(Copy)
+priv enum Kind { Button, Square(Icon), Check(bool), Status, Boxes, Field(Page), Lines(f32, u64) }
+priv struct Bench { label: str, press: Press, kind: Kind = .Button, sent: u64 = 0, slip: Slip = .None, lines: str = "" }
+priv fn bench_draw(b: Bench, mut v: ui.View<Note>) {
+    v.col("root", ui.Box { gap: 4.0 }) { mut v =>
+        match b.kind {
+            .Button if b.slip is .NotAButton && b.press.disabled => {
+                // As it was: a text with the state of a button.
+                v.stack("b", ui.Box.hug()) { mut v => v.text("action", b.label, ui.StyleId.none()); v.describe(ui.DISABLED, "") }
+            }
+            .Button if b.slip is .OnlySaysCurrent => {
+                v.stack("b", ui.Box.hug()) { mut v =>
+                    v.button("action", b.label, .Sent)
+                    v.describe((if b.press.chosen { ui.SELECTED } else { ui.SELECTABLE }) | (if b.press.disabled { ui.DISABLED } else { 0 }) | (if b.press.expanded { ui.EXPANDED | EXPANDABLE } else { EXPANDABLE }), "")
+                }
+            }
+            .Button => {
+                let press = b.press.clone()
+                if b.slip is .QuietWhenClosed { press.expandable = false }
+                button(mut v, "b", b.label, press, .Sent)
+                // Says that it is disabled, and what is under it still sends.
+                if b.slip is .StillSends && b.press.disabled { v.on_click(.Sent) }
+            }
+            .Square(name) => icon_button(mut v, "b", if b.slip is .NoName && b.press.chosen { "" } else { b.label }, name, 32.0, b.press, .Sent)
+            // As it was: the box is only the style of a canvas, which paints none.
+            .Check(on) if b.slip is .BoxOnCanvas => v.stack("b", ui.Box { w: .Fixed { pt: 160.0 } }) { mut v =>
+                v.row("face", ui.Box { w: .Fill }) { mut v =>
+                    let box = v.style(ui.Style { border_w: 1.0, border: .Some(Paint.Soft.color()), bg: .Some((if on { Paint.Accent } else { Paint.Page }).color()) })
+                    v.canvas_static_styled("box", ui.Size { w: 17.0, h: 17.0 }, box) { mut _c => }
+                }
+            }
+            .Check(on) => check(mut v, "b", b.label, on && !(b.slip is .NeverTicked), 160.0, .Sent)
+            .Status => status(mut v, "b", if b.slip is .OneLineOfNews { broken(b.label, 10)[0] } else { b.label }, .Error, 84.0)
+            .Boxes => error_panel(mut v, "b") { mut v => badge(mut v, "n", b.label) }
+            .Lines(width, 0) => para(mut v, "b", b.label, .Body, .Ink, width)
+            .Lines(width, most) if b.slip is .NoEllipsis => {
+                let kept = ""
+                for l in broken(b.label, (width / 8.4).to_u64()).view_of()[0..most] { kept.push(l); kept.push("\n") }
+                para(mut v, "b", kept.trim_end(), .Body, .Ink, width)
+            }
+            .Lines(width, most) => para_brief(mut v, "b", b.label, .Body, .Ink, width, most)
+            .Field(p) => {
+                let t: Type = if p.code { .Code } else { .Body }
+                let phone = if b.slip is .NarrowOnly { is_phone(p.width.to_f32(), false) } else { is_phone(p.width.to_f32(), p.touch) }
+                let style = if b.slip is .SmallCode && p.code { field_on(.Code, false) } else { field_on(t, phone) }
+                let look = v.style(style)
+                v.field("b", "Name", b.label, ui.FieldSpec { h: .Fixed { pt: 44.0 }, style: look }) { move _text => .Sent }
+            }
+        }
+        if b.lines != "" { para(mut v, "p", b.lines, .Body, .Ink, 84.0) }
+    }
+}
+priv fn bench_on(mut b: Bench, move _m: Note, move cmds: ui.Cmds<Note>) -> ui.Cmds<Note> {
+    b.sent += 1
+    if b.kind is .Check(on) { b.kind = .Check(!on) }
+    cmds
+}
+
+priv struct Seen { bench: Bench, page: ui.web.Surface<Note>, now: u64 = 0 }
+priv fn seen(move bench: Bench) -> Seen {
+    let s = Seen { bench: move bench, page: ui.web.Surface.open<Note>(400.0, 300.0, true) }
+    s.give(0, 0, 0, 0)
+    s
+}
+/// One event of the browser, as its adapter sends it.
+priv fn Seen.give(mut s: Seen, kind: u32, mods: u32, a: i32, b: i32) {
+    s.now += 1_000_000
+    s.page.win.invalidate()
+    let _ = s.page.step_with(mut s.bench, s.now, kind, mods, a, b, bench_draw, bench_on)
+}
+priv fn control() -> ui.Id { ui.key("root").child("b") }
+priv fn action() -> ui.Id { control().child("action") }
+priv fn Seen.at(s: Seen, id: ui.Id) -> ui.Rect { s.page.win.rect_of(id) ?? ui.Rect.zero() }
+priv fn Seen.click(mut s: Seen) {
+    let r = s.at(action())
+    let (x, y) = (((r.x + r.w / 2.0) * 16.0).to_i32(), ((r.y + r.h / 2.0) * 16.0).to_i32())
+    s.give(ui.engine.EV_DOWN, 0, x, y)
+    s.give(ui.engine.EV_UP, 0, x, y)
+}
+priv fn Seen.reach(mut s: Seen, how: u32) {
+    let id = action().bits
+    s.give(ui.engine.EV_A11Y_ACTION, how, id.to_u32().to_i32(), (id >> 32).to_u32().to_i32())
+}
+priv fn Seen.key(mut s: Seen, key: i32) { s.reach(ui.engine.A11Y_ACT_FOCUS); s.give(ui.engine.EV_KEY, 0, key, 0) }
+
+/// What the browser makes an element of for the control, if it does.
+priv fn Seen.element(s: Seen) -> Option<ui.engine.A11yNode> {
+    for c in s.page.controls { if c.id == action().bits { return .Some(c) } }
+    .None
+}
+priv fn Seen.name(s: Seen) -> str {
+    let names = Vec.filled<u8>(4096, 0)
+    let n = s.page.copy_names(mut names.items.slice_mut(0, 4096)).to_u64()
+    let .Some(c) = s.element() else { return "" }
+    let from = c.label_at.to_u64()
+    if n == 0 { "" } else { std.text.from_utf8_lossy(names.view_of()[from..from + c.label_len.to_u64()]) }
+}
+priv fn Seen.has(s: Seen, flag: u8) -> bool { if s.element() is .Some(c) { c.flags & flag != 0 } else { false } }
+
+// A button and the person at it. A press counts unless the button is disabled at that moment, and the page is told of
+// every state, also of not being the current one.
+@derive(Copy, Eq, Hash, Show)
+priv struct Desk { there: bool, choice: bool, disabled: bool, chosen: bool, opens: bool, open: bool, sent: u64 }
+@derive(Copy, Eq, Show)
+priv enum Hand { Click, Activate, Enter, Space, Disable, Choose, Open }
+@derive(Copy)
+priv struct Pressing {}
+impl verify.Named<Hand> for Pressing { fn action_name(_m: Self, a: Hand) -> str { "$a" } }
+impl verify.Model<Desk, Hand> for Pressing {
+    fn init(_m: Self, mut out: Vec<Desk>) { out.push(Desk { there: true, choice: true, disabled: false, chosen: false, opens: true, open: true, sent: 0 }) }
+    fn actions(_m: Self, s: Desk, mut out: Vec<Hand>) { if s.sent < 2 { for a in [Hand.Click, .Activate, .Enter, .Space, .Disable, .Choose, .Open] { out.push(a) } } }
+    fn step(_m: Self, s: Desk, a: Hand) -> Option<Desk> {
+        .Some(match a {
+            .Click | .Activate | .Enter | .Space => Desk { sent: if s.disabled { s.sent } else { s.sent + 1 }, ..s }
+            .Disable => Desk { disabled: !s.disabled, ..s }
+            .Choose => Desk { chosen: !s.chosen, ..s }
+            .Open => Desk { open: !s.open, ..s }
+        })
+    }
+}
+priv struct Real { slip: Slip, kind: Kind, seen: Seen }
+priv fn run(slip: Slip, kind: Kind) -> Bench { Bench { label: "Run", press: Press { choice: true, expandable: true, expanded: true }, slip, kind } }
+priv fn real(slip: Slip, kind: Kind) -> Real { Real { slip, kind, seen: seen(run(slip, kind)) } }
+impl verify.Sut<Desk, Hand> for Real {
+    fn reset(mut r: Self) { r.seen = seen(run(r.slip, r.kind)) }
+    fn apply(mut r: Self, a: Hand) fails { verify.Refused } {
+        match a {
+            .Click => r.seen.click()
+            .Activate => r.seen.reach(ui.engine.A11Y_ACT_PRESS)
+            .Enter => r.seen.key(13)
+            .Space => r.seen.key(32)
+            .Disable => r.seen.bench.press.disabled = !r.seen.bench.press.disabled
+            .Choose => r.seen.bench.press.chosen = !r.seen.bench.press.chosen
+            .Open => r.seen.bench.press.expanded = !r.seen.bench.press.expanded
+        }
+        r.seen.give(0, 0, 0, 0)
+    }
+    fn observe(r: Self) -> Desk {
+        let s = r.seen
+        Desk { there: s.name() == "Run", choice: s.has(ui.SELECTABLE), disabled: s.has(ui.DISABLED), chosen: s.has(ui.SELECTED), opens: s.has(EXPANDABLE), open: s.has(ui.EXPANDED), sent: s.bench.sent }
+    }
+}
+
+test "a button counts each press once unless it is disabled, and the browser is told every state" {
+    let spec = verify.spec<Pressing, Desk, Hand>(Pressing {})
+    let space = spec.explore(.{ name: "presses", deadlock: false })
+    let fine = real(.None, .Button)
+    spec.try_conform(space, mut fine, .{ name: "button" }).assert_proved()
+    for (what, slip) in [("it says disabled and still sends", Slip.StillSends), ("the browser loses it when it is disabled", .NotAButton), ("it is silent about a menu that is closed", .QuietWhenClosed), ("the current one says so without the flag that browsers need", .OnlySaysCurrent)] {
+        let wrong = real(slip, .Button)
+        verify.breaks(what, spec.try_conform(space, mut wrong, .{ name: "button" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "a button with a drawing alone keeps the same rules, and has a name" {
+    let spec = verify.spec<Pressing, Desk, Hand>(Pressing {})
+    let space = spec.explore(.{ name: "presses", deadlock: false })
+    let fine = real(.None, .Square(.Close))
+    spec.try_conform(space, mut fine, .{ name: "icon button" }).assert_proved()
+    let wrong = real(.NoName, .Square(.Close))
+    verify.breaks("it loses its name while it is chosen", spec.try_conform(space, mut wrong, .{ name: "icon button" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "tabs always say whether they are current, and a plain button says nothing about it" {
+    let tab = seen(Bench { label: "Join", press: Press { role: .Tab } })
+    assert tab.has(ui.SELECTABLE) && !tab.has(ui.SELECTED)
+    let current = seen(Bench { label: "Join", press: Press { role: .Tab, chosen: true } })
+    assert current.has(ui.SELECTABLE) && current.has(ui.SELECTED)
+    let plain = seen(Bench { label: "Join", press: Press {} })
+    assert !plain.has(ui.SELECTABLE) && !plain.has(ui.SELECTED) && !plain.has(EXPANDABLE)
+    let open = seen(Bench { label: "Profile", press: Press { expanded: true } })
+    assert open.has(EXPANDABLE) && open.has(ui.EXPANDED)
+}
+
+test "an answer to a question says whether it is chosen as a radio button, and never as a button that is pressed" {
+    for chosen in [false, true] {
+        for disabled in [false, true] {
+            let s = seen(Bench { label: "Standard", press: Press { radio: true, chosen, disabled, choice: true } })
+            assert s.element() is .Some(c) && c.role == ui.engine.Role.RadioButton.raw() && s.name() == "Standard"
+            assert s.has(ui.CHECKED) == chosen && s.has(ui.DISABLED) == disabled && !s.has(ui.SELECTABLE) && !s.has(ui.SELECTED)
+            s.reach(ui.engine.A11Y_ACT_PRESS)
+            assert s.bench.sent == if disabled { 0 } else { 1 }
+        }
+    }
+    let other = seen(Bench { label: "Standard", press: Press { choice: true, chosen: true } })
+    assert other.element() is .Some(c) && c.role == ui.engine.Role.Button.raw() && !other.has(ui.CHECKED)
+}
+
+// A checkbox is on or off, and every press turns it over.
+@derive(Copy, Eq, Hash, Show)
+priv struct Box { there: bool, on: bool, turns: u64 }
+@derive(Copy, Eq, Show)
+priv enum Finger { Click, Activate, Space }
+@derive(Copy)
+priv struct Ticking {}
+impl verify.Named<Finger> for Ticking { fn action_name(_m: Self, a: Finger) -> str { "$a" } }
+impl verify.Model<Box, Finger> for Ticking {
+    fn init(_m: Self, mut out: Vec<Box>) { out.push(Box { there: true, on: false, turns: 0 }) }
+    fn actions(_m: Self, s: Box, mut out: Vec<Finger>) { if s.turns < 3 { for a in [Finger.Click, .Activate, .Space] { out.push(a) } } }
+    fn step(_m: Self, s: Box, _a: Finger) -> Option<Box> { .Some(Box { on: !s.on, turns: s.turns + 1, ..s }) }
+}
+priv struct Ticked { slip: Slip, seen: Seen }
+priv fn ticked(slip: Slip) -> Seen { seen(Bench { label: "Keep a copy on this device", press: Press {}, kind: .Check(false), slip }) }
+impl verify.Sut<Box, Finger> for Ticked {
+    fn reset(mut r: Self) { r.seen = ticked(r.slip) }
+    fn apply(mut r: Self, a: Finger) fails { verify.Refused } {
+        match a { .Click => r.seen.click(), .Activate => r.seen.reach(ui.engine.A11Y_ACT_PRESS), .Space => r.seen.key(32) }
+        r.seen.give(0, 0, 0, 0)
+    }
+    fn observe(r: Self) -> Box {
+        let s = r.seen
+        let there = s.name() == "Keep a copy on this device" && s.element() is .Some(c) && c.role == 9
+        Box { there, on: s.has(ui.CHECKED), turns: s.bench.sent }
+    }
+}
+
+test "a checkbox is a switch for the browser, and every press turns it over" {
+    let spec = verify.spec<Ticking, Box, Finger>(Ticking {})
+    let space = spec.explore(.{ name: "ticks", deadlock: false })
+    let fine = Ticked { slip: .None, seen: ticked(.None) }
+    spec.try_conform(space, mut fine, .{ name: "check" }).assert_proved()
+    let wrong = Ticked { slip: .NeverTicked, seen: ticked(.NeverTicked) }
+    verify.breaks("it never says that it is on", spec.try_conform(space, mut wrong, .{ name: "check" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "a checkbox is as tall as its label, and nothing of the label is outside" {
+    let s = ticked(.None)
+    // 134 points hold 15 characters.
+    assert s.drawn() == ["Keep a copy on", "this device"]
+    let r = s.at(action())
+    assert r.w == 160.0 && r.h == 2.0 * Type.Body.leading() + 8.0
+    let label = s.at(control().child("face").child("label"))
+    assert label.x + label.w <= r.x + r.w && label.y + label.h <= r.y + r.h
+}
+
+test "a status declares its whole text as news, on as many lines as it takes" {
+    let s = seen(Bench { label: "Could not reach the relay", press: Press {}, kind: .Status })
+    let told = news(s.page.win.slab.v.decl)
+    assert told.len() == 1 && told[0].text == "Could not reach the relay" && told[0].id == control()
+    assert s.drawn().len() == 3
+    s.bench.label = "Connected"
+    s.give(0, 0, 0, 0)
+    assert news(s.page.win.slab.v.decl)[0].text == "Connected"
+    // Upstream makes no element of it, which is why the loop has to say it.
+    assert s.page.controls.is_empty()
+    let part = seen(Bench { label: "Could not reach the relay", press: Press {}, kind: .Status, slip: .OneLineOfNews })
+    assert news(part.page.win.slab.v.decl)[0].text != "Could not reach the relay"
+    assert news(seen(Bench { label: "Run", press: Press {}, lines: "one" }).page.win.slab.v.decl).is_empty()
+}
+
+test "a failure has a box around it, and a count is at least a square" {
+    let s = seen(Bench { label: "7", press: Press {}, kind: .Boxes })
+    let (outer, count) = (s.at(control()), s.at(control().child("n")))
+    assert outer.w == 400.0 && count.x >= outer.x + TOOLS && count.y + count.h <= outer.y + outer.h - TOOLS
+    assert count.w == 20.0 && count.h == 20.0 && s.drawn() == ["7"]
+    let long = seen(Bench { label: "1234", press: Press {}, kind: .Boxes })
+    assert long.at(control().child("n")).w > 20.0
+}
+
+test "a stamp draws capitals and speaks the plain label" {
+    let s = seen(Bench { label: "Create community", press: Press { role: .Stamp } })
+    assert s.name() == "Create community"
+    assert s.page.win.a11y.node(control().child("face").child("label")) is .None
+    assert s.drawn() == ["CREATE COMMUNITY"]
+}
+
+test "a long name is shortened on the button and spoken whole" {
+    let s = seen(Bench { label: "Message Grace Hopper", press: Press { width: 100.0, spoken: "Message Grace Hopper" } })
+    assert s.drawn() == ["Message…"]
+    assert s.at(control().child("action")).w <= 100.0
+    assert s.name() == "Message Grace Hopper"
+}
+
+/// The text the surface draws, in order.
+priv fn Seen.drawn(s: Seen) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes = s.page.win.slab.v.decl.bytes.view_of()
+    for r in s.page.shell.core.fb.runs {
+        let (from, to) = (r.byte_off.to_u64(), (r.byte_off + r.byte_len).to_u64())
+        if r.size_milli > 0 { out.push(std.text.from_utf8_lossy(bytes[from..to])) }
+    }
+    out
+}
+
+test "a paragraph is one text for each line, inside its width" {
+    let s = seen(Bench { label: "Run", press: Press {}, lines: "one two three four" })
+    assert s.drawn() == ["Run", "one two", "three four"]
+    let p = ui.key("root").child("p")
+    assert s.at(p).w == 84.0 && s.at(p).h == 2.0 * Type.Body.leading()
+}
+
+test "text is cut only where it does not fit" {
+    assert fitted("abcdef", .Body, 6.0 * 8.4) == "abcdef" && fitted("abcdefg", .Body, 6.0 * 8.4) == "abcde…"
+    assert fitted("漢字漢字", .Body, 6.0 * 8.4) == "漢字…"
+}
+
+test "a wrapping label goes on below and makes the button taller" {
+    let s = seen(Bench { label: "one two three", press: Press { wrap: true, width: 84.0 } })
+    assert s.drawn() == ["one two", "three"]
+    // The longest line has seven characters of 8.4 points, and 12 points on each side.
+    let r = s.at(control().child("action"))
+    assert std.f32.abs(r.w - 82.8) < 0.1 && r.h == 36.0 + Type.Body.leading()
+    let one = seen(Bench { label: "one", press: Press { wrap: true, width: 84.0 } })
+    assert one.at(control().child("action")).h == 36.0
+}
+
+test "a tall button has room for a finger, whatever else it is" {
+    for small in [false, true] {
+        for role in [Role.Plain, .Stamp, .Quiet, .Link, .Danger, .Tab] {
+            assert seen(Bench { label: "Run", press: Press { role, small, tall: true } }).at(action()).h == 44.0
+            assert seen(Bench { label: "Run", press: Press { role, small } }).at(action()).h < 44.0
+        }
+        let long = seen(Bench { label: "one two three", press: Press { small, tall: true, wrap: true, width: 84.0 } })
+        assert long.at(action()).h > 44.0
+    }
+}
+
+test "a button with a drawing alone is square, speaks its label and draws no text" {
+    let s = seen(Bench { label: "Close Files", press: Press { role: .Quiet, chosen: true }, kind: .Square(.Close) })
+    let r = s.at(control().child("action"))
+    assert r.w == 32.0 && r.h == 32.0 && s.drawn().is_empty() && s.page.shell.core.fb.strokes.len() == 2
+    assert s.name() == "Close Files" && s.has(ui.SELECTED)
+    s.click()
+    assert s.bench.sent == 1
+}
+
+test "a drawing before the label takes its room from the label" {
+    let s = seen(Bench { label: "Personal files", press: Press { icon: .Some(.Personal), width: 100.0 } })
+    let (r, label) = (s.at(control().child("action")), s.at(control().child("face").child("label")))
+    assert s.drawn() == ["Perso…"] && r.w <= 100.0
+    assert label.x == s.at(control().child("face").child("icon")).x + 25.0 && label.x + label.w <= r.x + r.w
+}
+
+priv fn honest(got: Vec<str>, all: Vec<str>, fit: u64, most: u64) -> bool {
+    got.len() == std.num.min<u64>(all.len(), most) && got[got.len() - 1].ends_with("…") == (all.len() > most) && !got.any({ l => columns(l) > fit })
+}
+
+test "a brief paragraph says that it leaves something out, and only then" {
+    assert brief("one two three four", 9, 1) == ["one two…"]
+    assert brief("one two three four", 7, 3) == broken("one two three four", 7)
+    for fit in 1..12 {
+        for most in 1..5 {
+            let (all, got) = (broken("one two three four", fit), brief("one two three four", fit, most))
+            assert honest(got, all, fit, most)
+            // Lines left out without a word about them.
+            if all.len() > most { assert !honest(all.view_of()[0..most].to_vec(), all, fit, most) }
+        }
+    }
+}
+
+test "a paragraph has the height that was foretold, and a brief one the lines that it keeps" {
+    for text in ["", "one", "one two three four five", "a\n\nb", "\tindented code that goes on"] {
+        for width in [30.0f32, 84.0, 200.0] {
+            let all = broken(text, (width / 8.4).to_u64())
+            let whole = seen(Bench { label: text.clone(), press: Press {}, kind: .Lines(width, 0) })
+            let tall = whole.at(control()).h
+            assert tall > 0.0 && std.f32.abs(tall - para_height(text, .Body, width)) < 0.01
+            for most in [1u64, 2, 9] {
+                let s = seen(Bench { label: text.clone(), press: Press {}, kind: .Lines(width, most) })
+                let kept = brief(text, (width / 8.4).to_u64(), most)
+                assert std.f32.abs(s.at(control()).h - kept.len().to_f32() * Type.Body.leading()) < 0.01
+                if text == "one two three four five" {
+                    assert honest(s.drawn(), all, (width / 8.4).to_u64(), most)
+                    let wrong = seen(Bench { label: text.clone(), press: Press {}, kind: .Lines(width, most), slip: if all.len() > most { .NoEllipsis } else { .None } })
+                    assert honest(wrong.drawn(), all, (width / 8.4).to_u64(), most) == (all.len() <= most)
+                }
+            }
+        }
+    }
+}
+
+/// The colors of a button's box and label.
+priv fn Seen.look(s: Seen) -> Vec<f32> {
+    let r = s.at(action())
+    let out: Vec<f32> = []
+    for q in s.page.shell.core.fb.quads {
+        let at = std.simd.f32x4.to_array(q.rect)
+        if at[0] != r.x || at[1] != r.y || at[2] != r.w || at[3] != r.h { continue }
+        for c in std.simd.f16x4.to_array(q.fill) { out.push(c.to_f32()) }
+        for c in std.simd.f16x4.to_array(q.second_ink) { out.push(c.to_f32()) }
+    }
+    for t in s.page.shell.core.fb.runs { if t.size_milli > 0 { for c in t.rgba { out.push(c.to_f32()) } } }
+    out
+}
+/// At rest, and under the pointer.
+priv fn looks(move press: Press) -> (Vec<f32>, Vec<f32>) {
+    let s = seen(Bench { label: "Run", press })
+    let rest = s.look()
+    let r = s.at(action())
+    s.give(ui.engine.EV_MOVE, 0, ((r.x + 5.0) * 16.0).to_i32(), ((r.y + 5.0) * 16.0).to_i32())
+    s.give(0, 0, 0, 0)
+    (rest, s.look())
+}
+/// Its box and its label are half as strong as those of `live`, and the pointer changes nothing.
+priv fn seems_disabled(it: (Vec<f32>, Vec<f32>), live: Vec<f32>) -> bool {
+    it.0.len() == 12 && live.len() == 12 && it.0 == it.1 && std.f32.abs(it.0[3] - DIMMED * live[3]) < 0.01 && std.f32.abs(it.0[11] - DIMMED * live[11]) < 2.0
+}
+
+test "a disabled button is dimmed, box and label, and does not answer the pointer" {
+    for role in [Role.Plain, .Stamp, .Danger] {
+        let live = looks(Press { role })
+        assert live.0 != live.1
+        assert seems_disabled(looks(Press { role, disabled: true }), live.0) && !seems_disabled(live, live.0)
+    }
+}
+
+// Phones zoom in on a field with text under 16 points, and they do not zoom out again. Narrow pages and touch screens
+// count as phones, for every kind of field.
+@derive(Copy, Eq, Hash, Show)
+priv struct Typing { page: Page, points: u64 }
+@derive(Copy, Eq, Show)
+priv enum Turn { Width(u64), Touch, Code }
+@derive(Copy)
+priv struct Fields {}
+priv fn typing(p: Page) -> Typing { Typing { page: p, points: if p.touch || p.width < 721 { 16 } else if p.code { 12 } else { 14 } } }
+priv fn wide_page() -> Page { Page { width: 1366, touch: false, code: false } }
+impl verify.Named<Turn> for Fields { fn action_name(_m: Self, a: Turn) -> str { "$a" } }
+impl verify.Model<Typing, Turn> for Fields {
+    fn init(_m: Self, mut out: Vec<Typing>) { out.push(typing(wide_page())) }
+    fn actions(_m: Self, _s: Typing, mut out: Vec<Turn>) { for a in [Turn.Width(390), .Width(720), .Width(721), .Width(1366), .Touch, .Code] { out.push(a) } }
+    fn step(_m: Self, s: Typing, a: Turn) -> Option<Typing> { .Some(typing(turned(s.page, a))) }
+}
+priv fn turned(p: Page, a: Turn) -> Page {
+    match a { .Width(width) => Page { width, ..p }, .Touch => Page { touch: !p.touch, ..p }, .Code => Page { code: !p.code, ..p } }
+}
+priv struct Typed { slip: Slip, page: Page, seen: Seen }
+priv fn typed(slip: Slip) -> Typed { Typed { slip, page: wide_page(), seen: seen(Bench { label: "Ada", press: Press {}, kind: .Field(wide_page()), slip }) } }
+impl verify.Sut<Typing, Turn> for Typed {
+    fn reset(mut r: Self) { r.page = wide_page(); r.seen = typed(r.slip).seen }
+    fn apply(mut r: Self, a: Turn) fails { verify.Refused } {
+        r.page = turned(r.page, a)
+        r.seen.bench.kind = .Field(r.page)
+        r.seen.give(0, 0, 0, 0)
+    }
+    /// The size that the style gives the text. On the page an input of its own draws it, with a size from its CSS.
+    fn observe(r: Self) -> Typing {
+        let runs = r.seen.page.shell.core.fb.runs
+        Typing { page: r.page, points: if runs.len() == 1 { runs[0].size_milli.to_u64() / 16 } else { 0 } }
+    }
+}
+
+test "every field on a phone has text of 16 points" {
+    let spec = verify.spec<Fields, Typing, Turn>(Fields {})
+    let space = spec.explore(.{ name: "fields", deadlock: false })
+    let fine = typed(.None)
+    spec.try_conform(space, mut fine, .{ name: "field_on" }).assert_proved()
+    for (what, slip) in [("a field for code stays small", Slip.SmallCode), ("a wide touch screen is forgotten", .NarrowOnly)] {
+        let wrong = typed(slip)
+        verify.breaks(what, spec.try_conform(space, mut wrong, .{ name: "field_on" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+/// The ground of the painted square in a tick box, if there is one, and how many lines the tick has.
+priv fn Seen.ticked(s: Seen) -> (Option<Vec<f32>>, u64) {
+    let r = s.at(control().child("face").child("box"))
+    let ground: Option<Vec<f32>> = .None
+    for q in s.page.shell.core.fb.quads {
+        let at = std.simd.f32x4.to_array(q.rect)
+        if at[0] == r.x && at[1] == r.y && at[2] == 17.0 && at[3] == 17.0 { ground = .Some([c.to_f32() for c in std.simd.f16x4.to_array(q.fill)]) }
+    }
+    (ground, s.page.shell.core.fb.strokes.len())
+}
+
+test "a tick box is painted, and looks different once it is ticked" {
+    let (off, on) = (seen(Bench { label: "Allow", press: Press {}, kind: .Check(false) }).ticked(), seen(Bench { label: "Allow", press: Press {}, kind: .Check(true) }).ticked())
+    assert off.0 is .Some(a) && on.0 is .Some(b) && a != b
+    assert off.1 == 0 && on.1 == 2
+    for ticked in [false, true] {
+        assert seen(Bench { label: "Allow", press: Press {}, kind: .Check(ticked), slip: .BoxOnCanvas }).ticked().0.is_none()
+    }
+}

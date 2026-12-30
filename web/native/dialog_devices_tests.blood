@@ -1,0 +1,158 @@
+/// Linking a device against an independent model of it, on the real `Dialogs` with a page that only answers.
+namespace arterial.native
+
+@derive(Copy, Eq, Hash, Show)
+priv enum PairAt { Nowhere, Choosing, Shown, Hidden, Digits, Reaching, Leaving, Arrived, Failed, Preparing, Code, Key, Lost }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct PairTale {
+    at: PairAt
+    /// How often the membership left for the device.
+    released: u64
+    listening: bool
+    /// The code and its key can both be read on this screen.
+    both: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum PairDeed { Open, Live, Offline, Ready, ReadyEmpty, ShowKey, Hide, Cancel, Approve, ApproveLate, Asked, AskedNothing, Direct, DirectLate, Received, Gone, Stale, Expire, Sleep, Switch, Lock }
+
+@derive(Copy)
+priv struct PairRules { onion: bool }
+impl verify.Named<PairDeed> for PairRules { fn action_name(_m: Self, a: PairDeed) -> str { "$a" } }
+impl verify.Model<PairTale, PairDeed> for PairRules {
+    fn init(_m: Self, mut out: Vec<PairTale>) { out.push(PairTale { at: .Nowhere, released: 0, listening: false, both: false }) }
+    fn actions(_m: Self, _s: PairTale, mut out: Vec<PairDeed>) {
+        for a in [PairDeed.Open, .Live, .Offline, .Ready, .ReadyEmpty, .ShowKey, .Hide, .Cancel, .Approve, .ApproveLate, .Asked, .AskedNothing, .Direct, .DirectLate, .Received, .Gone, .Stale, .Expire, .Sleep, .Switch, .Lock] { out.push(a) }
+    }
+    fn check(_m: Self, s: PairTale, mut broken: Vec<verify.FailureId>) {
+        if s.released > 1 { broken.push(verify.FailureId.invariant("the membership left twice", .Custom("broken"))) }
+        if s.both { broken.push(verify.FailureId.invariant("the code and its key are together", .Custom("broken"))) }
+    }
+    fn step(m: Self, s: PairTale, a: PairDeed) -> Option<PairTale> {
+        let gone = PairTale { at: .Nowhere, listening: false, ..s }
+        let failed = PairTale { at: .Failed, listening: false, ..s }
+        let leave = PairTale { at: .Leaving, released: s.released + 1, ..s }
+        let live = s.at is .Shown | .Hidden | .Digits | .Reaching | .Leaving
+        let by_hand = s.at is .Preparing | .Code | .Key
+        // The page gave up or ran out of time. The offline code closes as its words say, and a choice waits forever.
+        let late = if live { failed } else if by_hand { gone } else { s }
+        // A choice has asked the page for nothing, so no news can be about it.
+        let astray = late
+        .Some(match a {
+            .Open => if s.at is .Hidden { PairTale { at: .Shown, ..s } } else if live || by_hand { s } else { PairTale { at: .Choosing, released: 0, listening: false, both: false } }
+            .Live => if s.at is .Choosing { PairTale { at: .Shown, listening: true, ..s } } else { s }
+            .Offline => if s.at is .Choosing { PairTale { at: .Preparing, listening: true, ..s } } else { s }
+            .Ready => if s.at is .Preparing { PairTale { at: .Code, ..s } } else { s }
+            .ReadyEmpty => if s.at is .Preparing { gone } else { s }
+            .ShowKey => if s.at is .Code { PairTale { at: .Key, ..s } } else { s }
+            .Hide => if s.at is .Shown { PairTale { at: .Hidden, ..s } } else { s }
+            .Cancel => if s.at is .Hidden { s } else { gone }
+            .Approve => if s.at is .Digits { if m.onion { leave } else { PairTale { at: .Reaching, ..s } } } else { s }
+            .ApproveLate | .Expire | .Sleep => late
+            .Asked => if s.at is .Shown | .Hidden { PairTale { at: .Digits, ..s } } else { astray }
+            .AskedNothing | .Gone => astray
+            .Direct => if s.at is .Reaching { leave } else { astray }
+            .DirectLate => late
+            .Received => if s.at is .Leaving { PairTale { at: .Arrived, listening: false, ..s } } else { astray }
+            .Stale => s
+            .Switch | .Lock => gone
+        })
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum PairSlip { None, NoDigits, NoDirect, Awake, NoSwitch, Mixed, Together }
+
+priv struct PairDesk { onion: bool, slip: PairSlip, d: Dialogs, now: Moment, run: u32, released: u64, listening: bool }
+priv fn pair_desk(onion: bool, slip: PairSlip) -> PairDesk {
+    let t = PairDesk { onion, slip, d: Dialogs {}, now: Moment {}, run: 0, released: 0, listening: false }
+    t.restart()
+    t
+}
+priv fn PairDesk.restart(mut t: PairDesk) {
+    t.d = Dialogs {}
+    t.now = Moment { mono: 5, wall: 1_000_000 }
+    t.run = 0
+    t.released = 0
+    t.listening = false
+    t.d.show(place_of(t.onion), t.now)
+}
+priv fn PairDesk.press(mut t: PairDesk, name: str) { t.d.act("$DIALOG$name", "", t.now) }
+priv fn PairDesk.news(mut t: PairDesk, what: str, text: str = "", name: str = "") {
+    t.d.tell(DialogNews { what: what.clone(), run: t.run, text: text.clone(), name: name.clone() }, t.now)
+}
+priv fn PairDesk.sleep(mut t: PairDesk) { if !(t.slip is .Awake) { t.now.wall += 300_000 } }
+priv fn PairDesk.drain(mut t: PairDesk) {
+    for ask in t.d.decisions() {
+        let .Also(o) = ask else { continue }
+        match o.act {
+            "pair" | "pair-offline" => { t.run = o.run; t.listening = true }
+            "pair-stop" => t.listening = false
+            "pair-release" => t.released += 1
+            _ => {}
+        }
+        if t.slip is .NoDirect && o.act == "pair-direct" { t.news("pair-direct"); t.drain() }
+    }
+}
+impl verify.Sut<PairTale, PairDeed> for PairDesk {
+    fn reset(mut t: Self) { t.restart() }
+    fn apply(mut t: Self, a: PairDeed) fails { verify.Refused } {
+        match a {
+            .Open => { if t.d.pairing.clone() is .Some(p) && p.open() {} else { t.released = 0 }; t.press("devices") }
+            .Live => t.press("pair-live")
+            .Offline => t.press("pair-offline")
+            .Ready => t.news("pair-offline", "sealed", "1234 5678")
+            .ReadyEmpty => t.news("pair-offline")
+            .ShowKey => t.press("pair-key")
+            .Hide => t.press("pair-hide")
+            .Cancel => t.press("pair-cancel")
+            .Approve => t.press("pair-approve")
+            .ApproveLate => { t.sleep(); t.press("pair-approve") }
+            .Asked => { t.news("pair-asked", "123 456 789"); if t.slip is .NoDigits { t.press("pair-approve") } }
+            .AskedNothing => t.news("pair-asked")
+            .Direct => t.news("pair-direct")
+            .DirectLate => { t.sleep(); t.news("pair-direct") }
+            .Received => t.news("pair-received")
+            .Gone => t.news("pair-lost")
+            .Stale => { let run = t.run; if !(t.slip is .Mixed) { t.run = if run > 1 { run - 1 } else { 0 } }; t.news("pair-lost"); t.run = run }
+            .Expire => { t.now.mono += 300_000; t.d.tick(t.now) }
+            .Sleep => { t.sleep(); t.d.tick(t.now) }
+            .Switch => { if !(t.slip is .NoSwitch) { t.d.hide(t.now) }; t.d.show(place_of(t.onion), t.now) }
+            .Lock => { t.d.lock(t.now); t.d.show(place_of(t.onion), t.now) }
+        }
+        t.drain()
+    }
+    fn observe(t: Self) -> PairTale {
+        let on = t.d.page is .Devices
+        let both = false
+        let at: PairAt = if t.d.pairing.clone() is .Some(p) {
+            both = !p.code.is_empty() && (p.part is .Key || t.slip is .Together)
+            match p.part {
+                .Waiting => if on { .Shown } else { .Hidden }
+                _ => if !on { .Lost } else { match p.part {
+                    .Choosing => .Choosing, .Comparing => .Digits, .Connecting => .Reaching, .Sending => .Leaving, .Done => .Arrived
+                    .Offline => if p.code.is_empty() { .Preparing } else { .Code }, .Key => .Key, _ => .Failed
+                } }
+            }
+        } else { .Nowhere }
+        PairTale { at, released: t.released, listening: t.listening, both }
+    }
+}
+
+priv fn pair_proof(onion: bool, slip: PairSlip) -> verify.Proof<PairDeed> needs { std.test.Asserts } {
+    let spec = verify.spec<PairRules, PairTale, PairDeed>(PairRules { onion })
+    let space = spec.explore(.{ name: "link a device", deadlock: false })
+    let t = pair_desk(onion, slip)
+    spec.try_conform(space, mut t, .{ name: "link a device" })
+}
+
+test "a membership leaves for a device only after the codes, once, in time and from the community on screen" {
+    for onion in [false, true] { pair_proof(onion, .None).assert_proved() }
+}
+
+test "the pairing model notices a skipped comparison or connection, a stopped clock, a stale page and mixed answers" {
+    for slip in [PairSlip.NoDigits, .NoDirect, .Awake, .NoSwitch, .Mixed, .Together] {
+        verify.breaks("$slip", pair_proof(false, slip), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

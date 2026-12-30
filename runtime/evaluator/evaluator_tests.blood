@@ -1,0 +1,322 @@
+namespace evaluator
+
+fn plain(nodes: Vec<Node>) -> str {
+    std.text.join([match n.kind {
+        .Col => "col(", .Row => "row(", .End => ")", .Heading => "# ${n.label}", .Text => n.label.clone()
+        .Number => "${n.value}", .Button => "[${n.label}=${n.value}]"
+    } for n in nodes], " ")
+}
+
+/// The answer in one line, for literals in tests.
+fn shown(src: str, state: u64, event: u64) -> str {
+    let a = answer(std.bytes.of_str(src), state, event)
+    if a.status is .Frame { return "${a.state}: ${plain(a.nodes)}" }
+    "${a.state}! ${a.status.code()} ${std.text.join(["${m.line}:${m.column} ${m.text}" for m in a.messages], "; ")}"
+}
+
+/// `body` as the inside of `app`, with state 4 and event 0. The body starts at column 1 of line 2.
+fn body(text: str) -> str { shown("fn app(state: u64, event: u64) -> u64 {\n$text\n}", 4, 0) }
+
+/// As much of `got` as `want` is long, so that a failure shows both.
+fn start(got: str, want: str) -> str { got[0..got.floor_char_boundary(std.num.min(got.len(), want.len()))].clone() }
+
+test "the language that apps can use" {
+    assert body("let i = 0u64\nwhile i < 3 { ui.number(i); i += 1 }\nstate") == "4: 0 1 2"
+    assert body("for i in 0..3 { ui.number(i) }\nstate") == "4: 0 1 2"
+    assert body("match event { 1 => ui.text(\"one\"), _ => ui.text(\"other\") }\nstate") == "4: other"
+    assert body("let xs = [1u64, 2, 3]\nui.number(xs[state - 3])\nstate % 3") == "1: 2"
+    assert body("let (a, b) = (state, event)\na * 2 + b") == "8: "
+    assert shown("fn app(state: u64, event: u64) -> u64 { state }", std.u64.MAX, 0) == "18446744073709551615: "
+}
+
+test "a refused source says why and where" {
+    assert start(body("let x: str = state\nstate"), "4! 1 2:14 rejected type_mismatch: expected `str`, found `u64`") == "4! 1 2:14 rejected type_mismatch: expected `str`, found `u64`"
+    assert start(body("state +\nnope()"), "4! 1 3:1 rejected unbound_name: nope") == "4! 1 3:1 rejected unbound_name: nope"
+    assert start(body("let t = \"a\".clone()\nlet u = move t\nui.text(t)\nstate"), "4! 1 4:9 rejected use_after_move: use of moved value `t`") == "4! 1 4:9 rejected use_after_move: use of moved value `t`"
+    assert start(shown("fn app(state: u64, event: u64) -> u64 { state", 4, 0), "4! 1 1:39 rejected unclosed_delimiter") == "4! 1 1:39 rejected unclosed_delimiter"
+    assert start(shown("garbage", 4, 0), "4! 1 1:1 rejected syntax_error") == "4! 1 1:1 rejected syntax_error"
+    assert shown("", 4, 0) == "4! 1 0:0 There is no fn app(state: u64, event: u64) -> u64."
+    assert shown("fn app(state: u64, event: u32) -> u64 { state }", 4, 0) == "4! 1 0:0 app must be fn app(state: u64, event: u64) -> u64."
+    assert shown("fn app() {}\nfn app() {}", 4, 0) == "4! 1 2:1 There are two definitions named app."
+    assert answer([255u8, 254].to_vec(), 4, 0).status is .Refused
+    assert body("std.time.now()\nstate").contains("Apps have only a part of the standard library")
+}
+
+test "a trap and an endless loop say where" {
+    assert body("state - 5") == "4! 3 2:1 The app stopped: a number became too large or went below 0."
+    assert body("ui.text(\"x\")\nstate / event") == "4! 3 3:1 The app stopped: a division by 0."
+    assert start(shown("fn app(state: u64, event: u64) -> u64 { low(state) }\n\nfn low(n: u64) -> u64 { [1u64, 2][n] }", 4, 0), "4! 3 3:") == "4! 3 3:"
+    assert shown("fn app(state: u64, event: u64) -> u64 { f(); state }\n\nfn f() { while true {} }", 4, 0) == "4! 4 3:22 The app took more than 100000 steps."
+    assert body("let i = 0u64\nwhile true { i += 1 }\nstate") == "4! 4 3:14 The app took more than 100000 steps."
+    // The last step was a jump, which has no place of its own.
+    assert body("while true {}\nstate") == "4! 4 1:1 The app took more than 100000 steps."
+}
+
+/// The whole answer to an app with `items` before it. State 4, event 0.
+fn with(items: str, body: str) -> str { shown("$items\nfn app(state: u64, event: u64) -> u64 { $body }", 4, 0) }
+
+test "nothing reaches the host or the compiler's inside" {
+    let app = "fn app(state: u64, event: u64) -> u64 { state }\n"
+    let other = "Only functions, structs, enums, constants and impls run here, without a namespace."
+    let named = "A function has a plain name, or that of a type of this app and a dot before it."
+    let own = "An impl here is of Eq, Ord, Show or Default, for a type of this app."
+    for (more, at, why) in [
+        ("fn x() -> u64 = @intrinsic(\"buf_new\")", "2:1", other.clone()), ("test \"x\" {}", "2:1", other.clone()), ("trait T {}", "2:1", other.clone())
+        ("service S {}", "2:1", other.clone()), ("namespace std\nfn x() {}", "3:1", other.clone())
+        ("fn ui.text(x: str) {}", "2:1", named.clone()), ("fn std.text.len(s: str) -> u64 { 0 }", "2:1", named.clone()), ("fn blood.x() {}", "2:1", named.clone())
+        ("struct std {}\nfn std.text.len() {}", "2:1", "std cannot be the name of a type or a constant here.".clone()), ("const ui: u64 = 1", "2:1", "ui cannot be the name of a type or a constant here.".clone())
+        ("struct std.Vec {}", "2:1", "std.Vec cannot be the name of a type or a constant here.".clone())
+        ("impl Show for u64 { fn show(x: Self, mut s: str) {} }", "2:1", own.clone()), ("struct P {}\nimpl Copy for P {}", "3:1", own.clone()), ("struct P {}\nimpl Show for Vec<P> { fn show(x: Self, mut s: str) {} }", "3:1", own.clone())
+        ("@export(\"x\") fn x() {}", "2:1", "@export does not run here.".clone()), ("@derive(Eq) struct P {}", "2:1", "Only @derive(Copy) runs here. Write an impl for Eq, Ord, Show or Default.".clone())
+    ] {
+        assert start(shown("$app$more", 4, 0), "4! 2 $at $why") == "4! 2 $at $why"
+    }
+    for name in ["std.sys.Stdio.eprintln(\"x\")", "std.rt.mem_replace(mut n, 1)", "std.os.target_os()", "std.perf.steps()"] {
+        let want = "4! 1 2:20 rejected unbound_name: std."
+        assert start(body("let n = event + 1; $name\nstate"), want) == want
+    }
+    for name in ["std.raw_str_view([65u8][0..1])", "std.digits(\"1\", 0)", "std.buf.new<u64>()", "std.slice_swap_raw([1u64, 2][0..2], 0, 1)"] {
+        assert body("let x = $name\nstate").ends_with(" is private to the standard library.")
+    }
+    assert body("let v: Vec<u64> = [1]\nv.items.len()").starts_with("4! ")
+    assert start(shown("fn app(state: u64, event: u64) -> u64 needs { std.sys.Fs } { state }", 4, 0), "4! 1 1:47 rejected unbound_name") == "4! 1 1:47 rejected unbound_name"
+}
+
+test "functions call themselves and each other" {
+    assert with("fn f(x: u64) -> u64 { if x == 0 { 7 } else { f(x - 1) + 1 } }", "f(state)") == "11: "
+    assert with("fn even(n: u64) -> bool { if n == 0 { true } else { odd(n - 1) } }\nfn odd(n: u64) -> bool { if n == 0 { false } else { even(n - 1) } }", "if even(7) { 1 } else { 0 }") == "0: "
+    assert with("fn f(x: u64) -> u64 { f(x + 1) + 1 }", "f(state)") == "4! 3 1:23 The app stopped: too many functions called each other."
+    assert with("struct Tree { n: u64, kids: Vec<Tree> }\nfn sum(t: Tree) -> u64 { let n = t.n; for k in t.kids { n += sum(k) }; n }", "sum(Tree { n: 1, kids: [Tree { n: 2, kids: [] }, Tree { n: 3, kids: [] }] })") == "6: "
+    // A value changed in a callee stays changed, also in a circle.
+    assert with("fn down(n: u64, mut v: Vec<u64>) { if n > 0 { v.push(n); up(n - 1, mut v) } }\nfn up(n: u64, mut v: Vec<u64>) { v.push(100 + n); down(n, mut v) }", "let v: Vec<u64> = []; down(2, mut v); ui.text(\"$$v\"); 0") == "0: [2, 101, 1, 100]"
+}
+
+test "structs, enums and constants" {
+    assert with("struct P { x: u64, y: u64 = 3 }\nfn P.sum(p: P) -> u64 { p.x + p.y }", "let p = P { x: state }; p.x += 2; p.sum()") == "9: "
+    assert with("enum Page { Home, Item(u64) }\nfn title(p: Page) -> str { match p { .Home => \"Home\", .Item(n) => if n == 4 { \"Four\" } else { \"Other\" } } }", "ui.text(title(.Home)); ui.text(title(.Item(state))); 0") == "0: Home Four"
+    assert with("const A: u64 = 4\nconst B: u64 = A * 2 + twice(1)\nconst NAMES: [str; 2] = [\"a\", \"b\"]\nfn twice(n: u64) -> u64 { n * 2 }", "ui.text(NAMES[1]); B % A") == "2: b"
+    assert with("const A: u64 = 4", "match state { A => 1, _ => 2 }") == "1: "
+    assert with("const A: u64 = B\nconst B: u64 = A", "A") == "4! 2 0:0 This app cannot run here: const cycle: A -> B -> A"
+    assert with("const A: u64 = f(3)\nfn f(n: u64) -> u64 { n - 9 }", "A") == "4! 3 2:23 The app stopped: a number became too large or went below 0."
+    assert with("struct A { b: Vec<B> }\nstruct B { a: Vec<A> }", "0") == "4! 2 1:1 Types that contain each other do not run here."
+    // Names of the app stand before those of the library.
+    assert with("struct Vec { x: u64 }\nfn Vec.len(v: Vec) -> u64 { 9 }\nenum Option { Yes, No }\nfn digits(n: u64) -> u64 { n }", "let o: Option = .Yes; let v = Vec { x: 1 }; if o is .Yes { v.len() + digits(1) } else { 0 }") == "10: "
+}
+
+test "impls, generic functions and closures" {
+    let p = "struct P { x: u64 }\nimpl Show for P { fn show(p: Self, mut s: str) { s.push(\"P\"); s.push_u64(p.x) } }\nimpl Eq for P { fn eq(a: Self, b: Self) -> bool { a.x == b.x } }\nimpl std.Ord for P { fn cmp(a: Self, b: Self) -> Ordering { b.x.cmp(a.x) }\nfn unordered(p: Self) -> bool { false } }"
+    assert with(p, "let v = [P { x: 1 }, P { x: 3 }, P { x: 2 }]; let w: Vec<P> = []; for i in 0..3 { w.push(P { x: v[i].x }) }; w.sort(); ui.text(\"$$w\"); if w[0] == v[1] { 1 } else { 0 }") == "1: [P3, P2, P1]"
+    assert with("struct P {}\nimpl Eq for P { fn eq(a: Self, b: Self) -> bool { true } }\nimpl std.Eq for P { fn eq(a: Self, b: Self) -> bool { false } }", "0") == "4! 1 3:1 There are two definitions named Eq for P."
+    assert start(with("struct P { x: u64 }", "ui.text(\"$${P { x: 1 }}\"); 0"), "4! 1 2:52 rejected trait_impl: no impl of `std.Show` for `P`") == "4! 1 2:52 rejected trait_impl: no impl of `std.Show` for `P`"
+    assert with("fn last<T: Clone>(v: Vec<T>) -> Option<T> { if v.len() == 0 { .None } else { .Some(v[v.len() - 1].clone()) } }", "let none: Vec<u64> = []; ui.text(last([\"a\", \"b\"].to_vec()) ?? \"none\"); last(none) ?? last([state].to_vec()) ?? 0") == "4: b"
+    assert body("let f: fn(u64) -> u64 = { x: u64 => x + 1 }\nf(state)") == "5: "
+    assert with("fn twice(n: u64) -> u64 { n * 2 }\nfn make() -> fn(u64) -> u64 { { x => x + 9 } }\nfn apply(f: |u64| -> u64) -> u64 { f(1) }", "let t: fn(u64) -> u64 = twice; let m = make(); t(m(state)) + apply({ x => x + state })") == "31: "
+    assert body("let n = 0u64; let add: fn(u64) -> () = { x => n += x }\nadd(3)\nn").contains("can be stored or returned only as a `fn(T) -> R`, and only if it captures nothing")
+    assert with("fn f<T>(move x: T, n: u64) -> u64 { if n == 0 { 0 } else { f((x, 1u64), n - 1) } }", "f(state, 3)").contains("A function that calls itself with ever other types cannot")
+}
+
+/// Written by hand from the documentation of `std`.
+test "lists, options and text" {
+    assert body("let v: Vec<u64> = [3, 1, 2]\nv.push(event)\nv.sort()\nlet last = v.pop() ?? 9\nui.text(\"$$v $${v.len()}\")\nlast + (v.get(7) ?? 100)") == "103: [0, 1, 2] 3"
+    assert body("let v = [x * x for x in 0..5]\nui.text(\"$${v.map({ x => x + 1 }).filter({ x => x > 2 })}\")\nv.fold(0, { a, x => a + x })") == "30: [5, 10, 17]"
+    assert body("let o: Option<u64> = if state > 9 { .Some(1) } else { .None }\nif o == .None { o.unwrap_or(8) } else { 0 }") == "8: "
+    assert body("for p in \" a, b,,c \".trim().split(\",\") { ui.text(\"<$$p>\") }\n0") == "0: <a> < b> <> <c>"
+    assert body("let i = state.to_i64() - 9\nui.text(\"$$i $${i.to_u8()} $${std.i64.MIN} $${std.u64.MAX} $${true}\")\n(std.text.parse_u64(\"12\") ?? 0) + (std.text.parse_u64(\"1x\") ?? 500)") == "512: -5 251 -9223372036854775808 18446744073709551615 true"
+    assert body("std.num.clamp(std.num.max(state, 7), 1, 5) + state.saturating_sub(9) + (state.checked_sub(9) ?? 20)") == "25: "
+    assert body("ui.text(std.text.join([\"b\", \"a\"].to_vec(), \"-\"))\nlet p = \"k=v=w\".split_once(\"=\") ?? return 1\nui.text(p.after)\nif \"b\".cmp(\"a\") is .Greater { 2 } else { 3 }") == "2: b-a v=w"
+}
+
+/// `s` as a literal of Blood.
+fn quoted(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")}\"" }
+
+/// The library's own functions against those of this program, which have the bodies that plain.blood replaces.
+test "the plain library answers as the real one" {
+    let texts = ["", "a", "aa", "aaaaa", ",", "a,b", ",a,,b,", "a\nb", "a\r\nb\r\n", "\n\n", "é", "aéa,é", " \t x \r\n", "Ab,Zz@[`{", "-12", "+7", "007", "12a", "-", "18446744073709551615", "18446744073709551616", "9223372036854775807", "-9223372036854775808", "-9223372036854775809", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxabc"]
+    let one = """
+        ui.text("$${s.ascii_lower_str()}|$${s.ascii_upper_str()}|$${s.trim()}|$${s.trim_start()}|$${s.trim_end()}|$${s.lines()}|$${s.repeat(3)}")
+        let b = try { "$${std.text.parse_u64(s)?}" } catch { std.Malformed { at } => "at $$at", std.Overflow {} => "over" }
+        ui.text(b)
+        let c = try { "$${std.text.parse_i64(s)?}" } catch { std.Malformed { at } => "at $$at", std.Overflow {} => "over" }
+        ui.text(c)
+    """
+    for s in texts {
+        let a = "${s.ascii_lower_str()}|${s.ascii_upper_str()}|${s.trim()}|${s.trim_start()}|${s.trim_end()}|${s.lines()}|${s.repeat(3)}"
+        let b = try { "${std.text.parse_u64(s)?}" } catch { std.Malformed { at } => "at $at", std.Overflow {} => "over" }
+        let c = try { "${std.text.parse_i64(s)?}" } catch { std.Malformed { at } => "at $at", std.Overflow {} => "over" }
+        assert body("let s = ${quoted(s)}\n$one\n0") == "0: $a $b $c"
+    }
+    // Every pair of a text and a shorter list of needles, a few to an app.
+    let two = "ui.text(\"$${s.split(n)} $${s.replace(n, \"--\")} $${s.contains(n)} $${s.starts_with(n)} $${s.ends_with(n)} $${s.find(n) ?? 999} $${match s.cmp(n) { .Less => 1u64, .Equal => 2, .Greater => 3 }} $${s == n}\")\n"
+    let needles = ["", "a", "aa", ",", "a,b", "\n", "é", "abc"]
+    for s in texts {
+        let want: Vec<str> = []
+        let src = "let s = ${quoted(s)}\n"
+        for n in needles {
+            src.push("if true { let n = ${quoted(n)}\n$two}\n")
+            want.push("${s.split(n)} ${s.replace(n, "--")} ${s.contains(n)} ${s.starts_with(n)} ${s.ends_with(n)} ${s.find(n) ?? 999} ${match s.cmp(n) { .Less => 1u64, .Equal => 2, .Greater => 3 }} ${s == n}")
+        }
+        assert body("${src}0") == "0: ${std.text.join(want, " ")}"
+    }
+}
+
+/// What a full parse says about each definition of `text`, against what `shelve` found in its lines.
+fn shelved_like_parsed(text: str, b: Built) -> bool {
+    let surface = blood.parse(text) ?? return false
+    if surface.items.len() != b.items.len() { return false }
+    for i in 0..surface.items.len() {
+        let want = surface.items[i]
+        let got = b.items[i]
+        let of = if want.kind is .Impl { trait_ty, .. } && surface.types[trait_ty.index()].kind is .Path { name, .. } { in_std(name) } else { "" }
+        let named = of != "" || got.name == in_std(want.name)
+        if !named || got.of != of || got.hidden != (want.private_item || want.name.starts_with("std.buf.")) { break false }
+    } else { true }
+}
+
+test "the lines of the library give the definitions that a parse gives" {
+    for text in [UI.clone(), STD.clone(), PLAIN.clone()] {
+        let b = Built {}
+        b.shelve(text)
+        assert shelved_like_parsed(text, b)
+        // One definition fewer, one more, and one that turned public.
+        assert !shelved_like_parsed("$text\nfn std.more() {}\n", b)
+        if b.items.len() > 7 {
+            assert !shelved_like_parsed(text.replace("priv fn", "pub fn"), b)
+            assert b.traits.len() == 5 || text != STD
+        }
+    }
+}
+
+test "numbers convert as they do in Blood" {
+    for n in [0u64, 9, 10, 127, 128, 255, 256, 65535, 65536, 2147483648, 4294967295, 4294967296, 9223372036854775807, 9223372036854775808, 18446744073709551615] {
+        let want = "$n ${n.to_u8()} ${n.to_u16()} ${n.to_u32()} ${n.to_i32()} ${n.to_i64()} ${n.to_u8().to_i64()} ${n.to_i32().to_u64()} ${n.to_i64().to_i32()} ${n.wrapping_add(5)} ${n.saturating_add(5)} ${n.saturating_mul(3)} ${n.checked_mul(3) ?? 1}"
+        assert body("let n = ${n}u64\nui.text(\"$$n $${n.to_u8()} $${n.to_u16()} $${n.to_u32()} $${n.to_i32()} $${n.to_i64()} $${n.to_u8().to_i64()} $${n.to_i32().to_u64()} $${n.to_i64().to_i32()} $${n.wrapping_add(5)} $${n.saturating_add(5)} $${n.saturating_mul(3)} $${n.checked_mul(3) ?? 1}\")\n0") == "0: $want"
+    }
+}
+
+test "an app has at most 256 bodies with those of the library and of each use" {
+    let chain = "fn g39<T>(move x: T) -> u64 { 1 }\n"
+    for i in 0..39 { chain.push("fn g$i<T>(move x: T) -> u64 { g${i + 1}(x) }\n") }
+    assert with(chain, "g0(1u64) + g0(1u8) + g0(1u16) + g0(1u32) + g0(1i32) + g0(1i64)") == "6: "
+    assert with(chain, "g0(1u64) + g0(1u8) + g0(1u16) + g0(1u32) + g0(1i32) + g0(1i64) + g0(true)") == "4! 5 42:1 An app has at most 256 bodies, counting each closure and each use of a function with other types."
+}
+
+test "each limit holds on both sides" {
+    let app = "fn app(state: u64, event: u64) -> u64 { state }"
+    let status: fn(str) -> u32 = { s => answer(std.bytes.of_str("fn app(state: u64, event: u64) -> u64 {\n$s\nstate }"), 0, 0).status.code() }
+    assert shown("$app${std.text.repeat(" ", 65536 - app.len())}", 4, 0) == "4: "
+    assert shown("$app${std.text.repeat(" ", 65537 - app.len())}", 4, 0) == "4! 5 0:0 The source has at most 65536 bytes."
+    let many = app.clone()
+    for i in 0..63 { many.push("\nfn f$i() {}") }
+    assert shown(many, 4, 0) == "4: "
+    many.push("\nfn g() {}")
+    assert shown(many, 4, 0) == "4! 5 0:0 An app has at most 64 functions, types and constants."
+    assert status("for i in 0..256 { ui.number(1) }") == 0
+    assert status("for i in 0..257 { ui.number(1) }") == 5
+    assert status("for i in 0..16 { ui.row() }\nfor i in 0..16 { ui.end() }") == 0
+    assert status("for i in 0..17 { ui.row() }\nfor i in 0..17 { ui.end() }") == 5
+    let full = std.text.repeat("x", 1024)
+    assert status("ui.text(\"$full\")") == 0
+    assert status("ui.text(\"x$full\")") == 5
+    assert status("for i in 0..32 { ui.text(\"$full\") }") == 0
+    assert status("for i in 0..32 { ui.text(\"$full\") }\nui.text(\"x\")") == 5
+    assert status("for i in 0..1000 { let x = [event; 60000]; ui.number(x[1]) }") == 5
+    assert body("let x = [event; 2097152]\nx[1]") == "4! 5 0:0 The app used too much memory."
+}
+
+/// A line makes 103 operations, and a function has at most 40 such lines by its words.
+test "an app and its types may only be so large" {
+    let line = "let a = [event${std.text.repeat(", event", 99)}]\n"
+    let generic = "fn g<T>(move x: T, event: u64) {\n${std.text.repeat(line, 39)}}"
+    let eight = "g(1u8, 1); g(1u16, 1); g(1u32, 1); g(1u64, 1); g(1i8, 1); g(1i16, 1); g(1i32, 1); g(1i64, 1)"
+    assert with(generic, "$eight; 1") == "1: "
+    assert with(generic, "$eight; g(true, 1); 1") == "4! 5 42:1 This app is too large: it takes more than 32768 operations, counting each use of a function with other types."
+    let pairs: fn(u64) -> str = { n => std.text.join(["let a${i + 1} = (a$i, a$i)\n" for i in 0..n], "") }
+    assert body("let a0 = event\n${pairs(11)}state") == "4: "
+    assert body("let a0 = event\n${pairs(12)}state") == "4! 5 1:1 A type has at most 4096 parts."
+    assert body("let a0 = event\n${pairs(30)}state") == "4! 5 16:1 The types of this function are too large."
+    let calls = "fn g12<T>(move x: T) -> u64 { 1 }\n"
+    for i in 0..12 { calls.push("fn g$i<T: Copy>(move x: T) -> u64 { g${i + 1}((x, x)) }\n") }
+    assert with(calls, "g1(1u64)") == "1: "
+    assert with(calls, "g0(1u64)").contains("A type has at most 4096 parts.")
+}
+
+/// The compiler has no limit of its own, and its work grows with the square of these.
+test "a source with too many loops and branches is refused at its function" {
+    let ifs: fn(u64) -> str = { n => std.text.repeat("if event == 1 {}\n", n) }
+    assert body("${ifs(256)}state") == "4: "
+    assert body("${ifs(257)}state") == "4! 5 1:1 A function has at most 256 loops and branches. Split this one."
+    let five = "fn app(state: u64, event: u64) -> u64 { state }"
+    for i in 0..4 { five.push("\nfn f$i(event: u64) {\n${ifs(256)}}") }
+    assert shown(five, 4, 0) == "4: "
+    assert shown("$five\nfn g() { while false {} }", 4, 0) == "4! 5 1034:1 An app has at most 1024 loops and branches."
+    // One of each kind, and none of these where they are only text.
+    for one in ["for i in 0..1 {}", "while false {}", "loop { break }", "match event { _ => () }", "let b = true && false", "let b = true || false", "let b = event is 3", "let 1 = event + 1 else { return 0 }", "let 1 = { event + 1 } else { return 0 }"] {
+        assert body("${ifs(256)}$one\nstate").starts_with("4! 5 1:1 A function has at most")
+        assert body("${ifs(255)}$one\nstate") == "4: "
+    }
+    assert body("${ifs(256)}// if for is\nui.text(\"if for is ? && ||\")\nstate") == "4: if for is ? && ||"
+    // Code inside a text counts, and the words around it do not.
+    assert body("${ifs(256)}ui.text(\"$${if state == 4 { 1u64 } else { 2 }}\")\nstate").starts_with("4! 5 1:1 A function has at most")
+    assert body("${ifs(255)}ui.text(\"this is $${\"$${if state == 4 { 1u64 } else { 2 }}\"} if for\")\nstate") == "4: this is 1 if for"
+    assert body("${ifs(256)}ui.text(\"this is $$state if for $${state} loop\")\nstate") == "4: this is 4 if for 4 loop"
+    // An impl is not a part of the function before it.
+    assert shown("fn app(state: u64, event: u64) -> u64 {\n${ifs(256)}state }\nstruct P { x: u64 }\nimpl Eq for P { fn eq(a: Self, b: Self) -> bool { a.x == 1 && b.x == 1 } }", 4, 0) == "4: "
+}
+
+/// These have no branch and still ran out of memory at this length.
+test "a function that is too long is refused" {
+    // Four words for each, as `+=` is two, and 20 around them.
+    let sum: fn(u64) -> str = { n => "let x = 0u64\n${std.text.repeat("x += 1\n", n)}state" }
+    assert body(sum(2043)) == "4: "
+    assert body(sum(2044)) == "4! 5 1:1 A function has at most 8192 words and signs. Split this one."
+    for one in ["b = \"a\" == s", "xs = [event; 64]", "n = xs[..].len"] {
+        let src = "let b = false\nlet n = 1u64\nlet s = \"a\"\nlet xs = [0u64; 64]\n${std.text.repeat("$one\n", 3000)}state"
+        assert body(src) == "4! 5 1:1 A function has at most 8192 words and signs. Split this one."
+    }
+}
+
+test "a smaller budget of its own is not blamed on ours" {
+    let app = "fn app(state: u64, event: u64) -> u64 { f(); state }\n"
+    assert shown("$app@budget(max_steps: 5)\nfn f() { while true {} }", 4, 0).ends_with(" The app took more steps than its own @budget allows.")
+    assert shown("$app@budget(max_steps: 5)\nfn f() {}", 4, 0) == "4: "
+    assert shown("$app@budget(max_steps: 5000000)\nfn f() { while true {} }", 4, 0).ends_with(" The app took more than 100000 steps.")
+}
+
+test "deep nesting is refused before the stack runs out" {
+    for (open, close, n) in [("(", ")", 4000u64), ("{", "}", 4000), ("if event == 1 {", "}", 200)] {
+        assert body("let x = ${std.text.repeat(open, n)}1u64${std.text.repeat(close, n)}\nstate").starts_with("4! 1 ")
+    }
+    assert body("state${std.text.repeat(" + 1", 3000)}").starts_with("4! 1 ")
+}
+
+test "a call leaves nothing behind for the next" {
+    let good = shown("fn app(state: u64, event: u64) -> u64 { ui.text(\"a\"); state + 1 }", 4, 0)
+    for bad in ["", "fn app(", "fn app(state: u64, event: u64) -> u64 { ui.text(\"b\"); while true {}; 0 }", "fn app(state: u64, event: u64) -> u64 { ui.text(\"b\"); state - 9 }"] {
+        assert shown(bad, 4, 0).starts_with("4! ")
+        assert shown("fn app(state: u64, event: u64) -> u64 { ui.text(\"a\"); state + 1 }", 4, 0) == good
+    }
+    assert good == "5: a"
+}
+
+/// Written by hand from the tables in ABI.md.
+test "the bytes of an answer are those of the ABI" {
+    let frame = answer(std.bytes.of_str("fn app(state: u64, event: u64) -> u64 { ui.button(\"hé\", 258); ui.number(state); 7 }"), 5, 0).encode()
+    assert frame == [
+        1u8, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 27, 0, 0, 0
+        7, 0, 3, 0, 2, 1, 0, 0, 0, 0, 0, 0, 104, 195, 169
+        6, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0
+    ].to_vec()
+    let failed = Answer { status: .Trapped, state: 5, messages: [Message { line: 2, column: 3, text: "no" }] }.encode()
+    assert failed == [1u8, 0, 0, 0, 3, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 14, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 2, 0, 0, 0, 110, 111].to_vec()
+    let long = Answer { status: .Refused, state: 0, messages: Vec.filled(20, Message { text: std.text.repeat("é", 1000) }) }.encode()
+    assert long.len() == 24 + 8 * (12 + 1024)
+}
+
+test "the export writes the same bytes, and nothing into a buffer that is too small" {
+    let src = std.bytes.of_str("fn app(state: u64, event: u64) -> u64 { ui.text(\"a\"); state }")
+    let out = Vec.filled<u8>(65536, 9)
+    let n = run(src, 3, 0, mut out)
+    assert out[..n.to_u64()].to_vec() == answer(src, 3, 0).encode() && out[n.to_u64()] == 9
+    let small = Vec.filled<u8>(65535, 9)
+    assert run(src, 3, 0, mut small) == 0 && !small.any({ b => b != 9 })
+}

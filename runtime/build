@@ -1,0 +1,97 @@
+#!/bin/sh
+# Writes build/blood-evaluator.wasm: Blood's own compiler and interpreter with runtime/evaluator in front. ABI.md describes it.
+# Run ./setup first. The first run downloads the compiler's source at the commit that package.lock names. A run that
+# finds nothing changed does nothing. `runtime/build test BROWSER` then also runs the models and tests, for runtime/check.
+set -eu
+cd "$(dirname "$0")/.."
+
+VERSION=0.0.24
+COMMIT=41b020de0f8213cccfbd1d538d937ca0eb4b9c1a
+root=$PWD
+blood=$root/.toolchain/blood-$VERSION/blood
+tree=$root/.toolchain/blood-source-$VERSION
+out=$root/build/blood-evaluator.wasm
+if [ "${1:-}" = test ]; then : "${2:?expected a browser}"; fi
+die() { echo "runtime/build: $*" >&2; exit 1; }
+sum() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+
+[ -x "$blood" ] || die "run ./setup first"
+grep -q "$COMMIT" package.lock || die "package.lock names another Blood commit"
+# Everything that the module depends on: the text here, the compiler, and the tools and settings that it links with.
+linker=${BLOOD_WASM_LD:-wasm-ld}
+command -v "$linker" >/dev/null || die "needs wasm-ld, see ./setup"
+inputs=$({
+    sum package.lock runtime/build runtime/link runtime/eval.patch runtime/adapters/*.blood
+    for source in runtime/evaluator/*.blood; do
+        case "$source" in *_tests.blood) continue ;; esac
+        sum "$source"
+    done
+    sum "$blood" "$(command -v "$linker")"
+    "$linker" --version
+    "${BLOOD_CC:-clang}" --version
+    echo "cpu ${BLOOD_CPU:-}"
+} | sum | cut -d ' ' -f 1)
+# The page takes its notices from the source tree, so a module without the tree is not finished.
+source_ok() { [ -d "$tree/.git" ] && git -C "$tree" diff --quiet "$COMMIT" -- LICENSE UNICODE-LICENSE.txt THIRD-PARTY-NOTICES.md 2>/dev/null; }
+fresh() { source_ok && [ -f "$out" ] && [ "$(cat "$out.inputs" 2>/dev/null)" = "$inputs $(sum "$out" | cut -d ' ' -f 1)" ]; }
+if [ "${1:-}" != test ] && fresh; then exit 0; fi
+
+# One at a time: builds and tests share the source tree, and the tests are about the module that was just built.
+mkdir -p build
+lock=$root/.toolchain/evaluator.lock
+waited=0
+until mkdir "$lock" 2>/dev/null; do
+    if [ -f "$lock/pid" ] && ! kill -0 "$(cat "$lock/pid")" 2>/dev/null; then rm -rf "$lock"; continue; fi
+    waited=$((waited + 1))
+    [ "$waited" -lt 900 ] || die "another build holds $lock"
+    sleep 1
+done
+trap 'rm -rf "$lock"' EXIT
+trap 'exit 1' INT TERM
+echo $$ >"$lock/pid"
+if [ "${1:-}" != test ] && fresh; then exit 0; fi
+
+[ "$(git -C "$tree" rev-parse HEAD 2>/dev/null)" = "$COMMIT" ] || rm -rf "$tree"
+if [ ! -d "$tree" ]; then
+    echo "runtime/build: downloading the source of Blood $VERSION" >&2
+    rm -rf "$tree.new"
+    git init -q "$tree.new"
+    git -C "$tree.new" config core.autocrlf false
+    git -C "$tree.new" sparse-checkout set --cone compiler std pkg/verify pkg/diff pkg/binfmt pkg/core
+    # Git checks what it gets against the commit's hash.
+    git -C "$tree.new" fetch -q --depth 1 --filter=blob:none https://github.com/anomalyco/blood.git "$COMMIT"
+    git -C "$tree.new" checkout -q "$COMMIT"
+    mv "$tree.new" "$tree"
+fi
+git -C "$tree" checkout -q -f "$COMMIT"
+git -C "$tree" clean -fdqx
+git -C "$tree" apply "$root/runtime/eval.patch"
+cp runtime/adapters/check.blood "$tree/compiler/check/guest.blood"
+cp -R runtime/evaluator "$tree/evaluator"
+cp -R runtime/module "$tree/evaluator_file"
+cp -R runtime/browser "$tree/evaluator_browser"
+mkdir "$tree/evaluator_e2e"
+mv "$tree/evaluator_browser/driver.package" "$tree/evaluator_e2e/package.blood"
+cp e2e/browser.blood "$tree/evaluator_e2e/"
+echo 'Workspace { members: ["std", "compiler", "pkg/verify", "pkg/diff", "pkg/binfmt", "pkg/core", "evaluator", "evaluator_file", "evaluator_browser", "evaluator_e2e"] }' >"$tree/workspace.blood"
+if ! fresh; then
+    # Its own store, so it can run beside the other builds. Blood does not see what the linker wrapper runs or adds, so
+    # the store is named after both.
+    store=$root/.toolchain/evaluator-store-$(sum runtime/link "$(command -v "$linker")" | sum | cut -c 1-16)
+    # A failed build leaves the old module, which no longer matches its inputs.
+    (cd "$tree" && BLOOD_DB="$store" ARTERIAL_WASM_LD="$linker" BLOOD_WASM_LD="$root/runtime/link" "$blood" build evaluator.run --emit cdylib --target wasm32-unknown-unknown -o "$out.new" >"$root/build/blood-evaluator.log" 2>&1) || {
+        cat build/blood-evaluator.log >&2
+        die "the build failed"
+    }
+    mv "$out.new" "$out"
+    echo "$inputs $(sum "$out" | cut -d ' ' -f 1)" >"$out.inputs"
+fi
+[ "${1:-}" = test ] || exit 0
+
+export BLOOD_NO_VERDICT_CACHE=1 BLOOD_DB="$root/.toolchain/evaluator-tests"
+pages=$(mktemp -d)
+trap 'rm -rf "$lock" "$pages"' EXIT
+cd "$tree"
+"$blood" run evaluator_file.main -- "$out"
+"$blood" test evaluator evaluator_file --dev
+"$blood" run evaluator_browser.main -- "$2" "$out" "$pages"

@@ -1,0 +1,278 @@
+/// The member's side of a friend link and of linking a device. `GuestTalk` is the other side, in the same bytes. Blood
+/// makes the secrets, checks what is heard and seals what leaves. The browser connects, carries text and wraps a key for
+/// the RSA key of whoever asks.
+namespace arterial.native
+
+@derive(Copy, Eq, Hash, Show, bind.Pack)
+pub enum HostStage {
+    /// Nobody has come.
+    Waiting
+    /// Connected. The next line says who asks.
+    Greeting
+    /// The browser wraps a fresh secret for them.
+    Wrapping
+    /// Only the page with that key can answer now.
+    Proving
+    /// The people compare. Nothing may be heard.
+    Comparing
+    /// Approved. A direct connection comes first, for which a phone still needs a secret.
+    Covering
+    Linking
+    Linked
+    /// Released. The browser reads what is to be sent, and wraps a key for it if it is a profile.
+    Fetching
+    Sealing
+    /// Only the receipt is missing.
+    Sent
+    Over
+}
+
+pub enum HostInput {
+    /// Text reaches the other side from now on.
+    Open
+    Heard(str)
+    Wrapped(str)
+    /// The devices are connected directly.
+    Direct
+    Goods(str)
+    Lost
+    /// The words or the code are on screen, in a Standard community. Nobody can approve what nobody could read.
+    Shown
+    /// The person said that the words or codes match, in a Standard community.
+    Approve
+    Release
+}
+
+@derive(Eq, Show)
+pub enum HostOrder {
+    Say(str)
+    /// Encrypt `raw` with this public key, bound to `label`. Only an RSA key of 3072 bits will do.
+    Wrap { key: str, label: str, raw: Vec<u8> }
+    /// The person sees what to compare. The other side's agreement counts from here on.
+    Shown
+    /// Agree to a direct connection and wait for it. The other person may still have to.
+    Connect
+    Fetch
+    /// Who asks: a name, or the code of a phone.
+    Asked(str)
+    /// They have our secret. These are the words to compare.
+    Proved(str)
+    Connected
+    Received
+    Fail
+}
+
+@derive(bind.Pack)
+pub struct HostTalk {
+    pub run: u32
+    pub phone: bool
+    pub onion: bool
+    /// What the guest opens or scans.
+    pub link: str
+    /// This side's key for Tor, and the address of the guest. Empty in a Standard community.
+    seed: Vec<u8> = []
+    guest: Vec<u8> = []
+    factor: Vec<u8>
+    resend: bool = false
+    pub at: HostStage = .Waiting
+    key: str = ""
+    context: str = ""
+    /// What both sides know after the first answer.
+    secret: Vec<u8> = []
+    /// The one-time key of a profile, and the profile until it is sealed.
+    raw: Vec<u8> = []
+    goods: Vec<u8> = []
+    got: str = ""
+    seen: bool = false
+}
+
+/// Fresh bytes for one step. `random` has 32, and each `n` gives others.
+fn stretch(random: [u8], n: u8) -> Vec<u8> {
+    let all = std.slice.to_vec(random)
+    all.push(n)
+    std.slice.to_vec(std.crypto.sha256(all))
+}
+
+/// `resend` is for a saved invite. `random` is 32 bytes that nothing else gets.
+pub fn HostTalk.open(run: u32, phone: bool, onion: bool, resend: bool, random: [u8]) -> HostTalk {
+    let (seed, caller, factor) = (stretch(random, 1), stretch(random, 2), stretch(random, 3))
+    let parts: Vec<Vec<u8>> = if onion { [public_half(seed), caller.clone(), factor.clone()] } else { [factor.clone()] }
+    let link = ""
+    if phone {
+        link = "art-pair-1.${if onion { "t" } else { "s" }}"
+        for p in parts { link.push(".${std.enc.base64_str(p, .Standard)}") }
+    } else {
+        let all: Vec<u8> = []
+        for p in parts { all.push_bytes(p) }
+        link = "#friend=${if resend { "r" } else if onion { "t" } else { "s" }}${std.enc.base64_str(all, .UrlNoPad)}"
+    }
+    if !onion { return HostTalk { run, phone, onion, link, factor, resend } }
+    HostTalk { run, phone, onion, link, seed, guest: public_half(caller), factor, resend }
+}
+
+priv fn public_half(seed: Vec<u8>) -> Vec<u8> {
+    let .Ok(key) = try arterial.unpack<arterial.Key>(seed) else { return [] }
+    std.slice.to_vec(std.crypto.ed25519_public(key.raw))
+}
+
+/// For the browser's transport: this side's key, the guest's address and the factor. The first two are empty without Tor.
+pub fn HostTalk.route(t: HostTalk) -> str { std.text.join([std.enc.base64_str(x, .Standard) for x in [t.seed.clone(), t.guest.clone(), t.factor.clone()]], ".") }
+
+/// Nothing follows after `Fail`.
+pub fn HostTalk.step(mut t: HostTalk, move input: HostInput, random: [u8]) -> Vec<HostOrder> {
+    if t.at is .Over { return [] }
+    let done = t.answer(move input, random)
+    if done is .Some(orders) { return orders }
+    t.at = .Over
+    t.secret = []
+    t.raw = []
+    t.goods = []
+    [.Fail]
+}
+
+/// Nothing if this may not come now.
+priv fn HostTalk.answer(mut t: HostTalk, move input: HostInput, random: [u8]) -> Option<Vec<HostOrder>> {
+    match move input {
+        .Open => { if !(t.at is .Waiting) { return .None }; t.at = .Greeting; .Some([]) }
+        .Heard(text) => {
+            if !(t.at is .Greeting | .Proving | .Sent) || t.got.len + text.len > (if t.phone { 1024 } else { 2048 }) { return .None }
+            t.got.push(text)
+            let .Ok(end) = try t.got.find("\n") else { return .Some([]) }
+            if end + 1 != t.got.len { return .None }
+            let line = t.got[..end].clone()
+            t.got = ""
+            t.line(line, random)
+        }
+        .Wrapped(sealed) => match t.at {
+            .Wrapping => {
+                t.at = .Proving
+                let words = arterial.web.friend_words(std.bytes.of_str(host_json([t.context.clone(), std.enc.base64_str(t.secret, .Standard)])))
+                t.goods = std.slice.to_vec(std.bytes.of_str(words))
+                .Some([.Say("${std.json.encode(sealed)}\n")])
+            }
+            .Covering => { t.at = .Linking; .Some([.Say("$sealed\n"), .Connect]) }
+            .Sealing => {
+                let (iv, body) = seal_with(t.raw, "", t.goods, stretch(random, 4))?
+                t.at = .Sent
+                t.raw = []
+                t.goods = []
+                .Some([.Say("$sealed.$iv.$body\n")])
+            }
+            _ => .None
+        }
+        .Shown => {
+            if !(t.at is .Comparing) || t.onion || t.seen { return .None }
+            t.seen = true
+            .Some([.Shown])
+        }
+        .Approve => {
+            if !(t.at is .Comparing) || t.onion || !t.seen { return .None }
+            if !t.phone { t.at = .Linking; return .Some([.Connect]) }
+            t.at = .Covering
+            t.secret = stretch(random, 5)
+            .Some([.Wrap { key: t.key.clone(), label: "", raw: t.secret.clone() }])
+        }
+        .Direct => { if !(t.at is .Linking) { return .None }; t.at = .Linked; .Some([.Connected]) }
+        .Release => { if !(t.at is .Linked) && !(t.at is .Comparing && t.onion) { return .None }; t.at = .Fetching; .Some([.Fetch]) }
+        .Goods(text) => {
+            if !(t.at is .Fetching) || text.is_empty() { return .None }
+            if t.phone {
+                t.goods = unbase(text)?
+                t.raw = stretch(random, 6)
+                t.at = .Sealing
+                return .Some([.Wrap { key: t.key.clone(), label: "", raw: t.raw.clone() }])
+            }
+            let (iv, body) = seal_with(t.secret, "${t.context}invite", std.slice.to_vec(std.bytes.of_str(text)), stretch(random, 7))?
+            t.at = .Sent
+            .Some([.Say("${host_json([iv, body])}\n")])
+        }
+        .Lost => .None
+    }
+}
+
+/// The bytes of a public key, if they have the size of RSA with 3072 bits. Nobody should compare codes with a page whose
+/// key cannot work. The browser checks the rest when it wraps for the key.
+priv fn rsa_key(text: str) -> Option<Vec<u8>> {
+    let bytes = unbase(text)?
+    if bytes.len() == 422 { .Some(bytes) } else { .None }
+}
+
+priv fn HostTalk.line(mut t: HostTalk, line: str, random: [u8]) -> Option<Vec<HostOrder>> {
+    match t.at {
+        .Greeting => {
+            if t.phone {
+                let hex = std.enc.hex_str(std.crypto.sha256(rsa_key(line)?)).upper()
+                t.key = line.clone()
+                t.at = .Comparing
+                return .Some([.Asked("${hex[0..4]} ${hex[4..8]} ${hex[8..12]}")])
+            }
+            let parts = (try std.json.decode<Vec<str>>(line)).ok()?
+            if parts.len() != 2 || t.resend != parts[0].is_empty() || !t.resend && !plain_name(parts[0]) { return .None }
+            let _ = rsa_key(parts[1])?
+            t.key = parts[1].clone()
+            t.context = host_json(["friend-v1", t.link.clone(), parts[0].clone(), parts[1].clone()])
+            t.secret = stretch(random, 8)
+            t.at = .Wrapping
+            .Some([.Asked(parts[0].clone()), .Wrap { key: t.key.clone(), label: t.context.clone(), raw: t.secret.clone() }])
+        }
+        .Proving => {
+            if t.opened("proof", line)? != "ready" { return .None }
+            t.at = .Comparing
+            let words = std.text.from_utf8_lossy(t.goods)
+            t.goods = []
+            .Some([.Proved(words)])
+        }
+        .Sent => {
+            if (if t.phone { line.clone() } else { t.opened("ack", line)? }) != "received" { return .None }
+            t.at = .Over
+            t.secret = []
+            .Some([.Received])
+        }
+        _ => .None
+    }
+}
+
+priv fn HostTalk.opened(t: HostTalk, purpose: str, line: str) -> Option<str> {
+    let bytes = open_with(t.secret, "${t.context}$purpose", (try std.json.decode<Vec<str>>(line)).ok()?)?
+    (try std.text.from_utf8(bytes)).ok()
+}
+
+/// The description of a direct connection has this device's address, so only the side that was compared may read it.
+/// Nothing leaves before the approval.
+pub fn HostTalk.cover(t: HostTalk, kind: str, words: str, nonce: [u8]) -> Option<str> {
+    if !(t.at is .Linking) || t.secret.is_empty() { return .None }
+    let (iv, body) = seal_with(t.secret, if t.phone { "link $kind" } else { "${t.context}$kind" }, std.slice.to_vec(std.bytes.of_str(words)), std.slice.to_vec(nonce))?
+    .Some(if t.phone { "$iv.$body" } else { host_json([iv, body]) })
+}
+
+pub fn HostTalk.uncover(t: HostTalk, kind: str, words: str) -> Option<str> {
+    if !(t.at is .Linking) || t.secret.is_empty() { return .None }
+    let parts: Vec<str> = if t.phone { [p.clone() for p in words.split(".")] } else { (try std.json.decode<Vec<str>>(words)).ok()? }
+    let bytes = open_with(t.secret, if t.phone { "link $kind" } else { "${t.context}$kind" }, parts)?
+    (try std.text.from_utf8(bytes)).ok()
+}
+
+/// The nonce, which is the first 12 bytes of `nonce`, and the sealed bytes, both as text.
+fn seal_with(key: Vec<u8>, bound: str, plain: Vec<u8>, nonce: Vec<u8>) -> Option<(str, str)> {
+    let out = std.bytes.Bytes.new()
+    if nonce.len() < 12 || (try std.crypto.aes_gcm_seal(key, nonce[0..12], std.bytes.of_str(bound), plain, mut out)).is_err() { return .None }
+    .Some((std.enc.base64_str(nonce[0..12], .Standard), std.enc.base64_str(out.into_vec(), .Standard)))
+}
+
+priv const OFFLINE: str = "art-device-1."
+
+/// A profile as a code to paste, and its key to type: nobody has both in one place.
+fn offline_code(ticket: Vec<u8>, random: [u8]) -> Option<(str, str)> {
+    let raw = std.slice.to_vec(stretch(random, 9)[0..16])
+    let nonce = std.slice.to_vec(stretch(random, 10)[0..12])
+    let out = std.bytes.Bytes.new()
+    if (try std.crypto.aes_gcm_seal(raw, nonce, std.bytes.of_str(OFFLINE), ticket, mut out)).is_err() { return .None }
+    let all = nonce
+    all.push_bytes(out.into_vec())
+    let hex = std.enc.hex_str(raw)
+    let key = std.text.join([hex[i * 4..i * 4 + 4].clone() for i in 0..8u64], " ")
+    .Some(("$OFFLINE${std.enc.base64_str(all, .Standard)}", key))
+}
+
+/// As browsers write it. Both sides hash this text, so every byte counts.
+fn host_json(parts: Vec<str>) -> str { std.json.encode(parts) }

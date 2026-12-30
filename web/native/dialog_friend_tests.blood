@@ -1,0 +1,206 @@
+/// A friend's invite against an independent model of it, on the real `Dialogs` with a page that only answers.
+namespace arterial.native
+
+/// What a community asks of an invite: `onion` connects through Tor alone, and `again` sends a saved invite.
+@derive(Copy, Eq, Show)
+priv struct FriendKind { onion: bool, again: bool }
+
+/// Where the invite is, as the two people see it. `Unseen` is somebody who opened a hidden link, before the words.
+@derive(Copy, Eq, Hash, Show)
+priv enum FriendAt { Nowhere, Shown, Hidden, Checking, Unseen, Words, Reaching, Adding, Sending, Arrived, Ended, Lost }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct FriendTale {
+    at: FriendAt
+    /// What the page did for the one invite: members it added and invites it let go.
+    members: u64, released: u64
+    /// The page still listens for the friend.
+    listening: bool
+    manages: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum FriendDeed {
+    Share, Hide, Cancel, Approve
+    /// The approval is the first thing after the computer slept past the 15 minutes.
+    ApproveLate
+    Asked, AskedBadly, Proved, ProvedBadly, Direct, Added, AddedLate
+    /// The page says that it added a member whom the roster does not have.
+    AddedNobody
+    Refused, Delivered, Gone
+    /// Something that the page still says about an earlier invite.
+    Stale
+    Expire, Sleep, Switch, Demote, Lock
+}
+
+@derive(Copy)
+priv struct FriendRules { kind: FriendKind }
+impl verify.Named<FriendDeed> for FriendRules { fn action_name(_m: Self, a: FriendDeed) -> str { "$a" } }
+impl verify.Model<FriendTale, FriendDeed> for FriendRules {
+    fn init(_m: Self, mut out: Vec<FriendTale>) { out.push(FriendTale { at: .Nowhere, members: 0, released: 0, listening: false, manages: true }) }
+    fn actions(_m: Self, _s: FriendTale, mut out: Vec<FriendDeed>) {
+        for a in [FriendDeed.Share, .Hide, .Cancel, .Approve, .ApproveLate, .Asked, .AskedBadly, .Proved, .ProvedBadly, .Direct, .Added, .AddedLate, .AddedNobody, .Refused, .Delivered, .Gone, .Stale, .Expire, .Sleep, .Switch, .Demote, .Lock] { out.push(a) }
+    }
+    fn check(_m: Self, s: FriendTale, mut broken: Vec<verify.FailureId>) {
+        if s.released > 1 || s.members > 1 { broken.push(verify.FailureId.invariant("one approval let two people in", .Custom("broken"))) }
+    }
+    fn step(m: Self, s: FriendTale, a: FriendDeed) -> Option<FriendTale> {
+        let open = !(s.at is .Nowhere | .Arrived | .Ended | .Lost)
+        let screen = !(s.at is .Nowhere | .Hidden | .Unseen)
+        let ended = FriendTale { at: .Ended, listening: false, ..s }
+        let gone = FriendTale { at: .Nowhere, listening: false, ..s }
+        let release = FriendTale { at: .Sending, released: s.released + 1, ..s }
+        let admit = if m.kind.again { release } else { FriendTale { at: .Adding, members: s.members + 1, ..s } }
+        // News that nobody waits for ends an open invite.
+        let astray = if open { ended } else { s }
+        .Some(match a {
+            .Share => if !s.manages { s } else if s.at is .Hidden { FriendTale { at: .Shown, ..s } } else if s.at is .Unseen { FriendTale { at: .Checking, ..s } } else if open { s } else { FriendTale { at: .Shown, members: 0, released: 0, listening: true, manages: true } }
+            .Hide => if s.at is .Shown { FriendTale { at: .Hidden, ..s } } else { s }
+            .Cancel => if screen { gone } else { s }
+            .Approve => if s.at is .Words { if m.kind.onion { admit } else { FriendTale { at: .Reaching, ..s } } } else { s }
+            .ApproveLate | .AddedLate | .Expire | .Sleep => if open { ended } else { s }
+            .Asked => if s.at is .Shown { FriendTale { at: .Checking, ..s } } else if s.at is .Hidden { FriendTale { at: .Unseen, ..s } } else { astray }
+            .AskedBadly | .ProvedBadly | .Gone | .Refused => astray
+            .Proved => if s.at is .Checking | .Unseen { FriendTale { at: .Words, ..s } } else { astray }
+            .Direct => if s.at is .Reaching { admit } else { astray }
+            .Added => if s.at is .Adding { release } else { s }
+            .AddedNobody => if s.at is .Adding { ended } else { s }
+            .Delivered => if s.at is .Sending { FriendTale { at: .Arrived, listening: false, ..s } } else { astray }
+            .Stale => s
+            .Switch => gone
+            .Demote => if s.manages { FriendTale { manages: false, ..gone } } else { FriendTale { manages: true, ..s } }
+            .Lock => gone
+        })
+    }
+}
+
+/// Ways to be wrong, each of which the model must notice.
+@derive(Copy, Eq, Show)
+priv enum FriendSlip { None, NoWords, NoDirect, Awake, NoSwitch, Early, Mixed }
+
+priv const MINUTES: u64 = 900_000
+
+fn standard_words() -> Introducing {
+    Introducing { by: "Tor", friend: "Tor introduces your devices.", device: "Tor introduces your devices.", approve: "Approval connects the devices directly.", internet: "Tor introduces your devices." }
+}
+
+fn place_of(onion: bool) -> DialogPlace {
+    DialogPlace {
+        title: "Garden", names: ["Ada", "Ben"], slot: 1, invites: [2], manages: true, space: true, owner: true, linkable: true, rooms: true
+        onion, hosted: true, page: "https://garden.example/", keys: 1, introducing: if onion { Introducing {} } else { standard_words() }
+    }
+}
+
+priv struct FriendDesk { kind: FriendKind, slip: FriendSlip, d: Dialogs, now: Moment, run: u32, members: u64, released: u64, listening: bool }
+priv fn friend_desk(kind: FriendKind, slip: FriendSlip = .None) -> FriendDesk {
+    let t = FriendDesk { kind, slip, d: Dialogs {}, now: Moment { mono: 5, wall: 1_000_000 }, run: 0, members: 0, released: 0, listening: false }
+    t.restart()
+    t
+}
+priv fn FriendDesk.restart(mut t: FriendDesk) {
+    t.d = Dialogs {}
+    t.now = Moment { mono: 5, wall: 1_000_000 }
+    t.run = 0
+    t.members = 0
+    t.released = 0
+    t.listening = false
+    t.d.show(place_of(t.kind.onion), t.now)
+}
+priv fn FriendDesk.press(mut t: FriendDesk, name: str) { t.d.act("$DIALOG$name", "", t.now) }
+priv fn FriendDesk.news(mut t: FriendDesk, what: str, text: str = "", name: str = "", tag: str = "", slot: u32 = 0) {
+    t.d.tell(DialogNews { what: what.clone(), run: t.run, text: text.clone(), name: name.clone(), tag: tag.clone(), slot }, t.now)
+}
+priv fn FriendDesk.sleep(mut t: FriendDesk) { if !(t.slip is .Awake) { t.now.wall += MINUTES } }
+/// The member whom the page adds is number 3 once the roster has them.
+priv fn FriendDesk.added(mut t: FriendDesk) {
+    let p = place_of(t.kind.onion)
+    p.names.push("Cleo")
+    p.invites.push(3)
+    p.manages = t.d.place.manages
+    t.d.show(p, t.now)
+    t.news("added", "", "", "friend", 3)
+}
+priv fn FriendDesk.drain(mut t: FriendDesk) {
+    for ask in t.d.decisions() {
+        let .Also(o) = ask else { continue }
+        match o.act {
+            "friend" => { t.run = o.run; t.listening = true; t.members = 0; t.released = 0 }
+            "friend-stop" => t.listening = false
+            "member" => t.members += 1
+            "friend-release" => t.released += 1
+            _ => {}
+        }
+        if t.slip is .NoDirect && o.act == "friend-direct" { t.news("friend-direct") }
+        if t.slip is .Early && o.act == "member" { t.added() }
+    }
+    // What an answer in a slip asked for.
+    if t.slip is .NoDirect | .Early && t.d.friend.is_some() { for ask in t.d.decisions() { if ask is .Also(o) && o.act == "friend-release" { t.released += 1 } } }
+}
+impl verify.Sut<FriendTale, FriendDeed> for FriendDesk {
+    fn reset(mut t: Self) { t.restart() }
+    fn apply(mut t: Self, a: FriendDeed) fails { verify.Refused } {
+        match a {
+            // Both ways start in the Invite dialog.
+            .Share => {
+                if t.kind.again { t.d.share_friend(2) } else { t.press("invite"); t.press("invite-friend") }
+                if t.d.page is .Invite { t.press("close") }
+            }
+            .Hide => t.press("friend-hide")
+            .Cancel => t.press("friend-cancel")
+            .Approve => t.press("friend-approve")
+            .ApproveLate => { t.sleep(); t.press("friend-approve") }
+            .Asked => t.news("friend-asked", "", if t.kind.again { "" } else { "Cleo" })
+            // A name that turns the line around, or a name where the invite has one already.
+            .AskedBadly => t.news("friend-asked", "", if t.kind.again { "Mallory" } else { "Cleo\u{202e}" })
+            .Proved => { t.news("friend-proved", "Acorn · Boat · Cedar"); if t.slip is .NoWords { t.press("friend-approve") } }
+            .ProvedBadly => t.news("friend-proved", "Acorn · Boat")
+            .Direct => t.news("friend-direct")
+            .Added => t.added()
+            .AddedLate => { t.sleep(); t.added() }
+            .AddedNobody => t.news("added", "", "", "friend", 9)
+            .Refused => t.news("refused", "", "", "friend")
+            .Delivered => t.news("friend-delivered")
+            .Gone => t.news("friend-lost")
+            // Every attempt has a number of its own, and 0 was never one.
+            .Stale => { let run = t.run; if !(t.slip is .Mixed) { t.run = if run > 1 { run - 1 } else { 0 } }; t.news("friend-lost"); t.run = run }
+            .Expire => { t.now.mono += MINUTES; t.d.tick(t.now) }
+            .Sleep => { t.sleep(); t.d.tick(t.now) }
+            .Switch => { if !(t.slip is .NoSwitch) { t.d.hide(t.now) }; let p = place_of(t.kind.onion); p.manages = t.d.place.manages; t.d.show(p, t.now) }
+            .Demote => { let p = place_of(t.kind.onion); p.manages = !t.d.place.manages; t.d.show(p, t.now) }
+            .Lock => { t.d.lock(t.now); let p = place_of(t.kind.onion); p.manages = t.d.place.manages; t.d.show(p, t.now) }
+        }
+        t.drain()
+    }
+    fn observe(t: Self) -> FriendTale {
+        let on = t.d.page is .Friend
+        let at: FriendAt = if t.d.friend.clone() is .Some(f) {
+            match f.part {
+                .Waiting => if on { .Shown } else { .Hidden }
+                .Asking => if on { .Checking } else { .Unseen }
+                _ => if !on { .Lost } else { match f.part { .Comparing => .Words, .Connecting => .Reaching, .Saving => .Adding, .Sending => .Sending, .Delivered => .Arrived, _ => .Ended } }
+            }
+        } else { .Nowhere }
+        // What an ended attempt did stays counted until the next one.
+        FriendTale { at, members: t.members, released: t.released, listening: t.listening, manages: t.d.place.manages }
+    }
+}
+
+priv fn friend_proof(kind: FriendKind, slip: FriendSlip) -> verify.Proof<FriendDeed> needs { std.test.Asserts } {
+    let spec = verify.spec<FriendRules, FriendTale, FriendDeed>(FriendRules { kind })
+    let space = spec.explore(.{ name: "friend invite", deadlock: false })
+    let t = friend_desk(kind, slip)
+    spec.try_conform(space, mut t, .{ name: "friend invite" })
+}
+
+test "a friend gets an invite only after the words, once, in time and in the community it is for" {
+    for kind in [FriendKind { onion: false, again: false }, FriendKind { onion: true, again: false }, FriendKind { onion: true, again: true }] {
+        friend_proof(kind, .None).assert_proved()
+    }
+}
+
+test "the friend model notices a skipped comparison, a skipped connection, a stopped clock and a stale community" {
+    let standard = FriendKind { onion: false, again: false }
+    for slip in [FriendSlip.NoWords, .NoDirect, .Awake, .NoSwitch, .Early, .Mixed] {
+        verify.breaks("$slip", friend_proof(standard, slip), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

@@ -1,0 +1,205 @@
+/// A saved invite on screen: what is shown, played as QR codes or offered as a live link, and until when.
+namespace arterial.native
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CardShowing { Nothing, Reading, Link, Code, Pictures }
+@derive(Copy, Eq, Hash, Show)
+priv enum CardOffer { None, Starting, Open, Ended }
+@derive(Copy, Eq, Hash, Show)
+priv struct Card {
+    on: CardShowing, offer: CardOffer
+    /// QR codes change by themselves.
+    playing: bool
+    /// What the page does: it serves a live link, and it beats for the next QR code.
+    serves: bool, beats: bool
+}
+@derive(Copy, Eq, Show)
+priv enum CardDeed { Open, Read, AsLink, AsCode, AsPictures, Play, Next, Beat, Offer, Up, Down, UpLate, StaleDown, Expire, Sleep, Close, Switch, Withdraw, Lock }
+
+@derive(Copy)
+priv struct CardRules { onion: bool }
+impl verify.Named<CardDeed> for CardRules { fn action_name(_m: Self, a: CardDeed) -> str { "$a" } }
+impl verify.Model<Card, CardDeed> for CardRules {
+    fn init(_m: Self, mut out: Vec<Card>) { out.push(Card { on: .Nothing, offer: .None, playing: false, serves: false, beats: false }) }
+    fn actions(_m: Self, _s: Card, mut out: Vec<CardDeed>) {
+        for a in [CardDeed.Open, .Read, .AsLink, .AsCode, .AsPictures, .Play, .Next, .Beat, .Offer, .Up, .Down, .UpLate, .StaleDown, .Expire, .Sleep, .Close, .Switch, .Withdraw, .Lock] { out.push(a) }
+    }
+    fn check(_m: Self, s: Card, mut broken: Vec<verify.FailureId>) {
+        if s.serves && !(s.on is .Link) { broken.push(verify.FailureId.invariant("a link lives without its invite", .Custom("broken"))) }
+        if s.beats != s.playing { broken.push(verify.FailureId.invariant("QR codes change that nobody sees", .Custom("broken"))) }
+    }
+    fn step(m: Self, s: Card, a: CardDeed) -> Option<Card> {
+        let there = s.on is .Link | .Code | .Pictures
+        let bare = Card { on: s.on, offer: .None, playing: false, serves: false, beats: false }
+        let runs = s.offer is .Starting | .Open
+        let stopped = if runs { Card { offer: .Ended, serves: false, ..s } } else { s }
+        .Some(match a {
+            .Open => Card { on: .Reading, ..bare }
+            .Read => if s.on is .Reading { Card { on: .Code, ..bare } } else { s }
+            .AsLink => if there { Card { on: .Link, ..bare } } else { s }
+            .AsCode => if there { Card { on: .Code, ..bare } } else { s }
+            .AsPictures => if there { Card { on: .Pictures, playing: true, beats: true, ..bare } } else { s }
+            .Play => if s.on is .Pictures { Card { playing: !s.playing, beats: !s.beats, ..s } } else { s }
+            .Next => if s.on is .Pictures { Card { playing: false, beats: false, ..s } } else { s }
+            .Beat | .StaleDown => s
+            .Offer => if !m.onion && s.on is .Link && !runs { Card { offer: .Starting, serves: true, ..s } } else { s }
+            .Up => if s.offer is .Starting { Card { offer: .Open, ..s } } else { s }
+            .Down | .Expire | .Sleep | .UpLate => stopped
+            // The roster no longer has this invite, or the dialog closed.
+            .Close | .Switch | .Withdraw | .Lock => Card { on: .Nothing, ..bare }
+        })
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum CardSlip { None, Awake, NoSwitch, Mixed, KeepsServing }
+/// Long enough for several QR codes.
+priv fn long_invite() -> str { std.text.repeat("abcdefghij+/=.%", 90) }
+priv struct CardDesk { onion: bool, slip: CardSlip, d: Dialogs, now: Moment, run: u32, live_run: u32, serves: bool, beats: bool }
+priv fn card_desk(onion: bool, slip: CardSlip) -> CardDesk {
+    let t = CardDesk { onion, slip, d: Dialogs {}, now: Moment {}, run: 0, live_run: 0, serves: false, beats: false }
+    t.restart()
+    t
+}
+priv fn CardDesk.restart(mut t: CardDesk) {
+    t.d = Dialogs {}
+    t.now = Moment { mono: 5, wall: 1_000_000 }
+    t.run = 0
+    t.live_run = 0
+    t.serves = false
+    t.beats = false
+    t.d.show(place_of(t.onion), t.now)
+}
+priv fn CardDesk.press(mut t: CardDesk, name: str, arg: str = "") { t.d.act("$DIALOG$name", arg, t.now) }
+priv fn CardDesk.news(mut t: CardDesk, what: str, run: u32, text: str = "", name: str = "", slot: u32 = 0) {
+    t.d.tell(DialogNews { what: what.clone(), run, text: text.clone(), name: name.clone(), slot }, t.now)
+}
+priv fn CardDesk.drain(mut t: CardDesk) {
+    for ask in t.d.decisions() {
+        let .Also(o) = ask else { continue }
+        match o.act {
+            "invitation" => t.run = o.run
+            "live" => { t.live_run = o.run; t.serves = true }
+            "live-stop" => if !(t.slip is .KeepsServing) { t.serves = false }
+            "play" => t.beats = o.on
+            _ => {}
+        }
+    }
+}
+impl verify.Sut<Card, CardDeed> for CardDesk {
+    fn reset(mut t: Self) { t.restart() }
+    fn apply(mut t: Self, a: CardDeed) fails { verify.Refused } {
+        match a {
+            .Open => t.press("saved")
+            .Read => t.news("invitation", t.run, long_invite(), "2", 2)
+            .AsLink => t.press("invite-format", "link")
+            .AsCode => t.press("invite-format", "code")
+            .AsPictures => t.press("invite-format", "qr")
+            .Play => t.press("invite-pause")
+            .Next => t.press("invite-next")
+            .Beat => t.news("beat", t.run)
+            .Offer => t.press("invite-live")
+            .Up => t.news("live", t.live_run, "07")
+            .Down => { if t.d.invite.live is .Starting | .On { t.serves = false }; t.news("live-lost", t.live_run) }
+            .UpLate => { if !(t.slip is .Awake) { t.now.wall += 900_000 }; t.news("live", t.live_run, "07") }
+            .StaleDown => t.news("live-lost", if t.slip is .Mixed { t.live_run } else if t.live_run > 1 { t.live_run - 1 } else { 0 })
+            .Expire => { t.now.mono += 900_000; t.d.tick(t.now) }
+            .Sleep => { if !(t.slip is .Awake) { t.now.wall += 900_000 }; t.d.tick(t.now) }
+            .Close => t.press("close")
+            .Switch => { if !(t.slip is .NoSwitch) { t.d.hide(t.now) }; t.d.show(place_of(t.onion), t.now) }
+            .Withdraw => { let p = place_of(t.onion); p.invites = []; t.d.show(p, t.now); t.d.show(place_of(t.onion), t.now) }
+            .Lock => { t.d.lock(t.now); t.d.show(place_of(t.onion), t.now) }
+        }
+        t.drain()
+    }
+    fn observe(t: Self) -> Card {
+        let i = t.d.invite
+        let on: CardShowing = if !(t.d.page is .Invite) { .Nothing } else if i.code.is_empty() { .Reading } else { match i.format { .Link => .Link, .Code => .Code, .Qr => .Pictures } }
+        let offer: CardOffer = match i.live { .Off => .None, .Starting => .Starting, .On => .Open, .Ended => .Ended }
+        Card { on, offer, playing: i.playing, serves: t.serves, beats: t.beats }
+    }
+}
+priv fn card_proof(onion: bool, slip: CardSlip) -> verify.Proof<CardDeed> needs { std.test.Asserts } {
+    let spec = verify.spec<CardRules, Card, CardDeed>(CardRules { onion })
+    let space = spec.explore(.{ name: "saved invite", deadlock: false })
+    let t = card_desk(onion, slip)
+    spec.try_conform(space, mut t, .{ name: "saved invite" })
+}
+
+test "a live link and moving QR codes end with the invite on screen, and Tor offers no live link" {
+    for onion in [false, true] { card_proof(onion, .None).assert_proved() }
+}
+
+test "the invite model notices a link that outlives its invite, a stopped clock and mixed answers" {
+    for slip in [CardSlip.Awake, .NoSwitch, .Mixed, .KeepsServing] {
+        verify.breaks("$slip", card_proof(false, slip), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "the QR codes of an invite, read in any order, give the reader the same invite" {
+    let code = long_invite()
+    let count = frame_count(code)
+    assert count == 4
+    let pieces: Vec<str> = []
+    for at in 0..count {
+        let fields = frame_text(code, at).split(":")
+        assert fields.len() == 5 && fields[0] == "art1" && fields[2] == "$count" && fields[3] == "$at"
+        assert fields[1] == std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(code)))
+        pieces.push(fields[4].clone())
+    }
+    let whole = ""
+    for piece in pieces { whole.push(piece) }
+    assert whole == code
+}
+
+test "an invite in a link comes back as it was, and a member is added once however often somebody presses" {
+    let t = card_desk(false, .None)
+    t.press("saved")
+    t.drain()
+    t.news("invitation", t.run, "ab+/=.%c", "2", 2)
+    t.press("invite-format", "link")
+    let link = t.d.invite_text()
+    assert link == "https://garden.example/#join=ab%2B%2F%3D%2E%25c"
+    assert invite_in(link) == "ab+/=.%c"
+    t.press("invite-another")
+    t.press("invite-name", "  Cleo ")
+    let _ = t.d.decisions()
+    t.press("invite-make")
+    t.press("invite-make")
+    // The person looks at another community and comes back while the member is still being saved.
+    t.d.hide(t.now)
+    t.d.show(place_of(false), t.now)
+    t.press("invite")
+    t.press("invite-make")
+    let made = [o.name.clone() for ask in t.d.decisions() if ask is .Also(o) && o.act == "member"]
+    assert made == ["Cleo"]
+}
+
+/// How often the page is told to answer `challenge`.
+priv fn CardDesk.answers(mut t: CardDesk, challenge: str) -> u64 {
+    t.news("live-asked", t.live_run, challenge)
+    let n = 0u64
+    for ask in t.d.decisions() { if ask is .Also(o) && o.act == "live-say" { n += 1; assert o.text == "{\"challenge\":\"$challenge\",\"code\":\"${long_invite()}\"}" } }
+    n
+}
+
+test "a live link answers a proper question while its invite is on screen, and not too often" {
+    let t = card_desk(false, .None)
+    let asked = "0123456789abcdef0123456789abcdef"
+    t.press("saved")
+    t.drain()
+    t.news("invitation", t.run, long_invite(), "2", 2)
+    t.press("invite-format", "link")
+    t.press("invite-live")
+    t.drain()
+    assert t.answers(asked) == 0
+    t.news("live", t.live_run, "07")
+    assert t.d.invite.live_link == "https://garden.example/#live=07"
+    assert t.answers("0123") == 0 && t.answers(asked.upper()) == 0
+    assert t.answers(asked) == 1 && t.answers(asked) == 0
+    t.now.mono += 1500
+    assert t.answers(asked) == 1
+    // Asleep for longer than the link lives.
+    t.now.wall += 900_000
+    assert t.answers(asked) == 0
+}

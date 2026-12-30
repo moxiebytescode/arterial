@@ -1,0 +1,170 @@
+namespace evaluator
+
+pub const KINDS: [Kind; 7] = [.Col, .Row, .End, .Heading, .Text, .Number, .Button]
+
+/// The bytes that a running program may hold.
+const MOST_MEMORY: u64 = 16777216
+
+/// The limits of ABI.md. They are a value so that the models can also run the evaluator with a wrong one.
+struct Limits {
+    source: u64 = MOST_SOURCE
+    words: u64 = MOST_WORDS
+    branches: u64 = MOST_BRANCHES
+    all_branches: u64 = MOST_ALL_BRANCHES
+    steps: u64 = MOST_STEPS
+    memory: u64 = MOST_MEMORY
+    labels: u64 = MOST_LABELS
+    bodies: u64 = MOST_BODIES
+    ops: u64 = MOST_OPS
+    parts: u64 = MOST_PARTS
+    type_rows: u64 = MOST_TYPE_ROWS
+}
+
+fn node(kind: Kind, args: Vec<blood.eval.Val>) -> Node {
+    let n = Node { kind }
+    for a in args {
+        match a {
+            .Str { s, .. } => n.label = s.clone()
+            .Bits { bits } => n.value = bits
+            _ => ()
+        }
+    }
+    n
+}
+
+fn trap_text(kind: compiler.BirTrapKind, detail: str) -> str {
+    let why: str = match kind {
+        .IntegerOverflow => "a number became too large or went below 0"
+        .DivisionByZero => "a division by 0"
+        .BoundsCheck => "an index outside of its list"
+        .Utf8Boundary => "a text was cut inside a character"
+        .HostDepthLimit => "too many functions called each other"
+        .HeapBudgetExceeded => "it took more memory than its own @budget allows"
+        .AssertionFailed => "an assertion failed"
+        _ => "a trap"
+    }
+    if detail == "" { "The app stopped: $why." } else { "The app stopped: $why ($detail)." }
+}
+
+/// Whether a run ended because a value needs more memory than the interpreter hands out. Some of its own limits are
+/// tighter than `MOST_MEMORY`.
+fn is_memory(gap: str) -> bool {
+    let parts = ["VM byte cap", "VM allocation cap", "materialization limit", "byte limit", "exceeds VM limit", "VM work cap"].to_vec()
+    parts.any({ part => gap.contains(part) })
+}
+
+/// The tokens in the holes of a text. A text with a mistake has none, and the parser says what is wrong.
+fn holes(text: str) -> Vec<blood.LexToken> {
+    let out: Vec<blood.LexToken> = []
+    if !text.contains("$${") { return out }
+    let frame = (try blood.string_frame(text, 0)).ok() ?? return out
+    for p in frame.pieces {
+        if p is .Expr { lo, hi } { for t in (try blood.parse_lex_hole(text[lo..hi])).ok() ?? [] { out.push(t.clone()) } }
+    }
+    out
+}
+
+/// The loops and branches that a token begins, without `else`.
+fn branches(t: blood.LexToken) -> u64 {
+    match t.kind {
+        .Keyword { k: .If | .For | .While | .Loop | .Match } => 1
+        .Context { k: .Is } => 1
+        .Punct { p: .And | .Or | .Coalesce | .Question } => 1
+        _ => 0
+    }
+}
+
+/// What a source has so far: in the function that begins at byte `start`, and in all. `blocks` has the open ones, and
+/// whether an `if` opened them.
+struct Size {
+    start: u64 = 0, words: u64 = 0, branches: u64 = 0, all_branches: u64 = 0
+    blocks: Vec<bool> = [], after_if: bool = false, after_if_block: bool = false
+}
+
+fn Size.take(mut s: Size, t: blood.LexToken) {
+    let n = branches(t)
+    let closed = s.after_if_block
+    s.after_if_block = false
+    match t.kind {
+        .End => return
+        .Keyword { k: .Fn | .Struct | .Enum | .Const } | .Context { k: .Impl } => if s.blocks.len() == 0 { s.start = t.span.lo.to_u64(); s.words = 0; s.branches = 0 }
+        .Keyword { k: .If } => s.after_if = true
+        // After the block of an `if` it belongs to that, which counts already. Any other is a `let ... else`.
+        .Keyword { k: .Else } => if !closed { n = 1 }
+        .Punct { p: .LBrace } => { s.blocks.push(s.after_if); s.after_if = false }
+        .Punct { p: .RBrace } => s.after_if_block = s.blocks.pop() ?? false
+        .Quoted => for inner in holes(t.text) { s.take(inner) }
+        _ => ()
+    }
+    s.words += 1
+    s.branches += n
+    s.all_branches += n
+}
+
+fn Size.wrong(s: Size, most: Limits) -> Option<str> {
+    if s.words > most.words { return .Some("A function has at most ${most.words} words and signs. Split this one.") }
+    if s.branches > most.branches { return .Some("A function has at most ${most.branches} loops and branches. Split this one.") }
+    if s.all_branches > most.all_branches { return .Some("An app has at most ${most.all_branches} loops and branches.") }
+    .None
+}
+
+/// Refuses a source that could take the compiler too long, or past the end of its memory or stack. Its work on a
+/// function grows with the square of the loops and branches in it, and it has no limit of its own.
+fn check_size(src: str, most: Limits) fails { Fault } {
+    // The parser says what is wrong with a source that has no tokens.
+    let .Some(tokens) = (try blood.parse_lex_for_parse(src)).ok() else { return }
+    let size = Size {}
+    for t in tokens {
+        size.take(t)
+        let .Some(text) = size.wrong(most) else { continue }
+        let at = blood.drive_core.byte_to_line_col(src, size.start)
+        fail Fault { status: .Limit, messages: [Message { line: at.line.to_u32(), column: at.col.to_u32(), text }] }
+    }
+}
+
+/// Runs `src` once: the next state and the ui calls, not yet checked as a frame.
+fn run_once(src: [u8], state: u64, event: u64, most: Limits = Limits {}) -> (u64, Vec<Node>) fails { Fault } {
+    if src.len > most.source { fail Fault.of(.Limit, "The source has at most ${most.source} bytes.") }
+    let text = try { std.text.from_utf8_slice(src)? } catch { _ => fail Fault.of(.Refused, "The source is not UTF-8.") }
+    check_size(text, most)?
+    let p = build(text, most)?
+    let h = blood.eval.heap_new()
+    h.recorded = p.recorded.clone()
+    h.most_calls = MOST_NODES
+    h.most_recorded = most.labels
+    let budget = blood.eval.Budget { max_steps: most.steps, max_bytes: most.memory }
+    let next = try {
+        let a = blood.eval.eval_run(p.module, p.entry, [.Bits { bits: state }, .Bits { bits: event }], mut h, blood.eval.EvalRun { budget, ptr_width: .B32 })?
+        blood.eval.eval_bits(a.value)?
+    } catch {
+        blood.eval.Trap { kind, detail, func, site, steps } => {
+            let (line, column) = if func.to_u64() < p.places.len() { p.places[func.to_u64()].at(blood.prove.origin_site(site)) } else { (0u32, 0u32) }
+            let long = kind is .StepBudgetExceeded
+            // A function may carry a smaller `@budget` of its own.
+            let text = if !long { trap_text(kind, detail) }
+                else if steps > most.steps { "The app took more than ${most.steps} steps." }
+                else { "The app took more steps than its own @budget allows." }
+            fail Fault { status: if long { .TooLong } else { .Trapped }, messages: [Message { line, column, text }] }
+        }
+        blood.eval.Gap { what } => {
+            if what == blood.eval.RECORDED_CALLS { fail Fault.of(.Limit, "A frame has at most $MOST_NODES ui calls.") }
+            if what == blood.eval.RECORDED_BYTES { fail Fault.of(.Limit, "All labels of a frame together have at most ${most.labels} bytes.") }
+            if what.starts_with("VM buffer copy cap") { fail Fault.of(.Limit, "The app copied more than its own @budget allows.") }
+            if is_memory(what) { fail Fault.of(.Limit, "The app used too much memory.") }
+            fail Fault.of(.Unsupported, "This app cannot run here: $what")
+        }
+    }
+    (next, [node(KINDS[c.0.to_u64()], c.1) for c in h.calls])
+}
+
+pub fn answer(src: [u8], state: u64, event: u64) -> Answer { answer_within(src, state, event, Limits {}) }
+
+fn answer_within(src: [u8], state: u64, event: u64, most: Limits) -> Answer {
+    try {
+        let (next, nodes) = run_once(src, state, event, most)?
+        check_frame(nodes, most.labels)?
+        Answer { state: next, nodes }
+    } catch {
+        Fault { status, messages } => Answer { status, state, messages }
+    }
+}

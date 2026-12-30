@@ -1,0 +1,117 @@
+/// The hosting side of an onion introducer, against a model with two possible connections and one stranger.
+namespace arterial.web
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Porch { tor: bool = false, hosted: bool = false, open: bool = false, line: u64 = 0, heard: u64 = 0 }
+@derive(Copy, Eq, Hash, Show)
+priv enum PorchAct { Up, Down, Found, Hidden, FoundElsewhere, Call(u64), Stranger, Elsewhere, Close(u64), Data(u64), Say }
+
+@derive(Copy)
+priv struct PorchModel {}
+impl verify.Named<PorchAct> for PorchModel { fn action_name(_m: Self, a: PorchAct) -> str { "$a" } }
+impl verify.Model<Porch, PorchAct> for PorchModel {
+    fn init(_m: Self, mut out: Vec<Porch>) { out.push(Porch {}) }
+    fn actions(_m: Self, s: Porch, mut out: Vec<PorchAct>) {
+        for a in [PorchAct.Up, .Down, .Found, .Hidden, .FoundElsewhere, .Stranger, .Elsewhere, .Say] { out.push(a) }
+        for n in [1u64, 2] { if s.line != n { out.push(.Call(n)) }; out.push(.Close(n)); out.push(.Data(n)) }
+    }
+    /// `heard` is who got our message last, or who we last read from plus ten. 0 if the last act did neither.
+    fn step(_m: Self, s: Porch, a: PorchAct) -> Option<Porch> {
+        .Some(match a {
+            // Hosting an address is not enough. Callers have to find it, and one who calls did.
+            .Up => Porch { tor: true, hosted: true }
+            .Found => Porch { open: s.hosted, heard: 0, ..s }
+            .Hidden => Porch { open: false, heard: 0, ..s }
+            .Down => Porch {}
+            .Call(n) => if s.hosted { Porch { open: true, line: n, heard: n, ..s } } else { Porch { heard: 0, ..s } }
+            .Stranger | .Elsewhere | .FoundElsewhere => Porch { heard: 0, ..s }
+            .Close(n) => Porch { line: if s.line == n { 0 } else { s.line }, heard: 0, ..s }
+            .Data(n) => Porch { heard: if s.line == n { n + 10 } else { 0 }, ..s }
+            .Say => Porch { heard: s.line, ..s }
+        })
+    }
+}
+
+priv struct PorchCheck { o: OnionLine, seen: Porch, anyone: bool, eager: bool, now: u64 }
+impl verify.Sut<Porch, PorchAct> for PorchCheck {
+    fn reset(mut c: Self) {
+        c.o = OnionLine.open(.Some([9; 32]), true)
+        let _ = c.o.step(.Say(std.bytes.of_str("latest")), 0)
+        c.seen = Porch {}
+        c.now = 0
+    }
+    fn apply(mut c: Self, a: PorchAct) fails { verify.Refused } {
+        c.now += 10_000
+        c.seen.heard = 0
+        let key: [u8; 32] = if a is .Stranger && !c.anyone { [8; 32] } else { [9; 32] }
+        let orders = c.o.step(match a {
+            .Up => .Up(true)
+            .Down => .Up(false)
+            .Found => .Findable { address: 7, on: true }
+            .Hidden => .Findable { address: 7, on: false }
+            .FoundElsewhere => .Findable { address: 8, on: true }
+            .Call(n) => .Called { line: n, address: 7, key }
+            .Stranger => .Called { line: 3, address: 7, key }
+            .Elsewhere => .Called { line: 3, address: 8, key }
+            .Close(n) => .Closed(n)
+            .Data(n) => .Data { line: n, bytes: [0, 0, 0, 1, 65] }
+            .Say => .Say(std.bytes.of_str("latest"))
+        }, c.now)
+        match a {
+            .Up => { c.seen = Porch { tor: true, open: c.seen.open } }
+            .Down => { c.seen = Porch { open: c.seen.open } }
+            .Close(n) => if c.seen.line == n { c.seen.line = 0 }
+            _ => {}
+        }
+        for order in orders {
+            match order {
+                .Host { .. } => {
+                    // Tor may not take the address at once.
+                    c.seen.hosted = c.o.step(.Placed(0), c.now).is_empty() && c.o.step(.Placed(7), c.now).is_empty()
+                    if c.eager { c.seen.open = c.o.step(.Findable { address: 7, on: true }, c.now) == [OnionOrder.Reach(true)] }
+                }
+                .Reach(on) => { c.seen.open = on }
+                .Send { line, bytes } => { c.seen.line = line; c.seen.heard = if bytes.len() == 10 { line } else { 99 } }
+                .Heard(bytes) => { c.seen.heard = if bytes == [65u8] { c.seen.line + 10 } else { 99 } }
+                .Hang(_) | .Dial => {}
+            }
+        }
+    }
+    fn observe(c: Self) -> Porch { c.seen }
+}
+
+test "an onion introducer takes only the one key at its own address, and one connection at a time" {
+    let spec = verify.spec<PorchModel, Porch, PorchAct>(PorchModel {})
+    let space = spec.explore(.{ name: "onion introducer", deadlock: false })
+    let c = PorchCheck { o: OnionLine.open(.None, true), seen: Porch {}, anyone: false, eager: false, now: 0 }
+    spec.try_conform(space, mut c, .{ name: "onion introducer" }).assert_proved()
+    c.anyone = true
+    verify.breaks("a stranger gets in", spec.try_conform(space, mut c, .{ name: "onion introducer" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    c.anyone = false
+    c.eager = true
+    verify.breaks("a link that works before callers can find its address", spec.try_conform(space, mut c, .{ name: "onion introducer" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "the caller tries again after three seconds, and too long a message ends the connection" {
+    let o = OnionLine.open(.None, false)
+    assert o.step(.Tick, 0).is_empty() && o.step(.Up(true), 0) == [OnionOrder.Reach(true), .Dial]
+    assert o.step(.Placed(0), 0).is_empty() && o.step(.Tick, 2_999).is_empty() && o.step(.Tick, 3_000) == [OnionOrder.Dial]
+    assert o.step(.Placed(5), 3_000).is_empty() && o.step(.Tick, 60_000).is_empty()
+    assert o.step(.Data { line: 5, bytes: [0, 0, 0, 1, 65] }, 60_000).is_empty()
+    assert o.step(.Opened(5), 60_000).is_empty()
+    assert o.step(.Data { line: 5, bytes: [0, 0, 0, 1, 65, 0, 0] }, 60_000) == [OnionOrder.Heard([65])]
+    assert o.step(.Data { line: 5, bytes: [0, 2, 66, 67] }, 60_000) == [OnionOrder.Heard([66, 67])]
+    assert o.step(.Data { line: 5, bytes: [0, 4, 0, 1] }, 60_000) == [OnionOrder.Hang(5)]
+    assert o.step(.Tick, 62_999).is_empty() && o.step(.Tick, 63_000) == [OnionOrder.Dial]
+    assert o.step(.Up(false), 63_000) == [OnionOrder.Reach(false)] && o.step(.Tick, 90_000).is_empty()
+}
+
+test "only an address that two members use again may leave a trace" {
+    for once in [false, true] {
+        let o = OnionLine.open(.Some([9; 32]), once)
+        assert o.step(.Up(true), 0) == [OnionOrder.Host { once }]
+        assert o.step(.Placed(0), 0).is_empty() && o.step(.Tick, 3_000) == [OnionOrder.Host { once }]
+        assert o.step(.Placed(7), 3_000).is_empty() && o.step(.Findable { address: 7, on: true }, 3_500) == [OnionOrder.Reach(true)]
+        assert o.step(.Up(false), 4_000) == [OnionOrder.Reach(false)]
+    }
+}

@@ -1,0 +1,49 @@
+namespace tor.wasm
+
+/// Only the verified GitHub exchange can send to this exit. No raw exit
+/// connection, HTTP request text or certificate policy crosses the ABI.
+@export("tor_github")
+pub fn tor_github(handle: u64, url: [u8], most: u32, seed: [u8], now_ms: u64) -> u64 needs { Host } {
+    if seed.len != 32 || url.len > 256 { return 0 }
+    let .Some(g) = tor.Github.new(std.text.from_utf8_lossy(url), most.to_u64()) else { return 0 }
+    let held = std.hot.box_take<Held>(handle)
+    let id = 0u64
+    if held.exit_id == 0 && held.client.is_ready() {
+        id = held.client.connect_github(g.host(), now_ms)
+        if id != 0 {
+            held.exit_id = id
+            held.exchange = .Some(move g)
+            held.entropy = key32(seed)
+        }
+    }
+    settle(handle, move held)
+    id
+}
+
+/// Event 10 is an interrupted stream. 11 is a rejected exchange. Otherwise
+/// the event number is the verified HTTP status, with a bounded body.
+struct Answer { kind: u32, body: Vec<u8> = [] }
+
+fn Held.github(mut h: Held, events: Vec<tor.Event>) -> Option<Answer> {
+    let .Some(g) = std.mem.take(mut h.exchange) else { return .None }
+    let answer: Option<Answer> = .None
+    for e in events {
+        if !e.on_github_stream(h.exit_id) { continue }
+        match e {
+            .Connected(_) => {
+                if !g.start(h.entropy, h.now_ms) { answer = .Some(Answer { kind: 11 }); break }
+            }
+            .Data { bytes, .. } => match g.receive(bytes) {
+                .Done { status, bytes } => { answer = .Some(Answer { kind: status, body: bytes }); break }
+                .Failed => { answer = .Some(Answer { kind: 11 }); break }
+                .Waiting => {}
+            }
+            .Pending { .. } => continue
+            _ => { answer = .Some(Answer { kind: 10 }); break }
+        }
+        let output = g.output()
+        if !output.is_empty() && !h.client.send(h.exit_id, output) { answer = .Some(Answer { kind: 10 }); break }
+    }
+    if answer.is_none() { h.exchange = .Some(move g) } else { g.close() }
+    answer
+}

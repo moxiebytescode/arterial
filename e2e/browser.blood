@@ -38,9 +38,10 @@ pub fn Browser.start(program: str, profile: str, name: str) -> Browser
     let cmd = std.sys.command("sh")
     let firefox = is_firefox(program)
     // Firefox may outlive its socket while it saves the profile. The shell waits for it, so a restart finds everything.
+    // On about:blank it puts the focus into its address bar, and then no page ever has it.
     if firefox { cmd.args = [
         "-c", r#"profile=$1; shift; rm -f "$profile/WebDriverBiDiServer.json"; "$@" >/dev/null 2>&1 </dev/null & build/firefox-pipe "$profile"; wait"#,
-        "sh", profile.clone(), program.clone(), "--headless", "--no-remote", "--remote-debugging-port=0", "--profile", profile.clone(), "about:blank",
+        "sh", profile.clone(), program.clone(), "--headless", "--no-remote", "--remote-debugging-port=0", "--profile", profile.clone(), "data:text/html,start",
     ] }
     // Chrome reads commands on fd 3 and writes answers on fd 4.
     else { cmd.args = [
@@ -116,7 +117,9 @@ priv fn page_target(targets: std.json.Value) -> str fails { Problem } {
 pub fn Browser.call(mut b: Browser, method: str, params: str) -> std.json.Value
     needs { std.sys.Clock } fails { Problem } {
     let id = b.post(method, params)?
-    let deadline = now_ms() + STEP_MS
+    // Firefox starts asynchronously. The first command also waits for the profile
+    // and BiDi port (up to 60 seconds) before the browser can read it.
+    let deadline = now_ms() + STEP_MS + if method == "session.new" { 60_000u64 } else { 0u64 }
     while now_ms() < deadline {
         let .Some(message) = b.next_message(200)? else { continue }
         if message.get_view("id") is .Some(v) && v.as_u64() is .Some(got) {
@@ -206,6 +209,19 @@ pub fn Browser.wait_for(mut b: Browser, what: str, js: str, timeout_ms: u64 = ST
     }
     let page = b.text("document.body.innerText")?
     fail Problem { what: "${b.name}: waited for $what. The page says:\n$page" }
+}
+
+/// Starts `js` in Chrome and ends it in the middle, the way a browser ends a script: not even `finally` runs.
+/// It ends once the page has logged an error with `begun` in it.
+pub fn Browser.cut_off(mut b: Browser, js: str, begun: str) needs { std.sys.Clock } fails { Problem } {
+    let from = b.errors.len()
+    let _ = b.post("Runtime.evaluate", "{\"expression\":${quote(js)}}")?
+    let deadline = now_ms() + STEP_MS
+    while !b.errors[from..].any({ e => e.contains(begun) }) {
+        if now_ms() >= deadline { fail Problem { what: "${b.name}: the script to cut off never said $begun" } }
+        let _ = b.next_message(50)?
+    }
+    let _ = b.call("Runtime.terminateExecution", "{}")?
 }
 
 /// Lets `ms` pass while still answering the browser's events.

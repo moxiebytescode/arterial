@@ -1,0 +1,90 @@
+/// Which way an app's words are written. `Writing` reads a text letter by letter, as browsers do for `dir='auto'`: the
+/// first letter that has a direction decides for the whole text, and digits, spaces and signs have none.
+namespace arterial.native.apps
+
+@derive(Copy, Eq, Hash, Show)
+enum Way { Open, Left, Right }
+@derive(Eq, Hash, Show)
+struct Written { text: str, way: Way, size: u64 }
+
+@derive(Copy)
+struct Writing {}
+impl verify.Named<str> for Writing { fn action_name(_m: Self, a: str) -> str { "“$a”" } }
+impl verify.Model<Written, str> for Writing {
+    fn init(_m: Self, mut out: Vec<Written>) { out.push(Written { text: "", way: .Open, size: 0 }) }
+    fn actions(_m: Self, s: Written, mut out: Vec<str>) {
+        // Latin, Hebrew, Arabic, a digit, a sign, and a mark that nobody sees but that has a direction.
+        if s.size < 3 { for a in ["a", "\u{5d0}", "\u{639}", "7", "!", "\u{200f}"] { out.push(a.clone()) } }
+    }
+    fn step(_m: Self, s: Written, a: str) -> Option<Written> {
+        let way: Way = match a { "a" => .Left, "7" | "!" => .Open, _ => .Right }
+        .Some(Written { text: "${s.text}$a", way: if s.way is .Open { way } else { s.way }, size: s.size + 1 })
+    }
+}
+
+/// The runs of a frame: the words, the side they stand on, and the box they have.
+struct Run { text: str, right: bool, x: f32, w: f32 }
+fn runs(node: arterial.web.GuestNode, width: f32) -> Vec<Run> {
+    let s = Seen { frame: [node.clone()], width, pressed: [] }
+    let surface = ui.web.Surface.open<Got>(800.0, 2000.0, true)
+    let _ = surface.step_with(mut s, 1, 0, 0, 0, 0, show, heed)
+    let bytes = surface.win.slab.v.decl.bytes.view_of()
+    let out: Vec<Run> = []
+    for r in surface.runs {
+        let (at, box) = (r.byte_off.to_u64(), r.rect.to_array())
+        out.push(Run { text: std.text.from_utf8_lossy(bytes[at..at + r.byte_len.to_u64()]), right: r.align & 3 == 2, x: box[0], w: box[2] })
+    }
+    out
+}
+
+struct Page { text: str, slip: str }
+impl verify.Sut<Written, str> for Page {
+    fn reset(mut t: Self) { t.text = "" }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } { t.text.push(a) }
+    fn observe(t: Self) -> Written {
+        let size: u64 = 0
+        for _ in t.text.chars() { size += 1 }
+        // Broken copies: the last letter decides, the sign counts as a letter, or nothing ever turns.
+        let text = match t.slip {
+            "last" => { let turned = ""; for c in t.text.chars() { let one = ""; one.push_char(c); turned = "$one$turned" }; turned }
+            "signs" => t.text.replace("!", "a")
+            "never" => "a${t.text}"
+            _ => t.text.clone()
+        }
+        let ways: Vec<bool> = []
+        for node in [arterial.web.GuestNode.Text(text.clone()), .Heading(text.clone()), .Button { label: text.clone(), event: 1 }] {
+            for r in runs(node, 200.0) {
+                // On the right, and written from there.
+                let turned = r.text.starts_with("\u{2067}") && r.text.ends_with("\u{2069}")
+                assert turned == r.right
+                ways.push(turned)
+            }
+        }
+        // A text without any letter stands on the left. The model knows more than anybody can see.
+        let right = ways.any({ w => w })
+        assert ways.all({ w => w == right })
+        let none = t.text.replace("7", "").replace("!", "") == ""
+        Written { text: t.text.clone(), way: if right { .Right } else if none { .Open } else { .Left }, size }
+    }
+}
+
+test "the first letter with a direction decides for the whole text, as in the page before" {
+    let spec = verify.spec<Writing, Written, str>(Writing {})
+    let space = spec.explore(.{ name: "writing", deadlock: false })
+    let t = Page { text: "", slip: "" }
+    spec.try_conform(space, mut t, .{ name: "writing" }).assert_proved()
+    for slip in ["last", "signs", "never"] {
+        t.slip = slip.clone()
+        verify.breaks(slip, spec.try_conform(space, mut t, .{ name: "writing" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "every line of a text that begins on the right stands there, also one of Latin letters" {
+    let got = runs(.Text("\u{5e9}\u{5dc}\u{5d5}\u{5dd}!\nLatin 1"), 300.0)
+    assert got.len() == 2
+    // The text is as wide as its longest line, and both lines end at its right.
+    for r in got { assert r.right && (r.x + r.w - arterial.native.look.Type.Body.width("Latin 1")).abs() < 0.2 }
+    assert got[1].text == "\u{2067}Latin 1\u{2069}"
+    let other = runs(.Text("Latin \u{5e9}\u{5dc}\n\u{5dd}"), 300.0)
+    for r in other { assert !r.right && r.x < 0.1 }
+}

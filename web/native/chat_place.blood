@@ -1,0 +1,101 @@
+/// Which part of the conversation is drawn and where it is scrolled, and where the keyboard goes.
+///
+/// Drawing takes as long as there are messages, on screen or not. So only the newest are drawn, and more of them when
+/// somebody scrolls up to the first.
+namespace arterial.native
+
+pub const PAGE: u64 = 100
+/// This near to an end, in points, counts as being there.
+priv const NEAR: f32 = 80.0
+priv const SOON: f32 = 400.0
+/// Past any end. `ui` stops at the last message when it lays out.
+priv const END: f32 = 1000000000.0
+
+@derive(bind.Pack)
+pub struct Reading {
+    peer: str = ""
+    /// The newest message stays in view when another one arrives or the window changes.
+    held: bool = true
+    shown: u64 = PAGE
+    /// The path of the first message drawn. It stays the first when others arrive below.
+    from: str = ""
+    /// The offset after the last drawing. Another one now is somebody's doing.
+    seen: f32 = 0.0
+    /// How tall the messages were before older ones were added above them.
+    grown_from: Option<f32> = .None
+}
+
+fn thread_id(pane: ui.Id) -> ui.Id { pane.child("chat").child("conversation").child("messages") }
+
+/// The id of the scope named `scope` that `chat` was last drawn in, or none if it was not drawn. `ui` lists only nodes, and
+/// a scope is none, so this looks under every node for it.
+pub fn chat_pane<Msg>(w: ui.Scene<Msg>, scope: str) -> ui.Id {
+    for id in w.slab.v.decl.id {
+        let pane = id.child(scope)
+        if w.slab.v.decl.find(thread_id(pane)) is .Some(_) { return pane }
+    }
+    ui.Id.none()
+}
+
+/// Call this after every drawing, with the id of the scope that `chat` is drawn in, from `chat_pane`. If it returns true, call `show` and
+/// draw again before the picture goes out. That happens at most three times in a row.
+pub fn Talk.watch<Msg>(mut t: Talk, mut w: ui.Scene<Msg>, pane: ui.Id) -> bool {
+    let id = thread_id(pane)
+    let .Some(ix) = w.slab.v.decl.find(id) else { return false }
+    let .Some(view) = w.rect_of(id) else { return false }
+    let tall = ui.engine.content_h_laid(w.slab.v.decl, ix.to_u64(), w.slab.laid.target)
+    let most = std.num.max<f32>(tall - view.h, 0.0)
+    let at = w.scroll_of(id)
+    let r = t.reading.clone()
+    let to: Option<f32> = .None
+    let again = false
+    if r.peer != t.model.peer {
+        again = r.shown != PAGE
+        r = Reading { peer: t.model.peer.clone(), seen: at }
+        if most - at > 0.5 { to = .Some(END) }
+    } else if r.grown_from is .Some(before) {
+        // What was on screen stays where it was.
+        r.grown_from = .None
+        to = .Some(at + tall - before)
+    } else {
+        if at != r.seen { r.held = most - at < NEAR }
+        if r.held {
+            if most - at > 0.5 { to = .Some(END) }
+            if r.shown > PAGE { r.shown = PAGE; to = .Some(END) }
+        } else if at < SOON && t.scene is .Some(s) && s.entries.len() > r.shown {
+            r.shown += PAGE
+            r.grown_from = .Some(tall)
+            again = true
+        }
+    }
+    if to is .Some(y) {
+        let _ = w.eph.scroll_by(id, y - w.eph.scroll_at(id, w.now_ns).x, END, w.now_ns)
+        again = true
+    }
+    r.seen = w.scroll_of(id)
+    t.reading = move r
+    if again { w.invalidate() }
+    again
+}
+
+/// Leads to the newest message, also in a conversation that was left open further up. `watch` scrolls after the next drawing.
+pub fn Talk.to_newest(mut t: Talk) { t.reading.held = true }
+
+/// The id to focus for `spot`. `pane` is the scope of `chat`, and `root` that of `chat_dialogs`.
+pub fn chat_spot(t: Talk, peer: str, pane: ui.Id, root: ui.Id, spot: Spot) -> ui.Id {
+    let below = pane.child("chat").child("conversation").child("below")
+    match spot {
+        .Composer => below.child("write-$peer").child("text")
+        .PollButton => below.child("tools").child("poll").child("action")
+        .Question => below.child("ask-$peer").child("question")
+        .Answer(i) => below.child("ask-$peer").child("answer-$i")
+        .Editor => match t.editor {
+            .Closed => ui.Id.none()
+            .Room(r) => {
+                let panel = root.child("room-editor").child("panel")
+                if r.room.is_empty() { panel.child("title") } else { panel.child("member-0").child("action") }
+            }
+            .Admin(_) => root.child("admin-editor").child("panel").child("foot").index(0).child("cancel").child("action")
+        }
+    }
+}

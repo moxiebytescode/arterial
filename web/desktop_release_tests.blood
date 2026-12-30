@@ -1,0 +1,323 @@
+namespace arterial.web
+
+test "desktop release binds each part to its role and only accepts canonical signed text" {
+    let wasm = DesktopPart.of("core")
+    let assets = DesktopPart.of("assets")
+    let d = DesktopRelease { release: 2, interface: 1, wasm, assets }
+    assert DesktopRelease.parse(d.text()) == .Some(d.clone())
+    assert DesktopRelease.parse(d.text().replace("desktop", "scene")).is_none()
+    assert DesktopRelease.parse(d.text().replace("release 2", "release 02")).is_none()
+    assert DesktopRelease.parse("${d.text()}extra\n").is_none()
+    assert d.fits(false, 4, std.crypto.sha256("core"))
+    assert !d.fits(true, 4, std.crypto.sha256("core"))
+    assert !d.fits(false, 4, std.crypto.sha256("Core"))
+    assert !d.fits(false, 3, std.crypto.sha256("core"))
+}
+
+/// Each action represents one serialized check. A failed transfer keeps its authenticated
+/// high-water mark. A fresh page starts at release one with the same persistent history.
+@derive(Copy, Eq, Hash, Show)
+priv struct Installed { seen: u64 = 0, running: u64 = 1 }
+
+@derive(Copy)
+priv struct Publisher {}
+impl verify.Named<str> for Publisher { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<Installed, str> for Publisher {
+    fn init(_m: Self, mut out: Vec<Installed>) { out.push(Installed {}) }
+    fn actions(_m: Self, _s: Installed, mut out: Vec<str>) {
+        for a in ["two", "three", "bad part", "another interface", "reload"] { out.push(a.clone()) }
+    }
+    fn step(_m: Self, s: Installed, a: str) -> Option<Installed> {
+        .Some(match a {
+            "reload" => Installed { running: 1, ..s }
+            "two" => if s.seen <= 2 { Installed { seen: 2, running: 2 } } else { s }
+            "three" => if s.seen <= 3 { Installed { seen: 3, running: 3 } } else { s }
+            "bad part" => if s.seen <= 3 { Installed { seen: 3, ..s } } else { s }
+            _ => Installed { seen: 4, ..s }
+        })
+    }
+}
+
+priv struct Receiver { seen: str = "", running: u64 = 1, forget: bool }
+impl verify.Sut<Installed, str> for Receiver {
+    fn reset(mut t: Self) { t.seen = ""; t.running = 1 }
+    fn apply(mut t: Self, a: str) fails { verify.Refused } {
+        if a == "reload" { t.running = 1; if t.forget { t.seen = "" }; return }
+        let d = DesktopRelease {
+            release: match a { "two" => 2, "another interface" => 4, _ => 3 }
+            interface: if a == "another interface" { 2 } else { 1 }
+            wasm: DesktopPart.of("wasm"), assets: DesktopPart.of("data")
+        }
+        let issued = d.offer(t.seen, t.running)
+        if issued == 0 { return }
+        t.seen = d.text()
+        if issued > 0 && d.fits(false, 4, std.crypto.sha256("wasm")) && d.fits(true, 4, std.crypto.sha256(if a == "bad part" { "oops" } else { "data" })) {
+            t.running = issued.to_u64()
+        }
+    }
+    fn observe(t: Self) -> Installed {
+        Installed { seen: match DesktopRelease.parse(t.seen) { .Some(d) => d.release, .None => 0 }, running: t.running }
+    }
+}
+
+test "desktop release recovery conforms and a forgotten revision is caught" {
+    let spec = verify.spec<Publisher, Installed, str>(Publisher {})
+    let space = spec.explore(.{ name: "desktop checks", deadlock: false })
+    assert space.generated_edges() >= 30
+    let receiver = Receiver { forget: false }
+    spec.try_conform(space, mut receiver, .{ name: "desktop decisions" }).assert_proved()
+    let broken = Receiver { forget: true }
+    verify.breaks("reload loses history", spec.try_conform(space, mut broken, .{ name: "forgetful" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+/// Two different authenticated manifests in one mutable folder. Discovery and
+/// pressing Install are serialized, but the publisher can advance between them.
+@derive(Copy, Eq, Hash, Show)
+priv struct DesktopConsent { published: u64 = 2, shown: u64 = 0, accepted: u64 = 0, installed: u64 = 1 }
+@derive(Copy)
+priv struct ManualRelease { broken: bool }
+impl verify.Named<str> for ManualRelease { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<DesktopConsent, str> for ManualRelease {
+    fn init(_m: Self, mut out: Vec<DesktopConsent>) { out.push(DesktopConsent {}) }
+    fn actions(_m: Self, s: DesktopConsent, mut out: Vec<str>) {
+        out.push("publish")
+        if s.published > s.installed { out.push("check") }
+        if s.shown != 0 { out.push("install"); out.push("offline") }
+    }
+    fn step(m: Self, s: DesktopConsent, a: str) -> Option<DesktopConsent> {
+        let n = s
+        match a {
+            "publish" => n.published = 3
+            "check" => n.shown = s.published
+            "offline" => n.shown = 0
+            _ => if s.shown == s.published || m.broken {
+                n.accepted = s.shown
+                n.installed = s.published
+                n.shown = 0
+            } else { n.shown = s.published }
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: DesktopConsent, mut broken: Vec<verify.FailureId>) {
+        if s.installed > 1 && s.installed != s.accepted {
+            broken.push(verify.FailureId.invariant("manual install", .Custom("unconfirmed release")))
+        }
+    }
+}
+
+test "desktop release manual install requires a fresh press after republication" {
+    let good = verify.spec<ManualRelease, DesktopConsent, str>(ManualRelease { broken: false })
+    good.try_explore(.{ name: "manual install" }).verdict.assert_proved()
+    let broken = verify.spec<ManualRelease, DesktopConsent, str>(ManualRelease { broken: true })
+    verify.breaks("install latest", broken.try_explore(.{ name: "manual install" }).verdict,
+        .{ op: .Some("manual install"), kind: .Some(.Custom("unconfirmed release")) }).assert_caught()
+}
+
+/// One signed generation, already verified and consented to. Two retry
+/// intervals stand for the bounded timer. A writer and a competing tab can
+/// each become busy again, and cancellation or supersession is irrevocable.
+@derive(Copy, Eq, Hash, Show)
+priv struct DeferredInstall {
+    writer: bool = true, contention: bool = false, authorised: bool = true
+    remaining: u64 = 2, installed: bool = false
+}
+@derive(Copy)
+priv struct WriterRule { broken: bool = false }
+impl verify.Named<str> for WriterRule { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<DeferredInstall, str> for WriterRule {
+    fn init(_m: Self, mut out: Vec<DeferredInstall>) { out.push(DeferredInstall {}) }
+    fn actions(_m: Self, s: DeferredInstall, mut out: Vec<str>) {
+        if !s.installed && s.authorised && s.remaining > 0 {
+            for a in ["writer", "other tab", "cancel", "retry"] { out.push(a.clone()) }
+        }
+    }
+    fn step(m: Self, s: DeferredInstall, a: str) -> Option<DeferredInstall> {
+        let n = s
+        match a {
+            "writer" => n.writer = !s.writer
+            "other tab" => n.contention = !s.contention
+            "cancel" => n.authorised = false
+            _ => if !s.contention && (!s.writer || m.broken) { n.installed = true } else { n.remaining -= 1 }
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: DeferredInstall, mut broken: Vec<verify.FailureId>) {
+        if s.installed && (s.writer || s.contention || !s.authorised || s.remaining == 0) {
+            broken.push(verify.FailureId.invariant("deferred activation", .Custom("unsafe commit")))
+        }
+    }
+}
+
+test "desktop release waits for the writer and exclusive access before committing" {
+    let good = verify.spec<WriterRule, DeferredInstall, str>(WriterRule {})
+    good.try_explore(.{ name: "writer", deadlock: false }).verdict.assert_proved()
+    let broken = verify.spec<WriterRule, DeferredInstall, str>(WriterRule { broken: true })
+    verify.breaks("skip the writer check", broken.try_explore(.{ name: "writer", deadlock: false }).verdict,
+        .{ op: .Some("deferred activation"), kind: .Some(.Custom("unsafe commit")) }).assert_caught()
+}
+
+/// Two tabs accept different signed releases. Transfer can stall indefinitely.
+/// A successful claim and a commit are separate atomic steps. Only a writer
+/// in the committing tab can defer an otherwise eligible activation.
+@derive(Copy, Eq, Hash, Show)
+priv enum TabPhase { Start, Reading, Ready, Done }
+@derive(Copy, Eq, Hash, Show)
+priv struct TabUpdate {
+    slow: TabPhase = .Start, fast: TabPhase = .Start, floor: u64 = 1
+    writer: bool = false, root: bool = false, attempted: u64 = 0, installed: u64 = 0
+}
+@derive(Copy)
+priv struct SharedUpdates { hold: bool = false, skip_floor: bool = false, leak: bool = false }
+impl verify.Named<str> for SharedUpdates { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<TabUpdate, str> for SharedUpdates {
+    fn init(_m: Self, mut out: Vec<TabUpdate>) { out.push(TabUpdate {}) }
+    fn actions(_m: Self, _s: TabUpdate, mut out: Vec<str>) {
+        for a in ["slow", "fast", "write", "finish", "fail"] { out.push(a.clone()) }
+    }
+    fn step(m: Self, s: TabUpdate, a: str) -> Option<TabUpdate> {
+        let n = TabUpdate { attempted: 0, installed: 0, ..s }
+        if a == "write" { n.writer = true; n.root = true; return .Some(n) }
+        if a == "finish" || a == "fail" {
+            n.writer = false
+            if !m.leak || a == "finish" { n.root = false }
+            return .Some(n)
+        }
+        let fast = a == "fast"
+        let release: u64 = if fast { 3 } else { 2 }
+        let phase = if fast { s.fast } else { s.slow }
+        let next: TabPhase = match phase {
+            .Start => if release >= s.floor { n.floor = release; TabPhase.Reading } else { TabPhase.Done }
+            .Reading => .Ready
+            .Ready => {
+                n.attempted = release
+                let other = if fast { s.slow } else { s.fast }
+                if (fast && s.root) || (m.hold && other is .Reading) { TabPhase.Ready }
+                else {
+                    if release == s.floor || m.skip_floor { n.installed = release }
+                    TabPhase.Done
+                }
+            }
+            .Done => .Done
+        }
+        if fast { n.fast = next } else { n.slow = next }
+        .Some(n)
+    }
+    fn check(_m: Self, s: TabUpdate, mut broken: Vec<verify.FailureId>) {
+        if s.root != s.writer { broken.push(verify.FailureId.invariant("shared desktop", .Custom("abandoned writer"))) }
+        if s.attempted == s.floor && !(s.writer && s.attempted == 3) && s.installed != s.attempted {
+            broken.push(verify.FailureId.invariant("shared desktop", .Custom("download blocks peer")))
+        }
+        if s.installed > 0 && s.installed < s.floor { broken.push(verify.FailureId.invariant("shared desktop", .Custom("late rollback"))) }
+    }
+}
+test "desktop release transfers leave other tabs free to activate and respect the shared floor" {
+    let good = verify.spec<SharedUpdates, TabUpdate, str>(SharedUpdates {})
+    good.try_explore(.{ name: "two tabs" }).verdict.assert_proved()
+    for (fault, why) in [(SharedUpdates { hold: true }, "download blocks peer"), (SharedUpdates { skip_floor: true }, "late rollback"), (SharedUpdates { leak: true }, "abandoned writer")] {
+        let bad = verify.spec<SharedUpdates, TabUpdate, str>(fault)
+        verify.breaks(why, bad.try_explore(.{ name: "two tabs" }).verdict,
+            .{ op: .Some("shared desktop"), kind: .Some(.Custom(why.clone())) }).assert_caught()
+    }
+}
+
+/// An authenticated release can lose a stream before either payload arrives.
+/// Another window may claim the same release or supersede it during the wait.
+@derive(Copy, Eq, Hash, Show)
+priv struct DesktopTransfer {
+    part: u64 = 0, retries: u64 = 0, waiting: bool = false, done: bool = false
+    approved: bool = true, invalid: bool = false, unsafe: bool = false
+}
+@derive(Copy)
+priv struct RetryRule { fault: u64 = 0 }
+impl verify.Named<str> for RetryRule { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<DesktopTransfer, str> for RetryRule {
+    fn init(_m: Self, mut out: Vec<DesktopTransfer>) { out.push(DesktopTransfer {}) }
+    fn actions(_m: Self, _s: DesktopTransfer, mut out: Vec<str>) {
+        for a in ["verified", "bad", "lost", "withdraw", "newer", "same", "resume"] { out.push(a.clone()) }
+    }
+    fn step(m: Self, s: DesktopTransfer, a: str) -> Option<DesktopTransfer> {
+        if s.done { return .None }
+        let n = s
+        if a == "withdraw" || a == "newer" { n.approved = false }
+        else if a == "same" { return .Some(s) }
+        else if s.waiting {
+            if a != "resume" { return .None }
+            if s.approved || m.fault == 1 {
+                n.unsafe = !s.approved
+                n.retries += 1
+                n.waiting = false
+            } else { n.done = true }
+        } else if !s.approved { n.done = true }
+        else if a == "verified" { n.part += 1; n.done = n.part == 2 }
+        else if a == "lost" || a == "bad" {
+            n.invalid = a == "bad"
+            n.waiting = (!n.invalid || m.fault == 2) && (s.retries == 0 || m.fault == 3)
+            n.done = !n.waiting
+        } else { return .None }
+        .Some(n)
+    }
+    fn check(_m: Self, s: DesktopTransfer, mut broken: Vec<verify.FailureId>) {
+        if s.unsafe || (s.invalid && s.waiting) || s.retries > 1 {
+            broken.push(verify.FailureId.invariant("desktop transfer", .Custom("unsafe retry")))
+        }
+    }
+}
+test "desktop release retries one interrupted stream only with the same authorization" {
+    let good = verify.spec<RetryRule, DesktopTransfer, str>(RetryRule {})
+    good.try_explore(.{ name: "retry", deadlock: false }).verdict.assert_proved()
+    for fault in [1u64, 2u64, 3u64] {
+        let bad = verify.spec<RetryRule, DesktopTransfer, str>(RetryRule { fault })
+        verify.breaks("wrong retry", bad.try_explore(.{ name: "retry", deadlock: false }).verdict,
+            .{ op: .Some("desktop transfer"), kind: .Some(.Custom("unsafe retry")) }).assert_caught()
+    }
+}
+
+/// The release ID is fixed by discovery. Only a redirect from an asset
+/// permits the corresponding tagged path. No reply selects a new origin.
+@derive(Copy, Eq, Hash, Show)
+priv enum GithubStep { Latest, Asset, Tagged, Pages, Finished }
+@derive(Copy, Eq, Hash, Show)
+priv struct GithubCheck {
+    step: GithubStep = .Latest, pinned: u64 = 0, requested: u64 = 0
+    other_host: bool = false, public_fetch: bool = false, redirected: bool = false
+}
+@derive(Copy)
+priv struct GithubRoute { switch_source: bool = false, follow: bool = false, change: bool = false, bypass: bool = false }
+impl verify.Named<str> for GithubRoute { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<GithubCheck, str> for GithubRoute {
+    fn init(_m: Self, mut out: Vec<GithubCheck>) {
+        out.push(GithubCheck {})
+        out.push(GithubCheck { step: .Pages })
+    }
+    fn actions(_m: Self, _s: GithubCheck, mut out: Vec<str>) {
+        for a in ["ok", "redirect", "error", "cancel"] { out.push(a.clone()) }
+    }
+    fn step(m: Self, s: GithubCheck, a: str) -> Option<GithubCheck> {
+        if s.step is .Finished { return .None }
+        let n = GithubCheck { step: .Finished, ..s }
+        if a == "error" { n.public_fetch = m.bypass }
+        if s.step is .Pages && (a == "error" || a == "redirect") { n.other_host = m.switch_source }
+        if a == "ok" && s.step is .Latest { n.pinned = 17; n.step = .Asset }
+        if a == "redirect" && s.step is .Asset {
+            n.redirected = true
+            n.step = .Tagged
+            n.other_host = m.follow
+            n.requested = if m.change { 18 } else { n.pinned }
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: GithubCheck, mut broken: Vec<verify.FailureId>) {
+        if s.public_fetch || s.other_host || (s.step is .Tagged && (!s.redirected || s.requested != s.pinned)) {
+            broken.push(verify.FailureId.invariant("GitHub via Tor", .Custom("unapproved route")))
+        }
+    }
+}
+test "desktop release GitHub over Tor pins the tag and forbids a direct fallback" {
+    let good = verify.spec<GithubRoute, GithubCheck, str>(GithubRoute {})
+    good.try_explore(.{ name: "release routing", deadlock: false }).verdict.assert_proved()
+    for fault in [GithubRoute { follow: true }, GithubRoute { change: true }, GithubRoute { bypass: true }, GithubRoute { switch_source: true }] {
+        let bad = verify.spec<GithubRoute, GithubCheck, str>(fault)
+        verify.breaks("unsafe routing", bad.try_explore(.{ name: "release routing", deadlock: false }).verdict,
+            .{ op: .Some("GitHub via Tor"), kind: .Some(.Custom("unapproved route")) }).assert_caught()
+    }
+}

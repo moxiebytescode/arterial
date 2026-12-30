@@ -1,0 +1,222 @@
+/// Closures that call the function around them, that can fail, and that work with types of the app. First a finite model
+/// that walks trees without any call, then what single apps have to answer.
+namespace evaluator
+
+/// A tree is written node by node: a new last child of the open node, a child that fails, back to the parent, or a new tree.
+@derive(Copy, Eq, Show)
+enum Plant { Child, BadChild, Up, Uproot }
+
+/// `shape` has the steps so far as digits. `open` is the depth of the open node. A walk adds up all depths, or answers
+/// 100 and the depth of the first node that fails.
+@derive(Copy, Eq, Hash, Show)
+struct Grown { shape: u64, open: u64, nodes: u64, walk: u64 }
+
+const SEED: Grown = Grown { shape: 1, open: 1, nodes: 1, walk: 1 }
+
+@derive(Copy)
+struct Trees {}
+
+impl verify.Named<Plant> for Trees { fn action_name(_m: Self, a: Plant) -> str { "$a" } }
+
+/// Knows nothing of calls or closures: every node counts once, when it is written.
+impl verify.Model<Grown, Plant> for Trees {
+    fn init(_m: Self, mut out: Vec<Grown>) { out.push(SEED) }
+    fn actions(_m: Self, s: Grown, mut out: Vec<Plant>) {
+        if s.nodes < 4 && s.open < 3 { out.push(.Child); out.push(.BadChild) }
+        if s.open > 1 && s.nodes < 4 { out.push(.Up) }
+        if s.nodes == 4 { out.push(.Uproot) }
+    }
+    fn step(_m: Self, s: Grown, a: Plant) -> Option<Grown> { .Some(planted(s, a)) }
+}
+
+fn planted(s: Grown, a: Plant) -> Grown {
+    if a is .Uproot { return SEED }
+    let n = s
+    n.shape = s.shape * 10 + match a { .Child => 1, .BadChild => 2, _ => 3 }
+    if a is .Up { n.open -= 1; return n }
+    n.open += 1
+    n.nodes += 1
+    if s.walk < 100 { n.walk = if a is .BadChild { 100 + n.open } else { s.walk + n.open } }
+    n
+}
+
+/// The same walk in five ways. The first three write a failure as a number, since `fold`, `map` and `for_each` take no
+/// closure that fails. None of them names Option, which a closure that can fail needs.
+const WALKS: str = """
+struct Bad { at: u64 }
+struct Tree { bad: bool, kids: Vec<Tree> }
+fn check(t: Tree, d: u64) fails { Bad } { if t.bad { fail Bad { at: d } } }
+fn add(a: u64, b: u64) -> u64 { if a > 99 { a } else if b > 99 { b } else { a + b } }
+fn folded(t: Tree, d: u64) -> u64 { if t.bad { 100 + d } else { t.kids.fold(d, { a, k => add(a, folded(k, d + 1)) }) } }
+fn mapped(t: Tree, d: u64) -> u64 {
+    if t.bad { return 100 + d }
+    let sum = d
+    for part in t.kids.map({ k => mapped(k, d + 1) }) { sum = add(sum, part) }
+    sum
+}
+fn each(t: Tree, d: u64) -> u64 {
+    if t.bad { return 100 + d }
+    let sum = d
+    t.kids.for_each({ k => sum = add(sum, each(k, d + 1)) })
+    sum
+}
+fn over<T>(ts: Vec<T>, f: |T| -> u64 fails E) -> u64 fails E { let sum = 0u64; for t in ts { sum += f(t)? }; sum }
+fn own(t: Tree, d: u64) -> u64 fails { Bad } { check(t, d)?; d + over(t.kids, { k => own(k, d + 1)? })? }
+fn deep(t: Tree, d: u64) -> u64 fails { Bad } {
+    check(t, d)?
+    d + over(t.kids, { k => over([1u64].to_vec(), { one => deep(k, d + one)? })? })?
+}
+fn app(state: u64, event: u64) -> u64 {
+    let t = TREE
+    ui.number(folded(t, 1))
+    ui.number(mapped(t, 1))
+    ui.number(each(t, 1))
+    ui.number(try { own(t, 1)? } catch { Bad { at } => 100 + at })
+    ui.number(try { deep(t, 1)? } catch { Bad { at } => 100 + at })
+    0
+}
+"""
+
+/// The broken copies: a closure that calls itself instead of the function around it never gets past the first children, one
+/// that swallows a failure counts 0 for it, and one goes on after a failure, so that the last one is told.
+@derive(Copy, Eq)
+enum Walk { Real, FirstChildren, Swallows, LastFailure }
+
+struct Walker { s: Grown, walk: Walk = .Real, known: Map<u64, u64> = Map.new() }
+
+/// The tree of `shape` as source text.
+fn tree(shape: u64) -> str {
+    let out = "Tree { bad: false, kids: ["
+    let open = 1u64
+    for step in std.bytes.of_str("$shape"[1..("$shape").len()].clone()) {
+        if step == 51 { out.push("] }, "); open -= 1; continue }
+        out.push("Tree { bad: ${step == 50}, kids: [")
+        open += 1
+    }
+    for left in 0..open { out.push(if left + 1 == open { "] }" } else { "] }, " }) }
+    out
+}
+
+fn Walker.answer(mut w: Walker, shape: u64) -> u64 {
+    if w.known.get_cloned(shape) is .Some(n) { return n }
+    let source = WALKS.replace("TREE", tree(shape))
+    source = match w.walk {
+        .Real => source
+        .FirstChildren => source.replace("folded(k, d + 1)", "(if k.bad { 101 + d } else { d + 1 })")
+        .Swallows => source.replace("own(k, d + 1)?", "(try { own(k, d + 1)? } catch { Bad { at } => 0 })")
+        .LastFailure => source.replace("for t in ts {", "for i in 0..ts.len() { let t = std.Vec.get_view(ts, ts.len() - 1 - i) ?? continue;")
+    }
+    let a = answer(std.bytes.of_str(source), 0, 0)
+    // All ways have to agree. Nothing else answers below 1000.
+    let n = if a.nodes.len() != 5 { 1000 + a.status.code().to_u64() } else {
+        let first = a.nodes[0].value
+        if a.nodes.any({ x => x.value != first }) { 2000 } else { first }
+    }
+    w.known.insert(shape, n)
+    n
+}
+
+impl verify.Sut<Grown, Plant> for Walker {
+    fn reset(mut w: Self) { w.s = SEED }
+    fn apply(mut w: Self, a: Plant) fails { verify.Refused } {
+        w.s = planted(w.s, a)
+        w.s.walk = w.answer(w.s.shape)
+    }
+    fn observe(w: Self) -> Grown { w.s }
+}
+
+test "closures that call the function around them walk a whole tree, up to its first failure" {
+    let spec = verify.spec<Trees, Grown, Plant>(Trees {})
+    let w = Walker { s: SEED }
+    conforms(spec, mut w, "trees").assert_proved()
+    for (name, walk) in [("a call that ends at the first children", Walk.FirstChildren), ("a failure that is swallowed", .Swallows), ("the last failure", .LastFailure)] {
+        let broken = Walker { s: SEED, walk }
+        verify.breaks(name, conforms(spec, mut broken, "trees"), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+/// `top` before an app whose body is `text`.
+fn above(top: str, text: str) -> str { shown("$top\nfn app(state: u64, event: u64) -> u64 {\n$text\n}", 4, 0) }
+
+const TREES: str = """
+struct Tree { n: u64, kids: Vec<Tree> }
+fn grown() -> Tree { Tree { n: 1, kids: [Tree { n: 2, kids: [] }, Tree { n: 3, kids: [Tree { n: 4, kids: [] }] }] } }
+"""
+
+test "a closure can call the function around it, wherever the closure goes" {
+    assert above("${TREES}fn sum(t: Tree) -> u64 { t.kids.fold(t.n, { a, k => a + sum(k) }) }", "sum(grown())") == "10: "
+    // A generic function, a method of an impl, a function handed on by its name, and a closure that is stored.
+    assert above("fn down<T: Show>(x: T, n: u64) -> u64 { if n == 0 { ui.text(\"$$x\"); 0 } else { let v: Vec<u64> = [n]; v.map({ k => down(x, k - 1) + 1 })[0] } }", "down(\"a\", 2) + down(7u64, 1)") == "3: a 7"
+    assert above("${TREES}impl Show for Tree { fn show(t: Self, mut s: str) { s.push(\"T\"); t.kids.for_each({ k => std.Show.show(k, mut s) }) } }", "ui.text(\"$${grown()}\"); 0") == "0: TTTT"
+    assert above("fn halves(n: u64) -> u64 { let v: Vec<u64> = [n / 2]; if n == 0 { 0 } else { v.map(halves)[0] + 1 } }", "halves(9)") == "4: "
+    assert above("fn far(n: u64) -> u64 { let f: fn(u64) -> u64 = { x => if x == 0 { 5 } else { far(x - 1) } }; f(n) }", "far(3)") == "5: "
+    // Two functions, each through a closure of the other.
+    assert above("fn once(n: u64, f: |u64| -> bool) -> bool { f(n) }\nfn even(n: u64) -> bool { n == 0 || once(n - 1, { m => odd(m) }) }\nfn odd(n: u64) -> bool { n != 0 && once(n - 1, { m => even(m) }) }", "if even(6) && !even(5) { 1 } else { 0 }") == "1: "
+    // It ends as every endless call does.
+    assert start(above("fn once(n: u64, f: |u64| -> u64) -> u64 { f(n) }\nfn ever(n: u64) -> u64 { once(n, { x => ever(x) }) }", "ever(1)"), "4! 3 ") == "4! 3 "
+    // Ownership is still proved through the call.
+    assert start(above("fn once(n: u64, f: |u64| -> u64) -> u64 { f(n) }\nfn eat(move v: Vec<u64>, n: u64) -> u64 { let w = move v; once(n, { x => eat(v.clone(), x - 1) }) }", "eat([1], 1)"), "4! 1 2:74 rejected use_after_move") == "4! 1 2:74 rejected use_after_move"
+}
+
+const FAILING: str = """
+struct Bad { at: u64 }
+fn even(x: u64) -> bool fails { Bad } { if x == 5 { fail Bad { at: x } }; x % 2 == 0 }
+fn ap(x: u64, f: |u64| -> bool fails E) -> bool fails E { f(x)? }
+"""
+
+test "a closure can fail in a function that does not name Option" {
+    let ap = "try { if ap(event + 5, { x => even(x)? })? { 1u64 } else { 2 } } catch { Bad { at } => at + 10 }"
+    assert above(FAILING, ap) == "15: "
+    assert above(FAILING, "let v: Vec<u64> = [3, 5]\ntry { v.sort_by({ a, b => if even(a)? { .Less } else { a.cmp(b) } })?; 1u64 } catch { Bad { at } => at + 10 }") == "15: "
+    assert above(FAILING, "let v: Vec<u64> = [3, 1, 2, 5, 4]\nlet said = try { v.retain({ x => even(x)? })?; \"all\" } catch { Bad { at } => \"at $$at\" }\nui.text(\"$$said $$v\"); 0") == "0: at 5 [2, 5, 4]"
+    // Another function took Option in before, or the app has an Option of its own.
+    assert above("${FAILING}fn first(v: Vec<u64>) -> Option<u64> { v.get_cloned(0) }", ap) == "15: "
+    assert above("${FAILING}struct Held { o: Option<u64> = .None }", ap) == "15: "
+    assert above("${FAILING}enum Option { Yes(u64), No }\nfn mine(o: Option) -> u64 { match o { .Yes(n) => n, .No => 0 } }", "mine(.Yes(1)) + ($ap)") == "16: "
+    // The app's Option is not the library's, and a failure that nobody catches is still refused.
+    assert start(above("${FAILING}enum Option { Yes(u64), No }", "let o: Option = std.Option<u64>.Some(1)\n0"), "4! 1 ") == "4! 1 "
+    assert start(above(FAILING, "if ap(5, { x => even(x)? })? { 1 } else { 0 }"), "4! 1 ") == "4! 1 "
+}
+
+test "a generic function works with types that came after it" {
+    let wrap = "fn wrap<T>(move x: T) -> u64 { let y = [x]; y.len() }\nstruct P { x: Option<u64> }\nenum Q { A, B(P) }"
+    for x in ["Option.Some((event, event))", "P { x: .None }", "Q.B(P { x: .Some(1) })", "[Q.A].to_vec()", "[Option.Some(P { x: .None })].to_vec()", "(try [1u64].to_vec().get(0))"] {
+        assert "$x ${above(wrap, "wrap($x)")}" == "$x 1: "
+    }
+    assert above("fn with<T: ?Discard>(x: T, f: |T| -> u64) -> u64 { let v: Vec<u64> = [1]; v.map({ a => a + f(x) })[0] }\nstruct P { x: u64 }", "with(P { x: 6 }, { p => p.x })") == "7: "
+}
+
+test "a failure can be kept as a Result" {
+    assert body("let v: Vec<u64> = [1, 2]\n(try v.get(1)).ok() ?? 9") == "2: "
+    assert body("let v: Vec<u64> = [1, 2]\nmatch (try v.get(7)) { .Ok(x) => x, .Err(_) => 8 }") == "8: "
+    assert body("let v: Vec<u64> = [1, 2]\nif (try v.set(9, 1)) is .Ok(_) { 1 } else { 0 }") == "0: "
+}
+
+test "retain and a long sort answer as Blood's own" {
+    assert body("let v: Vec<u64> = [3, 1, 2]\nv.retain({ x => x > 1 })\nui.text(\"$$v\")\n0") == "0: [3, 2]"
+    // Over 256 items the original takes another way. The app gets more steps here than it would have.
+    for n in [257u64, 300] {
+        let rows = [(i * 7919 % 13, i) for i in 0..n]
+        rows.sort_by({ a, b => a.0.cmp(b.0) })
+        let app = "fn app(state: u64, event: u64) -> u64 {\nlet rows = [(i * 7919 % 13, i) for i in 0..$n]\nrows.sort_by({ a, b => a.0.cmp(b.0) })\nfor i in 0..200 { ui.number(rows[i].1) }\nfor i in $n - 50..$n { ui.number(rows[i].1) }\n0 }"
+        let a = answer_within(std.bytes.of_str(app), 0, 0, Limits { steps: 1000000 })
+        let want = [rows[i].1 for i in 0..200]
+        for i in n - 50..n { want.push(rows[i].1) }
+        let got = [x.value for x in a.nodes]
+        assert got == want
+        // One pair of equal items in the other order is not the same answer.
+        got.swap(0, 1)
+        assert got != want
+    }
+}
+
+test "what the library keeps to itself is told as such" {
+    let v = "let v: Vec<u64> = [1]\n"
+    assert body("${v}v.items.len()") == "4! 1 3:1 rejected dot_call: no method `.len` on `buf<u64>`"
+    assert body("${v}v.items.push(2)\n0") == "4! 1 3:1 rejected dot_call: no method `.push` on `buf<u64>`"
+    assert body("${v}v.drop_range(0, 1)\n0") == "4! 1 3:1 rejected dot_call: no method `.drop_range` on `std.Vec<u64>`"
+    assert body("${v}std.buf.len(v.items)") == "4! 1 1:1 std.buf.len is private to the standard library."
+    assert body("${v}std.Vec.drop_range(mut v, 0, 1)\n0") == "4! 1 1:1 std.Vec.drop_range is private to the standard library."
+    // The public way beside it.
+    assert body("${v}v.push(2)\nv.len()") == "2: "
+}

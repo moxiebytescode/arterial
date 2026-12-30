@@ -1,0 +1,157 @@
+/// What a member's own app draws, as native nodes. An app chooses its groups, its texts and the numbers of its buttons,
+/// and has no template here. `plan` says how wide everything is and where a row goes on below itself. The surface's own
+/// rows never do that, and a row of buttons in a narrow window must.
+namespace arterial.native.apps
+
+/// Between two things in a group, and between two lines of a row.
+pub const GAP: f32 = arterial.native.look.TOOLS
+/// On both sides of a button's label.
+pub const SIDE: f32 = arterial.native.look.TOOLS
+/// Widths are sums of fractions. Without this a row that just fits could break.
+priv const HAIR: f32 = 0.01
+
+/// One step of drawing a frame. `Open` and `Close` pair up. `Leaf` is a node that holds nothing.
+@derive(Copy, Eq, Show)
+pub enum Step { Open(Group), Close, Leaf { node: u64, width: f32 } }
+
+/// `key` tells it from the others in the same group. The things in a `level` row stand in the middle of its height, and
+/// a `filling` column is as high as its row, with its own thing in the middle.
+@derive(Copy, Eq, Show)
+pub struct Group { row: bool, key: u64, width: f32, level: bool = false, filling: bool = false }
+
+/// The nodes that stand directly in the group whose first node is `from`.
+priv fn members(nodes: Vec<arterial.web.GuestNode>, from: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let depth: u64 = 0
+    for i in from..nodes.len() {
+        if nodes[i] is .End { if depth == 0 { break }; depth -= 1; continue }
+        if depth == 0 { out.push(i) }
+        if nodes[i] is .Col | .Row { depth += 1 }
+    }
+    out
+}
+
+priv fn longest(type: arterial.native.look.Type, label: str) -> f32 {
+    let wide: f32 = 0.0
+    for line in arterial.native.look.untabbed(label).split("\n") { wide = std.num.max(wide, type.width(line)) }
+    wide
+}
+
+/// How wide node `i` is if nothing holds it back.
+priv fn natural(nodes: Vec<arterial.web.GuestNode>, i: u64) -> f32 {
+    match nodes[i] {
+        .Heading(label) => longest(.Heading, label)
+        .Text(label) => longest(.Body, label)
+        .Number(n) => longest(.Number, "$n")
+        .Button { label, .. } => longest(.Body, label) + 2.0 * SIDE
+        .End => 0.0
+        .Col => {
+            let wide: f32 = 0.0
+            for m in members(nodes, i + 1) { wide = std.num.max(wide, natural(nodes, m)) }
+            wide
+        }
+        .Row => {
+            let wide: f32 = 0.0
+            for m in members(nodes, i + 1) { wide += natural(nodes, m) + GAP }
+            std.num.max(wide - GAP, 0.0)
+        }
+    }
+}
+
+/// Things of these widths in lines of at most `width`: for each line, the first and the one after its last.
+pub fn lines_of(widths: Vec<f32>, gap: f32, width: f32) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let (from, used) = (0u64, 0.0f32)
+    for i in 0..widths.len() {
+        if i > from && used + gap + widths[i] > width + HAIR { out.push((from, i)); from = i; used = widths[i] }
+        else { used += widths[i] + if i > from { gap } else { 0.0 } }
+    }
+    if from < widths.len() { out.push((from, widths.len())) }
+    out
+}
+
+/// The steps that draw a frame in a column of this width.
+pub fn plan(nodes: Vec<arterial.web.GuestNode>, width: f32) -> Vec<Step> {
+    let out: Vec<Step> = []
+    for i in members(nodes, 0) { place(nodes, i, width, mut out) }
+    out
+}
+
+priv fn place(nodes: Vec<arterial.web.GuestNode>, i: u64, room: f32, mut out: Vec<Step>) {
+    let width = std.num.min(natural(nodes, i), room)
+    match nodes[i] {
+        .Col => {
+            out.push(.Open(Group { row: false, key: i, width }))
+            for m in members(nodes, i + 1) { place(nodes, m, width, mut out) }
+            out.push(.Close)
+        }
+        .Row => {
+            let inside = members(nodes, i + 1)
+            // A column that holds the lines.
+            out.push(.Open(Group { row: false, key: i, width }))
+            for (from, to) in lines_of([std.num.min(natural(nodes, m), width) for m in inside], GAP, width) {
+                // Columns stand at the top of a row, and everything else in the middle.
+                let tall = inside[from..to].any({ m => nodes[m] is .Col })
+                out.push(.Open(Group { row: true, key: from, width, level: !tall }))
+                for m in inside[from..to] {
+                    let middle = tall && !(nodes[m] is .Col)
+                    if middle { out.push(.Open(Group { row: false, key: m, width: std.num.min(natural(nodes, m), width), filling: true })) }
+                    place(nodes, m, width, mut out)
+                    if middle { out.push(.Close) }
+                }
+                out.push(.Close)
+            }
+            out.push(.Close)
+        }
+        .End => {}
+        _ => out.push(.Leaf { node: i, width })
+    }
+}
+
+pub fn draw<Msg>(nodes: Vec<arterial.web.GuestNode>, width: f32, mut v: ui.View<Msg>, press: fn(u64) -> Msg) {
+    let steps = plan(nodes, width)
+    let at: u64 = 0
+    // The outermost level is a column.
+    let all = v.open_col("frame", ui.Box { w: .Fixed(width), gap: GAP })
+    while at < steps.len() { at = perform(nodes, steps, at, mut v, press) }
+    v.end(move all)
+}
+
+/// Draws the step at `at` with all that is in it, and says which one comes next.
+priv fn perform<Msg>(nodes: Vec<arterial.web.GuestNode>, steps: Vec<Step>, at: u64, mut v: ui.View<Msg>, press: fn(u64) -> Msg) -> u64 {
+    match steps[at] {
+        .Close => at + 1
+        .Leaf { node, width } => { leaf(nodes, node, width, mut v, press); at + 1 }
+        .Open(g) => {
+            let box = ui.Box { w: .Fixed(g.width), gap: GAP, align: if g.level { .Center } else { .Start } }
+            if g.filling { box.h = .Fill; box.justify = .Center }
+            let next = at + 1
+            let group = if g.row { v.open_row_ix(g.key, box) } else { v.open_col_ix(g.key, box) }
+            while !(steps[next] is .Close) { next = perform(nodes, steps, next, mut v, press) }
+            v.end(move group)
+            next + 1
+        }
+    }
+}
+
+/// Which one of the buttons with this number it is, counted from the first.
+priv fn twin(nodes: Vec<arterial.web.GuestNode>, i: u64, event: u64) -> u64 {
+    let n: u64 = 0
+    for other in nodes[..i] { if other is .Button { event: e, .. } && e == event { n += 1 } }
+    n
+}
+
+/// Named after what it does and not after its place.
+priv fn button_key(nodes: Vec<arterial.web.GuestNode>, i: u64, event: u64) -> str { "press-$event-${twin(nodes, i, event)}" }
+
+priv fn leaf<Msg>(nodes: Vec<arterial.web.GuestNode>, i: u64, width: f32, mut v: ui.View<Msg>, press: fn(u64) -> Msg) {
+    match nodes[i] {
+        .Heading(label) => arterial.native.look.heading(mut v, "node-$i", label, .Heading, .Ink, width + HAIR)
+        .Text(label) => arterial.native.look.para(mut v, "node-$i", label, .Body, .Ink, width + HAIR)
+        .Number(n) => arterial.native.look.para(mut v, "node-$i", "$n", .Number, .Ink, width + HAIR)
+        .Button { label, event } => {
+            arterial.native.look.button(mut v, button_key(nodes, i, event), label, arterial.native.look.Press { wrap: true, width: width + HAIR }, press(event))
+        }
+        _ => {}
+    }
+}

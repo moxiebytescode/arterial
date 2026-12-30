@@ -1,0 +1,175 @@
+/// Fills made of strokes, held against another rule for what is inside: how often the outline goes round a point.
+namespace arterial.native.look
+
+struct Board { name: Icon, size: f32, shape: Option<Vec<ui.canvas.Pt>> = .None, careless: bool = false }
+priv fn board_draw(b: Board, mut v: ui.View<Note>) {
+    match b.shape {
+        .None => icon(mut v, "icon", b.name, b.size, .Ink)
+        .Some(shape) => v.canvas_static("icon", ui.Size { w: b.size, h: b.size }) { mut c =>
+            let p = Pen { scale: b.size / 64.0, ink: Paint.Ink.color() }
+            if b.careless { careless_fill(mut c, p, shape) } else { p.fill(mut c, shape, p.ink) }
+        }
+    }
+}
+struct Shot { scene: ui.Scene<Note>, shell: ui.Window }
+fn shot(b: Board) -> Shot {
+    let s = Shot { scene: ui.Scene.open<Note>(16, 200.0, 200.0), shell: ui.Window.headless(.Dark) }
+    let _ = s.scene.step_with(b, mut s.shell, ui.OutlineText {}, board_draw)
+    s
+}
+
+/// From the first edge of a row to the last, over any gap between.
+priv fn careless_fill(mut c: ui.canvas.Ctx, p: Pen, shape: Vec<ui.canvas.Pt>) {
+    for n in 0..64 {
+        let y = n.to_f32() + 0.5
+        let at = spans(shape, y)
+        if at.len() > 1 { p.line(mut c, ui.canvas.Pt.new(at[0], y), ui.canvas.Pt.new(at[at.len() - 1], y), ui.canvas.StrokeStyle { width: 1.4, ink: p.ink }) }
+    }
+}
+
+/// Whether some stroke covers `q`, given in points.
+priv fn Shot.covers(s: Shot, q: ui.canvas.Pt) -> bool {
+    for k in s.shell.core.fb.strokes {
+        let (from, to) = (std.simd.f32x4.to_array(k.ctrl), std.simd.f32x4.to_array(k.end_w))
+        let (dx, dy) = (to[0] - from[0], to[1] - from[1])
+        let long = dx * dx + dy * dy
+        if long == 0.0 { continue }
+        let t = ((q.x - from[0]) * dx + (q.y - from[1]) * dy) / long
+        if t < 0.0 || t > 1.0 { continue }
+        if ui.canvas.Pt.dist(q, ui.canvas.Pt.new(from[0] + t * dx, from[1] + t * dy)) <= to[2] { return true }
+    }
+    false
+}
+
+/// Goes once round `shape` as seen from `q`, adding up the angle.
+priv fn inside(shape: Vec<ui.canvas.Pt>, q: ui.canvas.Pt) -> bool {
+    let total: f32 = 0.0
+    for i in 0..shape.len() {
+        let (a, b) = (shape[i], shape[(i + 1) % shape.len()])
+        let (ax, ay, bx, by) = (a.x - q.x, a.y - q.y, b.x - q.x, b.y - q.y)
+        total += std.f32.atan2(ax * by - ay * bx, ax * bx + ay * by)
+    }
+    std.f32.abs(total) > 3.0
+}
+priv fn near_edge(shape: Vec<ui.canvas.Pt>, q: ui.canvas.Pt, reach: f32) -> bool {
+    for i in 0..shape.len() {
+        let (a, b) = (shape[i], shape[(i + 1) % shape.len()])
+        let (dx, dy) = (b.x - a.x, b.y - a.y)
+        let long = dx * dx + dy * dy
+        let t = if long == 0.0 { 0.0 } else { ui.clamp01(((q.x - a.x) * dx + (q.y - a.y) * dy) / long) }
+        if ui.canvas.Pt.dist(q, ui.canvas.Pt.new(a.x + t * dx, a.y + t * dy)) < reach { return true }
+    }
+    false
+}
+
+/// How many points of the grid are painted wrongly.
+priv fn wrong(shape: Vec<ui.canvas.Pt>, size: f32, careless: bool) -> u64 {
+    let s = shot(Board { name: .Home, size, shape: .Some(shape.clone()), careless })
+    let k = size / 64.0
+    let bad: u64 = 0
+    for i in 0..32 {
+        for j in 0..32 {
+            let q = ui.canvas.Pt.new(i.to_f32() * 2.0 + 0.9, j.to_f32() * 2.0 + 0.9)
+            if near_edge(shape, q, 1.0 + 1.0 / k) { continue }
+            if s.covers(ui.canvas.Pt.new(q.x * k, q.y * k)) != inside(shape, q) { bad += 1 }
+        }
+    }
+    bad
+}
+
+test "every filled shape covers its inside and nothing else" {
+    let shapes: u64 = 0
+    for name in Icon.all() {
+        for m in name.marks() {
+            if m is .Fill(d, _) {
+                for t in traces(d) { shapes += 1; assert wrong(t.points, 64.0, false) == 0; assert wrong(t.points, 24.0, false) == 0 }
+            }
+        }
+    }
+    assert shapes > 30
+    // A question mark has rows with a gap.
+    let .Fill(d, _) = Icon.Question.marks()[0] else { assert false; return }
+    assert wrong(traces(d)[0].points, 64.0, true) > 10
+}
+
+/// The value of an attribute in `tag`, or else in the one around it.
+priv fn attr(tag: str, around: str, name: str) -> str {
+    for t in [tag.clone(), around.clone()] {
+        let parts = " $t".split(" $name=\"")
+        if parts.len() > 1 { return parts[1].split("\"")[0].clone() }
+    }
+    ""
+}
+/// A path for the shapes that have a tag of their own, in the form that `icons.blood` writes them.
+priv fn outline(tag: str) -> str fails { std.Malformed, std.Overflow } {
+    if attr(tag, "", "d") != "" { return attr(tag, "", "d") }
+    if tag.starts_with("circle") {
+        let (x, y, r) = (std.num.parse_u64(attr(tag, "", "cx"))?, std.num.parse_u64(attr(tag, "", "cy"))?, std.num.parse_u64(attr(tag, "", "r"))?)
+        return "M${x - r} ${y}a$r $r 0 1 1 ${2 * r} 0a$r $r 0 1 1 -${2 * r} 0Z"
+    }
+    let (x, y, w, r) = (std.num.parse_u64(attr(tag, "", "x"))?, std.num.parse_u64(attr(tag, "", "y"))?, std.num.parse_u64(attr(tag, "", "width"))?, std.num.parse_u64(attr(tag, "", "rx"))?)
+    let side = w - 2 * r
+    "M${x + r} ${y}h${side}a$r $r 0 0 1 $r ${r}v${side}a$r $r 0 0 1 -$r ${r}h-${side}a$r $r 0 0 1 -$r -${r}v-${side}a$r $r 0 0 1 $r -${r}Z"
+}
+priv fn tint(ink: str) -> Tint { match ink { "#e0213f" => .Red, "#f1eee8" => .Paper, "#0e0c0e" => .Black, "#8b8687" => .Gray, _ => .Ink } }
+
+/// What a symbol of the page is made of.
+priv fn page_marks(symbol: str) -> Vec<Mark> fails { std.Malformed, std.Overflow } {
+    let out: Vec<Mark> = []
+    let tags = symbol.split("<")
+    for tag in tags {
+        if !(tag.starts_with("path") || tag.starts_with("circle") || tag.starts_with("rect")) { continue }
+        let d = outline(tag)?
+        match attr(tag, tags[0], "fill") {
+            "none" => {}
+            "url(#tone)" => out.push(.Tone(d.clone()))
+            "url(#hatch)" => out.push(.Hatch(d.clone()))
+            ink => out.push(.Fill(d.clone(), tint(ink)))
+        }
+        let ink = attr(tag, tags[0], "stroke")
+        if ink == "" { continue }
+        let width = std.num.parse_f32(attr(tag, tags[0], "stroke-width"))?
+        out.push(if attr(tag, "", "stroke-dasharray") == "" { .Line(d, tint(ink), width) } else { .Zip(d, tint(ink), width) })
+    }
+    out
+}
+
+/// The icons that are not drawn as `page` draws them.
+priv fn redrawn(page: str) -> Vec<Icon> fails { std.Malformed, std.Overflow } {
+    let out: Vec<Icon> = []
+    let symbols = page.split("<symbol ")
+    for name in Icon.all() {
+        // The page has these four as characters.
+        if name is .Play | .Pause | .Inward | .Outward { continue }
+        let id = "$name".replace("Icon.", "").lower()
+        let same = false
+        for s in symbols {
+            if attr(s, "", "id").replace("icon-", "").replace("-", "").lower() == id { same = page_marks(s.split("</symbol>")[0])? == name.marks() }
+        }
+        if !same { out.push(name) }
+    }
+    out
+}
+
+test "every icon is drawn as the page draws it" {
+    provide { std.sys.SystemFs } {
+        let page = std.sys.Fs.read_text("web/host/index.html")?
+        assert redrawn(page)?.is_empty()
+        // A smaller cross, another ink, another width and a shape that is gone.
+        assert redrawn(page.replace("m14 14 36 36m0-36L14 50", "m14 14 9 9m0-9L14 23"))? == [Icon.Close]
+        assert redrawn(page.replace("stroke=\"#e0213f\" stroke-width=\"7\"", "stroke=\"#8b8687\" stroke-width=\"7\""))? == [Icon.TorOff]
+        assert redrawn(page.replace("stroke-width=\"10\"", "stroke-width=\"9\""))? == [Icon.More]
+        assert redrawn(page.replace("<circle cx=\"27\" cy=\"27\" r=\"19\"/>", ""))? == [Icon.Search]
+    }
+}
+
+test "every drawing fits into one canvas at every size in use" {
+    for name in Icon.all() {
+        for size in [16.0f32, 24.0, 32.0, 33.0, 40.0, 64.0, 72.0, 88.0] {
+            let s = shot(Board { name, size })
+            let n = s.shell.core.fb.strokes.len()
+            assert n > 0 && n < ui.canvas.CTX_STROKES && s.shell.core.fb.tris.is_empty()
+            assert s.scene.a11y_count() == 0
+        }
+    }
+}

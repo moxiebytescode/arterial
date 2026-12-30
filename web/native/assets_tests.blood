@@ -1,0 +1,99 @@
+namespace arterial.native
+
+/// Two generations. Commit and reversal share a turn, so no job or
+/// connection can begin between them. A running job owns its generation.
+@derive(Copy, Eq, Hash, Show)
+priv struct AssetPage {
+    live: bool = false, staged: bool = false, style: bool = false, provider: bool = false
+    evaluator: bool = false, tor: bool = false, positioned: bool = true
+    worker: Option<bool> = .None, started: Option<bool> = .None
+    connection: Option<bool> = .None, wanted: bool = false, retry: bool = false
+    pending: bool = false, submitted: bool = false
+}
+
+@derive(Copy)
+priv struct AssetRules { partial: bool, overwrites_host: bool = false, stale: bool = false, forget: bool = false }
+
+impl verify.Named<str> for AssetRules { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<AssetPage, str> for AssetRules {
+    fn init(_m: Self, mut out: Vec<AssetPage>) { out.push(AssetPage {}) }
+    fn actions(_m: Self, s: AssetPage, mut out: Vec<str>) {
+        if s.staged { out.push("commit"); out.push("reverse") }
+        else { out.push("prepare"); out.push("incompatible") }
+        if !s.wanted { out.push("open") } else {
+            out.push("close")
+            if s.retry { out.push("reconnect") }
+            else { out.push("lost"); if s.pending { out.push("ack") } }
+        }
+        if !s.pending { out.push("submit") }
+        if s.worker.is_none() { out.push("start") } else { out.push("finish") }
+    }
+    fn step(m: Self, s: AssetPage, a: str) -> Option<AssetPage> {
+        let n = s
+        match a {
+            "prepare" => n.staged = true
+            "commit" => {
+                n.staged = false
+                n.live = !s.live
+                if m.overwrites_host { n.positioned = false } else { n.style = n.live }
+                n.provider = n.live
+                n.evaluator = n.live
+                n.tor = n.live
+                if s.wanted && !m.stale {
+                    n.connection = .None
+                    n.retry = true
+                    if m.forget { n.pending = false }
+                }
+            }
+            "reverse" => { n.staged = false; if m.partial { n.provider = !s.live } }
+            "open" | "reconnect" => { n.wanted = true; n.connection = .Some(s.tor); n.retry = false }
+            "lost" => { n.connection = .None; n.retry = true }
+            "close" => { n.wanted = false; n.connection = .None; n.retry = false }
+            "submit" => { n.submitted = true; n.pending = true }
+            "ack" => { n.submitted = false; n.pending = false }
+            "start" => { n.started = .Some(s.live); n.worker = .Some(s.evaluator) }
+            "finish" => { n.started = .None; n.worker = .None }
+            _ => {}
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: AssetPage, mut broken: Vec<verify.FailureId>) {
+        if !s.positioned {
+            broken.push(verify.FailureId.invariant("host controls lost positioning", .Custom("host")))
+        } else if s.style != s.live || s.provider != s.live || s.evaluator != s.live || s.tor != s.live {
+            broken.push(verify.FailureId.invariant("mixed assets", .Custom("partial")))
+        }
+        if s.wanted != (s.retry || s.connection.is_some()) ||
+            (s.connection.is_some() && (s.retry || s.connection != .Some(s.live))) {
+            broken.push(verify.FailureId.invariant("obsolete route", .Custom("route")))
+        }
+        if s.pending != s.submitted {
+            broken.push(verify.FailureId.invariant("lost pending delivery", .Custom("delivery")))
+        }
+        if s.worker != s.started {
+            broken.push(verify.FailureId.invariant("interrupted work", .Custom("worker")))
+        }
+    }
+}
+
+test "desktop assets change together and in-flight work keeps its generation" {
+    for partial in [false, true] {
+        let spec = verify.spec<AssetRules, AssetPage, str>(AssetRules { partial })
+        let proof = spec.try_explore(.{ name: "asset cutover" }).verdict
+        if partial {
+            verify.breaks("rollback forgets the provider", proof, .{ kind: .Some(.Custom("partial")) }).assert_caught()
+        } else { proof.assert_proved() }
+    }
+    let wrong = verify.spec<AssetRules, AssetPage, str>(AssetRules { partial: false, overwrites_host: true })
+    let proof = wrong.try_explore(.{ name: "wrong stylesheet" }).verdict
+    verify.breaks("activation overwrites host styles", proof, .{ kind: .Some(.Custom("host")) }).assert_caught()
+}
+
+test "desktop assets retire obsolete routes without discarding pending delivery" {
+    let stale = verify.spec<AssetRules, AssetPage, str>(AssetRules { partial: false, stale: true })
+    let route = stale.try_explore(.{ name: "stale Tor" }).verdict
+    verify.breaks("leave the old client running", route, .{ kind: .Some(.Custom("route")) }).assert_caught()
+    let forget = verify.spec<AssetRules, AssetPage, str>(AssetRules { partial: false, forget: true })
+    let delivery = forget.try_explore(.{ name: "forget delivery" }).verdict
+    verify.breaks("drop on reconnect", delivery, .{ kind: .Some(.Custom("delivery")) }).assert_caught()
+}

@@ -2,68 +2,57 @@
 
 # Arterial
 
+**A desktop for small communities, in one HTML file.** Chat in rooms, share files, run polls and write [Blood apps](docs/blood-apps.md). Each unlocked tab helps deliver messages. When nobody else is online, messages wait.
+
+[Try it locally](#try-it-in-two-tabs) · [Invite a friend](docs/baseline.md#one-html-file-and-browser-mailboxes) · [How it works](#how-it-works) · [Check for updates](docs/updates.md#check-for-updates)
+
 > [!WARNING]
-> **This is not for you.** Arterial is an experiment, made for fun. Do not use it with real data.
->
-> The end-to-end encryption and the Tor client are new, nobody has audited them, and they promise no security or anonymity. Use throwaway identities, unique test passphrases and made-up messages, and keep these builds off the public internet.
+> **Experimental.** The encryption and Tor client are unaudited. Assume no security or anonymity. Use throwaway identities, unique test passwords and made-up data. Keep private invites and profile backups out of public channels.
 
-Arterial is an experimental browser workspace. Chat and Directory share a desktop with Files and Settings. Rooms can hold polls. The heartbeat in the system bar shows the connection and opens Pulse. The core, UI, mailboxes and Tor client are written in [Blood](https://github.com/anomalyco/blood). Browser bindings supply storage, WebCrypto, rendering and network I/O.
+## Try it in two tabs
 
-## Open the single file
+The default build works offline and includes Standard communities. It has no update feed or Tor configuration.
 
-Run `./web/bundle`, then open `build/arterial.html` in desktop Chrome. This build embeds a Blood Wasm provider linked with pinned C implementations of ML-KEM and ML-DSA. The first build fetches their sources from GitHub. No Arterial server or browser-native post-quantum API is required. Open **Help** for the desktop guide. The question mark in each app opens its guide.
-
-On a private HTTPS hostname or localhost, compatible browsers offer **Use a passkey or security key** when creating or joining. The browser and provider must support WebAuthn PRF. Hardware security keys work as well as passkeys, and a profile can have a backup key. Keep your local profile data and your keys. Direct HTML files use passwords. Existing profiles keep their original unlock method.
-
-Start alone, then invite up to seven guests. The name labels a new member. Copy the private invite and send it to that person yourself. Chat opens in **#general**. Use **+ New** for community or private rooms, or select a name for a direct message. Earlier two-person communities keep their existing messages. Create a new community to try rooms. Every open tab helps deliver messages. **Add a community** in the member menu puts several in one profile. The [baseline guide](docs/baseline.md) covers the exact steps, trust boundaries, private onion build and model checks.
-
-## What you need to build it
-
-Use Linux with Clang 16 or newer, wasm-ld and curl. On Ubuntu install `clang lld curl`. `./web/bundle` calls `./setup`, which downloads the pinned Blood 0.0.24 compiler and verifies its SHA-256. The tests also need Chrome, gocryptfs and working FUSE 3 (`gocryptfs fuse3` on Ubuntu).
-
-The browser needs a secure context for the vault. Open the file directly, or serve it on localhost or over HTTPS.
-
-## Run the tests
-
-New protocols and subsystems must include [model verification](CONTRIBUTING.md#model-verification-is-required).
+On Linux, install Node.js 20 or newer, Clang 16 or newer, `wasm-ld` (from LLD), Git with sparse checkout, curl, tar, gzip and GNU coreutils. The first build downloads the pinned [Blood](https://github.com/anomalyco/blood) compiler, its source and dependencies, including ML-KEM and ML-DSA.
 
 ```sh
-CHROME=/path/to/chrome ./check
+./web/bundle
 ```
 
-This runs the type checker, the linter, all Blood tests and the desktop tests in separate Chrome profiles. The desktop tests stop the sender and a mailbox, recover the message from another mailbox, compare the file bytes, and check that a wrong password or a damaged profile stays closed. They also check three rules that only the page can break: an answer waits until its data is saved, a changed post-quantum signature gets no answer, and a held packet leaves with the current community revision.
+1. Open `build/arterial.html` in desktop Chrome or Firefox. Choose **Create**, enter community and display names, then set a password of at least 12 characters. Select **Create community**.
+2. In **Chat** or **Directory**, choose **+ Invite** and create a private invite for a second test member. Copy the code. The inviter keeps the guest’s keys and can act as that guest.
+3. Leave the first tab unlocked. Open the same file in another tab in the same browser profile. Choose **Join**, paste the code and set a different password. Try sending a message in **#general**.
 
-Run `./web/check tor` for a Tor community on a private test network. [Tor communities](docs/baseline.md#tor-communities) explains how to include Tor in the desktop.
+You can invite up to seven guests. Open **Help** for a tour or the heartbeat for delivery status. See the [community guide](docs/baseline.md) for saved invites, device pairing and backup mailboxes.
 
-[docs/testing.md](docs/testing.md) says what ran and what is not covered.
+## How it works
 
-## Layout
+The [native desktop](web/native/README.md) runs Blood compiled to WebAssembly. Blood owns the windows, layout and input. A JavaScript adapter connects it to the browser.
 
-| Path | Contents |
+| Layer | What it does |
 | --- | --- |
-| `core/` | Identity, wire format, transport policy, sealing, and the client. It reaches its host only through the services in `core/port.blood`. |
-| `mailbox/` | What a mailbox decides: membership, directory, and mailboxes |
-| `web/` | The interface in Blood, the Wasm exports, and one small JavaScript host |
-| `view/` | How a conversation looks, as releases that an open page can [replace](docs/updates.md) |
-| `replay/` | An independent model of delivery, replayed against the real core and mailbox |
-| `tor/` | An experimental Tor client that runs in the tab, and its private test network. |
-| `e2e/` | The Chrome tests |
+| **Desktop** | Blood draws through `ui.web`. The browser uses WebGPU when it passes a rendering check and falls back to Canvas 2D. |
+| **[Profile](docs/baseline.md#local-storage)** | The browser stores encrypted keys, messages and mailbox state. Reopen the same location in the same browser profile to unlock. |
+| **[Delivery](docs/protocol.md)** | Each tab keeps a mailbox. The signed community record determines how members connect. |
+| **[Apps](docs/blood-apps.md)** | A worker runs Blood code in an [evaluator](runtime/ABI.md) with no Wasm imports. The desktop checks the returned controls and labels before drawing them. |
+| **[Updates](docs/updates.md)** | Separate signing keys authorize conversation views and desktop releases. Compatible changes preserve the open session and drafts. |
 
-Four Blood modules decide how messages travel between tabs. Each has its own model, and the page carries out what they say.
+### Connecting with friends
 
-| Module | What it promises | Decides | Page code | Model |
-| --- | --- | --- | --- | --- |
-| Delivery | Every request gets one result, and the page never learns who helped | `mailbox/delivery.blood` | `web/static/portal.js` | `replay/helpers_tests.blood` |
-| Community link | The signed community record picks one way, Tor or this computer, and packets use no other. A request with no way out is held until the route is next reported, for at most a minute. Then it leaves or is reported as not sent | `web/link.blood` | `web/static/link.js` | `web/link_tests.blood` |
-| Members' tabs | Two tabs that are both online keep exactly one connection. Only members of the community get in, and none of them can use up a tab's memory | `web/peers.blood` | `web/static/peers.js` | `web/peers_tests.blood` and [others](docs/tor-hosting.md) |
-| Tor carrier | Bytes arrive complete and in order, or the connection ends. One attempt runs at a time | `web/reconnect.blood` | `web/static/carrier.js`, `web/static/tor.js` | `web/reconnect_tests.blood` |
+**Standard** connects tabs in one browser profile through BroadcastChannel. Devices connect directly over WebRTC and can see each other’s IP addresses. A configured build can use [Tor for the introduction](docs/introductions.md) before connecting directly.
 
-The core in `core/client.blood` keeps each message until it is delivered and asks again after a failure. The link itself never resends.
+**[Tor communities](docs/baseline.md#tor-communities)** use the [in-tab Tor client](docs/tor.md) for delivery throughout the session. They require a build with a Tor network configuration. If the connection drops, messages wait.
 
-[docs/protocol.md](docs/protocol.md) explains how an invite binds to membership, how a sender gets the recipient's key, and what the node can see. [docs/decisions.md](docs/decisions.md) lists the open decisions. [docs/tor.md](docs/tor.md) covers the Tor client and its limits. [docs/updates.md](docs/updates.md) covers updates without a reload.
+Share the app address and a **private invite** separately. Opening the app alone doesn’t grant membership. For a second device of your own, use **Connections → Link a device**.
 
-The desktop embeds subsets of [OpenMono](web/fonts/OpenMono-OFL.txt), the Blood project's typeface, under the SIL Open Font License 1.1.
+## Contributing
+
+`./web/bundle native` writes the same desktop to `build/native.html`. `./web/bundle legacy` builds the HTML fixture for compatibility tests only.
+
+Run `./check` for type checking, lint, Blood tests and browser checks. Install Node.js, Chrome, gocryptfs and FUSE 3 first. Set `CHROME` if the browser is outside `PATH`. Run `./web/check tor` for the private Tor network tests. See the [testing guide](docs/testing.md) for coverage and gaps.
+
+Follow the [model verification requirement](CONTRIBUTING.md#model-verification-is-required) for new protocols, subsystems and behavior changes. Include an independent Blood model, implementation checks and a deliberately broken case, or cite existing coverage for changes to existing behavior.
 
 ## License
 
-[MIT](LICENSE). [Third-party notices](THIRD-PARTY-NOTICES.md) covers copied code.
+[MIT](LICENSE) · [Third-party notices](THIRD-PARTY-NOTICES.md) · [OpenMono subsets under the SIL Open Font License 1.1](web/fonts/OpenMono-OFL.txt)

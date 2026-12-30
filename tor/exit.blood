@@ -1,0 +1,51 @@
+namespace tor
+
+/// Only these destinations may leave the Tor network. The exit resolves
+/// the name. The caller authenticates the HTTPS peer inside the stream.
+@derive(Copy, Eq)
+enum GithubSite { Api, Raw, Pages }
+
+fn GithubSite.address(site: GithubSite) -> str {
+    match site {
+        .Api => "api.github.com:443\0"
+        .Raw => "raw.githubusercontent.com:443\0"
+        .Pages => "moxiebytescode.github.io:443\0"
+    }
+}
+
+/// One fresh circuit per request. Zero means that no stream was started.
+pub fn Client.connect_github(mut c: Client, host: str, now_ms: u64) -> u64 {
+    let site: GithubSite = match host {
+        "api.github.com" => .Api
+        "raw.githubusercontent.com" => .Raw
+        "moxiebytescode.github.io" => .Pages
+        _ => return 0
+    }
+    if !c.is_ready() || c.adrift || c.paired_ms.is_some() ||
+        (c.service.is_empty() && c.conns.any({ x => x.pass.is_some() })) || (try c.check_time(now_ms)).is_err() { return 0 }
+    let entry = c.relays.find({ r => r.ed == c.config.entry }) ?? return 0
+    let target = c.pick([entry], .Exit) ?? return 0
+    let id = c.next_conn
+    let goal = Goal.Github(id, site)
+    let path = c.route(target, goal) ?? return 0
+    c.next_conn += 1
+    c.open_circuit(goal, path)
+    id
+}
+
+/// IPv4 policy summary in the authenticated microdescriptor. An absent,
+/// duplicated or malformed summary grants no access, even for a reject list.
+fn permits_https(line: str) -> bool {
+    let words = line.split(" ")
+    if words.len() != 3 || words[0] != "p" || !(words[1] == "accept" || words[1] == "reject") { return false }
+    let includes = false
+    for range in words[2].split(",") {
+        let ends = range.split("-")
+        if ends.len() > 2 { return false }
+        let first = parsed(ends[0]) ?? return false
+        let last = parsed(ends[ends.len() - 1]) ?? return false
+        if first == 0 || last > 65535 || first > last { return false }
+        if first <= 443 && 443 <= last { includes = true }
+    }
+    includes == (words[1] == "accept")
+}
