@@ -1,0 +1,262 @@
+/// `Trip` says what a person can do while the browser asks for a passkey, and whose answer may count. It says nothing of how
+/// the gate or Unlock keys tell the answers apart. Each step is replayed on both as drawn, with `Errands` between them and a
+/// browser that ignores being told to give up.
+namespace arterial.native
+
+@derive(Copy, Eq, Hash, Show)
+priv enum TripAt { Idle, First, Second, Leaving, Saving, Open }
+/// What stands beside the button.
+@derive(Copy, Eq, Hash, Show)
+priv enum TripSaid { Nothing, Refused, Left, LeftKey }
+/// `exit`: a Cancel can be pressed. `old`: the browser may still answer a request that was left. `told`: it knows that nobody
+/// waits for that one. `stray`: such an answer saved or opened something. `kept`: what was entered is there.
+@derive(Copy, Eq, Hash, Show)
+priv struct Trip { at: TripAt, slow: bool, exit: bool, said: TripSaid, old: bool, told: bool, stray: bool, kept: bool }
+@derive(Copy, Eq, Show)
+priv enum TripAct { Press, Second, Slow, Accept, Refuse, Fail, Done, Cancel, LateSecond, LateSlow, LateYes, LateNo }
+priv const TRIP_ACTS: [TripAct; 12] = [.Press, .Second, .Slow, .Accept, .Refuse, .Fail, .Done, .Cancel, .LateSecond, .LateSlow, .LateYes, .LateNo]
+
+@derive(Copy, Eq, Show)
+priv enum TripFault { None, NoExit, TakesLate, WaitsForBrowser }
+/// `makes`: a new passkey is made, which can need a second request. `presses`: the person does press Cancel at some point.
+@derive(Copy)
+priv struct TripRule { makes: bool, fault: TripFault = .None, presses: bool = true }
+
+impl verify.Named<TripAct> for TripRule { fn action_name(_m: Self, a: TripAct) -> str { "$a" } }
+impl verify.Model<Trip, TripAct> for TripRule {
+    fn init(_m: Self, mut out: Vec<Trip>) { out.push(Trip { at: .Idle, slow: false, exit: false, said: .Nothing, old: false, told: false, stray: false, kept: true }) }
+    fn actions(m: Self, s: Trip, mut out: Vec<TripAct>) {
+        let asks = s.at is .First | .Second
+        // Cancel can still be on its way when the page changes.
+        out.push(.Cancel)
+        if s.at is .Idle { out.push(.Press) }
+        if s.at is .First && m.makes { out.push(.Second) }
+        if asks { for a in [TripAct.Slow, .Accept, .Refuse] { out.push(a) } }
+        if s.at is .Saving { out.push(.Fail); out.push(.Done) }
+        if s.old { for a in [TripAct.LateSecond, .LateSlow, .LateYes, .LateNo] { out.push(a) } }
+    }
+    fn step(m: Self, s: Trip, a: TripAct) -> Option<Trip> {
+        let n = s
+        match a {
+            .Press => { n.at = .First; n.said = .Nothing }
+            .Second => { n.at = .Second; n.slow = false }
+            .Slow => n.slow = true
+            .Accept => n.at = .Saving
+            .Refuse | .Fail => { n.at = .Idle; n.said = .Refused }
+            .Done => n.at = .Open
+            .Cancel => if s.at is .First | .Second { n.at = if m.fault is .WaitsForBrowser { .Leaving } else { .Idle }; n.said = if m.makes { .LeftKey } else { .Left }; n.old = true; n.told = true }
+            .LateSecond | .LateSlow => {}
+            .LateYes | .LateNo => {
+                n.old = false
+                if s.at is .Leaving { n.at = .Idle }
+                if a is .LateYes && m.fault is .TakesLate { n.at = .Saving; n.stray = true }
+            }
+        }
+        if !(n.at is .First | .Second) { n.slow = false }
+        n.exit = n.at is .First | .Second && !(m.fault is .NoExit)
+        .Some(n)
+    }
+    fn check(_m: Self, s: Trip, mut broken: Vec<verify.FailureId>) {
+        if s.at is .First | .Second && !s.exit { broken.push(verify.FailureId.invariant("leave", .Custom("a wait without a way out"))) }
+        if s.at is .Saving && s.exit { broken.push(verify.FailureId.invariant("leave", .Custom("Cancel while something is saved"))) }
+        if s.at is .Leaving { broken.push(verify.FailureId.invariant("leave", .Custom("Cancel waits for the browser"))) }
+        if s.stray { broken.push(verify.FailureId.invariant("leave", .Custom("an answer to an attempt that was left"))) }
+        if s.old && !s.told { broken.push(verify.FailureId.invariant("leave", .Custom("the browser was not told"))) }
+    }
+}
+@derive(Copy)
+priv enum TripGoal { Asked, Over }
+/// Nothing is promised of the browser. Only the person's Cancel ends a wait for certain.
+impl verify.Temporal<Trip, TripAct, TripGoal, u8> for TripRule {
+    fn law(_m: Self, a: TripAct) -> Option<u8> { if a is .Cancel { .Some(0) } else { .None } }
+    fn law_bit(_m: Self, law: u8) -> u8 { law }
+    fn properties(m: Self, mut props: Vec<verify.Property<TripGoal>>, mut fair: Vec<verify.Fairness<u8>>) {
+        props.push(.LeadsTo { trigger: .Asked, response: .Over })
+        if m.presses { fair.push(.Weak { law: 0 }) }
+    }
+    fn holds(_m: Self, p: TripGoal, s: Trip) -> bool { (p is .Asked) == (s.at is .First | .Second | .Leaving) }
+}
+priv fn trips(rule: TripRule) -> verify.Spec<TripRule, Trip, TripAct, verify.Exact<TripRule, Trip>> { verify.spec<TripRule, Trip, TripAct>(rule) }
+
+test "only the current attempt saves or opens, and every wait for a passkey can be left at once" {
+    for makes in [true, false] {
+        let spec = trips(TripRule { makes })
+        let space = spec.explore(.{ name: "passkey", deadlock: false })
+        spec.try_liveness(space, .{ name: "passkey" }).assert_proved()
+        // Without the person nothing is promised: the browser may stay silent for ever.
+        let alone = trips(TripRule { makes, presses: false })
+        verify.breaks("nobody presses Cancel", alone.try_liveness(alone.explore(.{ name: "passkey", deadlock: false }), .{ name: "passkey" }), .{ kind: .Some(.Liveness) }).assert_caught()
+        for (fault, why) in [(TripFault.NoExit, "a wait without a way out"), (.TakesLate, "an answer to an attempt that was left"), (.WaitsForBrowser, "Cancel waits for the browser")] {
+            verify.breaks("$fault", trips(TripRule { makes, fault }).try_explore(.{ name: "passkey", deadlock: false }).verdict, .{ kind: .Some(.Custom(why.clone())) }).assert_caught()
+        }
+    }
+}
+
+/// The five places that ask, and the passkey of another device, which makes none.
+@derive(Copy, Eq, Show)
+priv enum KeyWay { Create, Join, Device, SameKey, Unlock, Backup }
+priv fn KeyWay.makes(w: KeyWay) -> bool { !(w is .SameKey | .Unlock) }
+/// Mistakes in the page: no button, an old answer that counts as a new one, a Cancel that waits for the browser, one that
+/// empties the form, one that forgets to tell the browser, and a second request or the words after ten seconds that nobody can read.
+@derive(Copy, Eq, Show)
+priv enum KeySlip { None, NoButton, TakesLate, WaitsForBrowser, Empties, KeepsQuiet, SilentSecond, SilentSlow }
+
+/// `now` and `old` are the attempts as `Errands` and the dialog count them.
+priv struct WaitCheck { way: KeyWay, slip: KeySlip, stand: Stand, room: DialogRoom, errands: Errands, session: u64, now: (u64, u32), old: Option<(u64, u32)>, leaving: bool, told: bool, seen: str }
+
+priv fn wait_check(way: KeyWay, slip: KeySlip) -> WaitCheck {
+    WaitCheck { way, slip, stand: Stand.new(500.0), room: dialog_room(false), errands: Errands.new(), session: 0, now: (0, 0), old: .None, leaving: false, told: false, seen: "" }
+}
+/// Hands out the orders as `Canvas` does.
+priv fn WaitCheck.serve(mut t: WaitCheck) {
+    while t.stand.gate.take_order() is .Some(ask) {
+        let instead = ask is .Instead(_)
+        match ask {
+            .Drop => t.errands.drop_all(t.session, .Gate)
+            .Also(o) | .Instead(o) => {
+                let ticket = t.errands.send(t.session, .Gate, instead)
+                if o is .Enter(_) { t.now = (ticket, 0) }
+                if o is .GiveUp { t.told = true }
+            }
+        }
+    }
+    for ask in t.room.at.d.decisions() {
+        let .Also(o) = ask else { continue }
+        let ticket = t.errands.send(t.session, .Dialog, false)
+        if o.act == "key-add" { t.now = (ticket, o.run) }
+        if o.act == "key-leave" { t.told = true }
+    }
+}
+priv fn WaitCheck.hear(mut t: WaitCheck, who: (u64, u32), last: bool, what: str) {
+    // The slip does not look at whose answer it is.
+    let who = if t.slip is .TakesLate { t.now } else { who }
+    if t.errands.answer(who.0, last).is_none() { return }
+    if t.way is .Backup {
+        t.room.tell(DialogNews { what: match what { "again" => "key-again", "slow" => "key-slow", "yes" => "key-saving", "done" => "keys", _ => "refused" }, run: who.1, slot: 2, text: "No key was used." })
+    } else {
+        t.stand.gate.tell(match what { "again" => .Key(.Again), "slow" => .Key(.Slow), "yes" => .Step("Setting up your encrypted profile…"), "done" => .Opened { tor: false }, _ => .Failed("No key was used.") })
+    }
+    t.serve()
+}
+priv fn WaitCheck.words(mut t: WaitCheck) -> str {
+    if t.way is .Backup { t.room.draw(); return t.room.words() }
+    let all = ""
+    for (_, name) in t.stand.named() { all.push(name); all.push(" ") }
+    all
+}
+priv fn WaitCheck.cancel(mut t: WaitCheck) {
+    let asks = if t.way is .Backup { t.room.at.d.keys.wait.is_some() } else { t.stand.gate.cover is .Key { .. } }
+    if asks { t.old = .Some(t.now); t.told = false }
+    if t.way is .Backup { t.room.act("key-leave") } else { t.stand.gate.update(.LeaveKey) }
+    if asks && t.slip is .Empties { t.stand.gate.community.set(""); t.stand.gate.invite = .None; t.room.at.d.page = .Closed }
+    if asks && t.slip is .KeepsQuiet { let _ = t.stand.orders(); let _ = t.room.at.d.decisions() }
+    t.serve()
+}
+
+impl verify.Sut<Trip, TripAct> for WaitCheck {
+    fn reset(mut t: Self) {
+        t.errands = Errands.new()
+        t.session = t.errands.begin()
+        t.now = (0, 0)
+        t.old = .None
+        t.leaving = false
+        t.told = false
+        if t.way is .Backup {
+            t.room = dialog_room(false)
+            t.room.act("keys")
+            t.serve()
+            t.seen = t.words()
+            return
+        }
+        t.stand = Stand.ready(500.0, GateFacts { can_use_keys: true })
+        t.stand.gate.community.set("The Lab")
+        t.stand.gate.name.set("Ada")
+        if t.way is .Join | .Device | .SameKey {
+            t.stand.gate.tell(.Pasted("arterial-rooms-1.abc"))
+            t.stand.gate.tell(.Invited(GateInvite { community: "The Lab", name: "Ada", device: !(t.way is .Join) }))
+        }
+        if t.way is .Unlock { t.stand.gate.update(.Mode(.Unlock)) }
+        if !(t.way is .SameKey) { t.stand.gate.update(.Method) }
+        t.serve()
+        t.seen = t.words()
+    }
+    fn apply(mut t: Self, a: TripAct) fails { verify.Refused } {
+        let now = t.now
+        match a {
+            .Press => if t.way is .Backup { t.room.press("keys", "add"); t.serve() } else {
+                let go = match t.way { .Create => "Create community", .Join => "Join community", .Device => "Save profile and open", .SameKey => "Use an existing passkey", _ => "Unlock with your key" }
+                if !t.stand.press(go) { fail verify.Refused {} }
+                t.serve()
+            }
+            .Second => t.hear(now, false, "again")
+            .Slow => t.hear(now, false, "slow")
+            .Accept => t.hear(now, false, "yes")
+            .Refuse | .Fail => t.hear(now, true, "no")
+            .Done => t.hear(now, true, "done")
+            .Cancel => if t.slip is .WaitsForBrowser { t.leaving = true; if t.old.is_none() { t.old = .Some(t.now) } } else { t.cancel() }
+            _ => {
+                let .Some(old) = t.old else { fail verify.Refused {} }
+                if t.leaving { t.leaving = false; t.cancel() }
+                match a {
+                    .LateSecond => t.hear(old, false, "again")
+                    .LateSlow => t.hear(old, false, "slow")
+                    .LateNo => { t.hear(old, true, "no"); t.old = .None }
+                    _ => { t.hear(old, false, "yes"); t.hear(old, true, "done"); t.old = .None }
+                }
+            }
+        }
+        t.seen = t.words()
+    }
+    fn observe(t: Self) -> Trip {
+        let seen = t.seen
+        let k = t.room.at.d.keys
+        let g = t.stand.gate
+        let (asks, saves, open) = if t.way is .Backup { (k.wait.is_some(), k.busy && k.wait.is_none(), t.room.at.d.place.keys == 2) } else { (g.cover is .Key { .. }, g.cover is .Waiting { .. }, g.cover is .Open) }
+        // The other device's form has a Cancel of its own.
+        let exit = asks && seen.contains("Cancel") && !(t.slip is .NoButton)
+        let again = seen.contains("Confirm with your passkey once more") && !(t.slip is .SilentSecond)
+        let idle = !asks && !saves && !open
+        let kept = match t.way {
+            .Create => g.community.value == "The Lab" && g.name.value == "Ada" && g.key
+            .Join | .Device | .SameKey => g.invite is .Some(i) && i.community == "The Lab"
+            .Unlock => g.mode is .Unlock && g.key
+            .Backup => t.room.at.d.page is .Keys
+        }
+        Trip {
+            at: if open { .Open } else if saves { .Saving } else if !asks { .Idle } else if again { .Second } else { .First }
+            slow: seen.contains("Look for your browser’s prompt") && !(t.slip is .SilentSlow), exit, kept: kept || !idle
+            said: if seen.contains("can try again") { if seen.contains("may already have been saved") { .LeftKey } else { .Left } } else if seen.contains("No key was used.") { .Refused } else { .Nothing }
+            old: t.old.is_some(), told: t.told, stray: false
+        }
+    }
+}
+
+priv fn replay(way: KeyWay, slip: KeySlip) -> verify.Proof<TripAct> needs { std.test.Asserts } {
+    let spec = trips(TripRule { makes: way.makes() })
+    let space = spec.explore(.{ name: "passkey", deadlock: false })
+    let t = wait_check(way, slip)
+    spec.try_conform(space, mut t, .{ name: "passkey" })
+}
+
+test "the gate and Unlock keys let a person leave a request for a passkey, and hear no answer to it afterwards" {
+    for way in [KeyWay.Create, .Join, .Device, .SameKey, .Unlock, .Backup] { replay(way, .None).assert_proved() }
+}
+
+test "the replay notices a wait without Cancel, a late answer, and a Cancel that waits, empties, keeps quiet or says nothing" {
+    for way in [KeyWay.Create, .Backup] {
+        for slip in [KeySlip.NoButton, .TakesLate, .WaitsForBrowser, .Empties, .KeepsQuiet, .SilentSecond, .SilentSlow] {
+            verify.breaks("$slip", replay(way, slip), .{ kind: .Some(.ConformDrift) }).assert_caught()
+        }
+    }
+}
+
+test "a link that comes while the browser asks waits for the person to leave" {
+    let t = Stand.ready(500.0, GateFacts { can_use_keys: true })
+    t.gate.community.set("The Lab")
+    t.gate.name.set("Ada")
+    t.gate.update(.Method)
+    assert t.press("Create community")
+    t.gate.tell(.Pasted("arterial-rooms-1.abc"))
+    assert t.gate.mode is .Create && t.press("Cancel")
+    assert t.gate.mode is .Join && t.gate.ticket.value() == "arterial-rooms-1.abc" && t.reads("You can try again.")
+}

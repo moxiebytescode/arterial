@@ -156,10 +156,61 @@ test("whoever left gets no profile, and one that is open elsewhere is refused", 
   a.left = true;
   await rest();
   assert.ok(!g.log.includes("openStore"));
+  // The page can also stop while it waits for the lock.
+  const late = errand(), k = page({navigator:{locks:{request:(_name,_how,f) => { late.left = true; return f({}); }}}});
+  k.nativeOrders.gate(enter({key:"Use",fresh:false}),late);
+  await rest();
+  assert.ok(!k.log.includes("openStore"));
   const h = page({navigator:{locks:{request:(_name,_how,f) => f(null)}}}), b = errand();
   h.nativeOrders.gate(enter({}),b);
   await rest();
   assert.match(b.said.at(-1).Failed[0],/another tab/);
+});
+// Every request stays open until the test answers it.
+function asking() {
+  const asked = [];
+  const g = page({askKey:(make,_backup,_exclude,{signal,tell}) => new Promise((ok,no) => asked.push({make,signal,tell,ok:() => ok({id:new Uint8Array(1)}),no}))});
+  return Object.assign(g,{asked});
+}
+test("a request for a passkey says how far it is, and is taken back in the press", () => {
+  const g = asking(), a = errand(), b = errand();
+  g.nativeOrders.gate("GiveUp",errand());
+  g.nativeOrders.gate(enter({key:"Make"}),a);
+  assert.ok(g.asked[0].make);
+  g.asked[0].tell("Again");
+  g.asked[0].tell("Slow");
+  assert.deepEqual(plain(a.said),[{Key:{0:"Again"}},{Key:{0:"Slow"}}]);
+  g.nativeOrders.gate("GiveUp",b);
+  assert.ok(g.asked[0].signal.aborted);
+  assert.deepEqual(b.said,[undefined]);
+});
+test("a yes or no to somebody who left opens no store and takes no lock, also beside the next attempt", async () => {
+  for (const late of ["ok","no"]) {
+    const g = asking(), a = errand(), b = errand(), locks = [];
+    g.navigator.locks.request = (name,_how,f) => { locks.push(name); return f({}); };
+    g.nativeOrders.gate(enter({key:"Make"}),a);
+    a.left = true;
+    g.nativeOrders.gate("GiveUp",errand());
+    g.nativeOrders.gate(enter({key:"Make"}),b);
+    assert.ok(!g.asked[1].signal.aborted);
+    const before = g.log.length;
+    g.asked[0][late](Error("No."));
+    await rest();
+    assert.deepEqual([g.log.length,locks,b.said],[before,[],[]]);
+    g.asked[1].ok();
+    await rest();
+    assert.equal(g.log.filter(x => x === "openStore").length,1);
+  }
+});
+test("somebody who leaves while the page looks for the profile takes no lock from the next attempt", async () => {
+  let ready;
+  const locks = [], g = page({openDatabase:() => new Promise(done => { ready = done; }),navigator:{locks:{request:async name => { locks.push(name); }}}}), a = errand();
+  g.nativeOrders.gate(enter({key:"Make"}),a);
+  await rest();
+  a.left = true;
+  ready();
+  await rest();
+  assert.deepEqual(locks,[]);
 });
 test("a camera that is allowed too late goes off again", async () => {
   let allow, off = 0;

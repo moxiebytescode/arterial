@@ -126,7 +126,7 @@ Each row is one part of `web/check` on the HTML page. The Blood models and the c
 | --- | --- | --- |
 | `tabs` | `page` (create), `page-directory` (invite by code, join, unlock again after a reload), `gate_canvas` `password` and `camera` | Two tabs that want one profile, the choice among several profiles, a moving QR code read from the picture |
 | `keyless` | `gate_canvas` `startup`, for a page that cannot start | A page that stops later, and an expired session |
-| `passkeys` | `gate_canvas` `key`, and `entrance-check`, which opens a profile with a passkey. Chrome only, with a virtual key | A backup key added and used from **Unlock keys**. `entrance-check` only opens that dialog |
+| `passkeys` | `gate_canvas` `key`, and `entrance-check`, which opens a profile with a passkey. Chrome only, with a virtual key. `gate_canvas` `leave-…` cancels each request and tries again, with made-up answers | A backup key used to unlock, or removed, in **Unlock keys** |
 | `rooms` | `page-chat` (a refused room), `page-text`, `page-enter`, `page-follow`, `page-side` | A room that is really made, private rooms and their members, offers, polls and votes, links, catch-up, the history in Pulse |
 | `admins` | `page-directory`: listing, making and undoing an admin, thinking again | An admin who invites, removal and what the removed person sees, an admin in three tabs |
 | `drafts` | `page-updates` keeps a draft in each of two rooms over an update | Drafts over a reload, and across communities |

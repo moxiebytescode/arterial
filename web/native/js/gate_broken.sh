@@ -29,9 +29,15 @@ fault "an address without its seal" "if (over() || !call(\"app_guest_cover\"" "i
 fault "the Tor client goes with the talk" "        tor.kept = true;" ""
 fault "a Tor client that nobody ends" "      tor.client.end();" ""
 fault "a guest who leaves without hanging up" "if (line) tor.client.close(line);" ""
-fault "a key prompt after the press" "asked = entry.key === \"No\" ? null : askKey(make);" "asked = entry.key === \"No\" ? null : Promise.resolve().then(() => askKey(make));"
+fault "a key prompt after the press" "asked = entry.key === \"No\" ? null : askKey(make," "asked = entry.key === \"No\" ? null : ((...all) => Promise.resolve().then(() => askKey(...all)))(make,"
 fault "a profile for whoever left" "        if (answer.over()) return;
         try {" "        try {"
+fault "a browser that is not told to give up" "keyRequest?.abort();" ""
+fault "a yes to somebody who left" "      if (answer.over()) return;
+      await openDatabase();" "      await openDatabase();"
+fault "somebody who left takes the lock of the next attempt" "      if (answer.over()) return;
+      await navigator.locks" "      await navigator.locks"
+fault "nobody hears how far the request is" "tell:step => answer.more({Key:{0:step}})" "tell() {}"
 fault "an invite that stays in the address" "    history.replaceState(null,\"\",location.href.split(\"#\")[0]);" ""
 fault "an invite that is taken only once the gate asks" "  invite = takeInvite();" "  addEventListener(\"late\",() => { invite = takeInvite(); });"
 fault "an invite that is given twice" "    invite = \"\";" ""

@@ -27,7 +27,7 @@ function page(core = {}, more = {}) {
     savedKeys: async () => utf8.encode(JSON.stringify([{slot:"p",keys:["AQ=="]},{slot:"q",keys:null}])), rememberedKeys: () => ["Ag=="],
     rememberKey: (id, on) => log.push("remember " + id.toBase64() + " " + on),
     changeKeys: async (open, ids, held) => { log.push(["change",ids,held.map(key => key.id.toBase64())]); },
-    askKey: async (create, backup, exclude) => { log.push(["ask",create,backup,exclude.map(id => id.toBase64())]); return {id:Uint8Array.of(9),material:"new"}; },
+    askKey: async (create, backup, exclude, _wait) => { log.push(["ask",create,backup,exclude.map(id => id.toBase64())]); return {id:Uint8Array.of(9),material:"new"}; },
     ...more
   });
   // In the page this is one script, so the panel's own `devices` can be replaced there.
@@ -140,7 +140,9 @@ test("a second key excludes every known one, and removing it keeps the one in us
   const p = page({app_change_keys: (_saved, _slot, open, id, add) => { asked.push([id[0],add]); p.put(24,JSON.stringify(add ? [open.toBase64(),id.toBase64()] : [open.toBase64()])); return true; }},
     {vault:{id:"peer-pk1/a",used,material:"m",record:{keys:[{id:other},{id:used}]}}});
   const native = p.nativeDialogPage(home());
-  assert.equal(await native.addKey(),2);
+  const steps = [];
+  assert.equal(await native.addKey(new AbortController().signal,step => steps.push(step)),2);
+  assert.deepEqual(steps,["Saving"]);
   assert.deepEqual(plain(p.log.filter(Array.isArray)),[["ask",true,true,["Ag==","AQ==","BQ=="]],["change",["BQ==","CQ=="],["BQ==","CQ=="]]]);
   assert.equal(await native.removeKey(),1);
   assert.deepEqual(asked,[[9,1],[6,0]]);
@@ -150,9 +152,22 @@ test("a second key excludes every known one, and removing it keeps the one in us
 test("a key that Blood refuses changes nothing, and without a second key there is nothing to remove", async () => {
   const used = Uint8Array.of(5);
   const p = page({app_change_keys: () => (p.put(31,"Full."),false)},{vault:{id:"peer-pk1/a",used,material:"m",record:{}}});
-  await assert.rejects(p.nativeDialogPage(home()).addKey(),{message:"Full."});
+  await assert.rejects(p.nativeDialogPage(home()).addKey(new AbortController().signal,() => {}),{message:"Full."});
   await assert.rejects(p.nativeDialogPage(home()).removeKey(),{message:"There is no other key to remove."});
   assert.ok(!p.log.some(line => line[0] === "change" || /^remember/.test(line)));
+});
+
+test("whoever left adds no key, and a request hears of it", async () => {
+  const wait = new AbortController(), used = Uint8Array.of(5);
+  let given, answer;
+  const p = page({},{vault:{id:"peer-pk1/a",used,material:"m",record:{}},askKey: (_create,_backup,_exclude,more) => { given = more; return new Promise(done => { answer = done; }); }});
+  const adding = p.nativeDialogPage(home()).addKey(wait.signal,() => {});
+  await rest();
+  assert.equal(given.signal,wait.signal);
+  wait.abort();
+  answer({id:Uint8Array.of(9),material:"new"});
+  await assert.rejects(adding);
+  assert.ok(!p.log.some(line => line === "app_change_keys" || line[0] === "change" || /^remember/.test(line)));
 });
 
 test("listings stay with their community", () => {

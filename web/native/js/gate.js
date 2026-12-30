@@ -215,12 +215,17 @@
     return matches;
   }
 
+  // Takes back the request for a passkey that is under way.
+  let keyRequest;
   // Nothing may come before `askKey`: it needs the press that led here.
   async function enter(entry,answer) {
-    const make = entry.key === "Make", asked = entry.key === "No" ? null : askKey(make);
+    keyRequest = new AbortController();
+    const make = entry.key === "Make", asked = entry.key === "No" ? null : askKey(make,false,[],{signal:keyRequest.signal,tell:step => answer.more({Key:{0:step}})});
     const fail = words => answer({Failed:{0:words}});
     try {
       const credential = await asked;
+      // The browser may say yes to somebody who left, and to an attempt before this one.
+      if (answer.over()) return;
       await openDatabase();
       let id = entry.id;
       if (credential) {
@@ -231,7 +236,9 @@
       } else if (entry.fresh) id = "peer-v3/" + crypto.randomUUID();
       else if (!id) return answer({Found:{0:await matching(entry.password)}});
       if (!navigator.locks) return fail("Use a local file, localhost or HTTPS.");
+      // From here on nobody can leave. Whoever did so before must not hold the lock of the next attempt.
       answer.more({Step:{0:entry.fresh ? "Setting up your encrypted profile…" : "Opening your encrypted profile…"}});
+      if (answer.over()) return;
       await navigator.locks.request("arterial-peer/" + id,{ifAvailable:true},async lock => {
         if (!lock) return fail("This profile is already open in another tab.");
         // Whoever left meanwhile gets no profile.
@@ -348,6 +355,7 @@
     Meet: meet,
     Agree(answer) { talk?.agree(); answer(); },
     Enter: enter,
+    GiveUp(answer) { keyRequest?.abort(); answer(); },
     Scan: scan,
     async Copy({text:value,id},answer) {
       let done = true;
