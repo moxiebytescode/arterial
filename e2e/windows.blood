@@ -2,7 +2,7 @@
 /// This checks that the page measures right and passes on what the hand does. Copies that do not must be caught.
 namespace arterial.e2e.windows
 
-pub fn run(browser: str, page: str, dir: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
+pub fn run(browser: str, page: str, dir: str, share: arterial.e2e.share.Share) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
     fails { arterial.e2e.Problem, std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir)?
     let queue = "let durable = Promise.resolve();"
@@ -12,13 +12,18 @@ pub fn run(browser: str, page: str, dir: str) needs { std.sys.Clock, std.sys.Std
     source = arterial.e2e.rules.swap(source, "console.error(error);\n  stop(", "console.error(String(error),error?.stack);\n  stop(")?
     let b = arterial.e2e.Browser.start(browser, "$dir/profile", "Windows")?
     defer b.quit()
-    let lost = walk(mut b, source, dir, "whole")?
-    if lost != "" { fail arterial.e2e.Problem { what: "windows: $lost" } }
+    let cases = share.cases()
+    if cases.mine() {
+        let lost = walk(mut b, source, dir, "whole")?
+        if lost != "" { fail arterial.e2e.Problem { what: "windows: $lost" } }
+    }
     // A place counts as saved once the write has ended, however long the disk takes.
     let write = "durable = durable.then(async () => transaction(open.id"
     let slow = "durable = durable.then(() => new Promise(r => setTimeout(r,150))).then(async () => transaction(open.id"
-    let late = walk(mut b, arterial.e2e.rules.swap(source, write, slow)?, dir, "slow")?
-    if late != "" { fail arterial.e2e.Problem { what: "windows, on a slow disk: $late" } }
+    if cases.mine() {
+        let late = walk(mut b, arterial.e2e.rules.swap(source, write, slow)?, dir, "slow")?
+        if late != "" { fail arterial.e2e.Problem { what: "windows, on a slow disk: $late" } }
+    }
     let paint = "function paint(pane, html) {"
     for (name, old, new, step) in [
         ("level", paint.clone(), "$paint html = html.replaceAll('min(80px,12%)','min(40px,6%)').replaceAll('min(112px,8%)','min(56px,4%)');", "three windows stand on three steps")
@@ -41,14 +46,25 @@ pub fn run(browser: str, page: str, dir: str) needs { std.sys.Clock, std.sys.Std
         ("hoarder", "act(action, arg);\n  if (action === \"files-edit\"", "act(action, arg === \"close\" ? \"minimize\" : arg);\n  if (action === \"files-edit\"", "Close empties Files")
         ("single", "act(\"window\",\"resize \" + app);", "{}", "a double press maximizes")
     ] {
+        if !cases.mine() { continue }
         let got = walk(mut b, arterial.e2e.rules.swap(source, old, new)?, dir, name)?
         if got != step { fail arterial.e2e.Problem { what: "the copy $name should fail at “$step” and got “$got”" } }
     }
     if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "a page reported an error: ${b.errors[0]}" } }
-    cut_off(browser, source, "$dir/cut")?
-    half_saved(browser, source, "$dir/half")?
-    reopen(browser, source, "$dir/reopen")?
-    std.sys.Stdio.eprintln("ok   windows move, size, stack, minimize, close and come back from a phone and a reload")
+    // Small windows on a page of their own, in pieces that do not need each other.
+    for piece in 0..COMPACT {
+        if !cases.mine() { continue }
+        std.sys.Fs.write("$dir/compact.html", std.bytes.of_str(source))?
+        b.visit("about:blank")?
+        b.resize(1280, 800)?
+        enter(mut b, "file://$dir/compact.html", "compact $piece", true)?
+        compact_windows(mut b, piece)?
+    }
+    if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "a page with small windows reported an error: ${b.errors[0]}" } }
+    for piece in 0..CUTS { if cases.mine() { cut_off(browser, source, "$dir/cut-$piece", piece)? } }
+    if cases.mine() { half_saved(browser, source, "$dir/half")? }
+    if cases.mine() { reopen(browser, source, "$dir/reopen")? }
+    std.sys.Stdio.eprintln("ok   ${cases.done()?} cases: windows move, size, stack, minimize, close and come back from a phone and a reload")
 }
 
 /// Short names for the page's side of each question.
@@ -221,7 +237,6 @@ fn walk(mut b: arterial.e2e.Browser, source: str, dir: str, name: str) -> str
     if torn != "" { return torn }
     b.click("#titlebar [data-arg=close]")?
     b.click("#nav-Files")?
-    if name == "whole" { compact_windows(mut b)? }
     ""
 }
 

@@ -1,0 +1,66 @@
+/// The rule knows no share: whoever cuts a scenario into any number of them, each case and each step runs once.
+namespace arterial.e2e.share
+
+priv const LONGEST: u64 = 40
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Asked { of: u64, k: u64 }
+@derive(Copy, Eq, Hash, Show)
+priv struct Runs { asked: Option<Asked> = .None, cases: u64 = 0, steps: u64 = 0 }
+@derive(Copy)
+priv struct Once {}
+impl verify.Named<Asked> for Once { fn action_name(_m: Self, a: Asked) -> str { "$a" } }
+impl verify.Model<Runs, Asked> for Once {
+    fn init(_m: Self, mut out: Vec<Runs>) { out.push(Runs {}) }
+    fn actions(_m: Self, s: Runs, mut out: Vec<Asked>) {
+        if s.asked.is_some() { return }
+        for of in 1..MOST + 1 { for k in 0..LONGEST { out.push(Asked { of, k }) } }
+    }
+    fn step(_m: Self, s: Runs, a: Asked) -> Option<Runs> { if s.asked.is_some() { .None } else { .Some(Runs { asked: .Some(a), cases: 1, steps: 1 }) } }
+}
+
+@derive(Copy, Eq)
+priv enum Fault { None, LostShare, Overlap }
+/// Runs every share of a cut, as the jobs do.
+priv struct Jobs { fault: Fault, seen: Runs = Runs {} }
+impl verify.Sut<Runs, Asked> for Jobs {
+    fn reset(mut j: Self) { j.seen = Runs {} }
+    fn apply(mut j: Self, a: Asked) fails { verify.Refused } {
+        j.seen = Runs { asked: .Some(a) }
+        for at in 0..a.of {
+            if j.fault is .LostShare && a.of > 1 && at + 1 == a.of { continue }
+            let name = if a.of == 1 { "windows" } else { "windows.${at + 1}of${a.of}" }
+            let (scenario, share) = (try parse(name)).ok() ?? fail verify.Refused {}
+            if scenario != "windows" { fail verify.Refused {} }
+            let cases = share.cases()
+            for k in 0..LONGEST { if cases.mine() && k == a.k { j.seen.cases += 1 } }
+            let (from, to) = share.stretch(LONGEST)
+            let end = if j.fault is .Overlap && at + 1 < a.of { to + 1 } else { to }
+            if a.k >= from && a.k < end { j.seen.steps += 1 }
+        }
+    }
+    fn observe(j: Self) -> Runs { j.seen }
+}
+
+test "every case and every step belongs to exactly one share" {
+    let spec = verify.spec<Once, Runs, Asked>(Once {})
+    let space = spec.explore(.{ name: "shares", deadlock: false })
+    assert space.generated_edges() == MOST * LONGEST
+    let j = Jobs { fault: .None }
+    spec.try_conform(space, mut j, .{ name: "shares" }).assert_proved()
+    for fault in [Fault.LostShare, .Overlap] {
+        j.fault = fault
+        verify.breaks("a share lost or a step taken twice", spec.try_conform(space, mut j, .{ name: "shares" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+test "a share that is none is refused, and so is one without a case" {
+    assert (try parse("page-files")).ok() == .Some(("page-files", WHOLE))
+    assert (try parse("page-files.2of3")).ok() == .Some(("page-files", Share { at: 1, of: 3 }))
+    for bad in ["", ".1of2", "windows.", "windows.0of2", "windows.3of2", "windows.1of1", "windows.01of2", "windows.1of17", "windows.1of2.1of2", "windows.1"] { assert (try parse(bad)).ok().is_none() }
+    let few = Share { at: 2, of: 3 }.cases()
+    for _ in 0..2 { assert !few.mine() }
+    assert (try few.done()).ok().is_none()
+    assert few.mine()
+    assert (try few.done()).ok() == .Some(1)
+}

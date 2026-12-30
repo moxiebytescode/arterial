@@ -1,62 +1,124 @@
-/// Each browser must execute every scenario once. Only Chrome can simulate a security key, or the focus and
-/// the input method that `canvaskeys` needs.
+/// `.github/browser-plan` says which job of CI runs what, and `./check` runs the same list. Each browser must take every
+/// case of every scenario exactly once, however the scenarios are cut into shares and dealt to the jobs. Only Chrome can
+/// simulate a security key, or the focus and the input method that a few parts of the canvas page need.
 namespace arterial.e2e
 
-priv const SCENARIOS: [str; 36] = ["focus", "windows", "keyless", "scripts", "rooms", "tabs", "direct", "devices", "signatures", "durability", "revision", "switching", "isolation", "alerts", "admins", "relay", "passkeys", "onion", "drafts", "updates", "apps", "programs", "faults", "guest", "introduction",
-    "canvas", "canvasdesk", "canvasframe", "canvaspeople", "canvasdialogs", "canvasapps", "canvasfaults", "canvaskeyboard", "canvasfiles", "canvasupdates", "canvaskeys"]
+/// What `arterial.e2e.baseline` runs in both browsers, and `passkeys` in Chrome.
+priv const SCENARIOS: [str; 25] = ["focus", "windows", "keyless", "scripts", "rooms", "tabs", "direct", "devices", "signatures", "durability", "revision", "switching", "isolation", "alerts", "admins", "relay", "passkeys", "onion", "drafts", "updates", "apps", "programs", "faults", "guest", "introduction"]
+priv const ENGINES: [str; 2] = ["Chrome", "Firefox"]
 
-@derive(Copy, Eq, Hash, Show)
-priv struct Scenario { firefox: bool, index: u64 }
-@derive(Copy, Eq, Hash, Show)
-priv struct Runs { asked: Option<Scenario> = .None, count: u64 = 0 }
-@derive(Copy)
-priv struct Suite {}
-impl verify.Named<Scenario> for Suite { fn action_name(_m: Self, a: Scenario) -> str { "$a" } }
-impl verify.Model<Runs, Scenario> for Suite {
-    fn init(_m: Self, mut out: Vec<Runs>) { out.push(Runs {}) }
-    fn actions(_m: Self, s: Runs, mut out: Vec<Scenario>) {
-        if s.asked.is_some() { return }
-        for firefox in [false, true] { for index in 0..SCENARIOS.len() { out.push(Scenario { firefox, index }) } }
-    }
-    fn step(_m: Self, s: Runs, a: Scenario) -> Option<Runs> {
-        if s.asked.is_some() { return .None }
-        .Some(Runs { asked: .Some(a), count: if a.firefox && (SCENARIOS[a.index] == "passkeys" || SCENARIOS[a.index] == "canvaskeys") { 0 } else { 1 } })
-    }
+/// Everything that there is to run, and by whom. It knows nothing of jobs and shares.
+priv fn inventory() -> Vec<(str, Vec<str>)> {
+    let shared: Vec<str> = SCENARIOS.to_vec()
+    for part in arterial.e2e.native_parts.every() { shared.push(part.clone()) }
+    let alone = arterial.e2e.native_parts.CHROME.to_vec()
+    alone.push("passkeys")
+    [("Chrome", shared.clone()), ("Firefox", shared.filter({ s => !alone.contains(s) }))]
 }
 
-priv struct Plan { text: str, seen: Runs = Runs {} }
-impl verify.Sut<Runs, Scenario> for Plan {
-    fn reset(mut p: Self) { p.seen = Runs {} }
-    fn apply(mut p: Self, a: Scenario) fails { verify.Refused } {
-        p.seen.asked = .Some(a)
-        for line in p.text.lines() {
-            let words = line.split(" ")
-            if words.len() < 2 || words[0] != "Chrome" && words[0] != "Firefox" { fail verify.Refused {} }
-            for i in 1..words.len() {
-                if !SCENARIOS.any({ name => name == words[i] }) { fail verify.Refused {} }
-                if (words[0] == "Firefox") == a.firefox && words[i] == SCENARIOS[a.index] { p.seen.count += 1 }
+/// Case number `k` of scenario `index` of an engine. Sixteen cases tell every share of up to sixteen from the others.
+@derive(Copy, Eq, Hash, Show)
+priv struct Case { engine: u64, index: u64, k: u64 }
+/// How often it runs, and into how many different numbers of shares its scenario is cut. Shares of a half and of a third
+/// would run some of a tour twice and some of it never.
+@derive(Copy, Eq, Hash, Show)
+priv struct Runs { asked: Option<Case> = .None, count: u64 = 0, cuts: u64 = 0 }
+@derive(Copy)
+priv struct Suite { sizes: (u64, u64) }
+impl verify.Named<Case> for Suite { fn action_name(_m: Self, a: Case) -> str { "$a" } }
+impl verify.Model<Runs, Case> for Suite {
+    fn init(_m: Self, mut out: Vec<Runs>) { out.push(Runs {}) }
+    fn actions(m: Self, s: Runs, mut out: Vec<Case>) {
+        if s.asked.is_some() { return }
+        for (engine, size) in [(0u64, m.sizes.0), (1, m.sizes.1)] {
+            for index in 0..size { for k in 0..arterial.e2e.share.MOST { out.push(Case { engine, index, k }) } }
+        }
+    }
+    fn step(_m: Self, s: Runs, a: Case) -> Option<Runs> {
+        if s.asked.is_some() { return .None }
+        .Some(Runs { asked: .Some(a), count: 1, cuts: 1 })
+    }
+}
+priv fn suite() -> Suite { let all = inventory(); Suite { sizes: (all[0].1.len(), all[1].1.len()) } }
+
+/// The jobs of the plan as `web/check` and the drivers read them.
+priv struct Plan { all: Vec<(str, Vec<str>)>, jobs: Vec<(u64, str, arterial.e2e.share.Share)>, sound: bool, seen: Runs = Runs {} }
+priv fn planned(text: str) -> Plan {
+    let all = inventory()
+    let jobs: Vec<(u64, str, arterial.e2e.share.Share)> = []
+    let sound = true
+    for line in text.lines() {
+        let words = line.split(" ")
+        let engine = 0u64
+        while engine < 2 && ENGINES[engine] != words[0] { engine += 1 }
+        if engine == 2 || words.len() < 2 { sound = false; continue }
+        for word in words[1..] {
+            match try arterial.e2e.share.parse(word) {
+                .Ok((name, share)) => if all[engine].1.contains(name) { jobs.push((engine, name.clone(), share)) } else { sound = false }
+                .Err(_) => sound = false
             }
         }
+    }
+    Plan { all, jobs, sound }
+}
+impl verify.Sut<Runs, Case> for Plan {
+    fn reset(mut p: Self) { p.seen = Runs {} }
+    fn apply(mut p: Self, a: Case) fails { verify.Refused } {
+        if !p.sound { fail verify.Refused {} }
+        let name = p.all[a.engine].1[a.index].clone()
+        p.seen.asked = .Some(a)
+        let cuts: Vec<u64> = []
+        for (engine, job, share) in p.jobs {
+            if engine != a.engine || job != name { continue }
+            if share.takes(a.k) { p.seen.count += 1 }
+            if !cuts.contains(share.of) { cuts.push(share.of) }
+        }
+        p.seen.cuts = cuts.len()
     }
     fn observe(p: Self) -> Runs { p.seen }
 }
 
-test "the browser jobs run the whole suite exactly once per supported browser" {
+test "the browser jobs take every case of the whole suite exactly once per supported browser" {
     let text = provide { std.sys.Host } { std.text.from_utf8_lossy(std.sys.Fs.read(".github/browser-plan")?) }
-    let spec = verify.spec<Suite, Runs, Scenario>(Suite {})
+    let m = suite()
+    let spec = verify.spec<Suite, Runs, Case>(m)
     let space = spec.explore(.{ name: "browser jobs", deadlock: false })
-    assert space.generated_edges() == 72
-    let p = Plan { text: text.clone() }
+    assert space.generated_edges() == (m.sizes.0 + m.sizes.1) * arterial.e2e.share.MOST
+    let p = planned(text)
+    assert p.sound
     spec.try_conform(space, mut p, .{ name: "browser jobs" }).assert_proved()
-    for fault in ["", " direct direct"] {
-        p.text = text.replace("Chrome signatures direct", "Chrome signatures$fault")
-        verify.breaks("lost or repeated direct check", spec.try_conform(space, mut p, .{ name: "browser jobs" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    // A scenario or a share that is lost, one that runs twice, a cut of another size and a name that nobody knows.
+    // A plan with a word that cannot be read is refused as a whole.
+    for (what, old, new, legible) in [
+        ("lost scenario", " direct", "", true)
+        ("repeated scenario", " direct", " direct direct", true)
+        ("lost share", " windows.2of8", "", true)
+        ("repeated share", " windows.2of8", " windows.2of8 windows.2of8", true)
+        ("another share twice", " windows.2of8", " windows.1of8", true)
+        ("shares of two sizes", " windows.2of8", " windows.2of16 windows.10of16", true)
+        ("unknown scenario", " direct", " direct direkt", false)
+        ("share out of range", " windows.2of8", " windows.9of8", false)
+    ] {
+        let broken = text.replace(old, new)
+        assert broken != text
+        let q = planned(broken)
+        verify.breaks(what, spec.try_conform(space, mut q, .{ name: "browser jobs" }), .{ kind: .Some(if legible { .ConformDrift } else { .ConformRefused }) }).assert_caught()
     }
+}
+
+test "only a scenario that deals its cases has shares in the plan" {
+    let text = provide { std.sys.Host } { std.text.from_utf8_lossy(std.sys.Fs.read(".github/browser-plan")?) }
+    let cut: Vec<str> = []
+    for (_, name, share) in planned(text).jobs { if share.of > 1 && !cut.contains(name) { cut.push(name.clone()) } }
+    assert !cut.is_empty()
+    let dealt = arterial.e2e.baseline.SHARED.to_vec()
+    for part in arterial.e2e.native.SHARED { dealt.push(part.clone()) }
+    for name in cut { assert dealt.contains(name) }
 }
 
 test "slicing an uneven inventory preserves every required scenario exactly once" {
     // Use real rows with spaces as the inventory. The oracle knows only coverage, not slice boundaries.
-    let spec = verify.spec<Suite, Runs, Scenario>(Suite {})
+    let spec = verify.spec<Suite, Runs, Case>(suite())
     let space = spec.explore(.{ name: "split inventory", deadlock: false })
     let joined = ""
     let missing = ""
@@ -70,8 +132,8 @@ test "slicing an uneven inventory preserves every required scenario exactly once
         joined = "$joined$rows"
         if group != "web" { missing = "$missing$rows" }
     }
-    let p = Plan { text: joined }
+    let p = planned(joined)
     spec.try_conform(space, mut p, .{ name: "all slices" }).assert_proved()
-    p.text = missing
-    verify.breaks("lost web slice", spec.try_conform(space, mut p, .{ name: "missing slice" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    let q = planned(missing)
+    verify.breaks("lost web slice", spec.try_conform(space, mut q, .{ name: "missing slice" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
 }

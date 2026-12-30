@@ -231,19 +231,27 @@
 
   // The picture that the browser took of the page, HTML and canvases together, as a person sees it.
   let picture, before;
-  async function look(png) {
-    before = picture;
+  async function developed(png) {
     const image = await createImageBitmap(new Blob([Uint8Array.from(atob(png), c => c.charCodeAt(0))]));
     const canvas = new OffscreenCanvas(image.width, image.height), ctx = canvas.getContext("2d", {willReadFrequently:true});
     ctx.drawImage(image, 0, 0);
-    picture = {ctx, scale:image.width / innerWidth, width:image.width, height:image.height};
+    return {ctx, scale:image.width / innerWidth, width:image.width, height:image.height};
+  }
+  async function look(png) {
+    before = picture;
+    picture = await developed(png);
     return true;
   }
+  // A page writes in a few colours, again and again.
+  const inks = new Map(), pot = new OffscreenCanvas(1, 1).getContext("2d", {willReadFrequently:true});
   const colour = ink => {
-    const ctx = new OffscreenCanvas(1, 1).getContext("2d");
-    ctx.fillStyle = ink;
-    ctx.fillRect(0, 0, 1, 1);
-    return [...ctx.getImageData(0, 0, 1, 1).data];
+    if (!inks.has(ink)) {
+      pot.clearRect(0, 0, 1, 1);
+      pot.fillStyle = ink;
+      pot.fillRect(0, 0, 1, 1);
+      inks.set(ink, [...pot.getImageData(0, 0, 1, 1).data]);
+    }
+    return inks.get(ink);
   };
   const far = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
   function pixels({x, y, w, h}) {
@@ -253,7 +261,16 @@
   }
   const eachColour = data => {
     const counts = new Map();
-    for (let i = 0; i < data.length; i += 4) { const k = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2]; counts.set(k, (counts.get(k) ?? 0) + 1); }
+    // Most pixels are like the one before them, so a run of them is counted at once.
+    let last = -1, run = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      const k = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
+      if (k === last) { run++; continue; }
+      if (run) counts.set(last, (counts.get(last) ?? 0) + run);
+      last = k;
+      run = 1;
+    }
+    if (run) counts.set(last, (counts.get(last) ?? 0) + run);
     return [...counts].sort((a, b) => b[1] - a[1]).map(([k, n]) => [[k >> 16, (k >> 8) & 255, k & 255], n]);
   };
   /** Whether the picture has the ink of `run` on another ground. A window over it, or ink like the ground, has not. */
@@ -269,7 +286,22 @@
     return hits >= Math.max(3, run.text.replace(/\s/g, "").length * 2);
   }
   /** Whether anything at all was drawn in a box. */
-  const drawnIn = b => eachColour(pixels(b)).length > 1;
+  const drawnIn = b => varied(pixels(b));
+  /** The part of a box that is on the screen, in whole pixels, for a picture of its own. Empty if there is none. */
+  function part({x, y, w, h}) {
+    const left = Math.max(0, Math.floor(x)), top = Math.max(0, Math.floor(y));
+    const right = Math.min(innerWidth, Math.ceil(x + w)), bottom = Math.min(innerHeight, Math.ceil(y + h));
+    return right > left && bottom > top ? [left, top, right - left, bottom - top] : [];
+  }
+  /** Whether anything at all is in a picture of one part. The pictures of the whole page stay as they are. */
+  async function marked(png) {
+    const {ctx, width, height} = await developed(png);
+    return varied(ctx.getImageData(0, 0, width, height).data);
+  }
+  const varied = data => {
+    for (let i = 4; i < data.length; i += 4) if (data[i] !== data[0] || data[i + 1] !== data[1] || data[i + 2] !== data[2]) return true;
+    return false;
+  };
 
   /** How many pixels of a box are bright, white or red. Words and icons are, and the wallpaper and the grounds are not. */
   function light(b) {
@@ -322,7 +354,9 @@
     texts, controls, foreign, look,
     /** The texts that are in the picture too. Call `look` first. */
     inked:() => texts().filter(inked),
-    drawnIn, light,
+    drawnIn, part, marked, light,
+    /** Every control with what is bright in its box, all from the last picture. */
+    lit:() => controls().map(control => ({control, light:light(control)})),
     /** Copies from WebGPU before the browser proved it can copy successive layers. */
     copies:() => copies,
     focus() { const el = document.activeElement; return el && mirrors().some(m => m.contains(el)) ? {kind:kindOf(el), name:nameOf(el), value:el.value ?? ""} : null; },
