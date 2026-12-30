@@ -20,9 +20,10 @@ const MOVES: [Move; 10] = [.Ada(.Ask), .Ada(.Cancel), .Ada(.Lost), .Ada(.Expire)
 
 /// `Kept` is the promise. The others are mistakes: a tab connects before its member asked, asks the public broker when Tor
 /// breaks down or when the time is over, keeps Tor after the introduction, or keeps it after a cancel.
-/// `Silent` and `Stuck` do not say that the wait is over, or that no direct connection is possible.
+/// `Silent` and `Stuck` do not say that the wait is over, or that no direct connection is possible. `Dropped` closes the
+/// direct connection as soon as it is there, and says nothing.
 @derive(Copy, Eq, Show)
-enum Slip { Kept, Eager, BrokerOnLoss, BrokerOnExpiry, TorAfterwards, TorAfterCancel, Silent, Stuck }
+enum Slip { Kept, Eager, BrokerOnLoss, BrokerOnExpiry, TorAfterwards, TorAfterCancel, Silent, Stuck, Dropped }
 
 fn acted(slip: Slip, own: Seat, other: Seat, a: Act) -> Option<(Seat, Seat)> {
     match a {
@@ -46,7 +47,7 @@ fn moved(slip: Slip, s: Meeting, m: Move) -> Option<Meeting> {
         .Grace(a) => { let (grace, ada) = acted(slip, s.grace, s.ada, a)?; .Some(Meeting { ada, grace }) }
         .Meet => {
             if !s.ada.tor || !s.grace.tor { return .None }
-            let met = Seat { asked: true, peer: true, tor: slip is .TorAfterwards }
+            let met = Seat { asked: true, peer: !(slip is .Dropped), tor: slip is .TorAfterwards }
             .Some(Meeting { ada: met, grace: met })
         }
         .Blocked => {
@@ -68,6 +69,7 @@ impl verify.Model<Meeting, Move> for Introduction {
         for seat in [s.ada, s.grace] {
             if seat.peer && !seat.asked { broken.push(verify.FailureId.invariant("a direct connection without consent", .Custom("broken"))) }
             if seat.broker { broken.push(verify.FailureId.invariant("the broker is asked", .Custom("broken"))) }
+            if seat.asked && !seat.tor && !seat.peer { broken.push(verify.FailureId.invariant("the direct connection is gone", .Custom("broken"))) }
             if seat.tor && (!seat.asked || seat.peer) { broken.push(verify.FailureId.invariant("Tor outlives the introduction", .Custom("broken"))) }
         }
         if s.ada.peer != s.grace.peer { broken.push(verify.FailureId.invariant("one side is connected alone", .Custom("broken"))) }
@@ -78,6 +80,7 @@ test "members meet over Tor only when both ask, nothing replaces Tor, and it end
     for (slip, why) in [
         (Slip.Kept, ""), (.Eager, "a direct connection without consent"), (.BrokerOnLoss, "the broker is asked"),
         (.BrokerOnExpiry, "the broker is asked"), (.TorAfterwards, "Tor outlives the introduction"), (.TorAfterCancel, "Tor outlives the introduction"),
+        (.Dropped, "the direct connection is gone"),
     ] {
         let found = verify.spec<Introduction, Meeting, Move>(Introduction { slip }).try_explore(.{ name: "introduction with $slip", deadlock: false })
         if why == "" { found.verdict.assert_proved() } else { verify.breaks("$slip", found.verdict, .{ op: .Some(why.clone()) }).assert_caught() }
@@ -129,7 +132,7 @@ test "the ways take every step of the model, and what they show tells every mist
     assert all.len() == space.generated_edges()
     let r = Replay { slip: .Kept, now: Meeting {} }
     spec.try_conform(space, mut r, .{ name: "introduction" }).assert_proved()
-    for slip in [Slip.Eager, .BrokerOnLoss, .BrokerOnExpiry, .TorAfterwards, .TorAfterCancel, .Silent, .Stuck] {
+    for slip in [Slip.Eager, .BrokerOnLoss, .BrokerOnExpiry, .TorAfterwards, .TorAfterCancel, .Silent, .Stuck, .Dropped] {
         r.slip = slip
         verify.breaks("$slip", spec.try_conform(space, mut r, .{ name: "introduction with $slip" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
         assert all.any({ w =>
@@ -163,6 +166,10 @@ const LAB: str = r#"
             lab.stuns.push(...(config?.iceServers ?? []).flatMap(x => x.urls));
             lab.peers.add(this);
             lab.made++;
+            // Chrome sometimes reports the channel that the other side made open twice. Here every browser always does.
+            this.addEventListener("datachannel",({channel}) => channel.addEventListener("open",event => {
+                if (event.isTrusted) channel.dispatchEvent(new Event("open"));
+            }));
         }
         close() { lab.peers.delete(this); super.close(); }
         // While `held` the browser never has an offer. While `blocked` the two networks let nothing through, and the browser says so.
@@ -578,6 +585,7 @@ pub fn run(chrome: str, page: str, dir: str, share: arterial.e2e.share.Share) ne
         ("fallback", "line.changed.add(up => step(8,up ? 1n : 0n));", "line.changed.add(up => { if (!up) try { new Paho.Client(\"ws://127.0.0.1:9/mqtt\"); } catch {} step(8,up ? 1n : 0n); });", "tor - broker"),
         ("lingers", "    client.end();\n    call(\"app_onion_line_close\",handle);", "    call(\"app_onion_line_close\",handle);", "tor"),
         ("public", "route === 2 ? [{urls:introduction().stun}]", "route === 2 ? [{urls:[\"stun:stun.cloudflare.com:3478\"]}]", "direct broker"),
+        ("dropped", "if (links.has(send)) return;", "", "- - - - and not - direct"),
     ] {
         if !cases.mine() { continue }
         let url = saved(laboratory(arterial.e2e.rules.swap(source, rule, without)?, false)?, dir, name)?
@@ -616,7 +624,7 @@ pub fn run(chrome: str, page: str, dir: str, share: arterial.e2e.share.Share) ne
         let after = live(mut b, site)?
         if after != "the first guest's Tor afterwards" { fail arterial.e2e.Problem { what: "the copy whose guest keeps Tor after the invite was caught at '$after'" } }
     }
-    std.sys.Stdio.eprintln("ok   ${cases.done()?} cases, and each of the ten broken copies among them is caught for its own fault")
+    std.sys.Stdio.eprintln("ok   ${cases.done()?} cases, and each of the eleven broken copies among them is caught for its own fault")
     // Firefox asks this check's own server for an icon by itself.
     if !b.requested.all({ u => u == "http://localhost:17912/favicon.ico" || u.starts_with("file://") || u.starts_with("data:") || u.starts_with("blob:") || u.starts_with(site) || u == "about:blank" }) {
         fail arterial.e2e.Problem { what: "the page asked for something: ${b.requested}" }

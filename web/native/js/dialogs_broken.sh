@@ -35,6 +35,7 @@ fault "two members have to compare" "known: true," "known: false,"
 fault "a restarted member uses up the connections" "peers.delete(pc);
         return pc" "return pc"
 fault "a lost Tor connection stays unsaid" "answer.more({what:\"live-reach\",on})" "0"
+fault "a second report of an open channel closes it" "if (links.has(send)) return;" ""
 fault "a packet of any size" "length > 5242880" "false"
 fault "a lock forgets the member" "if (!on) page.forget(); end();" "page.forget(); end();"
 fault "turned QR codes" "code.dark(x,y)" "code.dark(x+1,y)"

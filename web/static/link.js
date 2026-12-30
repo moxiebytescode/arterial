@@ -166,7 +166,15 @@ function devices(workspace,receive,standard,at) {
         return true;
       } catch { dc.close(); }
     }
-    dc.onopen = () => { if (!allowed() || stopped) return dc.close(); connected?.(); links.add(send); setRelay(0); report(); };
+    dc.onopen = () => {
+      // Chrome can report one channel open twice. The second time the introduction is over, and would close it.
+      if (links.has(send)) return;
+      if (!allowed() || stopped) return dc.close();
+      connected?.();
+      links.add(send);
+      setRelay(0);
+      report();
+    };
     dc.onclose = () => {
       // One that never opened changes no count, and why it failed stays on screen.
       if (links.delete(send)) { setRelay(0); report(); }
