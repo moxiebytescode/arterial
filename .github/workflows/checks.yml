@@ -154,6 +154,7 @@ jobs:
       - uses: ./.github/actions/prepare
         with:
           job: evaluator
+          evaluator: true
           fresh: ${{ inputs.fresh }}
       - run: runtime/check
   build:
@@ -174,6 +175,7 @@ jobs:
       - uses: ./.github/actions/prepare
         with:
           job: build
+          evaluator: true
           fresh: ${{ inputs.fresh }}
       - name: Build the page and browser drivers once
         id: pack
@@ -181,13 +183,16 @@ jobs:
           mkdir -p build
           web/check-build build/arterial.html &
           page_pid=$!
-          # Independent store so driver compilation never waits on the Wasm build.
-          export BLOOD_DB="${BLOOD_DB:-$RUNNER_TEMP/store}.drivers"
-          blood=.toolchain/blood-0.0.24/blood
-          "$blood" build arterial.e2e.baseline.main -o build/baseline
-          "$blood" build arterial.e2e.firefox.main -o build/firefox-pipe
-          "$blood" build arterial.e2e.site.main -o build/passkey-site
-          "$blood" build arterial.e2e.native.main -o build/native-check
+          # Independent store so driver compilation never waits on the Wasm build. Only the drivers use it:
+          # the two pages below are built from the store that has just built the first.
+          (
+            export BLOOD_DB="${BLOOD_DB:-$RUNNER_TEMP/store}.drivers"
+            blood=.toolchain/blood-0.0.24/blood
+            "$blood" build arterial.e2e.baseline.main -o build/baseline
+            "$blood" build arterial.e2e.firefox.main -o build/firefox-pipe
+            "$blood" build arterial.e2e.site.main -o build/passkey-site
+            "$blood" build arterial.e2e.native.main -o build/native-check
+          )
           wait "$page_pid"
           # The canvas scenarios use arterial.html. The baseline driver needs the HTML fixture.
           web/bundle legacy
@@ -248,8 +253,13 @@ jobs:
     needs: scope
     if: needs.scope.outputs.suite != 'docs'
     name: Native preview
+    outputs:
+      bundle: native-${{ github.run_attempt }}
+      page: ${{ steps.pack.outputs.page }}
+      archive: ${{ steps.pack.outputs.archive }}
+      pieces: ${{ steps.pack.outputs.pieces }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -257,24 +267,71 @@ jobs:
       - uses: ./.github/actions/prepare
         with:
           job: preview
+          evaluator: true
           fresh: ${{ inputs.fresh }}
       - run: mkdir -p build && web/native/check-preview build/native-test.html
-      - run: node web/native/check-desktop.cjs build/native.html
+      - run: web/native/check-handoff-schema
       - run: node web/updates_check.mjs
       - run: node web/native/check-github-reader.cjs build/tor.wasm
-      - run: web/native/check-generation build/native-test.html
-      - run: web/native/js/surface-check
-      - run: web/native/js/paint-check
-      - run: web/native/js/fault-check
-      - run: web/native/js/voice-check
-      - run: web/native/js/entrance-check build/native-test.html
+      # Every piece gets these pages and these programs, and compiles none of its own.
+      - name: Build the programs that drive the page once
+        id: pack
+        run: |
+          web/native/prebuilt build/drivers
+          # build/embed packs a desktop release, for the checks of signed ones.
+          tar -cf native.tar build/native.html build/native-test.html build/native build/tor.wasm build/embed build/drivers
+          echo "page=$(sha256sum build/native.html | cut -d' ' -f1)" >>"$GITHUB_OUTPUT"
+          echo "archive=$(sha256sum native.tar | cut -d' ' -f1)" >>"$GITHUB_OUTPUT"
+          pieces=$(web/native/check-pieces --list | jq -Rsc 'split("\n") | map(select(length>0) | split(" ") | {piece:.[0], compiles:(.[1] == "blood")})')
+          echo "pieces=$pieces" >>"$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-${{ github.run_attempt }}
+          path: native.tar
+          if-no-files-found: error
+          retention-days: 1
+  native:
+    needs: preview
+    name: Native / ${{ matrix.piece }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.preview.outputs.pieces) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Only the pieces that compile changed copies of the desktop need the compiler. Until main has saved a cache
+      # under their name, the one of the preview serves.
+      - if: matrix.compiles
+        uses: ./.github/actions/prepare
+        with:
+          job: ${{ matrix.piece }}
+          seed: preview
+          fresh: ${{ inputs.fresh }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.preview.outputs.bundle }}
+      - name: Verify the shared pages and programs
+        env:
+          DIGEST: ${{ needs.preview.outputs.archive }}
+          TESTED: ${{ needs.preview.outputs.page }}
+        run: |
+          echo "$DIGEST  native.tar" | sha256sum -c -
+          tar -xf native.tar
+          echo "$TESTED  build/native.html" | sha256sum -c -
       # Both browsers have to be there. Without Firefox these checks would only say so.
-      - run: |
+      - name: Check the piece
+        env:
+          PIECE: ${{ matrix.piece }}
+        run: |
           firefox=$(command -v firefox)
-          FIREFOX=$firefox web/native/check-pieces
+          FIREFOX=$firefox PREBUILT=$PWD/build/drivers web/native/check-pieces --only "$PIECE"
   # Preserve both required check names. Neither may pass on a partial matrix.
   verified:
-    needs: [scope, adapters, build, browser, evaluator, preview]
+    needs: [scope, adapters, build, browser, evaluator, preview, native]
     if: always() && needs.scope.outputs.suite != 'docs'
     name: ${{ matrix.engine }}
     strategy:
@@ -285,5 +342,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require the adapters, build, evaluator, preview and every browser job
-        run: test "${{ needs.adapters.result }}" = success && test "${{ needs.build.result }}" = success && test "${{ needs.browser.result }}" = success && test "${{ needs.evaluator.result }}" = success && test "${{ needs.preview.result }}" = success
+      - name: Require the adapters, build, evaluator, preview, and every browser job and native piece
+        run: test "${{ needs.adapters.result }}" = success && test "${{ needs.build.result }}" = success && test "${{ needs.browser.result }}" = success && test "${{ needs.evaluator.result }}" = success && test "${{ needs.preview.result }}" = success && test "${{ needs.native.result }}" = success
+      # The scenarios and the pieces come from two builds on two runners. They have to be of one page.
+      - name: Require the pieces to have tested the page of the scenarios
+        env:
+          SCENARIOS: ${{ needs.build.outputs.page }}
+          PIECES: ${{ needs.preview.outputs.page }}
+        run: test -n "$SCENARIOS" && test "$SCENARIOS" = "$PIECES"

@@ -1,0 +1,69 @@
+#!/bin/sh
+# Runs the real web/native/check-pieces and web/native/prebuilt beside stand-ins for every check they start. Each
+# stand-in writes its own line, and the one named by FAIL fails. For e2e/native_pieces_tests.blood.
+set -eu
+unset PREBUILT BLOOD_UI_WEB
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+mkdir -p "$root/web/native/js" "$root/web/native/input" "$root/e2e" "$root/bin" "$root/built"
+cp web/native/check-pieces web/native/prebuilt "$root/web/native/"
+cd "$root"
+touch page preview
+cat >stand-in <<'END'
+#!/bin/sh
+line="${0#"$ROOT"/}${*:+ $*}"
+echo "call $line" >>"$ROOT/calls"
+[ "$line" != "$FAIL" ]
+END
+# Node is asked for a script by name. Its line is that name and what follows it.
+cat >bin/node <<'END'
+#!/bin/sh
+echo "call $*" >>"$ROOT/calls"
+[ "$*" != "$FAIL" ]
+END
+chmod +x stand-in bin/node
+for name in web/native/js/check e2e/native-files-check web/native/js/surface-check web/native/js/paint-check \
+  web/native/js/fault-check web/native/js/voice-check web/native/js/entrance-check web/native/input/check e2e/gate-check \
+  web/native/check-generation web/native/check-signed-generation; do
+  cp stand-in "$name"
+done
+export ROOT="$root" FAIL=none PATH="$root/bin:$PATH"
+# run ACTION COMMAND...: one line for how it ended, then the lines of the stand-ins that ran.
+run() {
+  action=$1; shift
+  : >calls
+  outcome=pass
+  "$@" >/dev/null 2>&1 </dev/null || outcome=fail
+  echo "run $action $outcome"
+  cat calls
+}
+run all "$root/web/native/check-pieces" page preview
+cp calls every
+for piece in $(web/native/check-pieces --list | cut -d ' ' -f 1) nothing; do
+  run "only:$piece" "$root/web/native/check-pieces" --only "$piece" page preview
+done
+at=0
+while read -r _ FAIL; do
+  run "fail:$at" "$root/web/native/check-pieces" page preview
+  at=$((at + 1))
+done <every
+FAIL=none
+
+# Only what was built, and only with the flags it was built with.
+wasm='--target wasm32-unknown-unknown --emit cdylib'
+echo input >built/arterial.e2e.input.main
+echo stand >built/arterial.native.input.stand
+echo input >built/arterial.e2e.baseline.main
+export PREBUILT="$root/built"
+copied() { # ENTRY TEXT FLAGS...: the copy has to be the file that was built
+  entry=$1 text=$2; shift 2
+  web/native/prebuilt build "$entry" "$@" -o "$root/out" && [ "$(cat "$root/out")" = "$text" ]
+}
+run prebuilt:listed copied arterial.e2e.input.main input
+# shellcheck disable=SC2086
+run prebuilt:wasm copied arterial.native.input.stand stand $wasm
+# shellcheck disable=SC2086
+run prebuilt:flags copied arterial.e2e.input.main input $wasm
+run prebuilt:unlisted copied arterial.e2e.baseline.main input
+run prebuilt:missing copied arterial.e2e.gate_links.main input
+run prebuilt:nowhere web/native/prebuilt build arterial.e2e.input.main

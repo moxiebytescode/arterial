@@ -7,6 +7,12 @@ inputs:
   fresh:
     description: Use no cache and skip nothing. Releases do.
     default: "false"
+  evaluator:
+    description: Restore the evaluator module. Jobs that build a page or check the evaluator do.
+    default: "false"
+  seed:
+    description: Another job whose cache serves until this job has one of its own.
+    default: ""
 runs:
   using: composite
   steps:
@@ -20,6 +26,10 @@ runs:
       run: |
         files=$(git ls-tree -r HEAD | grep -v '\.md$' | sha256sum | cut -c1-40)
         echo "image=$JOB-${ImageOS:?}-${ImageVersion:?}" >>"$GITHUB_OUTPUT"
+        echo "runner=$ImageOS-$ImageVersion" >>"$GITHUB_OUTPUT"
+        # What runtime/build makes the evaluator from, besides the tools of the runner image.
+        evaluator=$(sha256sum setup package.lock runtime/build runtime/link runtime/eval.patch runtime/adapters/*.blood runtime/evaluator/*.blood | sha256sum | cut -c1-40)
+        echo "evaluator=$evaluator" >>"$GITHUB_OUTPUT"
         echo "files=$files" >>"$GITHUB_OUTPUT"
         # Blood ties its usual store to the checkout directory, which is new on every runner. A named store can be kept.
         [ "$FRESH" = true ] || echo "BLOOD_DB=$HOME/.cache/arterial/store" >>"$GITHUB_ENV"
@@ -32,7 +42,9 @@ runs:
           ~/.cache/blood
           ~/.cache/arterial
         key: blood-${{ steps.key.outputs.image }}-${{ steps.key.outputs.files }}
-        restore-keys: blood-${{ steps.key.outputs.image }}-
+        restore-keys: |
+          blood-${{ steps.key.outputs.image }}-
+          blood-${{ inputs.seed || inputs.job }}-${{ steps.key.outputs.runner }}-
     - if: inputs.fresh != 'true' && github.ref != 'refs/heads/main'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -40,7 +52,22 @@ runs:
           ~/.cache/blood
           ~/.cache/arterial
         key: blood-${{ steps.key.outputs.image }}-${{ steps.key.outputs.files }}
-        restore-keys: blood-${{ steps.key.outputs.image }}-
+        restore-keys: |
+          blood-${{ steps.key.outputs.image }}-
+          blood-${{ inputs.seed || inputs.job }}-${{ steps.key.outputs.runner }}-
+    # The evaluator is Blood's own compiler as one Wasm module, and every page carries it. Compiling it takes minutes,
+    # and it changes only with the files hashed above, the pinned compiler in ./setup and the runner image. Its store is in
+    # .toolchain, outside the cache above, so without this every job that builds a page compiled it again.
+    # runtime/build compares the module with its inputs once more, and builds one that does not match.
+    # Any branch may save it: a pull request that changes the evaluator pays for it once.
+    - if: inputs.fresh != 'true' && inputs.evaluator == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          build/blood-evaluator.wasm
+          build/blood-evaluator.wasm.inputs
+          .toolchain/blood-source-0.0.24
+        key: evaluator-${{ steps.key.outputs.runner }}-${{ steps.key.outputs.evaluator }}
     - shell: sh
       # The runner image already has Clang and LLD. LLD's wasm-ld sits beside Clang, outside PATH.
       # The cache is kept small: Blood prunes its own, and a store past 1 GB starts over.
@@ -49,5 +76,7 @@ runs:
         echo "$llvm" >>"$GITHUB_PATH"
         PATH=$llvm:$PATH ./setup
         .toolchain/blood-0.0.24/blood cache prune --max-gb 1
+        # Pruning can take the locked packages with it. Not every job runs ./setup again before it compiles.
+        .toolchain/blood-0.0.24/blood pkg fetch >/dev/null
         size=$(du -sm "$HOME/.cache/arterial" 2>/dev/null | cut -f1)
         [ "${size:-0}" -lt 1024 ] || rm -rf "$HOME/.cache/arterial"

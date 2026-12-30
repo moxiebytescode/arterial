@@ -1,0 +1,109 @@
+/// The checks of the native page run as pieces on runners of their own. Every check belongs to exactly one piece,
+/// a piece alone runs only its own, no failure is hidden, and a runner without the compiler gets only programs
+/// that were built for it.
+namespace arterial.e2e.native_pieces
+
+@derive(Eq, Hash, Show)
+priv struct Run { outcome: str = "", calls: Vec<str> = [] }
+
+priv fn names() -> Vec<str> {
+    let out: Vec<str> = []
+    for name in ["scripts", "painting", "fields", "gate", "generation", "signed"] { out.push(name.clone()) }
+    out
+}
+/// What a piece owes, in the order it runs. Written apart from web/native/check-pieces, which has its own list.
+priv fn owed(piece: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if piece == "scripts" {
+        for call in ["web/native/js/check", "e2e/native-files-check", "web/native/js/surface-check page",
+            "web/native/check-assets.cjs page", "web/native/check-assets.cjs preview",
+            "web/native/check-desktop.cjs page", "web/native/check-local-desktop.cjs preview"] { out.push(call.clone()) }
+    }
+    if piece == "painting" {
+        for call in ["web/native/js/paint-check page", "web/native/js/fault-check page", "web/native/js/voice-check page",
+            "web/native/js/entrance-check preview"] { out.push(call.clone()) }
+    }
+    if piece == "fields" { out.push("web/native/input/check page") }
+    if piece == "gate" { out.push("e2e/gate-check page preview") }
+    if piece == "generation" { out.push("web/native/check-generation preview") }
+    if piece == "signed" { out.push("web/native/check-signed-generation preview") }
+    out
+}
+priv fn everything() -> Vec<str> {
+    let out: Vec<str> = []
+    for piece in names() {
+        for call in owed(piece) { out.push(call.clone()) }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Pieces {}
+impl verify.Named<str> for Pieces { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<Run, str> for Pieces {
+    fn init(_m: Self, mut out: Vec<Run>) { out.push(Run {}) }
+    fn actions(_m: Self, s: Run, mut out: Vec<str>) {
+        if !s.outcome.is_empty() { return }
+        out.push("all")
+        for piece in names() { out.push("only:$piece") }
+        out.push("only:nothing")
+        for at in 0..everything().len() { out.push("fail:$at") }
+        for case in ["listed", "wasm", "flags", "unlisted", "missing", "nowhere"] { out.push("prebuilt:$case") }
+    }
+    fn step(_m: Self, s: Run, a: str) -> Option<Run> {
+        if !s.outcome.is_empty() { return .None }
+        if a == "all" { return .Some(Run { outcome: "pass", calls: everything() }) }
+        for piece in names() {
+            if a == "only:$piece" { return .Some(Run { outcome: "pass", calls: owed(piece) }) }
+        }
+        // The first check that fails ends the run, and the run fails.
+        let all = everything()
+        for at in 0..all.len() {
+            if a == "fail:$at" {
+                let ran: Vec<str> = []
+                for i in 0..at + 1 { ran.push(all[i].clone()) }
+                return .Some(Run { outcome: "fail", calls: ran })
+            }
+        }
+        // Programs come only from the list, with the flags of the list, and only where one was built.
+        if a == "prebuilt:listed" || a == "prebuilt:wasm" { return .Some(Run { outcome: "pass" }) }
+        .Some(Run { outcome: "fail" })
+    }
+}
+
+priv struct Observed { log: str, seen: Run = Run {} }
+impl verify.Sut<Run, str> for Observed {
+    fn reset(mut r: Self) { r.seen = Run {} }
+    fn apply(mut r: Self, a: str) fails { verify.Refused } {
+        for line in r.log.lines() {
+            let words = line.split(" ")
+            if words[0] == "run" {
+                if !r.seen.outcome.is_empty() { break }
+                if words.len() == 3 && words[1] == a { r.seen.outcome = words[2].clone() }
+            } else if !r.seen.outcome.is_empty() && line.starts_with("call ") {
+                r.seen.calls.push(line[5..line.len()].clone())
+            }
+        }
+    }
+    fn observe(r: Self) -> Run { r.seen.clone() }
+}
+
+test "native pieces run every check once and keep every failure" {
+    let cmd = std.sys.command("e2e/native-pieces-fixture")
+    let result = provide { std.sys.Host } { std.sys.Process.run_status(cmd)? }
+    let log = std.text.from_utf8_lossy(result.stdout)
+    let spec = verify.spec<Pieces, Run, str>(Pieces {})
+    let space = spec.explore(.{ name: "native pieces", deadlock: false })
+    assert space.generated_edges() == 29
+    let observed = Observed { log: log.clone() }
+    spec.try_conform(space, mut observed, .{ name: "check-pieces and prebuilt" }).assert_proved()
+    // A check that no piece runs, a failure that passes, a piece that runs another's check, and a program handed
+    // out with other flags than it was built with.
+    for broken in [log.replace("call web/native/check-local-desktop.cjs preview\n", ""), log.replace("run fail:9 fail", "run fail:9 pass"),
+        log.replace("run only:gate pass\n", "run only:gate pass\ncall web/native/input/check page\n"),
+        log.replace("run prebuilt:flags fail", "run prebuilt:flags pass")] {
+        assert broken != log
+        observed.log = broken.clone()
+        verify.breaks("lost check, failure or refusal", spec.try_conform(space, mut observed, .{ name: "broken pieces" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

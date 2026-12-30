@@ -40,6 +40,7 @@ Browser calls resume only after the decision. A trusted release can still fail o
 
 After `web/native/check-preview build/native-test.html`, run `web/native/check-generation build/native-test.html`
 with `CHROME` set. It compiles a changed desktop and an incompatible one in temporary files.
+`web/native/check-signed-generation build/native-test.html` is the signed half, and `web/native/check-pieces` runs both.
 The signed Connections test opens a second member in another tab. The candidate adds a connection
 summary to the running dialog and a field to the desktop. The test requires a new memory, then checks
 the moved Chat window, the Apps draft, the earlier message and delivery in both directions. It repeats
@@ -284,6 +285,10 @@ before them and how many there are. Then a screen reader says "3 of 40", and Tab
 the keyboard was scrolled away. Answers are the browser's own radio buttons: one stop for Tab, and arrows between them.
 `lists_tests.blood` compares the panes with the shell, `input/groups_tests.blood` has the model of what is read, and
 `e2e/input_rows.blood` that of the lost row. `web/native/input/check` runs all of it in browsers. Each has broken copies.
+The input check runs one worker per browser and target (standalone fields or the desktop gate).
+Each worker runs its normal steps and broken copies in separate profiles. The parent waits for
+every worker and fails if any phase fails. The scheduler test in `e2e/input_workers_tests.blood`
+checks the full set of calls with each phase failing in turn.
 
 ## Places that the browser fills
 

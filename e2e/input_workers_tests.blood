@@ -1,0 +1,61 @@
+/// The input checks owe every browser both targets and both phases, even after a failure.
+namespace arterial.e2e.input_workers
+
+@derive(Eq, Hash, Show)
+priv struct Run { outcome: str = "", calls: Vec<str> = [] }
+priv fn all_cases() -> Vec<str> {
+    let calls: Vec<str> = []
+    for engine in ["chrome", "firefox"] {
+        for target in ["gate", "input"] {
+            for phase in ["faults", "steps"] { calls.push("$engine-$target-$phase") }
+        }
+    }
+    calls
+}
+
+@derive(Copy)
+priv struct Workers {}
+impl verify.Named<str> for Workers { fn action_name(_m: Self, a: str) -> str { a.clone() } }
+impl verify.Model<Run, str> for Workers {
+    fn init(_m: Self, mut out: Vec<Run>) { out.push(Run {}) }
+    fn actions(_m: Self, s: Run, mut out: Vec<str>) {
+        if s.outcome.is_empty() {
+            out.push("none")
+            for fault in all_cases() { out.push(fault.clone()) }
+        }
+    }
+    fn step(_m: Self, s: Run, a: str) -> Option<Run> {
+        if !s.outcome.is_empty() { return .None }
+        .Some(Run { outcome: if a == "none" { "pass" } else { "fail" }, calls: all_cases() })
+    }
+}
+
+priv struct Observed { log: str, seen: Run = Run {} }
+impl verify.Sut<Run, str> for Observed {
+    fn reset(mut r: Self) { r.seen = Run {} }
+    fn apply(mut r: Self, a: str) fails { verify.Refused } {
+        for line in r.log.lines() {
+            let words = line.split(" ")
+            if words.len() == 2 {
+                if !r.seen.outcome.is_empty() { break }
+                if words[0] == a { r.seen.outcome = words[1].clone() }
+            } else if !r.seen.outcome.is_empty() { r.seen.calls.push(line.clone()) }
+        }
+    }
+    fn observe(r: Self) -> Run { r.seen.clone() }
+}
+
+test "input workers finish every case and propagate a failure" {
+    let cmd = std.sys.command("e2e/input-workers-fixture")
+    let result = provide { std.sys.Host } { std.sys.Process.run_status(cmd)? }
+    let log = std.text.from_utf8_lossy(result.stdout)
+    let spec = verify.spec<Workers, Run, str>(Workers {})
+    let space = spec.explore(.{ name: "input workers", deadlock: false })
+    assert space.generated_edges() == 9
+    let observed = Observed { log: log.clone() }
+    spec.try_conform(space, mut observed, .{ name: "input scheduler" }).assert_proved()
+    for broken in [log.replace(" fail", " pass"), log.replace("firefox-input-faults\n", "")] {
+        observed.log = broken.clone()
+        verify.breaks("lost failure or worker", spec.try_conform(space, mut observed, .{ name: "broken scheduler" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
