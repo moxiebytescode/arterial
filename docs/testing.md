@@ -719,6 +719,10 @@ The existing nine community mixups and three address faults still have to be cau
   and starts the next one as soon as a place is free. A single browser command
   checks a control and clicks it, or focuses a field and inserts text in Firefox. Chrome retains
   its native input command. The driver retries only when the page confirms it took no action.
+- **A browser may start late.** A fresh runner reads the browser from its disk when the first scenarios start it, and they
+  all wait for the same 350 MB. Once Chrome answered only after about 41 seconds. So the first answer of a browser may take 90 seconds and every
+  later one 30. Fewer browsers at once would not start sooner. `e2e/browser_tests.blood` runs the driver on a clock of its
+  own, with a script in place of the browser. A late first answer must count, and one after the limit or a late second one must not.
 
 ### Measuring test execution
 
