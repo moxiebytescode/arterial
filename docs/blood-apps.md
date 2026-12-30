@@ -205,6 +205,11 @@ with `dir=auto`.
 | `page-keyboard-low-tall` | does not know how low its window is |
 | `page-direction-flat` | writes everything from the left |
 
+At 320 × 240, an error can push the focused button out of view. Focus then moves to **Run**.
+The pane remembers a restored button immediately, so a second error can return focus to **Run**
+even if the evaluator answers before the next frame. The regression test also checks a copy that
+forgets the restored button.
+
 The direction check reads the pixels at both ends of each line. Firefox can report the bounds of only
 part of a mixed Hebrew and Latin line. The test includes the full measured width before applying the
 canvas clip, so it checks both ends of the visible text. Chrome and Firefox both passed this check
