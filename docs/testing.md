@@ -101,8 +101,13 @@ blood=.toolchain/blood-0.0.24/blood
   `updates`. Not covered: a file name so long that its card alone fills a low conversation, larger text, Directory and Pulse in
   a low window, and a real phone. At 320 by 240 fewer than 60 pixels are left for messages while a poll is written.
 
+  A window opens at 97% of its size and is drawn whole only at the end of its opening. With little processor time that can
+  take more than two seconds. The check lets a window finish opening before it measures it, and does not count that time
+  against the two seconds of each step.
+
   A move is written to the encrypted profile in the background. The check waits for the end of that write before it
-  reloads, and a copy with a slow disk must pass too. Leaving the page before the write has ended can lose the last move,
+  reloads. A copy with a slow disk must pass too. Its windows also stay a pixel short of their size for 700 ms while they
+  open. Leaving the page before the write has ended can lose the last move,
   and leaving with an arrow key down can lose the whole run of repeats. The profile then opens with the place before it,
   and the check accepts only those two. Not covered: touch dragging,
   placement after a switch of community, and all six apps in one model.
