@@ -1,6 +1,7 @@
 /// The checks of the native page run as pieces on runners of their own. Every check belongs to exactly one piece,
 /// a piece alone runs only its own, no failure is hidden, and a runner without the compiler gets only programs
-/// that were built for it.
+/// that were built for it. The candidates of a signed release are pieces too: alone they compile and try exactly
+/// what they do together.
 namespace arterial.e2e.native_pieces
 
 @derive(Eq, Hash, Show)
@@ -8,7 +9,40 @@ priv struct Run { outcome: str = "", calls: Vec<str> = [] }
 
 priv fn names() -> Vec<str> {
     let out: Vec<str> = []
-    for name in ["scripts", "painting", "fields", "gate", "generation", "signed"] { out.push(name.clone()) }
+    for name in ["scripts", "painting", "fields", "gate", "generation"] { out.push(name.clone()) }
+    for candidate in candidates() { out.push("signed-$candidate") }
+    out
+}
+/// The candidates of a signed release. Each is a piece, and compiles the desktop from an edited copy.
+priv fn candidates() -> Vec<str> {
+    let out: Vec<str> = []
+    for name in ["same", "numeric", "refresh", "summary"] { out.push(name.clone()) }
+    out
+}
+/// What a candidate compiles, and then what a browser tries of it.
+priv fn compiled(candidate: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if candidate == "summary" {
+        out.push("build summary.wasm")
+        out.push("build unsupported.wasm")
+    } else { out.push("build $candidate.wasm") }
+    out
+}
+priv fn tried(candidate: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if candidate == "same" { out.push("try same.wasm same-refresh") }
+    if candidate == "numeric" { out.push("try numeric.wasm numeric") }
+    if candidate == "refresh" { out.push("try refresh.wasm refresh") }
+    if candidate == "summary" {
+        for call in ["try unsupported.wasm restart-required", "try summary.wasm rollback", "try summary.wasm updated"] { out.push(call.clone()) }
+    }
+    out
+}
+/// Everything is compiled before anything is tried, as one edited copy serves them all.
+priv fn signed(chosen: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for candidate in chosen { for call in compiled(candidate) { out.push(call.clone()) } }
+    for candidate in chosen { for call in tried(candidate) { out.push(call.clone()) } }
     out
 }
 /// What a piece owes, in the order it runs. Written apart from web/native/check-pieces, which has its own list.
@@ -17,23 +51,28 @@ priv fn owed(piece: str) -> Vec<str> {
     if piece == "scripts" {
         for call in ["web/native/js/check", "e2e/native-files-check", "web/native/js/surface-check page",
             "web/native/check-assets.cjs page", "web/native/check-assets.cjs preview",
-            "web/native/check-desktop.cjs page", "web/native/check-local-desktop.cjs preview"] { out.push(call.clone()) }
-    }
-    if piece == "painting" {
-        for call in ["web/native/js/paint-check page", "web/native/js/fault-check page", "web/native/js/voice-check page",
+            "web/native/check-desktop.cjs page", "web/native/check-local-desktop.cjs preview",
+            "web/native/js/fault-check page", "web/native/js/voice-check page",
             "web/native/js/entrance-check preview"] { out.push(call.clone()) }
     }
+    if piece == "painting" { out.push("web/native/js/paint-check page") }
     if piece == "fields" { out.push("web/native/input/check page") }
     if piece == "gate" { out.push("e2e/gate-check page preview") }
     if piece == "generation" { out.push("web/native/check-generation preview") }
-    if piece == "signed" { out.push("web/native/check-signed-generation preview") }
+    for candidate in candidates() {
+        if piece == "signed-$candidate" { out.push("web/native/check-signed-generation preview CASES=$candidate") }
+    }
     out
 }
+/// The full run. It asks for the signed candidates once, all together, after everything else.
 priv fn everything() -> Vec<str> {
     let out: Vec<str> = []
     for piece in names() {
-        for call in owed(piece) { out.push(call.clone()) }
+        if !piece.starts_with("signed-") {
+            for call in owed(piece) { out.push(call.clone()) }
+        }
     }
+    out.push("web/native/check-signed-generation preview")
     out
 }
 
@@ -49,6 +88,9 @@ impl verify.Model<Run, str> for Pieces {
         out.push("only:nothing")
         for at in 0..everything().len() { out.push("fail:$at") }
         for case in ["listed", "wasm", "flags", "unlisted", "missing", "nowhere"] { out.push("prebuilt:$case") }
+        out.push("cases:all")
+        for candidate in candidates() { out.push("cases:$candidate") }
+        out.push("cases:other")
     }
     fn step(_m: Self, s: Run, a: str) -> Option<Run> {
         if !s.outcome.is_empty() { return .None }
@@ -63,6 +105,15 @@ impl verify.Model<Run, str> for Pieces {
                 let ran: Vec<str> = []
                 for i in 0..at + 1 { ran.push(all[i].clone()) }
                 return .Some(Run { outcome: "fail", calls: ran })
+            }
+        }
+        // The candidates alone owe together exactly what they owe when asked for all at once.
+        if a == "cases:all" { return .Some(Run { outcome: "pass", calls: signed(candidates()) }) }
+        for candidate in candidates() {
+            if a == "cases:$candidate" {
+                let one: Vec<str> = []
+                one.push(candidate.clone())
+                return .Some(Run { outcome: "pass", calls: signed(one) })
             }
         }
         // Programs come only from the list, with the flags of the list, and only where one was built.
@@ -94,14 +145,18 @@ test "native pieces run every check once and keep every failure" {
     let log = std.text.from_utf8_lossy(result.stdout)
     let spec = verify.spec<Pieces, Run, str>(Pieces {})
     let space = spec.explore(.{ name: "native pieces", deadlock: false })
-    assert space.generated_edges() == 29
+    assert space.generated_edges() == 38
     let observed = Observed { log: log.clone() }
     spec.try_conform(space, mut observed, .{ name: "check-pieces and prebuilt" }).assert_proved()
-    // A check that no piece runs, a failure that passes, a piece that runs another's check, and a program handed
-    // out with other flags than it was built with.
+    // A check that no piece runs, a failure that passes, a piece that runs another's check, a program handed out
+    // with other flags than it was built with, a candidate that is compiled and never tried, a piece that asks for
+    // every candidate, and an unknown candidate that passes.
     for broken in [log.replace("call web/native/check-local-desktop.cjs preview\n", ""), log.replace("run fail:9 fail", "run fail:9 pass"),
         log.replace("run only:gate pass\n", "run only:gate pass\ncall web/native/input/check page\n"),
-        log.replace("run prebuilt:flags fail", "run prebuilt:flags pass")] {
+        log.replace("run prebuilt:flags fail", "run prebuilt:flags pass"),
+        log.replace("call try refresh.wasm refresh\n", ""),
+        log.replace("preview CASES=numeric\n", "preview\n"),
+        log.replace("run cases:other fail", "run cases:other pass")] {
         assert broken != log
         observed.log = broken.clone()
         verify.breaks("lost check, failure or refusal", spec.try_conform(space, mut observed, .{ name: "broken pieces" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
