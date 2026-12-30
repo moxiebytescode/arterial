@@ -8,7 +8,8 @@ const root = join(__dirname,"../..");
 const read = file => readFileSync(join(root,file),"utf8");
 const version = /^priv const HANDOFF_VERSION:\s*u32\s*=\s*(\d+)$/m.exec(read("web/native/wasm/generation.blood"))[1];
 const frozen = {
-  1: "97723b74348edc75abfea0a89965f2ab0bdd01fb95b828bd6c6755eeed667a4f"
+  1: "97723b74348edc75abfea0a89965f2ab0bdd01fb95b828bd6c6755eeed667a4f",
+  2: "0d8d47ee9c0a42419321de55894959a272d9f79f4607d19abc4e315a41bcfb79"
 };
 
 // Blood declarations can contain nested initializers. Ignore comments and

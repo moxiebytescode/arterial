@@ -1,0 +1,234 @@
+/// Leaving a request for a passkey that the browser never answers, on the page as a person uses it: at Create, Unlock,
+/// Join, Link a device and Add a backup key. The browser's answers are made here and come when the check says so, also
+/// long after the person left. No authenticator is asked, so this says nothing about how a browser shows its prompt.
+/// Copies of the page with one rule taken out must be caught.
+namespace arterial.e2e.gate_canvas
+
+/// In the place of the browser's requests. None of them ends by itself, not even when the page gives it up: that is the
+/// worst a browser can do. A key is a number, and always has the same ID and secret.
+const KEYS: str = r#"globalThis.keys ??= (() => {
+    const asks = [], proto = globalThis.CredentialsContainer?.prototype ?? {};
+    for (const what of ["create","get"]) proto[what] = options => new Promise((ok,no) => asks.push({what,signal:options.signal,ok,no}));
+    const of = (key,secret) => {
+        const rawId = new Uint8Array(32).fill(key).buffer, data = new Uint8Array(37).fill(5).buffer;
+        const prf = {enabled:true,...(secret ? {results:{first:new Uint8Array(32).fill(key+100).buffer}} : {})};
+        return {id:"key"+key,rawId,response:{authenticatorData:data,getAuthenticatorData:() => data},getClientExtensionResults:() => ({prf,credProps:{rk:true}})};
+    };
+    return {
+        asks:() => asks.map(({what,signal}) => what + (signal?.aborted ? " given up" : "")).join(),
+        good(n,key) { asks[n].ok(of(key,true)); return true; },
+        /** The key is made, and has not given its secret yet. */
+        half(n,key) { asks[n].ok(of(key,false)); return true; },
+        refuse(n) { asks[n].no(new DOMException("The person said no.","NotAllowedError")); return true; }
+    };
+})()"#
+/// Every saved profile, as far as it can be compared.
+const SHELF: str = "(async () => { const db = await new Promise((ok,no) => { const r = indexedDB.open('arterial-v2'); r.onsuccess = () => ok(r.result); r.onerror = no; }); try { const s = db.transaction('vaults').objectStore('vaults'), all = r => new Promise((ok,no) => { r.onsuccess = () => ok(r.result); r.onerror = no; }); const [names,rows] = await Promise.all([all(s.getAllKeys()),all(s.getAll())]); return JSON.stringify(names.map((name,i) => [name,rows[i].keys?.length ?? 0])); } finally { db.close(); } })()"
+const AGAIN: str = "Confirm with your passkey once more"
+const SLOW: str = "Look for your browser’s prompt"
+const RETRY: str = "You can try again."
+const SAVED: str = "A passkey may already have been saved."
+
+/// One way to ask for a passkey. `go` is the button, and `makes` whether it makes a new one. `press`: the browser is asked
+/// in the press itself. Adding a backup looks up the known keys first. `kept` can be read before and after.
+struct Ask { go: str, makes: bool, press: bool = true, kept: Vec<str> = [] }
+
+fn asks(mut b: arterial.e2e.Browser) -> u64 needs { std.sys.Clock } fails { arterial.e2e.Problem } { (arterial.e2e.native.asked(mut b)?).len() }
+fn answers(mut b: arterial.e2e.Browser, js: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } { let _ = b.eval("keys.$js")?; b.idle(400)? }
+
+/// Presses `go`, and returns the number of the request.
+fn begins(mut b: arterial.e2e.Browser, ask: Ask) -> u64 needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let n = asks(mut b)?
+    arterial.e2e.native.click(mut b, ask.go)?
+    if ask.press { return arterial.e2e.native.asked_directly(mut b, "passkey", n)? }
+    b.wait_for("a request for a passkey", "nativeProbe.asked().length===${n + 1}")?
+    n
+}
+/// The browser is still asked, and the person can leave.
+fn waits(mut b: arterial.e2e.Browser, ask: Ask, when: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    must(arterial.e2e.native.control(mut b, "button", ask.go)?.is_none(), "the wait is over $when")?
+    let _ = try { arterial.e2e.native.usable(mut b, "button", "Cancel", "Cancel", 3_000)? } catch { arterial.e2e.Problem { what } => fail arterial.e2e.Problem { what: "nobody can leave the wait at “${ask.go}” $when. $what" } }
+}
+/// Leaves request `n`. The form is back in the same press, whatever the browser does.
+fn leaves(mut b: arterial.e2e.Browser, ask: Ask, n: u64) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let before = b.text(SHELF)?
+    let heard = (arterial.e2e.native.said(mut b)?).len()
+    arterial.e2e.native.click(mut b, "Cancel")?
+    b.idle(100)?
+    must(arterial.e2e.native.control(mut b, "button", ask.go)? is .Some(c) && c.enabled, "Cancel does not lead back at once")?
+    must(b.text("keys.asks().split(',')[$n]")?.ends_with("given up"), "the browser was not told to give up")?
+    b.idle(300)?
+    let news = arterial.e2e.native.said(mut b)?
+    must(news.len() == heard + 1 && news[heard].contains(RETRY), "a screen reader does not hear that one can try again")?
+    must(news[heard].contains(SAVED) == ask.makes, "wrong words about a passkey that may be saved")?
+    for text in ask.kept { must(arterial.e2e.native.reads(mut b, text)? || arterial.e2e.native.controls(mut b)?.any({ c => c.value == text }), "Cancel lost “$text”")? }
+    must(b.text(SHELF)? == before, "Cancel changed the saved profiles")?
+}
+
+fn comes(mut b: arterial.e2e.Browser, done: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    if done.is_empty() { desktop(mut b)? } else { arterial.e2e.native.wait_text(mut b, done)? }
+}
+
+/// Cancels, tries again and comes through, while answers to what was cancelled arrive in between and afterwards.
+/// `key` is the one that is used in the end. `done` can be read then, or else the desktop is open. `slow` waits for the words that come after ten seconds.
+fn trip(mut b: arterial.e2e.Browser, ask: Ask, key: u64, slow: bool, done: str = "") needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let before = b.text(SHELF)?
+    let first = begins(mut b, ask)?
+    waits(mut b, ask, "at the first request")?
+    if slow {
+        must(!arterial.e2e.native.reads(mut b, SLOW)?, "the page asks for patience too early")?
+        arterial.e2e.native.wait_text(mut b, SLOW, 14_000)?
+        waits(mut b, ask, "after ten seconds")?
+    }
+    leaves(mut b, ask, first)?
+    let second = begins(mut b, ask)?
+    leaves(mut b, ask, second)?
+    // The browser does say yes to that one, while the next is under way.
+    let third = begins(mut b, ask)?
+    answers(mut b, "good($second,${key + 1})")?
+    waits(mut b, ask, "after an old yes")?
+    must(b.text(SHELF)? == before, "an old yes changed the saved profiles")?
+    if ask.makes {
+        let heard = (arterial.e2e.native.said(mut b)?).len()
+        answers(mut b, "half($third,${key + 2})")?
+        must(asks(mut b)? == third + 2, "no second request")?
+        must(arterial.e2e.native.reads(mut b, AGAIN)?, "nobody can read that a second request came")?
+        let news = arterial.e2e.native.said(mut b)?
+        must(news.len() == heard + 1 && news[heard].contains(AGAIN), "a screen reader does not hear of the second request")?
+        waits(mut b, ask, "at the second request")?
+        leaves(mut b, ask, third + 1)?
+    } else { leaves(mut b, ask, third)? }
+    // A no to an old one, and an old one whose key is made only now, which must not ask again.
+    let last = begins(mut b, ask)?
+    answers(mut b, "refuse(${last - 1})")?
+    waits(mut b, ask, "after an old no")?
+    if ask.makes {
+        answers(mut b, "half($first,${key + 3})")?
+        must(asks(mut b)? == last + 1, "the browser was asked again for somebody who left")?
+        answers(mut b, "half($last,$key)")?
+        waits(mut b, ask, "at the second request of the last try")?
+        must(b.text(SHELF)? == before, "something was saved before the key was there")?
+        answers(mut b, "good(${last + 1},$key)")?
+    } else { answers(mut b, "good($last,$key)")? }
+    comes(mut b, done)?
+    let after = b.text(SHELF)?
+    if !ask.makes { answers(mut b, "good($first,${key + 4})")? }
+    b.idle(300)?
+    must(b.text(SHELF)? == after, "an old yes changed the saved profiles afterwards")?
+    comes(mut b, done)?
+}
+
+/// A community with the key 10.
+fn founded(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    load(mut b, url)?
+    names(mut b)?
+    arterial.e2e.native.click(mut b, "Use a passkey or security key")?
+    let n = begins(mut b, creating())?
+    answers(mut b, "good($n,10)")?
+    desktop(mut b)?
+}
+fn creating() -> Ask { Ask { go: "Create community", makes: true, kept: ["The Lab", "Ada"] } }
+
+/// Opens the gate at Join with `code` from this browser's own community.
+fn joins(mut b: arterial.e2e.Browser, url: str, code: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    load(mut b, url)?
+    arterial.e2e.native.click(mut b, "Join")?
+    arterial.e2e.native.click(mut b, "Private invite", "", "field")?
+    arterial.e2e.native.paste(mut b, code)?
+}
+
+/// Makes a community on a page of its own, after leaving some requests.
+fn leaves_create(mut b: arterial.e2e.Browser, url: str, slow: bool) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    load(mut b, url)?
+    if arterial.e2e.native.control(mut b, "field", "Community name")?.is_none() { arterial.e2e.native.click(mut b, "Create")? }
+    names(mut b)?
+    if arterial.e2e.native.control(mut b, "field", "Choose a password")?.is_some() { arterial.e2e.native.click(mut b, "Use a passkey or security key")? }
+    trip(mut b, creating(), 10, slow)?
+}
+
+/// Each copy has to fail at its own step. The site of e2e/gate-check, one folder up, serves them.
+fn leaves_broken(mut b: arterial.e2e.Browser, source: str, url: str, dir: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let open = arterial.e2e.rules.any_script(source)?
+    let first = "      if (answer.over()) return;\n      await openDatabase();"
+    let lock = "      if (answer.over()) return;\n      await navigator.locks"
+    let inside = "        if (answer.over()) return;\n        try {"
+    let believing = arterial.e2e.rules.swap(arterial.e2e.rules.swap(arterial.e2e.rules.swap(open, first, "      await openDatabase();")?, lock, "      await navigator.locks")?, inside, "        try {")?
+    for (name, page, caught) in [
+        ("believing", believing, "an old yes changed the saved profiles")
+        ("untold", arterial.e2e.rules.swap(open, "GiveUp(answer) { keyRequest?.abort();", "GiveUp(answer) {")?, "the browser was not told to give up")
+        ("insisting", arterial.e2e.rules.swap(open, "      signal?.throwIfAborted();\n      if (registration)", "      if (registration)")?, "the browser was asked again for somebody who left")
+        ("silent", arterial.e2e.rules.swap(open, "tell?.(\"Again\");", "")?, "nobody can read that a second request came")
+    ] {
+        std.sys.Fs.write("$dir/../site/introduction-leave-$name.html", std.bytes.of_str(page))?
+        let found = try { leaves_create(mut b, url.replace("/live", "/introduction/leave-$name"), false)?; "" } catch { arterial.e2e.Problem { what } => what, _ => ? }
+        must(found.contains(caught), "the broken copy '$name' was to fail at '$caught' and not at '$found'")?
+    }
+}
+
+fn leaving(mut b: arterial.e2e.Browser, source: str, url: str, dir: str, way: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { arterial.e2e.Problem, std.sys.IoError } {
+    b.visit("about:blank")?
+    let _ = b.call("Page.enable", "{}")?
+    let _ = b.call("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${arterial.e2e.quote(KEYS)}}")?
+    match way {
+        "create" => leaves_create(mut b, url, true)?
+        "broken" => {
+            leaves_broken(mut b, source, url, dir)?
+            std.sys.Stdio.eprintln("ok   broken copies of a request for a passkey are caught")
+            return
+        }
+        "unlock" => {
+            founded(mut b, url)?
+            load(mut b, url)?
+            trip(mut b, Ask { go: "Unlock with your key", makes: false }, 10, false)?
+        }
+        "join" => {
+            founded(mut b, url)?
+            arterial.e2e.native.launch(mut b, "Directory")?
+            arterial.e2e.native.click(mut b, "Invite someone", "Invite")?
+            arterial.e2e.native.fill(mut b, "Their display name", "Grace")?
+            arterial.e2e.native.press(mut b, "Enter")?
+            arterial.e2e.native.wait_text(mut b, "Invite Grace")?
+            arterial.e2e.native.click(mut b, "Code", "CODE")?
+            arterial.e2e.native.into_view(mut b, "Show private code")?
+            arterial.e2e.native.click(mut b, "Show private code")?
+            arterial.e2e.native.into_view(mut b, "Private code", "field")?
+            let code = arterial.e2e.native.shown_text(mut b, "Private code")?
+            joins(mut b, url, code)?
+            arterial.e2e.native.wait_text(mut b, "Joining as Grace")?
+            if arterial.e2e.native.control(mut b, "field", "Choose a password")?.is_some() { arterial.e2e.native.click(mut b, "Use a passkey or security key")? }
+            trip(mut b, Ask { go: "Join community", makes: true, kept: ["The Lab", "Joining as Grace"] }, 20, false)?
+        }
+        "device" => {
+            founded(mut b, url)?
+            arterial.e2e.native.click(mut b, "Connections")?
+            arterial.e2e.native.into_view(mut b, "Link a device")?
+            arterial.e2e.native.click(mut b, "Link a device")?
+            arterial.e2e.native.into_view(mut b, "Use offline transfer")?
+            arterial.e2e.native.click(mut b, "Use offline transfer")?
+            arterial.e2e.native.into_view(mut b, "Encrypted device code", "field")?
+            let code = arterial.e2e.native.shown_text(mut b, "Encrypted device code")?
+            arterial.e2e.native.into_view(mut b, "Show link key")?
+            arterial.e2e.native.click(mut b, "Show link key")?
+            arterial.e2e.native.wait_text(mut b, "Enter this key on your phone")?
+            let key = b.text("nativeProbe.texts().map(t => t.text).filter(t => /^[0-9a-f]{4}$/i.test(t)).join('')")?
+            must(key.len == 32, "no link key can be read")?
+            joins(mut b, url, code)?
+            arterial.e2e.native.fill(mut b, "Link key from your other device", key)?
+            arterial.e2e.native.press(mut b, "Enter")?
+            arterial.e2e.native.wait_text(mut b, "Linking as Ada")?
+            // The passkey of the other device makes none, and cancelling it must not say so.
+            let same = begins(mut b, Ask { go: "Use an existing passkey", makes: false })?
+            leaves(mut b, Ask { go: "Use an existing passkey", makes: false, kept: ["The Lab", "Linking as Ada"] }, same)?
+            arterial.e2e.native.click(mut b, "Create a new passkey")?
+            trip(mut b, Ask { go: "Save profile and open", makes: true, kept: ["The Lab", "Linking as Ada"] }, 30, false)?
+        }
+        "backup" => {
+            founded(mut b, url)?
+            arterial.e2e.native.click(mut b, "Your profile")?
+            arterial.e2e.native.click(mut b, "Unlock keys")?
+            trip(mut b, Ask { go: "Add backup key", makes: true, press: false, kept: ["One key opens this profile."] }, 40, false, "Either of two keys opens this profile")?
+        }
+        _ => fail arterial.e2e.Problem { what: "nothing asks for a passkey at $way" }
+    }
+    std.sys.Stdio.eprintln("ok   at $way a request for a passkey can be left at once and made again, and what comes late does nothing")
+}

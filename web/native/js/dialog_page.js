@@ -99,10 +99,13 @@ function nativeDialogPage(home) {
         throw error;
       }
     },
-    async addKey() {
+    async addKey(signal, tell) {
       const listed = JSON.parse(text.decode(await savedKeys())).flatMap(profile => profile.keys ?? []);
       const known = new Set([...rememberedKeys(),...listed,vault.used.toBase64()]);
-      const key = await askKey(true,true,[...known].map(asBytes));
+      const key = await askKey(true,true,[...known].map(asBytes),{signal,tell});
+      // The browser may say yes to somebody who left. After "Saving" nobody can.
+      tell("Saving");
+      signal.throwIfAborted();
       return change(key.id,true,[own(),key]);
     },
     async removeKey() {

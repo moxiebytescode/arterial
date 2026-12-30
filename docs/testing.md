@@ -269,6 +269,16 @@ blood=.toolchain/blood-0.0.24/blood
   A form is always two pixels higher than its window, also with room to spare. The check does not count that as scrolling.
   **No physical iPhone was used.** What Safari does with a finger that rests on text or drags the ends of a selection is unknown.
 
+- **Leaving a request for a passkey** in `web/native/key_wait_tests.blood`. The model has a first and a second request, saving,
+  open, Cancel, a new try and answers that come late. It proves that only the current attempt saves or opens, and that
+  every wait for a passkey can be left at once. That a wait ends is proved only if the person presses Cancel. The model is replayed on the drawn
+  gate at Create, Join, Link a device and Unlock, and on Unlock keys, with a browser that ignores being told to give up.
+  Models without Cancel, that take a late answer, or whose Cancel waits for the browser each fail for their own reason, and so do
+  copies of the page's state that do the same, empty the form or stay silent. `web/native/js/passkey_test.js` checks the two
+  requests, their signal and the ten seconds. `e2e/gate_leave.blood`, part of `e2e/gate-check`, does all of it in Chrome on the
+  real page, and compares the saved profiles before and after. Its answers are made in the page. **Safari with Touch ID is
+  untested**: these checks show that the wait is never a dead end, and nothing about why a browser would not answer.
+
 - **Friend links on the native desktop** in `e2e/native_tor.blood`. Run `web/check tor "canvasmeet canvastor"` with the private
   Snowflake fixture. Chrome and Firefox each open two profiles. The model tracks what each person sees, who has approved,
   when a direct connection is allowed and which messages each person has read. Both people compare the same three words.
@@ -884,7 +894,7 @@ the draft. Only that job can write to the repository. It has no checkout.
 - In Firefox: passkeys, the list of communities on a 360-pixel page, and the `interop` check.
 - macOS and Linux arm64. The launcher pins their compilers, but nobody has run them.
 - Sustained load for hours, many members, and slow or lossy real networks.
-- A real hardware security key. All key checks use simulated ones.
+- A real hardware security key, and Safari with Touch ID. All key checks use simulated ones.
 - Failing disks, and a power loss while IndexedDB writes. A write that the browser refuses is covered.
 - The screens for a removed member and for a workspace with no route, in Chrome.
 - Screen readers.

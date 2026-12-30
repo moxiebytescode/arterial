@@ -19,6 +19,8 @@ one() {
 fault "a short key is good enough" "key.algorithm.modulusLength !== 3072" "false"
 fault "the label is not bound" ",label:new TextEncoder().encode(name)" ""
 fault "the clipboard comes after the press" "Promise.resolve(page.copy(order.text))" "Promise.resolve().then(() => page.copy(order.text))"
+fault "a browser that is not told to give up" "keyRequest?.abort();" ""
+fault "nobody hears how far the request is" "answer.more({what:\"key-\" + step.toLowerCase()})" "0"
 fault "an address without its seal" "if (on) question?.resolve(text); else question?.reject(Error());" "question?.resolve(text);"
 fault "a meeting that outlives Cancel" "stop: late => late ? setTimeout(() => control.abort(),1500) : control.abort()," "stop: () => {},"
 fault "QR codes that nobody sees go on" "if (answer.over()) return clearInterval(timer);" ""
