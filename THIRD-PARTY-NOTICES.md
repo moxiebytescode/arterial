@@ -34,4 +34,4 @@ The optional online build embeds Eclipse Paho MQTT JavaScript 1.1.0 under the Ec
 
 ## Blood compiler
 
-The desktop embeds an evaluator built from the compiler and standard library of [Blood 0.0.24](https://github.com/anomalyco/blood) (MIT, the license above). `runtime/build` fetches that source at a pinned commit. Its Unicode tables are © Unicode, Inc., under the Unicode License V3. Its `THIRD-PARTY-NOTICES.md` lists the other works in it. The page includes both licenses and that list.
+The desktop embeds an evaluator built from the compiler and standard library of [Blood 0.0.28](https://github.com/anomalyco/blood) (MIT, the license above). `runtime/build` fetches that source at a pinned commit. Its Unicode tables are © Unicode, Inc., under the Unicode License V3. Its `THIRD-PARTY-NOTICES.md` lists the other works in it. The page includes both licenses and that list.

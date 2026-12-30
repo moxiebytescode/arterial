@@ -250,12 +250,12 @@ function nativePainted(frame, ink) {
 
 // Blood's renderer submits successive bands to the same texture, copying each over the text
 // below it in the same task. Check that exact operation before attaching a device to the page.
-function nativeLayers(device, format, target) {
+function nativeLayers(device, format) {
   const make = width => Object.assign(document.createElement("canvas"),{width,height:1});
   const source = make(1), gpu = source.getContext("webgpu"), ink = make(2).getContext("2d");
-  gpu.configure({device,format,viewFormats:[target],alphaMode:"premultiplied"});
+  gpu.configure({device,format,alphaMode:"premultiplied"});
   try {
-    const view = gpu.getCurrentTexture().createView({format:target});
+    const view = gpu.getCurrentTexture().createView();
     for (const x of [0,1]) {
       const commands = device.createCommandEncoder();
       commands.beginRenderPass({colorAttachments:[{view,loadOp:"clear",storeOp:"store",clearValue:[0,0,0,1-x]}]}).end();

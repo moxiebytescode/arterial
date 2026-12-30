@@ -194,7 +194,7 @@ this repository seals with X25519 alone any more. The core takes an ML-KEM
 secret as a required argument, so such code does not compile.
 
 Blood 0.0.24 has no bundled implementation of either algorithm. To check,
-run `.toolchain/blood-0.0.24/blood map 'std.crypto.*'` and look for ML-KEM,
+run `.toolchain/blood-0.0.28/blood map 'std.crypto.*'` and look for ML-KEM,
 Kyber, ML-DSA or Dilithium. The [Blood exports](../web/pq/provider.blood)
 check the buffers and call a small [C adapter](../web/pq/adapter.c) through
 an explicit service. The [builder](../web/pq/build) checks the SHA-256 of
@@ -384,7 +384,7 @@ Every open tab has its own onion address, and the members' tabs call each other 
 
 ## Verification
 
-Use the pinned Blood 0.0.24 compiler through the scripts. Set CHROME to a desktop Chrome executable. The network tests share ports and must run separately.
+Use the pinned Blood 0.0.28 compiler through the scripts. Set CHROME to a desktop Chrome executable. The network tests share ports and must run separately.
 
 | Command | Evidence |
 | --- | --- |

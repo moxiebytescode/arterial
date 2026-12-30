@@ -153,7 +153,7 @@ It downloads about 30 MB from the Tor Project's websites: the relay list of 13 D
 `tor.archive` runs the client's directory code on it, natively and without a network:
 
 ```sh
-.toolchain/blood-0.0.24/blood build tor.archive.main -o build/tor-archive
+.toolchain/blood-0.0.28/blood build tor.archive.main -o build/tor-archive
 cd ~/tor-list && build/tor-archive authorities certs consensus microdescs "$(cat time)"
 ```
 
