@@ -1,49 +1,109 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="assets/arterial-still.svg">
+    <img src="assets/arterial.svg" width="800" alt="Arterial, an experimental browser OS written in Blood and compiled to WebAssembly. With Tor configured, Standard can use a temporary onion service to introduce peers before direct WebRTC. Tor communities keep traffic on Tor. More routes are planned. Messages use hybrid post-quantum encryption by default.">
+  </picture>
+</p>
 
-# Arterial
+<p align="center">
+  <a href="https://moxiebytescode.github.io/arterial/">Open the alpha</a> ·
+  <a href="#run-arterial">Run Arterial</a> ·
+  <a href="docs/blood-apps.md">Write an app</a> ·
+  <a href="#how-peers-connect">Connect peers</a> ·
+  <a href="docs/updates.md">Live updates</a>
+</p>
 
-**A desktop for small communities, in one HTML file.** Chat in rooms, share files, run polls and write [Blood apps](docs/blood-apps.md). Each unlocked tab helps deliver messages. When nobody else is online, messages wait.
+**Arterial is an experimental browser OS written in [Blood](https://github.com/anomalyco/blood).**
+The **full Blood desktop** is now the default build on `main`.
+[Preview v0.2.0-alpha.1](docs/releases/v0.2.0-alpha.1.md) for changes since
+[the first alpha](https://github.com/moxiebytescode/arterial/releases/tag/v0.1.0-alpha.1).
 
-[Try it locally](#try-it-in-two-tabs) · [Invite a friend](docs/baseline.md#one-html-file-and-browser-mailboxes) · [How it works](#how-it-works) · [Check for updates](docs/updates.md#check-for-updates)
+The desktop builds into one HTML file. On the [hosted alpha](https://moxiebytescode.github.io/arterial/),
+a tab can run a temporary Tor onion service to introduce two peers, then
+shut down that service once they connect directly over WebRTC.
+Each unlocked tab keeps a mailbox and helps deliver messages for a small, invite-only community.
 
-> [!WARNING]
-> **Experimental.** The encryption and Tor client are unaudited. Assume no security or anonymity. Use throwaway identities, unique test passwords and made-up data. Keep private invites and profile backups out of public channels.
+<p align="center">
+  <a href="https://github.com/moxiebytescode/arterial/releases/download/reel-1/arterial.mp4"><img src="assets/reel.png" width="800" alt="Download Inside Arterial, a 58-second tour of the browser OS (4K MP4, 31 MB)"></a><br>
+  <a href="https://github.com/moxiebytescode/arterial/releases/download/reel-1/arterial.mp4">Download the film</a> · 58 seconds · 4K MP4 · 31 MB
+</p>
 
-## Try it in two tabs
+## Inside the desktop
 
-The default build works offline and includes Standard communities. It has no update feed or Tor configuration.
+- **[Hot reload a Blood app](docs/blood-apps.md#run-it)**. Choose **Apps → Counter → Run**. Click **Add** a few times, then rename the button in the code. Pause for half a second. The new code receives the current count. A broken edit leaves the last working version running.
+- **[Share files peer to peer](docs/baseline.md#files-and-chat-attachments)**. In **Files**, choose **Add to Shared**. Members download the file from your tab while it's open and unlocked. Locking pauses the transfer.
+- **[Update the running desktop](docs/updates.md)**. With an update feed configured, a compatible signed release can take over your open windows, connections and drafts.
 
-On Linux, install Node.js 20 or newer, Clang 16 or newer, `wasm-ld` (from LLD), Git with sparse checkout, curl, tar, gzip and GNU coreutils. The first build downloads the pinned [Blood](https://github.com/anomalyco/blood) compiler, its source and dependencies, including ML-KEM and ML-DSA.
+The [Blood desktop](web/native/README.md) compiles to WebAssembly and handles windows, layout and input.
+A JavaScript adapter connects the desktop to browser storage, graphics and networking.
+
+## How peers connect
+
+Arterial uses [hybrid post-quantum message encryption](docs/baseline.md#experimental-browser-cryptography) by default.
+Each message key combines **ML-KEM-768** and **X25519**. The browser encrypts the message before sending it.
+WebRTC and Tor still use classical cryptography for their connections.
+The community’s signed settings determine the route.
+
+### Tor for the introduction or the whole session?
+
+With Tor configured, **the browser tab can host its own temporary onion service**.
+That lets two devices find each other without a separate signaling server run by
+Arterial. What happens next depends on the community.
+
+- **Standard** · After both people approve, the tabs exchange WebRTC connection
+  details through the onion service. Once the direct connection opens, the tabs
+  shut down the introduction and its Tor client. Chat and files go directly
+  between devices. **Peers can see each other’s IP addresses.**
+- **[Tor](docs/tor.md)** · The Blood Tor client stays in the tab for the entire
+  session. Peers never open a direct connection. If Tor disconnects, messages
+  wait for it to return.
+
+The offline build skips Tor. To pair devices, exchange codes by hand.
+Tabs in the same browser profile at the same origin use BroadcastChannel.
+See [how introductions work](docs/introductions.md) for the optional broker
+and what each participant can see. More routes are planned.
+
+## Where this is going
+
+Today, peers share files and deliver messages. Apps run locally in an
+[isolated evaluator](runtime/ABI.md) that supports a subset of Blood.
+An app can draw in its own window, but it has no direct access to your files or network.
+
+We plan to expand the runtime to host **distributed applications**, starting with
+first-class support for Blood. The goal is for an app to split work across peers.
+How each peer chooses which tasks to run and limits the resources it shares is still open.
+
+See the [open design questions](docs/decisions.md) for more on key recovery, mobile delivery and app approval.
+
+## Run Arterial
+
+> [!NOTE]
+> The encryption and Tor client are unaudited. Use test identities and data, keep invites and backups private, and assume no security or anonymity.
+
+**To try it with a friend**, open the [hosted alpha](https://moxiebytescode.github.io/arterial/),
+create a Standard community and choose **Chat → + Invite → Invite a friend**.
+Send the private link and keep your tab unlocked. The link lasts 15 minutes.
+Compare all three words over a channel you already trust before approving.
+[Read the invite guide](docs/baseline.md) for the full flow and key ownership.
+
+**To build it yourself**, follow the steps below. The default build works offline and includes Standard communities. It has no update feed or Tor configuration.
+
+On Linux, install Node.js 20 or newer, Clang 16 or newer, `wasm-ld` (from LLD), Git with sparse checkout, curl, tar, gzip and GNU coreutils. The first build downloads the pinned Blood compiler, its source and dependencies, including ML-KEM and ML-DSA.
 
 ```sh
 ./web/bundle
 ```
 
-1. Open `build/arterial.html` in desktop Chrome or Firefox. Choose **Create**, enter community and display names, then set a password of at least 12 characters. Select **Create community**.
-2. In **Chat** or **Directory**, choose **+ Invite** and create a private invite for a second test member. Copy the code. The inviter keeps the guest’s keys and can act as that guest.
-3. Leave the first tab unlocked. Open the same file in another tab in the same browser profile. Choose **Join**, paste the code and set a different password. Try sending a message in **#general**.
+### Try it in two tabs
 
-You can invite up to seven guests. Open **Help** for a tour or the heartbeat for delivery status. See the [community guide](docs/baseline.md) for saved invites, device pairing and backup mailboxes.
+1. **Create** a community. Open `build/arterial.html` in desktop Chrome or Firefox. Choose **Create**, enter community and display names, set a password of at least 12 characters and select **Create community**.
+2. **Invite** a test member. In **Chat** or **Directory**, choose **+ Invite**, name the guest and select **Create private invite**. Copy the code and leave the tab unlocked.
+3. **Join** from a second tab in the same browser profile. Open the same file, choose **Join**, paste the code and set a different password. Send a message in **#general**. Click the heartbeat to watch delivery in **Pulse**.
 
-## How it works
+The inviter keeps the guest’s keys and can read and send messages as that guest. Share the app address and private invite separately. The address alone grants no membership.
 
-The [native desktop](web/native/README.md) runs Blood compiled to WebAssembly. Blood owns the windows, layout and input. A JavaScript adapter connects it to the browser.
-
-| Layer | What it does |
-| --- | --- |
-| **Desktop** | Blood draws through `ui.web`. The browser uses WebGPU when it passes a rendering check and falls back to Canvas 2D. |
-| **[Profile](docs/baseline.md#local-storage)** | The browser stores encrypted keys, messages and mailbox state. Reopen the same location in the same browser profile to unlock. |
-| **[Delivery](docs/protocol.md)** | Each tab keeps a mailbox. The signed community record determines how members connect. |
-| **[Apps](docs/blood-apps.md)** | A worker runs Blood code in an [evaluator](runtime/ABI.md) with no Wasm imports. The desktop checks the returned controls and labels before drawing them. |
-| **[Updates](docs/updates.md)** | Separate signing keys authorize conversation views and desktop releases. Compatible changes preserve the open session and drafts. |
-
-### Connecting with friends
-
-**Standard** connects tabs in one browser profile through BroadcastChannel. Devices connect directly over WebRTC and can see each other’s IP addresses. A configured build can use [Tor for the introduction](docs/introductions.md) before connecting directly.
-
-**[Tor communities](docs/baseline.md#tor-communities)** use the [in-tab Tor client](docs/tor.md) for delivery throughout the session. They require a build with a Tor network configuration. If the connection drops, messages wait.
-
-Share the app address and a **private invite** separately. Opening the app alone doesn’t grant membership. For a second device of your own, use **Connections → Link a device**.
+You can invite up to seven guests. For another device of your own, use **Connections → Link a device**.
+Open **Help** for a tour or see the [community guide](docs/baseline.md) for saved invites, device pairing and backup mailboxes.
 
 ## Contributing
 
