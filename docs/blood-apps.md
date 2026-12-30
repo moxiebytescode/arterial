@@ -205,7 +205,7 @@ with `dir=auto`.
 | `page-keyboard-low-tall` | does not know how low its window is |
 | `page-direction-flat` | writes everything from the left |
 
-On 29 December 2026 the wide walk and the trapped and lost copies passed in Chrome and Firefox on `b77fb7b` with
-the first scrolling change (SHA-256 beginning `e1bbbe70`). On the same base with unclipped groups (`014bc0b3`),
-Chrome passed the low walk and direction check. Both browsers caught the tall and flat copies. Firefox lost focus
-when a button disappeared below the fold, and its measurement of mixed text disagreed with the picture.
+The direction check reads the pixels at both ends of each line. Firefox can report the bounds of only
+part of a mixed Hebrew and Latin line. The test includes the full measured width before applying the
+canvas clip, so it checks both ends of the visible text. Chrome and Firefox both passed this check
+and rejected the copy that forces every line to start on the left.

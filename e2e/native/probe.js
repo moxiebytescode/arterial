@@ -48,8 +48,15 @@
   watch("reset", ctx => { kept.delete(ctx); });
   watch("fillText", (ctx, [words, x, y]) => {
     const m = ctx.measureText(words), k = of(ctx);
-    const whole = box(ctx, x - m.actualBoundingBoxLeft, y - m.actualBoundingBoxAscent,
+    let whole = box(ctx, x - m.actualBoundingBoxLeft, y - m.actualBoundingBoxAscent,
       m.actualBoundingBoxLeft + m.actualBoundingBoxRight, m.actualBoundingBoxAscent + m.actualBoundingBoxDescent);
+    // Firefox can report only one visual run in the ink bounds of an isolated
+    // bidi line. Include its full advance before clipping and checking actual pixels.
+    if (/[\u2066-\u2068]/.test(words)) {
+      const offset = ctx.textAlign === "right" ? m.width : ctx.textAlign === "center" ? m.width / 2 : 0;
+      whole = join(whole, box(ctx, x - offset, y - m.actualBoundingBoxAscent,
+        m.width, m.actualBoundingBoxAscent + m.actualBoundingBoxDescent));
+    }
     k.runs.push({text:String(words), box:meet(k.clip, whole), whole, ink:ctx.fillStyle});
   });
   // Setting the size of a canvas empties it.
