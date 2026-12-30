@@ -146,11 +146,13 @@ blood=.toolchain/blood-0.0.24/blood
   change returns. Copies without either guard, one that never saves by itself, one that leaves it to a later save and, in
   Chrome, a silent one and one where only another refused call stops the page are caught. Not covered: a real security key,
   and Forget for a paired device, which needs a broker. It shares its code with Disconnect.
-- **Opening again in the same tab** in `e2e/reopen.blood`, part of `windows`. Firefox can keep a page's profile lock for a moment
-  after the next page is ready, if the page that was left is still busy. The checks in `windows` wait up to 10 seconds for it before they press
-  Unlock. In Firefox a page that is left busy must keep its lock twice, and Unlock pressed without the wait must be refused
-  once. In both browsers the wait must fail while another tab has the profile, that tab must keep it, and Unlock must say so. The rule for two
-  tabs is in the model of `web/keys_tests.blood`.
+- **Opening again after a page was left** in `e2e/reopen.blood`, part of `windows`. Firefox can keep a page's profile lock for a
+  moment after the page is left, if that page is still busy. The checks in `windows` wait up to 10 seconds for it before they press
+  Unlock. In both browsers the wait must fail while another tab has the profile, that tab must keep it, and Unlock must say so.
+  Then that tab leaves its page, and the waiting tab must open the profile. In Firefox the page that is left stays busy for
+  5 seconds, and Unlock pressed without the wait must be refused. Left alone, Firefox often cuts such a page off, and its lock
+  goes at once. Two Firefox settings in this check's own profile make the lock stay every time. How often it stays without
+  them is not checked. The rule for two tabs is in the model of `web/keys_tests.blood`.
 - **Live updates** in `web/updates_tests.blood`, `web/releases_tests.blood`, `web/release_site_tests.blood`
   and `view/migration_tests.blood`. A model that knows only numbers follows checks, late and forged answers,
   damaged files, releases that fail to start, to take the state or to draw, Tor profiles and restarts. It is
