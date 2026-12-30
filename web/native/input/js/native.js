@@ -30,9 +30,9 @@ export function prepare(frame) {
   const controls = []
   const open = []
   let last = null
-  frame.used = false
+  frame.used = frame.dragged = false
   for (const c of frame.controls) {
-    if (c.role === STATE) { frame.scrolled = c.posInSet; frame.used = c.setSize === 1; continue }
+    if (c.role === STATE) { frame.scrolled = c.posInSet; frame.used = !!(c.setSize & 1); frame.dragged = !!(c.setSize & 2); continue }
     if (c.role === DRESS) {
       const v = c.posInSet
       last.dress = { kind: v & 255, face: (v >> 8) & 255, size: (v >>> 16) / 16, ink: c.setSize, pad: c.rect }
@@ -339,9 +339,9 @@ function hasMore(b, x, y) {
   return b.tagName === 'TEXTAREA' && (can(y, b.scrollTop, b.scrollHeight - b.clientHeight) || can(x, b.scrollLeft, b.scrollWidth - b.clientWidth))
 }
 
-// A finger that moves scrolls what lies under it: the text of an area that has more that way, or the pane. If nothing
-// there scrolls, it drags, like a mouse. Hearing of a press gives a field the keyboard, so on a field the press waits
-// until the finger is lifted without having moved.
+// A finger that moves drags what Blood says it took hold of, like a mouse. Anywhere else it no longer presses anything,
+// and scrolls what lies under it whenever that has more that way: the text of an area, or the pane. Hearing of a press
+// gives a field the keyboard, so on a field the press waits until the finger is lifted without having moved.
 function touch(surface, send, listen) {
   let pan = null, coast = 0, swiped = false
   const before = surface.style.touchAction
@@ -363,31 +363,34 @@ function touch(surface, send, listen) {
     const press = isField(e.target) ? e : null
     if (press) e.stopImmediatePropagation()
     swiped = false
-    pan = { press, id: e.pointerId, x: e.clientX, y: e.clientY, at: e.timeStamp, mode: 'wait', vx: 0, vy: 0, seen: surface.scrolled }
+    pan = { press, id: e.pointerId, x: e.clientX, y: e.clientY, at: e.timeStamp, mode: 'wait', vx: 0, vy: 0 }
   }, { capture: true })
   listen(surface, 'pointermove', e => {
     if (!mine(e) || pan.mode === 'drag') return
     const dx = e.clientX - pan.x, dy = e.clientY - pan.y
-    e.stopImmediatePropagation()
-    if (pan.mode === 'wait') {
-      if (Math.hypot(dx, dy) < SLACK) return
-      const field = pan.press?.target
-      if (field) {
-        if (field === document.activeElement && e.timeStamp - pan.at > HOLD) { pan = null; return }
-        swiped = true
-        const across = Math.abs(dx) > Math.abs(dy)
-        if (hasMore(field, across ? -dx : 0, across ? 0 : -dy)) pan.text = { area: field, x: 0, y: 0 }
-        else {
-          // Blood scrolls what is under the pointer, and has not heard of this one.
-          const box = surface.getBoundingClientRect()
-          send(EV_MOVE, 0, Math.round((pan.x - box.x) * 16), Math.round((pan.y - box.y) * 16))
-        }
-      }
-      const frame = scroll(2 << 16, dx, dy, pan.text)
-      if (!frame || frame.scrolled === pan.seen) { pan.mode = 'drag'; return }
+    const field = pan.press?.target
+    const begins = pan.mode === 'wait'
+    if (begins && Math.hypot(dx, dy) >= SLACK) {
+      if (field && field === document.activeElement && e.timeStamp - pan.at > HOLD) { e.stopImmediatePropagation(); pan = null; return }
+      if (send()?.dragged) { pan.mode = 'drag'; return }
       pan.mode = 'pan'
-      send(EV_CANCEL)
-    } else scroll(3 << 16, dx, dy, pan.text)
+      if (field) {
+        swiped = true
+        // Blood scrolls what is under the pointer, and has not heard of this one.
+        const box = surface.getBoundingClientRect()
+        send(EV_MOVE, 0, Math.round((pan.x - box.x) * 16), Math.round((pan.y - box.y) * 16))
+      }
+      pan.seen = send(EV_CANCEL)?.scrolled
+    }
+    e.stopImmediatePropagation()
+    if (pan.mode === 'wait') return
+    // What scrolls first goes on until the finger is lifted.
+    if (field && !pan.scrolls) {
+      const across = Math.abs(dx) > Math.abs(dy)
+      if (hasMore(field, across ? -dx : 0, across ? 0 : -dy)) pan.text = { area: field, x: 0, y: 0 }
+    }
+    const frame = scroll((begins ? 2 : 3) << 16, dx, dy, pan.text)
+    pan.scrolls ||= !!pan.text || frame?.scrolled !== pan.seen
     const ms = Math.max(1, e.timeStamp - pan.at)
     pan.vx = pan.vx * 0.4 + dx / ms * 0.6
     pan.vy = pan.vy * 0.4 + dy / ms * 0.6
@@ -434,8 +437,7 @@ function wheel(surface, listen) {
 }
 
 export function listenTo(surface, send, listen, cleanups) {
-  const tell = (...a) => { const f = send(...a); if (f) surface.scrolled = f.scrolled; return f }
-  keys(surface, tell, listen)
-  cleanups.push(touch(surface, tell, listen))
+  keys(surface, send, listen)
+  cleanups.push(touch(surface, send, listen))
   wheel(surface, listen)
 }

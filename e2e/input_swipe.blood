@@ -1,5 +1,6 @@
 /// One finger on a form that scrolls: what moves, and what gets the keyboard. `Finger` says what has to happen for every
 /// place that a touch can begin at, without looking at how the page does it. `rooms` tries the same on the real page.
+/// `Hand` says it for a finger that changes its direction, and for what can be dragged. input.blood tries that on the stand.
 namespace arterial.e2e.input_gate
 
 /// What lies under the finger when it comes down. `Line` is a field of one line, and `Area` one of several.
@@ -7,19 +8,19 @@ namespace arterial.e2e.input_gate
 enum Start { Blank, Button, Line, Area }
 /// How far something is scrolled. `Fits`: there is nothing to scroll.
 @derive(Copy, Eq, Hash, Show)
-enum Place { Fits, Top, Middle, End }
-/// `On` shows what comes further down, so the finger goes up.
+pub enum Place { Fits, Top, Middle, End }
+/// `On` shows what comes further down, so the finger goes up. `Turn` first goes sideways, where nothing scrolls.
 @derive(Copy, Eq, Hash, Show)
-enum Touch { Tap, On, Back }
+enum Touch { Tap, On, Back, Turn }
 const STARTS: [Start; 4] = [.Blank, .Button, .Line, .Area]
 const PLACES: [Place; 4] = [.Fits, .Top, .Middle, .End]
-const TOUCHES: [Touch; 3] = [.Tap, .On, .Back]
+const TOUCHES: [Touch; 4] = [.Tap, .On, .Back, .Turn]
 
 fn has_room(p: Place, t: Touch) -> bool {
-    match t { .Tap => false, .On => p is .Top | .Middle, .Back => p is .Middle | .End }
+    match t { .Tap => false, .On | .Turn => p is .Top | .Middle, .Back => p is .Middle | .End }
 }
 fn moved(p: Place, t: Touch) -> Place {
-    if t is .On { if p is .Top { .Middle } else { .End } } else { if p is .End { .Middle } else { .Top } }
+    if t is .On | .Turn { if p is .Top { .Middle } else { .End } } else { if p is .End { .Middle } else { .Top } }
 }
 
 /// The text of the area, the pane around it, and what has the keyboard, if that is a field.
@@ -98,7 +99,119 @@ fn touches() -> Vec<(Form, Start, Touch)> {
     } } } }
     out
 }
-test "the page is asked about every touch" { assert touches().len() == 4 * 3 * (4 + 3) }
+test "the page is asked about every touch" { assert touches().len() == 4 * 4 * (4 + 3) }
+
+// A finger that changes its direction
+
+/// What the finger comes down on. A `Handle` can be dragged, like the title bar or the edge of a window.
+@derive(Copy, Eq, Hash, Show)
+pub enum Under { Blank, Button, Handle }
+/// `Near` goes no farther than a tap may, and comes back.
+@derive(Copy, Eq, Hash, Show)
+pub enum Way { Near, Aside, On, Back }
+const UNDERS: [Under; 3] = [.Blank, .Button, .Handle]
+const WAYS: [Way; 4] = [.Near, .Aside, .On, .Back]
+/// From the top to the end, in movements of the finger.
+const LONG: i64 = 4
+
+/// What the hand has made of the touch so far: a press, a swipe, or a drag of what lies under it.
+@derive(Copy, Eq, Hash, Show)
+pub enum Grasp { Press, Swipe, Drag }
+/// `place` is how far the pane is scrolled, of `room`. `far` says that the finger went farther than a tap may. `last` is
+/// the last movement, and where the pane was before it.
+@derive(Copy, Eq, Hash, Show)
+pub struct Held {
+    under: Under, room: i64, place: i64, grasp: Grasp = .Press, far: bool = false, scrolled: bool = false, dragged: bool = false
+    lifted: bool = false, pressed: bool = false, last: Option<(Way, i64)> = .None
+}
+/// `.None` lifts the finger. `Locked`: once a movement scrolls nothing, no later one does. `Presses`: whatever the finger
+/// did, it presses. `Deaf`: not even a tap does. `Slips`: a handle scrolls what is around it.
+@derive(Copy, Eq)
+enum Slip { Nothing, Locked, Presses, Deaf, Slips }
+@derive(Copy)
+struct Hand { slip: Slip }
+
+fn begun(under: Under, p: Place) -> Held {
+    Held { under, room: if p is .Fits { 0 } else { LONG }, place: match p { .Fits | .Top => 0i64, .Middle => LONG / 2, .End => LONG } }
+}
+/// Where a movement leaves a pane that nothing holds back.
+fn slid(s: Held, way: Way) -> i64 {
+    std.num.max(0, std.num.min(s.room, match way { .On => s.place + 1, .Back => s.place - 1, _ => s.place }))
+}
+
+impl verify.Named<Option<Way>> for Hand { fn action_name(_m: Self, a: Option<Way>) -> str { if a is .Some(w) { "$w" } else { "lift" } } }
+impl verify.Model<Held, Option<Way>> for Hand {
+    fn init(_m: Self, mut out: Vec<Held>) { for u in UNDERS { for p in PLACES { out.push(begun(u, p)) } } }
+    fn actions(_m: Self, s: Held, mut out: Vec<Option<Way>>) { if !s.lifted { out.push(.None); for w in WAYS { out.push(.Some(w)) } } }
+    fn step(m: Self, s: Held, a: Option<Way>) -> Option<Held> {
+        if s.lifted { return .None }
+        let next = s
+        let .Some(way) = a else {
+            next.lifted = true
+            next.last = .None
+            next.pressed = s.under is .Button && (s.grasp is .Press && !(m.slip is .Deaf) || m.slip is .Presses)
+            return .Some(next)
+        }
+        next.last = .Some((way, s.place))
+        if way is .Near && s.grasp is .Press { return .Some(next) }
+        next.far = s.far || !(way is .Near)
+        let handle = s.under is .Handle && !(m.slip is .Slips)
+        next.grasp = if handle { .Drag } else { .Swipe }
+        if handle { next.dragged = true; return .Some(next) }
+        if !(m.slip is .Locked && s.grasp is .Swipe && !s.scrolled) { next.place = slid(s, way) }
+        next.scrolled = s.scrolled || next.place != s.place
+        .Some(next)
+    }
+    fn check(_m: Self, s: Held, mut broken: Vec<verify.FailureId>) {
+        if s.pressed && (s.far || s.scrolled || s.dragged) { wrong(mut broken, "it moves and presses") }
+        if s.lifted && !s.far && s.under is .Button && !s.pressed { wrong(mut broken, "a tap presses nothing") }
+        if s.scrolled && s.dragged { wrong(mut broken, "it scrolls and drags") }
+        if s.under is .Handle && s.far && (!s.dragged || s.scrolled) { wrong(mut broken, "a handle does not drag") }
+        // Whatever came before it, a movement scrolls if nothing took the drag and there is room that way.
+        if s.last is .Some((way, was)) && !(s.under is .Handle) && !s.lifted && s.place != slid(Held { place: was, ..s }, way) { wrong(mut broken, "it no longer scrolls") }
+    }
+}
+
+test "a finger that changes its direction scrolls, drags or presses, and never two of them" {
+    let spec = verify.spec<Hand, Held, Option<Way>>(Hand { slip: .Nothing })
+    spec.try_explore(.{ name: "hand", deadlock: false }).verdict.assert_proved()
+    for (slip, end) in [(Slip.Locked, "it no longer scrolls"), (.Presses, "it moves and presses"), (.Deaf, "a tap presses nothing"), (.Slips, "a handle does not drag")] {
+        let broken = verify.spec<Hand, Held, Option<Way>>(Hand { slip })
+        verify.breaks(end.clone(), broken.try_explore(.{ name: "hand", deadlock: false }).verdict, .{ op: .Some("finger"), kind: .Some(.Custom(end.clone())) }).assert_caught()
+    }
+}
+
+/// Every way of up to two movements, from every place, on everything that the stand has there: a blank pane without room
+/// would show nothing.
+pub fn gestures() -> Vec<(Under, Place, Vec<Way>)> {
+    let ways: Vec<Vec<Way>> = [[]]
+    for a in WAYS { ways.push([a]); if !(a is .Near) { for z in WAYS { ways.push([a, z]) } } }
+    let out: Vec<(Under, Place, Vec<Way>)> = []
+    for under in UNDERS { for place in PLACES { if !(under is .Blank && place is .Fits) { for w in ways { out.push((under, place, w.clone())) } } } }
+    out
+}
+test "the stand is asked about every way of two movements" { assert gestures().len() == 11 * (1 + 4 + 3 * 4) }
+
+/// What the model says that one touch does.
+pub fn held(under: Under, place: Place, ways: Vec<Way>) -> Held {
+    let s = begun(under, place)
+    for w in ways { s = verify.Model.step(Hand { slip: .Nothing }, s, .Some(w)) ?? s }
+    verify.Model.step(Hand { slip: .Nothing }, s, .None) ?? s
+}
+/// The way of the finger on the screen, where a movement is `by` pixels long.
+pub fn path(at: (i64, i64), ways: Vec<Way>, by: i64) -> Vec<(i64, i64)> {
+    let out = [at]
+    for w in ways {
+        let (x, y) = out[out.len() - 1]
+        match w {
+            .Near => { out.push((x + 5, y)); out.push((x, y)) }
+            .Aside => out.push((x + by, y))
+            .On => out.push((x, y - by))
+            .Back => out.push((x, y + by))
+        }
+    }
+    out
+}
 
 /// Looks at the form and puts it in its place. The sum of where all controls are changes with the pane, and only with it.
 const LOOKS: str = r#"globalThis.swiped = (() => {
@@ -189,6 +302,35 @@ fn fields(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.sys.
     }
 }
 
+/// Puts the form in its place, and then goes sideways where it is blank. On a phone other touches came before, and the wheel
+/// of the check would not leave the page as they do.
+fn touched(mut b: arterial.e2e.Browser, place: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.text("swiped.ready('$place','Fits')")?
+    arterial.e2e.native.swipe(mut b, (20, 300), (50, 300), 0, 100)?
+}
+
+/// A finger that first goes where nothing scrolls still scrolls the Create form afterwards. On a button it presses nothing,
+/// although it is lifted there, and a tap does.
+fn turns(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    phone(mut b, url, "Create", 640)?
+    for (first, x, y) in [("sideways", 10i64, 0i64), ("down", 0, 10)] {
+        touched(mut b, "Top")?
+        let was = number(mut b, "still()")?
+        arterial.e2e.native.trace(mut b, [(20, 300), (20 + x, 300 + y), (20 + x, 260 + y)], 0, 100)?
+        if number(mut b, "still()")? >= was { fail arterial.e2e.Problem { what: "${b.name}: a swipe $first and then up does not scroll the form" } }
+    }
+    let secret = "swiped.named('Choose a password').value.length"
+    for place in ["Top", "End"] {
+        touched(mut b, place)?
+        let (x, y) = spot(mut b, "swiped.middle(swiped.named('Generate password'))")?
+        arterial.e2e.native.trace(mut b, [(x, y + 13), (x + 10, y + 13), (x + 10, y - 13)], 0, 100)?
+        let _ = number(mut b, "still()")?
+        if b.count(secret)? != 0 { fail arterial.e2e.Problem { what: "${b.name}: a swipe that ends on its button presses it" } }
+    }
+    arterial.e2e.native.tap(mut b, "Generate password", "Generate password")?
+    must(mut b, "a generated password after a tap", "$secret > 0")?
+}
+
 /// A tap puts the caret where the finger was, and a finger that rests in the text does not scroll.
 fn taps(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
     phone(mut b, url, "Create", 640)?
@@ -239,8 +381,10 @@ fn rooms(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.sys.F
             .Line => spot(mut b, "swiped.middle(swiped.named('Choose a password'))")?
             .Area => spot(mut b, "swiped.middle(swiped.named('Private invite'))")?
         }
-        let by: i64 = match touch { .Tap => 0, .On => -30, .Back => 30 }
-        if touch is .Tap { arterial.e2e.native.swipe(mut b, at, at)?; b.idle(100)? } else { slide(mut b, at, by)? }
+        let by: i64 = match touch { .Tap => 0, .On | .Turn => -30, .Back => 30 }
+        if touch is .Tap { arterial.e2e.native.swipe(mut b, at, at)?; b.idle(100)? }
+        else if touch is .Turn { arterial.e2e.native.trace(mut b, [at, (at.0 + 12, at.1), (at.0 + 12, at.1 + by)], 0, 100)? }
+        else { slide(mut b, at, by)? }
         let (pane_by, text_by) = (number(mut b, "still()")? - pane, text - number(mut b, "text()")?)
         let typing = b.text("swiped.typing()")?
         let got = Did { text: text_by != 0, pane: std.num.max(pane_by, -pane_by) > SPARE, focus: typing != "", press: b.text("swiped.named('Show','Hide').ariaLabel")? != show }

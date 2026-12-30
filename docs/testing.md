@@ -109,7 +109,7 @@ blood=.toolchain/blood-0.0.24/blood
   reloads. A copy with a slow disk must pass too. Its windows also stay a pixel short of their size for 700 ms while they
   open. Leaving the page before the write has ended can lose the last move,
   and leaving with an arrow key down can lose the whole run of repeats. The profile then opens with the place before it,
-  and the check accepts only those two. Not covered: touch dragging,
+  and the check accepts only those two. A finger drags windows only in `page-desk`. Not covered:
   placement after a switch of community, and all six apps in one model.
 - **Blood apps** in `web/apps_tests.blood`. Two models, each replayed on the real shell with answers written by hand as
   `runtime/ABI.md` has them. They run neither the evaluator nor a browser.
@@ -259,15 +259,29 @@ blood=.toolchain/blood-0.0.24/blood
   Firefox. They reproduce the defects found in the page, and say nothing about what Safari does on its own.
 
 - **A finger on a form that scrolls** in `e2e/input_swipe.blood`. The model has every start (blank, a button, a field of one line,
-  an area), every place of the area's text and of the pane around it (no room, top, middle, end), and a tap or a swipe either
-  way. It proves that at most one of the two scrolls, that one does if either has room that way, that the text goes before the
+  an area), every place of the area's text and of the pane around it (no room, top, middle, end), and a tap, a swipe either
+  way or one that goes sideways first. It proves that at most one of the two scrolls, that one does if either has room that way, that the text goes before the
   pane, and that a swipe never focuses a field while a tap does. Broken copies leave out fields, let the pane go first, scroll both, or
-  focus as the finger comes down. `web/native/input/check` with `TARGETS=gate` tries all 84 touches on the Join form in Chrome and Firefox
+  focus as the finger comes down. `web/native/input/check` with `TARGETS=gate` tries all 112 touches on the Join form in Chrome and Firefox
   and compares each with the model. At 390 × 640 it swipes from every field of the Create form there and back, looks where a tap puts
-  the caret, and reaches the last control from fields above a simulated keyboard. Five broken pages must each fail at
+  the caret, and reaches the last control from fields above a simulated keyboard. Six broken pages must each fail at
   their own step. The one whose short swipe still counts as a tap runs only in Chrome, because Firefox's simulated finger does not tap then.
   A form is always two pixels higher than its window, also with room to spare. The check does not count that as scrolling.
   **No physical iPhone was used.** What Safari does with a finger that rests on text or drags the ends of a selection is unknown.
+
+- **A finger that changes its direction** in the same file. The model *Hand* follows one touch on a blank place, a button or a
+  handle, in a pane without room or at its top, middle or end, through any number of movements: within a tap, sideways, up and down.
+  It proves that a touch that moved never presses while a tap does, that whatever nothing took scrolls as soon as there is room
+  that way, also after movements that scrolled nothing, and that a handle drags from its first movement and never scrolls. It
+  assumes that the finger stays over the same pane. Broken copies lock the touch once a movement scrolls nothing, press after a
+  movement, ignore taps, or scroll at a handle. The step `hand` of `web/native/input/check` makes all 187 touches of up to two
+  movements on the stand in Chrome and Firefox and compares how far the pane went, what was pressed and where the drag ended.
+  Copies of the page with the lock, and with a press after a movement, must each fail for that. At the gate the step
+  `turns` swipes sideways or down and then up on the Create form, and leaves **Generate password** unpressed under a finger that moved.
+  In `page-desk` a finger moves a window by its title and widens it by its edge. The model of the phone's list of communities in
+  `web/native/desktop_rooms_tests.blood` also has a finger that goes up or down on a community. It must not
+  open it, and a broken copy does.
+  There is no slider in the page. **No physical phone was used.**
 
 - **Leaving a request for a passkey** in `web/native/key_wait_tests.blood`. The model has a first and a second request, saving,
   open, Cancel, a new try and answers that come late. It proves that only the current attempt saves or opens, and that
