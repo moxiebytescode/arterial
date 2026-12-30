@@ -3,7 +3,7 @@
 # web/native/js/paint-check beside stand-ins for every check, compiler and browser they start. Each stand-in writes
 # its own line, and the one named by FAIL fails. For e2e/native_pieces_tests.blood.
 set -eu
-unset PREBUILT BLOOD_UI_WEB CASES PARTS BROWSERS
+unset PREBUILT BLOOD_UI_WEB CASES PARTS BROWSERS TARGETS IN_PLACE
 node=$(command -v node)
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
@@ -13,7 +13,7 @@ cd "$root"
 touch page preview
 cat >stand-in <<'END'
 #!/bin/sh
-line="${0#"$ROOT"/}${*:+ $*}${CASES:+ CASES=$CASES}${PARTS:+ PARTS=$PARTS}${BROWSERS:+ BROWSERS=$BROWSERS}"
+line="${0#"$ROOT"/}${*:+ $*}${CASES:+ CASES=$CASES}${PARTS:+ PARTS=$PARTS}${BROWSERS:+ BROWSERS=$BROWSERS}${TARGETS:+ TARGETS=$TARGETS}"
 echo "call $line" >>"$ROOT/calls"
 [ "$line" != "$FAIL" ]
 END
@@ -22,7 +22,11 @@ END
 cat >bin/node <<'END'
 #!/bin/sh
 case "$1" in
-  web/native/handoff-schema.cjs) line="build $3"; echo "$3" >"$3" ;;
+  web/native/handoff-schema.cjs)
+    line="build ${3##*/}"
+    echo "$3" >"$3"
+    # The edit has to be in the tree that is compiled.
+    case "$3" in */unsupported.wasm) grep -q '{ 99 }' web/native/wasm/generation.blood || exit 1 ;; esac ;;
   web/native/js/connections-generation.cjs) [ -s "$4" ] || exit 1; line="try ${4##*/} $5" ;;
   *) line=$* ;;
 esac
@@ -58,7 +62,7 @@ done <every
 FAIL=none
 
 # The candidates of a signed release, from the real script: an empty tree to edit, and the stand-in above.
-cp "$OLDPWD/web/native/check-signed-generation" web/native/check-signed-generation
+cp "$OLDPWD/web/native/check-signed-generation" "$OLDPWD/web/native/edited-tree" web/native/
 mkdir -p polls core mailbox view replay tor web/wasm web/native/wasm .toolchain/blood-0.0.24
 touch workspace.blood package.lock web/wasm/exports.blood web/native/wasm/exports.blood web/native/wasm/generation.blood \
   web/native/desktop_plan.blood web/native/desktop.blood web/native/dialog_links.blood
@@ -68,6 +72,32 @@ run cases:all web/native/check-signed-generation preview
 for case in same numeric refresh summary unsupported other; do
   run "cases:$case" env CASES="$case" web/native/check-signed-generation preview
 done
+# The same in place, as a runner of CI does. Afterwards every source has to be as it was, also when a build fails.
+touch polls/kept core/kept mailbox/kept view/kept replay/kept tor/kept
+git init -q .
+git -c user.name=check -c user.email=check@example.org -c commit.gpgsign=false commit -q --allow-empty -m empty
+git add workspace.blood package.lock polls core mailbox view web replay e2e tor
+git -c user.name=check -c user.email=check@example.org -c commit.gpgsign=false commit -q -m sources
+here() { # COMMAND...
+  code=0
+  IN_PLACE=1 "$@" || code=$?
+  [ -z "$(git status --porcelain -- web core)" ] || { echo "call left an edit behind" >>"$ROOT/calls"; }
+  return "$code"
+}
+for case in all same numeric refresh summary unsupported; do
+  if [ "$case" = all ]; then unset CASES; else export CASES="$case"; fi
+  run "here:$case" here web/native/check-signed-generation preview
+done
+export CASES=unsupported
+FAIL='build unsupported.wasm'
+run here:failed here web/native/check-signed-generation preview
+FAIL=none
+# Changes of someone else are not edited, and not thrown away.
+echo mine >>web/native/desktop.blood
+run here:changed env IN_PLACE=1 web/native/check-signed-generation preview
+grep -qx mine web/native/desktop.blood || echo "call lost a change"
+git checkout -q HEAD -- web
+unset CASES
 # Where the version is written another way, the candidate that the old page cannot read is never made.
 echo "${version%\}}; }" >web/native/wasm/generation.blood
 run cases:unversioned env CASES=unsupported web/native/check-signed-generation preview

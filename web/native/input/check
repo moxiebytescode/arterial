@@ -4,6 +4,7 @@
 #   web/native/input/check [PAGE]
 # Each browser, target and part gets its own worker. CHROME and FIREFOX name the browsers. Without FIREFOX only Chrome runs, and it says so.
 # BROWSERS picks them, of: chrome firefox. A browser asked for by name has to be there. CI gives each a runner of its own.
+# TARGETS picks what they open, of: input (the fields alone) and gate (the page). Without it both, or only the first without PAGE.
 # Set BLOOD_UI_WEB to the folder `js` of the pinned ui.web if it is not in Blood's own cache.
 # PREBUILT names a folder from web/native/prebuilt. Then nothing is compiled here, and ui.web comes from it too.
 set -eu
@@ -29,15 +30,26 @@ for browser in ${BROWSERS:-chrome firefox}; do
     *) echo "input check: no browser $browser" >&2; exit 2 ;;
   esac
 done
+targets=${TARGETS:-input${page:+ gate}}
+for target in $targets; do
+  case "$target" in
+    input) ;;
+    gate) [ -n "$page" ] || { echo "input check: the gate needs a page" >&2; exit 2; } ;;
+    *) echo "input check: no target $target" >&2; exit 2 ;;
+  esac
+done
+want() { case " $targets " in *" $1 "*) return 0 ;; esac; return 1; }
 hash=$(sed -n '/name: "ui.web"/,/}/s/.*hash: "blake3:\([0-9a-f]*\)".*/\1/p' package.lock)
 adapter=${BLOOD_UI_WEB:-${PREBUILT:+$PREBUILT/ui-web}}
 adapter=${adapter:-${XDG_CACHE_HOME:-$HOME/.cache}/blood/v1/pkgs/$hash/js}
 # Synthetic text only. Every run has a profile of its own.
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
-"$blood" build arterial.native.input.stand --target wasm32-unknown-unknown --emit cdylib -o "$dir/stand.wasm"
-"$blood" build arterial.e2e.input.main -o "$dir/input"
-[ -z "$page" ] || "$blood" build arterial.e2e.input_gate.main -o "$dir/gate"
+if want input; then
+  "$blood" build arterial.native.input.stand --target wasm32-unknown-unknown --emit cdylib -o "$dir/stand.wasm"
+  "$blood" build arterial.e2e.input.main -o "$dir/input"
+fi
+! want gate || "$blood" build arterial.e2e.input_gate.main -o "$dir/gate"
 [ -z "$firefox" ] || [ -x build/firefox-pipe ] || "$blood" build arterial.e2e.firefox.main -o build/firefox-pipe
 # Every browser, target and part has a worker of its own, with a private profile and files. The broken copies
 # take as long as all the steps together, so they are dealt to two workers. No failure keeps another worker from running.
@@ -45,11 +57,14 @@ jobs=
 for browser in "$chrome" "$firefox"; do
   [ -n "$browser" ] || continue
   for part in steps faults.1of2 faults.2of2; do
-    "$dir/input" "$browser" "$adapter" "$dir/stand.wasm" "$(mktemp -d "$dir/XXXXXX")" "$part" &
-    jobs="$jobs $!"
-    [ -n "$page" ] || continue
-    "$dir/gate" "$browser" "$page" "$(mktemp -d "$dir/XXXXXX")" "$part" &
-    jobs="$jobs $!"
+    if want input; then
+      "$dir/input" "$browser" "$adapter" "$dir/stand.wasm" "$(mktemp -d "$dir/XXXXXX")" "$part" &
+      jobs="$jobs $!"
+    fi
+    if want gate; then
+      "$dir/gate" "$browser" "$page" "$(mktemp -d "$dir/XXXXXX")" "$part" &
+      jobs="$jobs $!"
+    fi
   done
 done
 failed=0

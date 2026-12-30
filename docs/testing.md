@@ -758,19 +758,22 @@ so there is no comparable full-suite baseline. Public Tor was outside this run.
 
 **Native preview** builds a desktop with a synthetic network, and the programs that drive it, once. Each piece of
 [`check-pieces`](../web/native/check-pieces) then tests those same files on a runner of its own: scripts and
-desktop releases, three sets of pictures, the shared fields in each browser, the gate, Wasm migration and each
+desktop releases, three sets of pictures, the shared fields in each browser, alone and at the gate, the gate, Wasm migration and each
 candidate of a signed update. Only the migration and candidate pieces compile, and the others take their programs from [`prebuilt`](../web/native/prebuilt), which refuses a program
 or flags that it did not build. Both browser gates require every piece, and require that the pieces tested the same
 page as the [native browser scenarios](native-ui-parity.md), by SHA-256.
 The model in `e2e/native_pieces_tests.blood` runs the real scripts beside stand-ins. It requires every check in
 exactly one piece, the same checks in the full local run, and a failed run when any one check fails. It rejects a
 report with a lost check, a hidden failure, a check in the wrong piece or a program handed out with other flags.
+Those that compile an edited desktop do it in their own checkout, where Blood finds its earlier work. Elsewhere they
+edit a copy, which is compiled from nothing. [`edited-tree`](../web/native/edited-tree) refuses a checkout with other
+changes and puts the sources back. The model requires both, also when a build fails.
 It also runs the real `check-signed-generation` and `paint-check`. Each candidate alone has to compile and try
 exactly what it does when all five share one edited copy, as they do in `./check`, and the pictures of the three
 pieces have to be together the pictures of the whole check. A page that is wrong in one picture fails.
 `e2e/input_workers_tests.blood` does the same for the fields: every browser and target runs its steps and each of the
-two shares of its broken copies once, one browser alone runs none of the other's, and a browser that was asked for by
-name and is missing fails. `e2e/share_tests.blood` shows that the shares take every case exactly once.
+two shares of its broken copies once, one browser or target alone runs none of the other's, and one that was asked for
+by name and is missing fails. `e2e/share_tests.blood` shows that the shares take every case exactly once.
 
 The organization runs 60 jobs at once, and one pull request takes most of them. After a merge, main therefore
 runs only ten browser jobs and four native pieces at a time. It checks the same things and takes longer, and the
@@ -780,7 +783,7 @@ The evaluator in every page is Blood's own compiler as one Wasm module. The jobs
 a cache named after its sources, the pinned compiler and the runner image, and `runtime/build` compares the module
 with its inputs again before using it. Before this cache, three jobs compiled it from nothing in every run.
 
-The [generation check](../web/native/check-generation) builds two edited copies in a temporary directory. One changes visible behavior. The other renames a field in the live state. The build clears `BLOOD_DB` in that directory so the compiler reads the edited sources. Identical outputs fail the check before activation. See [the update tests](updates.md#run-the-proof) for the signing and recovery cases.
+The [generation check](../web/native/check-generation) builds two edited copies in a temporary directory. One changes visible behavior. The other renames a field in the live state. There it clears `BLOOD_DB` so the compiler reads the edited sources. With `IN_PLACE=1`, as in CI, it edits its own checkout instead. Identical outputs fail the check before activation. See [the update tests](updates.md#run-the-proof) for the signing and recovery cases.
 
 Every run checks secrets, scripts and local README links. Only changes confined to
 the two presentation READMEs and their three images listed in
@@ -802,12 +805,13 @@ gate compares SHA-256 digests of sorted executed test names with the complete
 inventory. It requires zero cached verdicts, skips and refusals in each optimized
 job. The interpreter runs the tape tests separately.
 
-The build job runs `web/check-build build/arterial.html` on the offline Blood desktop.
+**Build policy** runs `web/check-build` and `web/native/check-preview` while the browsers already test. It builds the
+desktop and the preview again, and both browser gates require that its two pages are the tested ones, by SHA-256.
 It checks the native modules, script, drawing policy and evaluator, including copies with the HTML view
 selected or a module missing. The independent models in `web/native/drawing_tests.blood` and
 `web/network_tests.blood` catch a stale second layer and a public network allowed in CI.
-The archive contains this desktop, the `web/bundle legacy` fixture, update fixtures and four drivers.
-Each browser job verifies the archive digest and the extracted desktop digest, then runs in a separate
+The build job packs this desktop and four drivers. **Fixtures** packs the `web/bundle legacy` page and the update fixtures beside it.
+Each browser job verifies both archive digests and the extracted desktop digest, then runs in a separate
 encrypted mount. Baseline scenarios use `build/legacy.html`, including on localhost.
 The ordinary canvas page scenarios use the exact `build/arterial.html` whose digest goes to the draft job. Each line of
 `.github/browser-plan` starts a job. Jobs that need the localhost origin start one
