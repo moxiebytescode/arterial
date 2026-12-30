@@ -286,7 +286,8 @@ before them and how many there are. Then a screen reader says "3 of 40", and Tab
 the keyboard was scrolled away. Answers are the browser's own radio buttons: one stop for Tab, and arrows between them.
 `lists_tests.blood` compares the panes with the shell, `input/groups_tests.blood` has the model of what is read, and
 `e2e/input_rows.blood` that of the lost row. `web/native/input/check` runs all of it in browsers. Each has broken copies.
-The input check runs one worker per browser and target (standalone fields or the desktop gate).
+The input check runs one worker per browser, target (standalone fields or the desktop gate) and part: the steps, and
+each of two shares of the broken copies. `BROWSERS` picks `chrome`, `firefox` or both.
 Each worker runs its normal steps and broken copies in separate profiles. The parent waits for
 every worker and fails if any phase fails. The scheduler test in `e2e/input_workers_tests.blood`
 checks the full set of calls with each phase failing in turn.

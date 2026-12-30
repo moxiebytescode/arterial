@@ -747,7 +747,7 @@ so there is no comparable full-suite baseline. Public Tor was outside this run.
 
 **Native preview** builds a desktop with a synthetic network, and the programs that drive it, once. Each piece of
 [`check-pieces`](../web/native/check-pieces) then tests those same files on a runner of its own: scripts and
-desktop releases, three sets of pictures, the shared fields, the gate, Wasm migration and each
+desktop releases, three sets of pictures, the shared fields in each browser, the gate, Wasm migration and each
 candidate of a signed update. Only the migration and candidate pieces compile, and the others take their programs from [`prebuilt`](../web/native/prebuilt), which refuses a program
 or flags that it did not build. Both browser gates require every piece, and require that the pieces tested the same
 page as the [native browser scenarios](native-ui-parity.md), by SHA-256.
@@ -757,6 +757,13 @@ report with a lost check, a hidden failure, a check in the wrong piece or a prog
 It also runs the real `check-signed-generation` and `paint-check`. Each candidate alone has to compile and try
 exactly what it does when all five share one edited copy, as they do in `./check`, and the pictures of the three
 pieces have to be together the pictures of the whole check. A page that is wrong in one picture fails.
+`e2e/input_workers_tests.blood` does the same for the fields: every browser and target runs its steps and each of the
+two shares of its broken copies once, one browser alone runs none of the other's, and a browser that was asked for by
+name and is missing fails. `e2e/share_tests.blood` shows that the shares take every case exactly once.
+
+The organization runs 60 jobs at once, and one pull request takes most of them. After a merge, main therefore
+runs only ten browser jobs and four native pieces at a time. It checks the same things and takes longer, and the
+next pull request does not queue behind it.
 
 The evaluator in every page is Blood's own compiler as one Wasm module. The jobs that build a page restore it from
 a cache named after its sources, the pinned compiler and the runner image, and `runtime/build` compares the module

@@ -1,14 +1,20 @@
-/// The input checks owe every browser both targets and both phases, even after a failure.
+/// The input checks owe every browser both targets, the steps and each share of the broken copies, even after a failure.
+/// Asked for one browser, they owe all of that browser and nothing of the other, and fail where it is missing or unknown.
 namespace arterial.e2e.input_workers
 
 @derive(Eq, Hash, Show)
 priv struct Run { outcome: str = "", calls: Vec<str> = [] }
+priv fn cases_of(engine: str) -> Vec<str> {
+    let calls: Vec<str> = []
+    for target in ["gate", "input"] {
+        for phase in ["faults.1of2", "faults.2of2", "steps"] { calls.push("$engine-$target-$phase") }
+    }
+    calls
+}
 priv fn all_cases() -> Vec<str> {
     let calls: Vec<str> = []
     for engine in ["chrome", "firefox"] {
-        for target in ["gate", "input"] {
-            for phase in ["faults", "steps"] { calls.push("$engine-$target-$phase") }
-        }
+        for case in cases_of(engine) { calls.push(case.clone()) }
     }
     calls
 }
@@ -22,10 +28,17 @@ impl verify.Model<Run, str> for Workers {
         if s.outcome.is_empty() {
             out.push("none")
             for fault in all_cases() { out.push(fault.clone()) }
+            for chosen in ["only-chrome", "only-firefox", "only-other", "lost-firefox", "no-firefox"] { out.push(chosen.clone()) }
         }
     }
     fn step(_m: Self, s: Run, a: str) -> Option<Run> {
         if !s.outcome.is_empty() { return .None }
+        if a == "only-chrome" { return .Some(Run { outcome: "pass", calls: cases_of("chrome") }) }
+        if a == "only-firefox" { return .Some(Run { outcome: "pass", calls: cases_of("firefox") }) }
+        // A browser that was asked for by name and is not there, or is not one, runs nothing and fails.
+        if a == "only-other" || a == "lost-firefox" { return .Some(Run { outcome: "fail" }) }
+        // Nobody asked for Firefox by name, so Chrome alone passes.
+        if a == "no-firefox" { return .Some(Run { outcome: "pass", calls: cases_of("chrome") }) }
         .Some(Run { outcome: if a == "none" { "pass" } else { "fail" }, calls: all_cases() })
     }
 }
@@ -51,10 +64,16 @@ test "input workers finish every case and propagate a failure" {
     let log = std.text.from_utf8_lossy(result.stdout)
     let spec = verify.spec<Workers, Run, str>(Workers {})
     let space = spec.explore(.{ name: "input workers", deadlock: false })
-    assert space.generated_edges() == 9
+    assert space.generated_edges() == 18
     let observed = Observed { log: log.clone() }
     spec.try_conform(space, mut observed, .{ name: "input scheduler" }).assert_proved()
-    for broken in [log.replace(" fail", " pass"), log.replace("firefox-input-faults\n", "")] {
+    // A failure that passes, a share that no worker takes, a share that two workers take, one browser that also runs
+    // the other, and a browser that is missing or unknown and passes.
+    for broken in [log.replace(" fail", " pass"), log.replace("firefox-input-faults.2of2\n", ""),
+        log.replace("chrome-gate-faults.2of2\n", "chrome-gate-faults.1of2\n"),
+        log.replace("only-chrome pass\n", "only-chrome pass\nfirefox-gate-steps\n"),
+        log.replace("lost-firefox fail", "lost-firefox pass"), log.replace("only-other fail", "only-other pass")] {
+        assert broken != log
         observed.log = broken.clone()
         verify.breaks("lost failure or worker", spec.try_conform(space, mut observed, .{ name: "broken scheduler" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
     }
