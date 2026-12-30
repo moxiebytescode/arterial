@@ -5,6 +5,8 @@
 // Safari, a page that drew with WebGPU lost its words like that. A copy that skips the trial must fail.
 // Some browsers also refuse the fonts of the page. Then no word may be wider than Blood measured, or its end is cut off.
 //   CHROME=... web/native/js/paint-check [PAGE [FOLDER for the pictures]]
+// PARTS names what to look at, of: words fresh first broken. Without it all four run. The last three each draw with
+// WebGPU on the CPU, which takes a runner a minute, so CI gives each a runner of its own.
 const fs = require("node:fs"), {tmpdir} = require("node:os"), {join,dirname,resolve} = require("node:path"), {pathToFileURL} = require("node:url"), {drive,found,pause} = require("./chrome.js");
 const page = resolve(process.argv[2] ?? join(__dirname,"../../../build/native.html")), keep = process.argv[3];
 
@@ -100,34 +102,45 @@ function look(name, file, gpu, size, first = gpu ? FIRST_COPY + ";window.stale=t
   },{size,env,...gpu ? {flags:GPU,dense:1,ms:420000} : {}});
 }
 
+const PARTS = ["words","fresh","first","broken"], parts = (process.env.PARTS ?? PARTS.join(" ")).split(" ").filter(Boolean);
+
 (async () => {
+  for (const part of parts) if (!PARTS.includes(part)) throw Error("no part " + part);
+  if (!parts.length) throw Error("no part to look at");
+  const want = part => parts.includes(part);
   const dir = fs.mkdtempSync(join(tmpdir(),"paint-copy-")), copy = join(dir,"gpu.html");
   try {
     const text = fs.readFileSync(page,"utf8"), trial = "if (!nativeLayers(device, format, target))";
     if (text.split(trial).length !== 2) throw Error("missing WebGPU trial");
     fs.writeFileSync(copy,text.replace(trial,"if (false)"));
-    const [plain,large] = await Promise.all([look("plain",page,false,undefined,TOO_WIDE),look("large",page,false,"3008,1692")]);
-    const fresh = await look("fresh",page,true,undefined,FIRST_COPY);
-    const first = await look("first-copy",page,true);
-    const broken = await look("broken",copy,true);
-    // The same page with fonts that nobody can read, as it is and with one fault each.
-    const change = (name,text,old,now) => { if (text.split(old).length !== 2) throw Error("nothing to break: " + name); const file = join(dir,name + ".html"); fs.writeFileSync(file,text.replace(old,() => now)); return file; };
-    const damaged = text.replace(/(url\(data:font\/woff2;base64,)[^)]+/g,"$1AAAA");
-    if (damaged.length > text.length - 1000) throw Error("the page has no fonts to refuse");
-    fs.writeFileSync(join(dir,"refused.html"),damaged);
-    const cut = change("cut",damaged,"  return narrow < .995 ? narrow : 1;","  return 1;"), stops = change("stops",damaged,"document.fonts.load(font).catch(console.warn)","document.fonts.load(font)");
-    const [refused,wide,stopped] = await Promise.all([look("refused",join(dir,"refused.html"),false,undefined,TOO_WIDE),look("cut",cut,false,undefined,TOO_WIDE),look("stops",stops,false,undefined,TOO_WIDE).then(() => "",error => error.message)]);
-    console.log(JSON.stringify({plain,large,fresh,first,broken,refused,wide,stopped}));
-    const words = seen => Object.values(seen.light).every(n => n > 60);
-    if (!words(plain)) throw Error("words are missing");
-    if (!words(large)) throw Error("words are missing on a large and dense screen");
-    if (!plain.ellipses || plain.texts < 20 || plain.wide.length) throw Error("words are wider than Blood measured: " + plain.wide);
-    if (!words(refused) || refused.texts < 20 || refused.wide.length) throw Error("without the fonts of the page, words are missing or too wide: " + refused.wide);
-    if (!wide.wide.length || !stopped) throw Error("a page that cuts words off, or stops, without its fonts was not caught");
-    if (!first.works || !broken.works) throw Error("this Chrome has no WebGPU that works, so nothing is shown about it");
-    if (!words(fresh) || fresh.trials !== 2 || !fresh.copies) throw Error("working WebGPU lost words or was skipped");
-    if (!words(first) || first.trials !== 2 || first.copies) throw Error("words are missing where the first copy stays, or the page copied from WebGPU");
-    if (!broken.copies || Object.values(broken.light).some(n => n > 10)) throw Error("the copy that draws with WebGPU was not caught");
-    console.log("ok: words are painted, also in a browser that keeps the first copy of a WebGPU canvas. A working device draws until lost. Skipping the trial loses words. Without its fonts the page starts, and no word is too wide");
+    const words = seen => Object.values(seen.light).every(n => n > 60), seen = {};
+    if (want("words")) [seen.plain,seen.large] = await Promise.all([look("plain",page,false,undefined,TOO_WIDE),look("large",page,false,"3008,1692")]);
+    if (want("fresh")) seen.fresh = await look("fresh",page,true,undefined,FIRST_COPY);
+    if (want("first")) seen.first = await look("first-copy",page,true);
+    if (want("broken")) seen.broken = await look("broken",copy,true);
+    if (want("words")) {
+      // The same page with fonts that nobody can read, as it is and with one fault each.
+      const change = (name,text,old,now) => { if (text.split(old).length !== 2) throw Error("nothing to break: " + name); const file = join(dir,name + ".html"); fs.writeFileSync(file,text.replace(old,() => now)); return file; };
+      const damaged = text.replace(/(url\(data:font\/woff2;base64,)[^)]+/g,"$1AAAA");
+      if (damaged.length > text.length - 1000) throw Error("the page has no fonts to refuse");
+      fs.writeFileSync(join(dir,"refused.html"),damaged);
+      const cut = change("cut",damaged,"  return narrow < .995 ? narrow : 1;","  return 1;"), stops = change("stops",damaged,"document.fonts.load(font).catch(console.warn)","document.fonts.load(font)");
+      [seen.refused,seen.wide,seen.stopped] = await Promise.all([look("refused",join(dir,"refused.html"),false,undefined,TOO_WIDE),look("cut",cut,false,undefined,TOO_WIDE),look("stops",stops,false,undefined,TOO_WIDE).then(() => "",error => error.message)]);
+    }
+    console.log(JSON.stringify(seen));
+    const {plain,large,fresh,first,broken,refused,wide,stopped} = seen;
+    if (want("words")) {
+      if (!words(plain)) throw Error("words are missing");
+      if (!words(large)) throw Error("words are missing on a large and dense screen");
+      if (!plain.ellipses || plain.texts < 20 || plain.wide.length) throw Error("words are wider than Blood measured: " + plain.wide);
+      if (!words(refused) || refused.texts < 20 || refused.wide.length) throw Error("without the fonts of the page, words are missing or too wide: " + refused.wide);
+      if (!wide.wide.length || !stopped) throw Error("a page that cuts words off, or stops, without its fonts was not caught");
+    }
+    if (want("first") && !first.works || want("broken") && !broken.works) throw Error("this Chrome has no WebGPU that works, so nothing is shown about it");
+    if (want("fresh") && (!words(fresh) || fresh.trials !== 2 || !fresh.copies)) throw Error("working WebGPU lost words or was skipped");
+    if (want("first") && (!words(first) || first.trials !== 2 || first.copies)) throw Error("words are missing where the first copy stays, or the page copied from WebGPU");
+    if (want("broken") && (!broken.copies || Object.values(broken.light).some(n => n > 10))) throw Error("the copy that draws with WebGPU was not caught");
+    const said = {words:"Words are painted. Without its fonts the page starts, and no word is too wide",fresh:"A working device draws until lost",first:"Words stay in a browser that keeps the first copy of a WebGPU canvas",broken:"Skipping the trial loses words"};
+    console.log("ok: " + parts.map(part => said[part]).join(". "));
   } finally { fs.rmSync(dir,{recursive:true,force:true}); }
 })().catch(error => { console.error("paint-check: " + error.message); process.exitCode = 1; });
