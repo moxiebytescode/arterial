@@ -748,9 +748,19 @@ so there is no comparable full-suite baseline. Public Tor was outside this run.
 
 The [generation check](../web/native/check-generation) builds two edited copies in a temporary directory. One changes visible behavior. The other renames a field in the live state. The build clears `BLOOD_DB` in that directory so the compiler reads the edited sources. Identical outputs fail the check before activation. See [the update tests](updates.md#run-the-proof) for the signing and recovery cases.
 
-Every run checks secrets, scripts, types, lint, both Blood test modes and both
-browsers. Blood verdict reuse is off. Main saves compiled artifacts, pull requests
-can restore them, and version tags start from scratch.
+Every run checks secrets, scripts and local README links. Only changes confined to
+the two presentation READMEs and their three images listed in
+[`ci-scope`](../.github/ci-scope) can skip the build and runtime tests.
+The comparison includes both sides of renames. An empty diff, missing base,
+unknown file, or edit to the executable example in `docs/blood-apps.md` runs
+the full suite. New pushes supersede older runs on the same pull request.
+
+The Browser adapters job runs the Node tests and their deliberately broken
+copies alongside compilation. Both browser gates require this job to pass.
+
+Full checks include types, lint, both Blood test modes and both browsers.
+Blood verdict reuse is off. Main saves compiled artifacts, pull requests can
+restore them, and version tags always run the full suite from scratch.
 
 Replay, web and Tor tests compile in separate jobs. Each job selects exact test names so a native Tor test cannot also match the Tor package by substring. A fourth job lists every
 non-tape test and runs all remaining packages, including new ones. The Tests
