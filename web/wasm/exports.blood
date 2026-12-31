@@ -1018,11 +1018,6 @@ pub fn app_change_keys(saved: [u8], slot: [u8], used: [u8], id: [u8], add: bool)
     } catch { arterial.web.KeyRefused { why } => { refuse(why.words()); false } }
 }
 
-@export("app_key_problem")
-pub fn app_key_problem(failure: [u8], new_profile: bool) needs { Portal } {
-    refuse(arterial.web.key_problem(std.text.from_utf8_lossy(failure), new_profile))
-}
-
 @export("app_key_page")
 pub fn app_key_page(keys: u32, asking: bool) needs { Portal } { Portal.emit(15, arterial.web.key_page(keys, asking)) }
 
@@ -1158,32 +1153,48 @@ pub fn app_invite_page(guest: bool, space: bool, share: bool) -> u32 {
     match arterial.web.invite_page(guest, space, share) { .Closed => 0, .New => 1, .Share => 2 }
 }
 
-@export("app_passkey_ready")
-pub fn app_passkey_ready(flags: u32, secret_bytes: u32, id_bytes: u32) -> bool {
-    arterial.web.passkey_ready(flags, secret_bytes, id_bytes)
-}
-
-@derive(bind.Pack)
-priv struct Volunteers { snow: arterial.web.Snow, network: arterial.web.TorNetwork }
-
-/// `config` is the network file of this copy, which the build has checked. Emits where to ask for volunteers.
+/// `config` is the network file of this copy, which the build has checked, and `pass` the page's leave to use WebRTC.
+/// Emits where to ask for volunteers.
 @export("app_snow_open")
-pub fn app_snow_open(config: [u8]) -> u64 needs { Host, Portal } {
+pub fn app_snow_open(config: [u8], pass: u64) -> u64 needs { Host, Portal } {
     let .Ok(network) = try arterial.web.TorNetwork.read(std.text.from_utf8_lossy(config)) else { return 0 }
     Portal.emit(24, network.broker)
-    Host.root(7, std.hot.box_new<Volunteers>(Volunteers { snow: arterial.web.Snow.open(), network }))
+    Host.root(7, std.hot.box_new<arterial.web.Volunteer>(arterial.web.Volunteer.open(network, pass)))
 }
 
-/// The orders: `dial N` with STUN servers, `offer`, `poll` and `answer` with a text, and those without one.
+/// `event`: 0 time passed, 1 the broker answered request `id` with `data`, 2 that request failed, 3 cells could not be
+/// sent. Field 30 has the order and field 24 its text, see `Volunteer.tick`. Returns `Volunteer.retry_ms` after `close`.
 @export("app_snow")
-pub fn app_snow(handle: u64, event: u32, id: u32, now: u64, data: [u8], entropy: u32) -> u32 needs { Host, Portal } {
-    let v = std.hot.box_take<Volunteers>(Host.root(0, handle))
-    let (order, text) = v.snow.hear(event, id, now, data, v.network, entropy)
-    let retry = if order == "close" { v.snow.early_retry_ms(now) } else { 0 }
+pub fn app_snow(handle: u64, event: u32, id: u32, now: u64, data: [u8], entropy: u32) -> u32 needs { Host, Portal, webrtc.Page } {
+    let v = std.hot.box_take<arterial.web.Volunteer>(Host.root(0, handle))
+    let (order, text) = provide { webrtc.Browser.Real } {
+        match event { 0 => v.tick(now), 1 => v.broker(id, data, now, entropy), 2 => v.failed(id, now), _ => v.choked(now) }
+    }
+    snow_done(handle, move v, now, order, text)
+}
+
+/// What webrtc.js reported about connection `peer`. Answers like `app_snow`.
+@export("app_snow_heard")
+pub fn app_snow_heard(handle: u64, peer: u64, channel: u32, what: u32, data: [u8], now: u64) -> u32 needs { Host, Portal, webrtc.Page } {
+    let v = std.hot.box_take<arterial.web.Volunteer>(Host.root(0, handle))
+    let (order, text) = provide { webrtc.Browser.Real } { v.heard(peer, channel, what, data, now) }
+    snow_done(handle, move v, now, order, text)
+}
+
+/// Puts the volunteer back and tells the page its order, for the two exports above.
+priv fn snow_done(handle: u64, move v: arterial.web.Volunteer, now: u64, order: str, text: str) -> u32 needs { Host, Portal } {
+    let retry = if order == "close" { v.retry_ms(now) } else { 0 }
     Portal.emit(24, text)
-    std.hot.box_put<Volunteers>(Host.root(0, handle), move v)
+    std.hot.box_put<arterial.web.Volunteer>(Host.root(0, handle), move v)
     Portal.emit(30, order)
     retry
+}
+
+/// Cells for the volunteer. False if they are lost. Then tell `app_snow` so. It emits nothing.
+@export("app_snow_send")
+pub fn app_snow_send(handle: u64, cells: [u8]) -> bool needs { Host, webrtc.Page } {
+    let raw = Host.root(0, handle)
+    provide { webrtc.Browser.Real } { std.hot.with_box<arterial.web.Volunteer, bool>(raw, { v => v.send(cells) }) }
 }
 
 /// Session-scoped permission for Standard device pairing.

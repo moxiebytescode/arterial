@@ -37,7 +37,7 @@ test "a receiver waits for both the local key and a current route" {
 
 /// Use the page's real receiver and Tor line, controlling only its two asynchronous inputs.
 const RECEIVER: str = r#"
-window.receiver = async (history,broken=false) => {
+window.receiver = async (history,broken=false,start=pairTransport) => {
     const original=torClient, control=new AbortController();
     let ready, release, calls=0, ended=0, seen="";
     const key=new Promise(resolve=>release=resolve);
@@ -47,8 +47,11 @@ window.receiver = async (history,broken=false) => {
     };
     try {
         const session={control,active:()=>!control.signal.aborted,note(){},fail(){throw Error("startup")}};
-        const run=pairTransport(session,true,null,null,null,false,null,null,()=>broken?Promise.resolve():key);
-        if (!ready) return "serial";
+        const run=start(session,true,null,null,null,false,null,null,()=>broken?Promise.resolve():key);
+        // The page first looks for the algorithms. After that Tor starts at once, while the key is still missing.
+        for (let n=0; n<100 && !ready; n++) await new Promise(done=>setTimeout(done,5));
+        // Whoever cancels a receiver that still makes its key must not find Tor started afterwards.
+        if (!ready) { control.abort(); release(); await run; return ready ? "started after Cancel" : "serial"; }
         if (broken) await run;
         for (const event of history) {
             if (event==="K") { release(); await run; }
@@ -60,6 +63,16 @@ window.receiver = async (history,broken=false) => {
     } finally { control.abort(); release(); torClient=original; }
 };
 "#
+
+/// A copy of the page's `pairTransport` that makes the key before anything else.
+fn serial_transport(page: str) -> str fails { arterial.e2e.Problem } {
+    let start = "async function pairTransport("
+    let at = page.find(start) ?? fail arterial.e2e.Problem { what: "the page has no pairTransport" }
+    let rest = page[at + start.len()..]
+    let end = rest.find("\n}\n") ?? fail arterial.e2e.Problem { what: "pairTransport has no end" }
+    let own = arterial.e2e.rules.swap(rest[..end + 3], "  if (!tor) {", "  await prepare();\n  if (!active()) return;\n  if (!tor) {")?
+    "window.serialTransport = async function($own;"
+}
 
 fn check_receiver(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
     // One prefix for each pre-call state and every outgoing edge, plus recovery.
@@ -78,4 +91,6 @@ fn check_receiver(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { a
         }
     }
     if b.text("receiver('U',true)")? != "1" { fail arterial.e2e.Problem { what: "missed a call before key generation" } }
+    // A copy that makes the key first keeps Tor waiting for it.
+    if b.text("receiver('U',false,serialTransport)")? != "serial" { fail arterial.e2e.Problem { what: "missed a receiver that makes its key before Tor starts" } }
 }

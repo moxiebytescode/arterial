@@ -1,0 +1,335 @@
+namespace webrtc
+
+/// What a page would have: each order in turn, the bytes that were sent, and how much waits. `spoils` sends other bytes. `last` is the number of the newest connection.
+priv struct Desk { last: u64 = 0, orders: Vec<str> = [], waits: u64 = 0, refuses: bool = false, sent: Vec<u8> = [], spoils: bool = false }
+
+priv layer Browser.Stand(desk: u64): Browser {
+    fn open(pass: u64, stun: [u8], most: u64) -> u64 {
+        std.hot.with_box_mut<Desk, u64>(desk, { mut d =>
+            if d.refuses { 0 } else {
+                d.last += 1
+                d.orders.push("open ${d.last} with $pass at ${std.text.from_utf8_lossy(stun)}${if most == 262_144 { "" } else { ", $most" }}")
+                d.last
+            }
+        })
+    }
+    fn order(peer: u64, channel: u32, what: Order, data: [u8]) {
+        std.hot.with_box_mut<Desk, ()>(desk, { mut d =>
+            if what is .Bytes { for b in data { d.sent.push(if d.spoils { 0 } else { b }) } }
+            d.orders.push("$peer.$channel ${name(what)} ${if what is .Bytes { "${data.len}" } else { std.text.from_utf8_lossy(data) }}")
+        })
+    }
+    fn waiting(_peer: u64, _channel: u32) -> u64 { std.hot.with_box<Desk, u64>(desk, { d => d.waits }) }
+}
+
+priv fn name(o: Order) -> str { "$o".replace("Order.", "") }
+
+priv fn told(desk: u64) -> Vec<str> { std.hot.with_box_mut<Desk, Vec<str>>(desk, { mut d => { let all = d.orders.clone(); d.orders = []; all } }) }
+
+test "a caller offers, hears its addresses, and carries text and bytes until it closes" {
+    let desk = std.hot.box_new<Desk>(Desk {})
+    provide { Browser.Stand(desk) } {
+        let .Some(p) = Peer.call(7, ["stun:a", "stun:b"], "chat") else { assert false; return }
+        assert told(desk) == ["open 1 with 7 at stun:a\nstun:b", "1.0 Channel chat", "1.0 Describe "]
+        assert p.hear(1, 0, 1, "home") == .Address("home")
+        assert p.hear(1, 0, 2, "home, public") == .Described("home, public")
+        p.accept("nonsense")
+        assert p.hear(1, 0, 9, "4") == .Rejected && told(desk).len() == 1
+        p.accept("their answer")
+        assert p.hear(1, 0, 10, "") == .Accepted
+        assert told(desk) == ["1.0 Answer their answer"]
+        assert p.hear(1, 0, 3, "connected") == .Connected
+        assert (try p.text("early")) == .Err(Refused.NotOpen)
+        assert p.hear(1, 1, 5, "") == .Open
+        assert (try p.text("hello")).is_ok() && (try p.bytes(Vec.filled<u8>(20_000, 1))).is_ok()
+        assert told(desk) == ["1.1 Text hello", "1.1 Bytes 16384", "1.1 Bytes 3616"]
+        assert p.hear(1, 1, 6, "hi") == .Text("hi") && p.hear(1, 1, 7, [1, 2]) == .Bytes([1, 2])
+        p.close()
+        p.close()
+        assert told(desk) == ["1.0 Close "]
+        for (what, data, why) in [(3u32, "failed", End.Failed), (8, "", .Left), (9, "5", .Refused), (6, "x".repeat(MOST_MESSAGE + 1), .TooLong), (11, "", .TooLong)] {
+            let .Some(q) = Peer.call(7, [], "chat") else { assert false; return }
+            let id = q.id
+            let _ = q.hear(id, 1, 5, "")
+            assert q.hear(id, 1, what, data) == .Closed(why) && q.hear(id, 1, what, data) == .Nothing
+        }
+        // The page kept a longer message to itself. On another channel it concerns nobody.
+        let .Some(q) = Peer.call(7, [], "chat") else { assert false; return }
+        assert q.hear(q.id, 1, 11, "") == .Nothing && q.hear(q.id, 1, 5, "") == .Open && q.hear(q.id, 2, 11, "") == .Nothing && q.is_open()
+        assert p.hear(1, 1, 6, "late") == .Nothing && (try p.text("late")) == .Err(Refused.NotOpen)
+    }
+}
+
+test "the side that answers takes one channel with the right label, and text is never cut inside a character" {
+    let desk = std.hot.box_new<Desk>(Desk {})
+    provide { Browser.Stand(desk) } {
+        let .Some(p) = Peer.answer(7, [], "chat", "their offer") else { assert false; return }
+        assert told(desk) == ["open 1 with 7 at ", "1.0 Offer their offer", "1.0 Describe "]
+        for (channel, label) in [(1u32, "other"), (2, "chat"), (3, "chat")] { assert p.hear(1, channel, 4, label) == .Nothing }
+        assert told(desk) == ["1.1 Shut ", "1.3 Shut "]
+        assert p.hear(1, 1, 5, "") == .Nothing && p.hear(1, 2, 5, "") == .Open
+        let long = "x"
+        for _ in 0..PIECE { long.push("é") }
+        assert (try p.text(long)).is_ok()
+        let parts = told(desk)
+        let whole = ""
+        for part in parts { let text = part["1.2 Text ".len()..]; assert text.len() <= PIECE; whole.push(text) }
+        assert parts.len() == 3 && whole == long
+        // What an app saves goes on in the next copy of its module.
+        let kept: Vec<u8> = []
+        p.pack(mut kept.items)
+        let r = bind.reader(kept)?
+        let again = bind.Pack.unpack<Peer>(kept, mut r)?
+        assert again.hear(1, 2, 6, "hi") == .Text("hi")
+        std.hot.with_box_mut<Desk, ()>(desk, { mut d => d.refuses = true })
+        assert Peer.call(8, [], "chat").is_none()
+    }
+}
+
+priv fn arrives(bytes: Vec<u8>, spoils: bool) -> bool fails { Refused } {
+    let desk = std.hot.box_new<Desk>(Desk { spoils })
+    provide { Browser.Stand(desk) } {
+        let .Some(p) = Peer.call(7, [], "chat") else { return false }
+        let _ = p.hear(1, 1, 5, "")
+        p.bytes(bytes)?
+        std.hot.with_box<Desk, bool>(desk, { d => d.sent == bytes })
+    }
+}
+
+test "bytes leave as they are and in order" {
+    // No piece is like another one.
+    let bytes: Vec<u8> = []
+    for n in 0u64..40_000 { bytes.push((n % 251).to_u8()) }
+    assert arrives(bytes, false)? && arrives([], false)? && !arrives(bytes, true)?
+}
+
+// The model: what an app may hear and send, from the promises in README.md. It knows nothing of numbers and of `Stage`.
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Heard { Nothing, Address, Described, Connected, Unsteady, Open, Text, Closed, Accepted, Rejected, Sent, NotOpen, Full }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Talk {
+    /// Whether the channel is known, was ever open, and whether it is all over.
+    channel: bool
+    open: bool = false
+    over: bool = false
+    described: bool = false
+    /// The first connection was closed, and this is another one.
+    second: bool = false
+    /// What the last action gave the app, and what it cost: a foreign channel closed, or the whole connection.
+    heard: Heard = .Nothing
+    shuts: bool = false
+    closes: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum Act {
+    Address, Gathered, Reach, Lose, Fail, Ours, Foreign, Opens, Says, SaysTooMuch, Ends, Refuses, Takes, RefusesAnswer
+    /// The same from the connection before, or from a channel that is not ours.
+    LateOpen, LateText, LateEnd, LateFail, StrayOpen, StrayText, StrayEnd
+    Send, SendFull, Close, Replace
+}
+
+priv const ACTS: [Act; 25] = [.Address, .Gathered, .Reach, .Lose, .Fail, .Ours, .Foreign, .Opens, .Says, .SaysTooMuch, .Ends, .Refuses, .Takes, .RefusesAnswer,
+    .LateOpen, .LateText, .LateEnd, .LateFail, .StrayOpen, .StrayText, .StrayEnd, .Send, .SendFull, .Close, .Replace]
+
+@derive(Copy)
+priv struct Promise { calls: bool }
+
+impl verify.Named<Act> for Promise { fn action_name(_m: Self, a: Act) -> str { "$a" } }
+impl verify.Model<Talk, Act> for Promise {
+    fn init(m: Self, mut out: Vec<Talk>) { out.push(Talk { channel: m.calls }) }
+    fn actions(_m: Self, s: Talk, mut out: Vec<Act>) {
+        for a in ACTS {
+            // There is nothing late before a replacement, and one replacement shows all that a second would.
+            if a is .LateOpen | .LateText | .LateEnd | .LateFail && !s.second || a is .Replace && s.second { continue }
+            out.push(a)
+        }
+    }
+    fn step(m: Self, s: Talk, a: Act) -> Option<Talk> {
+        let n = s
+        n.heard = .Nothing
+        n.shuts = false
+        n.closes = false
+        if a is .Replace { return .Some(Talk { channel: m.calls, second: true, closes: !s.over }) }
+        if a is .Send | .SendFull { n.heard = if !s.open || s.over { .NotOpen } else if a is .Send { .Sent } else { .Full }; return .Some(n) }
+        if s.over { return .Some(n) }
+        let ends = a is .Fail | .Refuses || a is .Ends && s.channel || a is .SaysTooMuch && s.open
+        if ends || a is .Close {
+            n.over = true
+            n.closes = true
+            n.heard = if ends { .Closed } else { .Nothing }
+            return .Some(n)
+        }
+        match a {
+            .Address => if !s.described { n.heard = .Address }
+            .Gathered => if !s.described { n.described = true; n.heard = .Described }
+            .Reach => n.heard = .Connected
+            .Lose => n.heard = .Unsteady
+            .Takes => n.heard = .Accepted
+            .RefusesAnswer => n.heard = .Rejected
+            .Ours => { n.shuts = s.channel; n.channel = true }
+            .Foreign => n.shuts = true
+            .Opens => if s.channel && !s.open { n.open = true; n.heard = .Open }
+            .Says => if s.open { n.heard = .Text }
+            _ => {}
+        }
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Slip { Nothing, AnswerEnds, OldNumbers, OpensTwice, AnyChannel, EndsTwice, NeverFull, KeepsForeign, AnyLength }
+
+/// The package with a page that does what it is told. `slip` takes one of its rules away.
+priv struct Rig { desk: u64, calls: bool, slip: Slip, peer: Peer, view: Talk, next: u32 = 2, ours: u32 = 1 }
+
+priv fn Rig.new(calls: bool) -> Rig {
+    Rig { desk: std.hot.box_new<Desk>(Desk {}), calls, slip: .Nothing, peer: Peer { id: 0, label: "", channel: 0 }, view: Talk { channel: calls } }
+}
+
+priv fn Rig.start(mut r: Rig) {
+    provide { Browser.Stand(r.desk) } {
+        let .Some(p) = (if r.calls { Peer.call(1, [], "ours") } else { Peer.answer(1, [], "ours", "offer") }) else { return }
+        r.peer = move p
+    }
+    r.next = 2
+    r.ours = 1
+}
+
+impl verify.Sut<Talk, Act> for Rig {
+    fn reset(mut r: Self) {
+        r.start()
+        r.view = Talk { channel: r.calls }
+    }
+    fn apply(mut r: Self, a: Act) fails { verify.Refused } {
+        let v = r.view
+        let _ = told(r.desk)
+        v.heard = .Nothing
+        let old = a is .LateOpen | .LateText | .LateEnd | .LateFail
+        let stray = a is .StrayOpen | .StrayText | .StrayEnd
+        let id = if old && r.slip != .OldNumbers { r.peer.id - 1 } else { r.peer.id }
+        let was = r.peer.stage
+        if r.slip is .OpensTwice && a is .Opens && was is .Open { r.peer.stage = .Making }
+        if r.slip is .EndsTwice && was is .Over { r.peer.stage = .Open }
+        let channel = if stray && r.slip != .AnyChannel { 99u32 } else if a is .Ours | .Foreign { r.next } else { r.ours }
+        std.hot.with_box_mut<Desk, ()>(r.desk, { mut d => d.waits = if a is .SendFull && r.slip != .NeverFull { MOST_WAITING + 1 } else { MOST_WAITING } })
+        let replaced = a is .Replace
+        provide { Browser.Stand(r.desk) } {
+            let (what, data): (u32, str) = match a {
+                .Address => (1, "sdp"), .Gathered => (2, "sdp"), .Reach => (3, "connected"), .Lose => (3, "disconnected"), .Fail | .LateFail => (3, "failed")
+                .Ours => (4, "ours"), .Foreign => (4, if r.slip is .KeepsForeign { "ours" } else { "theirs" })
+                .Opens | .LateOpen | .StrayOpen => (5, ""), .Says | .LateText | .StrayText => (6, "hi"), .SaysTooMuch => if r.slip is .AnyLength { (6, "hi") } else { (11, "") }
+                .Ends | .LateEnd | .StrayEnd => (8, ""), .Refuses => (9, "2"), .RefusesAnswer => (9, "4"), .Takes => (10, ""), .Send | .SendFull | .Close | .Replace => (0, "")
+            }
+            if r.slip is .AnswerEnds && a is .RefusesAnswer { data = "2" }
+            if a is .Send | .SendFull {
+                v.heard = match try r.peer.text("hi") { .Ok(_) => .Sent, .Err(.NotOpen) => .NotOpen, .Err(.Full) => .Full }
+                if (v.heard is .Sent) != (told(r.desk).len() == 1) { fail verify.Refused {} }
+            } else if a is .Close | .Replace { r.peer.close() }
+            else {
+                v.heard = match r.peer.hear(id, channel, what, data) {
+                    .Nothing => .Nothing, .Address(_) => .Address, .Described(_) => .Described, .Connected => .Connected, .Unsteady => .Unsteady
+                    .Open => .Open, .Text(_) | .Bytes(_) => .Text, .Closed(_) => .Closed, .Accepted => .Accepted, .Rejected => .Rejected
+                }
+            }
+        }
+        let orders = told(r.desk)
+        v.closes = orders.contains("${r.peer.id}.0 Close ")
+        v.shuts = orders.contains("${r.peer.id}.$channel Shut ")
+        if a is .Ours | .Foreign && !v.shuts && !v.channel && !v.over { r.ours = channel; v.channel = true }
+        if a is .Ours | .Foreign { r.next += 1 }
+        v.open = v.open || v.heard is .Open
+        v.over = v.over || v.closes
+        v.described = v.described || v.heard is .Described
+        if replaced {
+            let closes = v.closes
+            r.start()
+            v = Talk { channel: r.calls, second: true, closes }
+        }
+        r.view = v
+    }
+    fn observe(r: Self) -> Talk { r.view }
+}
+
+test "an app hears its own connection, each thing once, and one end" {
+    for calls in [true, false] {
+        let spec = verify.spec<Promise, Talk, Act>(Promise { calls })
+        let space = spec.explore(.{ name: "talk", deadlock: false })
+        let r = Rig.new(calls)
+        spec.try_conform(space, mut r, .{ name: "talk" }).assert_proved()
+        for slip in [Slip.AnswerEnds, .OldNumbers, .OpensTwice, .AnyChannel, .EndsTwice, .NeverFull, .KeepsForeign, .AnyLength] {
+            // Whoever calls takes no channel from the other side, whatever its label.
+            if calls && slip is .KeepsForeign { continue }
+            r.slip = slip
+            verify.breaks("$slip", spec.try_conform(space, mut r, .{ name: "talk" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+        }
+    }
+}
+
+// The limits, from the numbers in README.md. An order is a little below its limit, at it, or above.
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Limit { Text, Bytes, Waits, Piece, TextPiece }
+priv const LIMITS: [(Limit, u64); 5] = [(.Text, 262_144), (.Bytes, 262_144), (.Waits, 8_388_608), (.Piece, 16_384), (.TextPiece, 16_384)]
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Answer { Unasked, Taken, TooLong, Full, Split }
+
+/// `by` is how far the order is from its limit, plus 1.
+@derive(Copy, Eq, Show)
+priv struct Sized { limit: u64, by: u64 }
+
+@derive(Copy)
+priv struct Bounds {}
+impl verify.Named<Sized> for Bounds { fn action_name(_m: Self, a: Sized) -> str { "${LIMITS[a.limit].0} ${a.by}" } }
+impl verify.Model<Answer, Sized> for Bounds {
+    fn init(_m: Self, mut out: Vec<Answer>) { out.push(.Unasked) }
+    fn actions(_m: Self, s: Answer, mut out: Vec<Sized>) { if s is .Unasked { for limit in 0..LIMITS.len { for by in 0u64..3 { out.push(Sized { limit, by }) } } } }
+    fn step(_m: Self, _s: Answer, a: Sized) -> Option<Answer> { .Some(if a.by < 2 { .Taken } else { match LIMITS[a.limit].0 { .Text | .Bytes => .TooLong, .Waits => .Full, .Piece | .TextPiece => .Split } }) }
+}
+
+/// `off` makes the limit with this place one too large or, if `strict`, one too small.
+priv struct Scale { desk: u64, off: Option<u64> = .None, strict: bool = false, view: Answer = .Unasked }
+
+impl verify.Sut<Answer, Sized> for Scale {
+    fn reset(mut r: Self) { r.view = .Unasked }
+    fn apply(mut r: Self, a: Sized) fails { verify.Refused } {
+        if r.view != .Unasked { fail verify.Refused {} }
+        let (limit, most) = LIMITS[a.limit]
+        let size = most + a.by - 1
+        if r.off == .Some(a.limit) { size = if r.strict { size + 1 } else { size - 1 } }
+        provide { Browser.Stand(r.desk) } {
+            let .Some(p) = Peer.call(1, [], "ours") else { fail verify.Refused {} }
+            let id = p.id
+            let _ = p.hear(id, 1, 5, "")
+            let _ = told(r.desk)
+            std.hot.with_box_mut<Desk, ()>(r.desk, { mut d => d.waits = if limit is .Waits { size } else { 0 } })
+            r.view = match limit {
+                .Text | .Bytes => match p.hear(id, 1, if limit is .Text { 6 } else { 7 }, Vec.filled<u8>(size, 'x')) { .Text(_) | .Bytes(_) => .Taken, _ => .TooLong }
+                .Waits => if (try p.text("hi")).is_ok() { .Taken } else { .Full }
+                .Piece | .TextPiece => {
+                    let _ = if limit is .Piece { try p.bytes(Vec.filled<u8>(size, 1)) } else { try p.text("x".repeat(size)) }
+                    if told(r.desk).len() == 1 { .Taken } else { .Split }
+                }
+            }
+        }
+        let _ = told(r.desk)
+    }
+    fn observe(r: Self) -> Answer { r.view }
+}
+
+test "a message goes and comes up to each limit" {
+    let spec = verify.spec<Bounds, Answer, Sized>(Bounds {})
+    let space = spec.explore(.{ name: "limits", deadlock: false })
+    let r = Scale { desk: std.hot.box_new<Desk>(Desk {}) }
+    spec.try_conform(space, mut r, .{ name: "limits" }).assert_proved()
+    for off in 0..LIMITS.len {
+        r.off = .Some(off)
+        for strict in [false, true] {
+            r.strict = strict
+            verify.breaks("${LIMITS[off].0}, too strict: $strict", spec.try_conform(space, mut r, .{ name: "limits" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+        }
+    }
+}

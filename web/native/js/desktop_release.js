@@ -5,21 +5,8 @@ let desktopRunning, desktopOffered;
 // Public release bytes only. One transaction replaces all three files. Nothing
 // about the importing profile is stored, and no cache hit is trusted.
 async function desktopCache(key, bundle) {
-  const db = await new Promise((resolve,reject) => {
-    const request = indexedDB.open("arterial.desktop",1);
-    request.onupgradeneeded = () => request.result.createObjectStore("releases");
-    request.onerror = () => reject(request.error);
-    request.onsuccess = () => resolve(request.result);
-  });
-  try {
-    return await new Promise((resolve,reject) => {
-      const tx = db.transaction("releases",bundle ? "readwrite" : "readonly");
-      const store = tx.objectStore("releases");
-      const request = bundle ? store.put(bundle,key) : store.get(key);
-      tx.oncomplete = () => resolve(request.result);
-      tx.onabort = () => reject(tx.error);
-    });
-  } finally { db.close(); }
+  await openShelf(RELEASES);
+  return askStorage(bundle ? SAVE_RELEASE : RELEASE,key,"",0,bundle);
 }
 
 // Open during the user gesture, before waiting for a cross-tab lock.
@@ -211,7 +198,7 @@ async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
     async function part(name,assets) {
       if (cancelled()) throw Error("Profile changed");
       const bytes = await readFile(name,64 << 20,manifest);
-      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256",bytes));
+      const digest = await sha256(bytes);
       if (cancelled()) throw Error("Profile changed");
       if (!call("app_native_part",body,assets,bytes.length,digest)) {
         if (remote) failure = "invalid";

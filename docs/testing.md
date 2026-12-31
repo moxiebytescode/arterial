@@ -288,8 +288,8 @@ blood=.toolchain/blood-0.0.28/blood
   every wait for a passkey can be left at once. That a wait ends is proved only if the person presses Cancel. The model is replayed on the drawn
   gate at Create, Join, Link a device and Unlock, and on Unlock keys, with a browser that ignores being told to give up.
   Models without Cancel, that take a late answer, or whose Cancel waits for the browser each fail for their own reason, and so do
-  copies of the page's state that do the same, empty the form or stay silent. `web/native/js/passkey_test.js` checks the two
-  requests, their signal and the ten seconds. `e2e/gate_leave.blood`, part of `e2e/gate-check`, does all of it in Chrome on the
+  copies of the page's state that do the same, empty the form or stay silent. `web/passkeys_check.mjs` checks the two
+  requests, taking them back and the ten seconds with the module of the page. `e2e/gate_leave.blood`, part of `e2e/gate-check`, does all of it in Chrome on the
   real page, and compares the saved profiles before and after. Its answers are made in the page. **Safari with Touch ID is
   untested**: these checks show that the wait is never a dead end, and nothing about why a browser would not answer.
 
@@ -319,6 +319,20 @@ blood=.toolchain/blood-0.0.28/blood
   `build/baseline "$browser" "$PWD/build/legacy.html" "$dir" linktest` after building the browser fixtures.
 
 - **Files** in `web/files_tests.blood`. The one-part model tracks consent, the return address, the hash list, a failed write, retry and reload. A separate check tries all 16 combinations of owner and reader access at publication and at download. It drives the real file request, authorization, sealing, storage and decoding code. Broken copies send without a request, send to a helper as well, keep a damaged part or count a failed write. The three-member browser check observes the third tab’s incoming traffic, profile writes and part store. It also forces a storage failure and retries. The preparation model in `web/web_tests.blood` changes conversations, folders, windows, communities and access before finishing. It catches copies that use the current view, change the selection, lose progress or expose a fingerprint. The browser holds the second part while the sender opens another chat and community, then checks the original offer and the new draft.
+- **The browser's database** in `pkg/indexeddb/indexeddb_tests.blood`. The model has several saves and reads on the way, two
+  databases, a browser that commits, refuses, ends without a reason, repeats itself or closes, and an order when too much
+  waits. The real package follows it. Six broken copies save half, report before the commit, tell twice, take another
+  database's news, take orders after the end, or forget who waits. `pkg/indexeddb/example/check` runs an app of its own in two
+  tabs of Chrome and Firefox and `indexeddb.js` alone, and closes tabs and kills the browser in the middle of saves. Eight
+  broken copies of the script must be caught. A separate test lists 0 to 3 records with every limit from 0 to 4, and catches one
+  that hands a limit of 0 to the browser, which takes it for none.
+- **Limits of the packages** in the tests of each of the four. A small model has an order just below, at and above each limit
+  in the README. The real package follows it, and copies with one limit moved by one, in either direction, do not.
+- **Arterial's records** in `web/storage_tests.blood`. The model has a profile that is created and saved while saves are
+  refused, and says what opens again. Four broken copies write over somebody's profile, go on after a refusal, believe a save
+  too early, or do not hear a closed database. `web/native/js/storage_test.js` breaks
+  Blood in the middle of an answer, and every order of the page still has to end. On the current desktop `page-storage` does this with the real page, see
+  [native-ui-parity.md](native-ui-parity.md).
 - **A failed attachment** in `web/web_tests.blood`. The model follows two conversations and a second community while a file is saved,
   fails, returns and is sent again. The draft keeps its For all choice and waits in memory until its own conversation is on
   screen. It returns once, only to an empty composer, and is dropped if the member lost the room. Another file starts as Download.
@@ -346,6 +360,22 @@ blood=.toolchain/blood-0.0.28/blood
   A second model follows a download from one person and from a private room, through its end, a switch of community and the loss of the
   room. Broken copies tell nothing, tell twice, take the community for the one on screen, or keep the row after the room is gone.
   Examples, not models, check hostile names, a repeated letter, a removed member and a row that is out of date.
+- **Encryption** in `pkg/webcrypto/webcrypto_tests.blood`. The model has two keys, answers that come late, twice or from nowhere,
+  text that does not open, and an update of the module in between. The real package follows it. Seven broken copies use a nonce
+  again, believe a wrong signature or take a refusal for data. This model also covers `web/ciphers.blood`, which only chooses
+  what the package is asked for. `web/ciphers_tests.blood` has those rounds and labels by hand, and `web/ciphers_check.mjs` opens
+  with the current page what the earlier code sealed, and the other way round. It also counts the keys and raw bytes that stay
+  after a profile opened, failed to open or got other keys, and starts no pairing in a browser that lacks an algorithm. The private
+  key of a pairing has to be gone after it, also one that came after Cancel. The same check drives the page’s own `save` through
+  each way in which three saves can fail, and through a module that breaks on an answer.
+- **Passkeys** in `pkg/passkey/passkey_tests.blood`. The model has a new and a known key, a second request, keys that did not
+  check the person or are another one, taking back at every point, late and repeated answers, and an update of the module in
+  between. The real package follows it, and nine broken copies do not. This model also covers `web/passkeys.blood`, which only
+  chooses what a key is asked for and the words. `web/passkeys_tests.blood` has Arterial’s input and label for a key by hand, and a model of which refusals offer a password. `pkg/passkey/example/check` runs the package’s example in Chrome with a virtual authenticator, and
+  looks for the secret in the memory of the module. In Firefox it asks and takes the request back, but no key answers.
+  `e2e/gate_keys.blood`, part of `e2e/gate-check`, adds, uses and removes a backup key on the current desktop in Chrome, also
+  with a full disk, and catches a page that saves no backup and one that does not exclude the keys in use. No real key and
+  nothing in Safari was tested.
 - **Browser notifications** in `web/outside_tests.blood`. The model covers the choice, the browser’s permission, the tab in
   front or behind, arrivals, reading, a click, a lock and an unlock. The page’s own part, such as closing one at a lock, is a stand-in here.
   Broken copies show one without the choice, one for each arrival or one while the tab is in front, leave one behind when
@@ -381,6 +411,19 @@ blood=.toolchain/blood-0.0.28/blood
 - **One request, one result** in the same file. One request gets junk, refusals, answers and the end of
   its wait in any order, and must have one result. Broken cases: junk counts as an answer, the wait
   never ends, and the page passes the same news on twice.
+- **Peer connections** in `pkg/webrtc/webrtc_tests.blood`. The model has an old and a new connection, late and repeated
+  events, a foreign channel, a refused answer, a message that is too long and a full buffer. The real package follows it, calling and
+  answering. Eight broken copies use old numbers, open or end twice, take any channel, any length or never fill. In both
+  browsers `pkg/webrtc/example/check` shows that `webrtc.js` hands over no message above the limit.
+- **Volunteer connection** in `web/volunteer_tests.blood`. The model has a first volunteer and its replacement, what the
+  browser finds and reports, the broker's answers, and a page without WebRTC. There is one connection at a time, the broker is
+  asked once for each, bytes pass only while it is open, and whatever ends it leads to the next. The real code follows it with a
+  stand-in for the browser. Eight broken copies keep a lost connection, hear the one before, take an old answer, wait for one that is
+  unsteady, ignore a refused answer or a page without WebRTC, forget the address, or ask twice. When to try again, and the two
+  silent minutes that end the client, are in `web/snow_tests.blood`.
+- **Direct connections** in `web/direct_tests.blood`. One model
+  puts packets together from pieces, and one passes them on between three devices. Eight broken copies take text for bytes,
+  too much, or a wrong header, or keep a relay that has to end.
 - **Community link** in `web/link_tests.blood`. It starts from the community's signed transport record
   and checks which way the link opens. Then it follows one small and one large request, with the route
   changing at any time, and checks each deadline to the millisecond, for Standard and for Tor. A request
@@ -814,8 +857,8 @@ so there is no comparable full-suite baseline. Public Tor was outside this run.
 
 **Native preview** builds a desktop with a synthetic network, and the programs that drive it, once. Each piece of
 [`check-pieces`](../web/native/check-pieces) then tests those same files on a runner of its own: scripts and
-desktop releases, three sets of pictures, the shared fields in each browser, alone and at the gate, the gate, Wasm migration and each
-candidate of a signed update. Only the migration and candidate pieces compile, and the others take their programs from [`prebuilt`](../web/native/prebuilt), which refuses a program
+desktop releases, three sets of pictures, the shared fields in each browser, alone and at the gate, the gate, the examples of [`pkg/webrtc`](../pkg/webrtc/README.md), [`pkg/indexeddb`](../pkg/indexeddb/README.md), [`pkg/webcrypto`](../pkg/webcrypto/README.md) and [`pkg/passkey`](../pkg/passkey/README.md), Wasm migration and each
+candidate of a signed update. Only the examples, migration and candidate pieces compile, and the others take their programs from [`prebuilt`](../web/native/prebuilt), which refuses a program
 or flags that it did not build. Both browser gates require every piece, and require that the pieces tested the same
 page as the [native browser scenarios](native-ui-parity.md), by SHA-256.
 The model in `e2e/native_pieces_tests.blood` runs the real scripts beside stand-ins. It requires every check in

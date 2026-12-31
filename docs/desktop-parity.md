@@ -174,7 +174,7 @@ This describes `0d86f99`. On the branch, [`windows.blood`](../web/windows.blood)
 | [`page.blood`](../web/page.blood), [`desk.blood`](../web/desk.blood), [`shell.blood`](../web/shell.blood) | Which window is in front, maximized, the conversation, saved layout. One window shows at a time. There is no stacking |
 | [`render.blood`](../web/render.blood), [`alerts.blood`](../web/alerts.blood), [`explorer.blood`](../web/explorer.blood), [`window.blood`](../web/window.blood) | HTML for 13 panes, and the list of communities |
 | [`updates.blood`](../web/updates.blood), [`view/`](../view) | Choice, migration and rollback of releases. A release draws `thread` and `announce` only |
-| [`host.js`](../web/host/host.js) | Dragging, focus, scroll, drafts, phone height, dialogs, notifications, IndexedDB, WebCrypto |
+| [`host.js`](../web/host/host.js) | Dragging, focus, scroll, drafts, phone height, dialogs, notifications. IndexedDB is in [`storage.js`](../web/static/storage.js) and [`pkg/indexeddb`](../pkg/indexeddb/README.md). WebCrypto is in [`ciphers.js`](../web/static/ciphers.js), [`ciphers.blood`](../web/ciphers.blood) and [`pkg/webcrypto`](../pkg/webcrypto/README.md) |
 | [`style.css`](../web/host/style.css) | Window sizes, and which pane shows, through `:has()` on `data-app`, `data-front` and `data-wide` |
 
 ## Coverage
@@ -195,7 +195,7 @@ This describes `0d86f99`. On the branch, [`windows.blood`](../web/windows.blood)
 | Directory and admins | `web_tests`, `admins_tests` | `admins`, `focus` | |
 | Several communities | `communities_tests`, `window_tests` | `switching`, `isolation` | |
 | Invites, friend links, QR, linked devices | `friend_tests`, `device_link_tests`, `live_invite_tests` | `devices`, `admins` | A real camera |
-| Unlock keys | `keys_tests` | `passkeys`, Chrome only | A real key |
+| Unlock keys | `keys_tests` | `passkeys` and `keys` of `gate-check`, Chrome only | A real key |
 | Onion, its panel, Tor startup | `onion_tests`, `startup_tests` | `onion` | Real Tor: `web/check tor` |
 | Connections and pairing | `link_tests`, `pair_tests` | `direct`, `relay`, `devices` | |
 | Help and its topics | `web_tests` | `tabs`, `focus`, `switching` | The topic list on a phone |

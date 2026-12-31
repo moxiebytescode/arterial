@@ -77,13 +77,16 @@ function cutShort(what) {
 }
 
 /** Calls the core, then saves and sends what it asked for. */
-function call(name, ...args) {
-  if (stopped || cutShort(name)) return false;
+function call(name, ...args) { return !stopped && intoBlood(name,args,commit); }
+
+/** Also once the page has stopped, because what was ordered before is still saved. */
+function intoBlood(name, args, after) {
+  if (cutShort(name)) return false;
   inside = true;
   try {
     const result = lend(wasm, name, args);
-    commit();
     inside = false;
+    after?.();
     return result;
   } catch (error) {
     crash(error);
@@ -91,11 +94,10 @@ function call(name, ...args) {
   }
 }
 
-// Storage. IndexedDB is read once into `saved`. The writes of one Wasm call are one transaction,
-// and requests wait for every transaction before them.
+// Storage. A profile is read once into `saved`. The writes of one Wasm call are one transaction, and requests wait for
+// every transaction before them. web/static/storage.js reads and writes the browser's database.
 
 const saved = new Map();
-let db;
 let writes = [];
 let sends = [];
 let durable = Promise.resolve();
@@ -108,63 +110,52 @@ let vault;
 const random = n => crypto.getRandomValues(new Uint8Array(n));
 const field = id => $(id).value.trim();
 const refusal = () => Error(decoded(31));
-function transaction(id, snapshot, creating = false) {
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction("vaults", snapshot ? "readwrite" : "readonly", { durability: "strict" });
-    const kv = tx.objectStore("vaults");
-    const req = snapshot ? (creating ? kv.add(snapshot, id) : kv.put(snapshot, id)) : kv.get(id);
-    tx.oncomplete = () => resolve(req.result);
-    tx.onabort = () => reject(tx.error);
-  });
-}
 
-async function openDatabase() {
-  if (db) return;
-  db = await new Promise((resolve, reject) => {
-    const req = indexedDB.open("arterial-v2", 1);
-    req.onupgradeneeded = () => req.result.createObjectStore("vaults");
-    req.onerror = () => reject(req.error);
-    req.onsuccess = () => resolve(req.result);
-  });
-}
-
+// Keys are numbers of web/static/ciphers.js. web/ciphers.blood has the algorithms and labels.
 async function storageKey(password, salt) {
-  const material = await crypto.subtle.importKey("raw", utf8.encode(password), "PBKDF2", false, ["deriveKey"]);
-  return crypto.subtle.deriveKey({ name:"PBKDF2", hash:"SHA-256", salt, iterations:600000 },
-    material, { name:"AES-GCM", length:256 }, false, ["encrypt", "decrypt"]);
+  const data = utf8.encode(password);
+  try { return await crypt("password key",{data,salt}); } finally { data.fill(0); }
 }
 
-const deriveFrom = (material, salt, use, extractable = false) =>
-  crypto.subtle.deriveKey({name:"HKDF",hash:"SHA-256",salt,info:utf8.encode(use)},material,
-    {name:"AES-GCM",length:256},extractable,["encrypt","decrypt"]);
-const importProfileKey = raw => crypto.subtle.importKey("raw",raw,"AES-GCM",false,["encrypt","decrypt"]);
-const wrapContext = (id, key) => utf8.encode("Arterial key wrap v1/"+id+"/"+key.toBase64());
+const importProfileKey = data => crypt("profile key",{data});
+const wrapKey = (id, key, salt) => crypt("wrap key",{key,salt,about:id});
+const wrapContext = (id, key) => id+"/"+key.toBase64();
 
 // The bytes of a key profile's key. With one key ever, they come from that key. Otherwise the record holds
 // them once for each key, wrapped. The caller clears them.
 async function profileKey({id,record,used,material}) {
   if (!record.keys)
-    return new Uint8Array(await crypto.subtle.exportKey("raw",await deriveFrom(material,record.salt,"Arterial passkey snapshot v1/"+id,true)));
+    return withKey(crypt("passkey profile key",{key:material,salt:record.salt,about:id}),key => crypt("export",{key}));
   const wrap = record.keys.find(key => key.id.toBase64() === used.toBase64());
-  const key = await deriveFrom(material,wrap.salt,"Arterial key wrap v1/"+id);
-  return new Uint8Array(await crypto.subtle.decrypt({name:"AES-GCM",iv:wrap.iv,additionalData:wrapContext(id,used)},key,wrap.data));
+  return withKey(wrapKey(id,material,wrap.salt),key => crypt("open wrap",{key,data:wrap.data,salt:wrap.iv,about:wrapContext(id,used)}));
 }
 
 async function readSnapshot(id, snapshot, key) {
-  const plain = await crypto.subtle.decrypt({ name:"AES-GCM", iv:snapshot.iv, additionalData:utf8.encode(id) }, key, snapshot.data);
+  const plain = await crypt("open profile",{key,data:snapshot.data,salt:snapshot.iv,about:id});
   return JSON.parse(text.decode(plain));
 }
 
-async function sealSnapshot(id, key, plain) {
-  const iv = random(12);
-  return {iv,data:await crypto.subtle.encrypt({ name:"AES-GCM", iv, additionalData:utf8.encode(id) }, key, plain)};
-}
+const sealSnapshot = (id, key, plain) => crypt("seal profile",{key,data:plain,about:id});
 const entriesNow = () => utf8.encode(JSON.stringify([...saved].map(([k,v]) => [k,v.toBase64()])));
 
-// `password` is what the person typed, or {id, material} of a passkey or security key.
+// `password` is what the person typed, or {id, material} of a passkey or security key. That key belongs to the profile from
+// here on, and is forgotten if none opens.
 async function openStore(id, password, creating) {
+  const open = {id,fresh:creating};
+  if (typeof password !== "string") Object.assign(open,{used:password.id,material:password.material});
+  try { await readStore(open,password); }
+  catch (error) {
+    forgetStore(open);
+    throw error;
+  }
+  vault = open;
+}
+function forgetStore({key,material}) { for (const held of [key,material]) if (held) forgetKey(held); }
+
+async function readStore(open, password) {
+  const {id,fresh:creating} = open, passkey = "used" in open;
   if (!crypto.subtle || !navigator.locks) throw Error("Use a local file, localhost or HTTPS.");
-  const passkey = typeof password !== "string";
+  if (await lacking("AES-GCM",passkey ? "HKDF" : "PBKDF2")) throw new DOMException("","NotSupportedError");
   if (passkey !== id.startsWith("peer-pk1/")) throw Error("Choose the unlock method used to create this profile.");
   await openDatabase();
   const snapshot = await transaction(id);
@@ -172,20 +163,25 @@ async function openStore(id, password, creating) {
   const mayOpen = verified => call("app_may_open",Number(creating),found,Number(verified),Number(passkey));
   if ((creating || !found) && !mayOpen(false)) throw refusal();
   const record = !found ? {salt:random(16)} : snapshot.keys ? {keys:snapshot.keys} : {salt:snapshot.salt};
-  const open = {id,record,fresh:creating};
-  if (passkey) Object.assign(open,{used:password.id,material:password.material});
+  open.record = record;
   let entries;
   try {
     if (passkey) {
       const raw = await profileKey(open);
-      open.key = await importProfileKey(raw);
-      raw.fill(0);
+      try { open.key = await importProfileKey(raw); } finally { raw.fill(0); }
     } else open.key = await storageKey(password, record.salt);
     if (found) entries = await readSnapshot(id, snapshot, open.key);
   } catch (error) { if (!found || error.name === "NotSupportedError") throw error; }
   if (found && !mayOpen(!!entries)) throw refusal();
   for (const [k,v] of entries ?? []) saved.set(k, Uint8Array.fromBase64(v));
-  vault = open;
+}
+
+/** Forgets the open profile, if there is one, and its keys once every save that was ordered is over. */
+function closeStore() {
+  const open = vault;
+  saved.clear();
+  vault = null;
+  if (open) durable.catch(() => {}).then(() => forgetStore(open));
 }
 
 /** Saves what the page changed by itself. `saved` may hold half of what a call wrote if that never came back. */
@@ -196,9 +192,10 @@ function persist() {
 function save() {
   const plain = entriesNow();
   const open = vault;
-  const creating = open.fresh;
+  const creating = open.fresh, before = durable;
   open.fresh = false;
-  durable = durable.then(async () => transaction(open.id,{...open.record,...await sealSnapshot(open.id,open.key,plain)},creating));
+  // Ordered at once, so that it is saved even if a later call into Blood never comes back.
+  durable = transaction(open.id,before.then(async () => ({...open.record,...await sealSnapshot(open.id,open.key,plain)})),creating);
   durable.catch(() => stop("Could not save profile", "The session stopped. Check available storage before reopening."));
 }
 
@@ -220,17 +217,23 @@ async function changeKeys(open, ids, held) {
   const before = durable;
   const work = before.then(async () => {
     const raw = random(32);
-    const keys = await Promise.all(ids.map(async name => {
-      const {id,material} = held.find(key => key.id.toBase64() === name);
-      const salt = random(16), iv = random(12);
-      const wrapper = await deriveFrom(material,salt,"Arterial key wrap v1/"+open.id);
-      const data = await crypto.subtle.encrypt({name:"AES-GCM",iv,additionalData:wrapContext(open.id,id)},wrapper,raw);
-      return {id,salt,iv,data};
-    }));
-    const key = await importProfileKey(raw);
-    raw.fill(0);
-    if (cutShort("a change of keys")) throw Error("The page stopped.");
-    await transaction(open.id,{keys,...await sealSnapshot(open.id,key,entriesNow())});
+    let keys, key;
+    try {
+      keys = await Promise.all(ids.map(async name => {
+        const {id,material} = held.find(key => key.id.toBase64() === name);
+        const salt = random(16);
+        return {id,salt,...await withKey(wrapKey(open.id,material,salt),key => crypt("seal wrap",{key,data:raw,about:wrapContext(open.id,id)}))};
+      }));
+      key = await importProfileKey(raw);
+    } finally { raw.fill(0); }
+    try {
+      if (cutShort("a change of keys")) throw Error("The page stopped.");
+      await transaction(open.id,{keys,...await sealSnapshot(open.id,key,entriesNow())});
+    } catch (error) {
+      forgetKey(key);
+      throw error;
+    }
+    forgetKey(open.key);
     open.key = key;
     open.record = {keys};
   });
@@ -240,6 +243,8 @@ async function changeKeys(open, ids, held) {
   catch (error) {
     console.warn(error);
     saved.set(EARLIER,earlier);
+    // The earlier ones may be read right now. This one is still in use as a key.
+    kept.fill(0,earlier.length);
     throw Error("Could not save the change, so nothing changed. Check this device’s free space and try again.");
   }
 }
@@ -633,19 +638,17 @@ function stamp(time) {
 
 // Authenticated exports can be opened only by this vault. Do not put
 // even the original filename into Chrome's download history.
-const exportContext = utf8.encode("arterial attachment v1");
 async function download(name, bytes) {
-  const iv = random(12);
   const body = utf8.encode(JSON.stringify([name,bytes.toBase64()]));
-  const data = await crypto.subtle.encrypt({name:"AES-GCM",iv,additionalData:exportContext},vault.key,body);
+  const {iv,data} = await crypt("seal attachment",{key:vault.key,data:body});
   saveBlob(new Blob([iv,data], {type:"application/octet-stream"}),"attachment.arterial");
 }
 
 async function openExport(open, bytes) {
-  const attempt = key => crypto.subtle.decrypt({name:"AES-GCM",iv:bytes.slice(0,12),additionalData:exportContext},key,bytes.slice(12));
+  const attempt = key => crypt("open attachment",{key,data:bytes.subarray(12),salt:bytes.slice(0,12)});
   const earlier = saved.get(EARLIER) ?? new Uint8Array();
   for (let i=0;i<earlier.length;i+=32) {
-    try { return await attempt(await importProfileKey(earlier.slice(i,i+32))); } catch { /* Made with another key. */ }
+    try { return await withKey(importProfileKey(earlier.slice(i,i+32)),attempt); } catch { /* Made with another key. */ }
   }
   return attempt(open.key);
 }
@@ -976,10 +979,9 @@ function unlock(id, password, create, ready) {
       await ready();
       await new Promise(() => {});
     } catch (error) {
-      saved.clear();
-      vault = null;
+      closeStore();
       problem(error.name === "NotSupportedError" && $("gate")
-        ? "This browser lacks a required storage or encryption feature. Try a recent browser over HTTPS or localhost."
+        ? LACKS
         : error.message);
     }
   }).catch(crash);

@@ -1,0 +1,185 @@
+namespace arterial.web
+
+/// A page with one database, as text. `noted` is the last step, and `runs` its tickets with the kind of that step.
+priv struct StorageDesk { last: u64 = 0, orders: Vec<str> = [], noted: str = "", runs: Vec<(u64, str)> = [] }
+
+priv layer indexeddb.Browser.Desk(desk: u64): indexeddb.Browser {
+    fn open(name: str, version: u32, stores: str) -> u64 {
+        std.hot.with_box_mut<StorageDesk, u64>(desk, { mut d => d.last += 1; d.orders.push("open $name $version $stores"); d.last })
+    }
+    fn order(db: u64, what: indexeddb.Order, store: str, keys: str, _data: [u8], number: u64) {
+        std.hot.with_box_mut<StorageDesk, ()>(desk, { mut d => d.noted = "$what".replace("Order.", ""); d.orders.push("$db ${d.noted} $store $keys $number") })
+    }
+    fn run(_db: u64) -> u64 { std.hot.with_box_mut<StorageDesk, u64>(desk, { mut d => d.last += 1; d.runs.push((d.last, d.noted.clone())); d.last }) }
+    fn close(db: u64) { std.hot.with_box_mut<StorageDesk, ()>(desk, { mut d => d.orders.push("close $db") }) }
+}
+
+priv fn stored(desk: u64) -> Vec<str> { std.hot.with_box_mut<StorageDesk, Vec<str>>(desk, { mut d => { let all = d.orders.clone(); d.orders = []; all } }) }
+
+test "profiles, files and releases each have a database, and every record its place" {
+    let desk = std.hot.box_new<StorageDesk>(StorageDesk {})
+    provide { indexeddb.Browser.Desk(desk) } {
+        let s = Storage.new()
+        assert (try s.ask(.Profile("a"))) == .Err(indexeddb.Refused.NotOpen)
+        let ids = [s.open(.Profiles), s.open(.Files), s.open(.Releases)]
+        assert stored(desk) == ["open arterial-v2 1 [\"vaults\"]", "open arterial-files 1 [\"parts\"]", "open arterial.desktop 1 [\"releases\"]"]
+        for id in ids { let (news, _) = s.hear(id, 0, 1, "", 0); assert news == .Some(.Done { of: id }) }
+        let asks: [StorageAsk; 9] = [
+            .Profile("p"), .SaveProfile { name: "p", held: 50 }, .NewProfile { name: "p", held: 51 }, .ProfileNames { prefix: "peer-v3/" }
+            .Part { profile: "p", place: "f", index: 2 }, .SavePart { profile: "p", place: "f", index: 2, held: 52 }, .EraseParts { profile: "p", place: "f" }
+            .Release("r"), .SaveRelease { name: "r", held: 53 }
+        ]
+        let last = 0u64
+        for ask in asks { last = s.ask(ask)? }
+        assert stored(desk) == [
+            "1 Get vaults [\"p\",\"p\"] 0", "1 Put vaults \"p\" 50", "1 Add vaults \"p\" 51", "1 List vaults [\"peer-v3/\",\"peer-v3\\u0030\",false,true] 65536"
+            "2 Get parts [[\"p\",\"f\",2],[\"p\",\"f\",2]] 0", "2 Put parts [\"p\",\"f\",2] 52", "2 Delete parts [[\"p\",\"f\"],[\"p\",\"f\\u0000\"],false,true] 0"
+            "3 Get releases [\"r\",\"r\"] 0", "3 Put releases \"r\" 53"
+        ]
+        // A full disk is told apart, because the person can do something about it.
+        let (full, _) = s.hear(ids[2], last, 9, "QuotaExceededError", 0)
+        assert full is .Some(.Failed { of: _, full: true, words: _ })
+        // An update carries it over.
+        let bytes = arterial.pack(s)
+        let again = arterial.unpack<Storage>(bytes)?
+        let (part, data) = again.hear(ids[1], 8, 6, [1, 2], 0)
+        assert part == .Some(.Bytes { of: 8 }) && data == [1, 2]
+        let (names, _) = again.hear(ids[0], 7, 8, "[\"peer-v3/x\"]", 0)
+        assert names == .Some(.Names { of: 7, names: ["peer-v3/x"] })
+        let (record, _) = again.hear(ids[0], 4, 7, "", 77)
+        assert record == .Some(.Found { of: 4, held: 77 })
+    }
+}
+
+test "storage that is blocked or refused says so, and can be tried again" {
+    let desk = std.hot.box_new<StorageDesk>(StorageDesk {})
+    provide { indexeddb.Browser.Desk(desk) } {
+        let s = Storage.new()
+        for (what, name) in [(2u32, ""), (3, "SecurityError")] {
+            let id = s.open(.Profiles)
+            let (news, _) = s.hear(id, 0, what, std.bytes.of_str(name), 0)
+            assert news is .Some(.Failed { of: _, full: false, words: _ })
+            assert (try s.ask(.Profile("a"))) == .Err(indexeddb.Refused.NotOpen)
+            // Too late: the person was already told.
+            let (late, _) = s.hear(id, 0, 1, "", 0)
+            assert late.is_none()
+        }
+        let id = s.open(.Profiles)
+        let _ = s.hear(id, 0, 1, "", 0)
+        assert (try s.ask(.Profile("a"))).is_ok()
+    }
+}
+
+// The model: what is saved of one profile, and what the page believes. The page orders a save after every change, and the
+// record of each waits until the one before is saved (`save` in web/host/host.js). A new profile may meet one of the same name.
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Saving {
+    /// Somebody else's profile has this name.
+    other: bool
+    /// The number of the last save on the disk, how many were ordered, how many have ended, and the last one that is known
+    /// to be saved.
+    disk: u8 = 0
+    made: u8 = 0
+    ended: u8 = 0
+    told: u8 = 0
+    failed: bool = false
+    left: bool = false
+}
+@derive(Copy, Eq, Show)
+priv enum SaveAct { Save, Commit, Abort, Leave }
+
+@derive(Copy)
+priv struct SafeSaves { other: bool }
+impl verify.Named<SaveAct> for SafeSaves { fn action_name(_m: Self, a: SaveAct) -> str { "$a" } }
+impl verify.Model<Saving, SaveAct> for SafeSaves {
+    fn init(m: Self, mut out: Vec<Saving>) { out.push(Saving { other: m.other }) }
+    fn actions(m: Self, s: Saving, mut out: Vec<SaveAct>) {
+        for a in [SaveAct.Save, .Commit, .Abort, .Leave] { if m.step(s, a).is_some() { out.push(a) } }
+    }
+    fn step(_m: Self, s: Saving, a: SaveAct) -> Option<Saving> {
+        if s.left { return .None }
+        let n = s
+        match a {
+            .Save => { if s.failed || s.made == 3 { return .None }; n.made += 1 }
+            .Commit | .Abort => {
+                if s.ended == s.made { return .None }
+                n.ended += 1
+                // The first one makes the profile, and nothing is written after one that failed.
+                if a is .Abort || s.failed || s.other { n.failed = true } else { n.disk = n.ended; n.told = n.ended }
+            }
+            // The tab closes. What did not end is not saved.
+            .Leave => n.left = true
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Saving, mut broken: Vec<verify.FailureId>) {
+        if s.other && s.disk > 0 { broken.push(verify.FailureId.invariant("another profile was written over", .Custom("broken"))) }
+        if s.told > s.disk { broken.push(verify.FailureId.invariant("the page believes too much", .Custom("broken"))) }
+        if s.disk > s.ended { broken.push(verify.FailureId.invariant("something unfinished is on the disk", .Custom("broken"))) }
+    }
+}
+
+// The stand-in below lets a save fail as the page does it. web/ciphers_check.mjs has `save` itself, with a copy that goes on.
+
+/// `Overwrites`: a new profile is saved like an old one. `GoesOn`: a save does not wait for the one before. `Believes`: a
+/// save counts once it is ordered. `Deaf`: a failure is not heard.
+@derive(Copy, Eq, Show)
+priv enum SaveSlip { Nothing, Overwrites, GoesOn, Believes, Deaf }
+
+priv struct SaveRig { desk: u64, slip: SaveSlip, storage: Storage, view: Saving, start: Saving }
+
+impl verify.Sut<Saving, SaveAct> for SaveRig {
+    fn reset(mut r: Self) {
+        std.hot.with_box_mut<StorageDesk, ()>(r.desk, { mut d => d.last = 0; d.runs = []; d.orders = [] })
+        provide { indexeddb.Browser.Desk(r.desk) } {
+            r.storage = Storage.new()
+            let id = r.storage.open(.Profiles)
+            let _ = r.storage.hear(id, 0, 1, "", 0)
+        }
+        r.view = r.start
+    }
+    fn apply(mut r: Self, a: SaveAct) fails { verify.Refused } {
+        let v = r.view
+        provide { indexeddb.Browser.Desk(r.desk) } {
+            match a {
+                .Save => {
+                    let ask: StorageAsk = if v.made == 0 && r.slip != .Overwrites { .NewProfile { name: "p", held: 9 } } else { .SaveProfile { name: "p", held: 9 } }
+                    if (try r.storage.ask(ask)).is_err() { fail verify.Refused {} }
+                    v.made += 1
+                    if r.slip is .Believes { v.told = v.made }
+                }
+                .Commit | .Abort => {
+                    let (ticket, kind) = std.hot.with_box<StorageDesk, (u64, str)>(r.desk, { d => d.runs[v.ended.to_u64()].clone() })
+                    v.ended += 1
+                    let taken = kind == "Add" && (v.other || v.disk > 0)
+                    let name = if a is .Abort { "" } else if v.failed && r.slip != .GoesOn { "Error" } else if taken { "ConstraintError" } else { "ok" }
+                    if name == "ok" { v.disk = v.ended }
+                    let (news, _) = r.storage.hear(1, ticket, if name == "ok" { 5 } else { 9 }, std.bytes.of_str(name), 0)
+                    match news {
+                        .Some(.Done { of }) => { if of != ticket { fail verify.Refused {} }; v.told = v.ended }
+                        .Some(.Failed { of, full: _, words: _ }) => { if of != ticket { fail verify.Refused {} }; if r.slip != .Deaf { v.failed = true } }
+                        _ => fail verify.Refused {}
+                    }
+                }
+                .Leave => v.left = true
+            }
+        }
+        r.view = v
+    }
+    fn observe(r: Self) -> Saving { r.view }
+}
+
+test "a save never replaces another profile, and nothing is saved after one that failed" {
+    let desk = std.hot.box_new<StorageDesk>(StorageDesk {})
+    for (other, slips) in [(false, [SaveSlip.GoesOn, .Believes, .Deaf]), (true, [SaveSlip.Overwrites, .GoesOn, .Deaf])] {
+        let spec = verify.spec<SafeSaves, Saving, SaveAct>(SafeSaves { other })
+        let space = spec.explore(.{ name: "saves", deadlock: false })
+        let r = SaveRig { desk, slip: .Nothing, storage: Storage.new(), view: Saving { other }, start: Saving { other } }
+        spec.try_conform(space, mut r, .{ name: "saves" }).assert_proved()
+        for slip in slips {
+            r.slip = slip
+            verify.breaks("$slip", spec.try_conform(space, mut r, .{ name: "saves" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+        }
+    }
+}

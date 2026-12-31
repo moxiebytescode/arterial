@@ -1,0 +1,201 @@
+/// Direct connections between devices, on the `webrtc` package: those of one Standard community, or the one of a
+/// pairing. Who may connect is decided before, in web/link.blood and web/introduction.blood. A Tor profile has none.
+///
+/// A community's packets travel as a header in JSON and then pieces of their bytes. A pairing sends plain text.
+namespace arterial.web
+
+/// Connections at once, with those still being made.
+priv const MOST_LINES: u64 = 7
+priv const MOST_HEAD: u64 = 256
+priv const HEAD_ID: u64 = 36
+/// What a helper passes on, and how much of it in a minute.
+priv const MOST_PASSED: u64 = 262_144
+priv const PASS_BYTES: u32 = 8_388_608
+priv const PASS_PACKETS: u32 = 256
+priv const PASS_MS: u64 = 60_000
+
+@derive(bind.Pack)
+priv struct Half { hop: u32, id: str, reply: bool, rev: str, length: u64, bytes: Vec<u8> }
+
+@derive(bind.Pack)
+priv struct DirectLine { peer: webrtc.Peer, half: Option<Half> = .None }
+
+@derive(bind.Pack)
+pub struct DirectLinks {
+    priv pass: u64
+    priv label: str
+    priv packets: bool
+    priv lines: Vec<DirectLine> = []
+    /// 0 none, 1 through a helper, 2 as a helper.
+    priv relay: u32 = 0
+    priv passed: u32 = 0
+    /// What a helper may still pass on until then.
+    priv until: u64 = 0
+    priv left: u32 = 0
+    priv frames: u32 = 0
+}
+
+/// What the page has to know. `line` is what `connect` gave.
+@derive(Eq, Show, std.Json)
+pub enum DirectNews {
+    /// The whole description of this browser, for the other device.
+    Described { line: u64, sdp: str }
+    /// The browser took the other device's answer, or could not use it. Then another one can be given.
+    Accepted { line: u64 }
+    Rejected { line: u64 }
+    /// The devices found a way to each other.
+    Reached { line: u64 }
+    /// `open` connections are open now.
+    Open { line: u64, open: u64 }
+    /// It is closed. `was`: it had been open. `why` is left, failed, refused or broken.
+    Lost { line: u64, open: u64, was: bool, why: str }
+    Text { line: u64, text: str }
+    /// A packet for this device, whose bytes come beside the news. `rev` is JSON. `hop` goes back with an answer.
+    Packet { line: u64, hop: u32, id: str, reply: bool, rev: str }
+    /// So many packets were passed on since this device became a helper.
+    Forwarded { line: u64, total: u32 }
+}
+
+/// `label` names the channel, so that only the same community or pairing connects. `packets`: otherwise it carries text.
+pub fn DirectLinks.open(pass: u64, label: str, packets: bool) -> DirectLinks { DirectLinks { pass, label: label.clone(), packets } }
+
+/// Makes a connection, or answers `offer` if there is one. `stun` may be empty. Returns its number, or 0 if there are too
+/// many or the page gives no WebRTC.
+pub fn DirectLinks.connect(mut d: DirectLinks, stun: str, offer: str) -> u64 needs { webrtc.Browser } {
+    if d.lines.len() >= MOST_LINES { return 0 }
+    let servers: Vec<str> = if stun.is_empty() { [] } else { [stun.clone()] }
+    let made = if offer.is_empty() { webrtc.Peer.call(d.pass, servers, d.label) } else { webrtc.Peer.answer(d.pass, servers, d.label, offer) }
+    let .Some(peer) = move made else { return 0 }
+    let line = peer.number()
+    d.lines.push(DirectLine { peer })
+    line
+}
+
+priv fn DirectLinks.at(d: DirectLinks, line: u64) -> Option<u64> { d.lines.find_index({ l => l.peer.number() == line }) }
+priv fn DirectLinks.count(d: DirectLinks) -> u64 {
+    let n = 0u64
+    for l in d.lines { if l.peer.is_open() { n += 1 } }
+    n
+}
+
+pub fn DirectLinks.accept(d: DirectLinks, line: u64, answer: str) -> bool needs { webrtc.Browser } {
+    let .Some(at) = d.at(line) else { return false }
+    d.lines[at].peer.accept(answer)
+    true
+}
+
+/// Closes a connection, or all with 0. Nothing is told about it.
+pub fn DirectLinks.drop(mut d: DirectLinks, line: u64) needs { webrtc.Browser } {
+    let was = d.count()
+    for l in mut d.lines { if line == 0 || l.peer.number() == line { l.peer.close() } }
+    d.lines.retain({ l => line != 0 && l.peer.number() != line })
+    if d.count() != was { d.relay = 0 }
+}
+
+/// 1 sends everything through the one connected device, 2 passes on between two, 0 ends either.
+pub fn DirectLinks.relay(mut d: DirectLinks, mode: u32) {
+    d.relay = if mode != 0 && d.count() == mode.to_u64() { mode } else { 0 }
+    d.passed = 0
+}
+
+/// Text for a pairing. False if it cannot leave.
+pub fn DirectLinks.say(d: DirectLinks, line: u64, text: str) -> bool needs { webrtc.Browser } {
+    let .Some(at) = d.at(line) else { return false }
+    (try d.lines[at].peer.text(text)).is_ok()
+}
+
+/// Sends a packet to every device, or only to the helper. False if nobody gets it.
+pub fn DirectLinks.send(d: DirectLinks, packet: Packet) -> bool needs { webrtc.Browser } {
+    let helped = d.relay == 1
+    if helped && packet.bytes.len() > MOST_PASSED { return false }
+    let any = false
+    for l in d.lines { if l.put(packet, if helped { 1 } else { 0 }) { any = true } }
+    any
+}
+
+/// The answer to a packet that came over `line` with `hop`. One that came through a helper goes back through it.
+pub fn DirectLinks.answer(d: DirectLinks, line: u64, hop: u32, packet: Packet) -> bool needs { webrtc.Browser } {
+    let .Some(at) = d.at(line) else { return false }
+    if hop != 0 && d.relay != 1 { return false }
+    d.lines[at].put(packet, if hop == 0 { 0 } else { 1 })
+}
+
+/// All of a packet or nothing. Too much that waits is no reason to end the connection: whoever asked will ask again.
+priv fn DirectLine.put(l: DirectLine, p: Packet, hop: u32) -> bool needs { webrtc.Browser } {
+    if !l.peer.is_open() || l.peer.waiting() > webrtc.MOST_WAITING - MOST_HEAD { return false }
+    let head = "{\"id\":${std.json.encode(p.id)},\"reply\":${p.reply},\"length\":${p.bytes.len()},\"rev\":${p.rev},\"hop\":$hop}"
+    (try l.peer.text(head)).is_ok() && (try l.peer.bytes(p.bytes)).is_ok()
+}
+
+/// What pkg/webrtc/webrtc.js reported, and the bytes of a packet.
+pub fn DirectLinks.hear(mut d: DirectLinks, id: u64, channel: u32, what: u32, data: [u8], now: u64) -> (Vec<DirectNews>, Vec<u8>) needs { webrtc.Browser } {
+    let line = id
+    let .Some(at) = d.at(id) else { return ([], []) }
+    let was = d.lines[at].peer.is_open()
+    match d.lines[at].peer.hear(id, channel, what, data) {
+        .Nothing | .Address(_) | .Unsteady => ([], [])
+        .Described(sdp) => ([.Described { line, sdp }], [])
+        .Accepted => ([.Accepted { line }], [])
+        .Rejected => ([.Rejected { line }], [])
+        .Connected => ([.Reached { line }], [])
+        .Open => { d.relay = 0; ([.Open { line, open: d.count() }], []) }
+        .Closed(why) => ([d.lost(at, was, match why { .Left => "left", .Failed => "failed", .Refused => "refused", .TooLong => "broken" })], [])
+        .Text(text) => {
+            if !d.packets { return ([.Text { line, text }], []) }
+            let half = if d.lines[at].half.is_some() { Option<Half>.None } else { read_head(text) }
+            if half.is_none() { return ([d.cut(at)], []) }
+            d.lines[at].half = move half
+            ([], [])
+        }
+        .Bytes(piece) => {
+            let .Some(half) = d.lines[at].half.take() else { return ([d.cut(at)], []) }
+            if piece.is_empty() || piece.len() > webrtc.PIECE || half.bytes.len() + piece.len() > half.length { return ([d.cut(at)], []) }
+            half.bytes.push_bytes(piece)
+            if half.bytes.len() == half.length { return d.whole(at, move half, now) }
+            d.lines[at].half = .Some(move half)
+            ([], [])
+        }
+    }
+}
+
+priv fn DirectLinks.whole(mut d: DirectLinks, at: u64, move p: Half, now: u64) -> (Vec<DirectNews>, Vec<u8>) needs { webrtc.Browser } {
+    let line = d.lines[at].peer.number()
+    if now >= d.until { d.until = now + PASS_MS; d.left = PASS_BYTES; d.frames = PASS_PACKETS }
+    match relay_action(d.relay, d.count().to_u32(), p.hop, p.length.to_u32(), d.left, d.frames) {
+        1 => ([.Packet { line, hop: p.hop, id: p.id.clone(), reply: p.reply, rev: p.rev.clone() }], p.bytes.clone())
+        2 => {
+            d.left -= p.length.to_u32()
+            d.frames -= 1
+            let packet = Packet { id: p.id.clone(), reply: p.reply, rev: p.rev.clone(), bytes: p.bytes.clone() }
+            for l in d.lines { if l.peer.number() != line && l.put(packet, 2) { d.passed += 1 } }
+            ([.Forwarded { line, total: d.passed }], [])
+        }
+        _ => ([], [])
+    }
+}
+
+/// The other device breaks the rules.
+priv fn DirectLinks.cut(mut d: DirectLinks, at: u64) -> DirectNews needs { webrtc.Browser } {
+    let was = d.lines[at].peer.is_open()
+    d.lines[at].peer.close()
+    d.lost(at, was, "broken")
+}
+
+priv fn DirectLinks.lost(mut d: DirectLinks, at: u64, was: bool, why: str) -> DirectNews {
+    let line = d.lines[at].peer.number()
+    d.lines.retain({ l => l.peer.number() != line })
+    if was { d.relay = 0 }
+    .Lost { line, open: d.count(), was, why: why.clone() }
+}
+
+priv fn read_head(text: str) -> Option<Half> {
+    if text.len() > MOST_HEAD { return .None }
+    let .Ok(head) = try std.json.Value.parse_bytes(text) else { return .None }
+    let id = head.get_view("id")?.as_str()?
+    let reply = head.get_view("reply")?.as_bool()?
+    let length = head.get_view("length")?.as_u64()?
+    let hop = if head.get_view("hop") is .Some(n) { n.as_u64()? } else { 0 }
+    let rev = if head.get_view("rev") is .Some(v) { v.encode() } else { "null" }
+    if id.len() != HEAD_ID || length == 0 || length > MAX_PACKET || hop > 2 || hop != 0 && length > MOST_PASSED { return .None }
+    .Some(Half { hop: hop.to_u32(), id, reply, rev, length, bytes: [] })
+}

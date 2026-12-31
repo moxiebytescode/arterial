@@ -1,0 +1,360 @@
+namespace webcrypto
+
+/// What a page would have: each order in turn. Its random bytes are all the same, as bad as they can be.
+priv struct Desk { last: u64 = 0, orders: Vec<str> = [], forgotten: Vec<u64> = [], draws: u64 = 0 }
+
+priv layer Browser.Stand(desk: u64): Browser {
+    fn order(what: Order, key: u64, n: u32, flag: bool, data: Data, salt: [u8], about: [u8]) -> u64 {
+        let given = match data { .Bytes(b) => std.text.from_utf8_lossy(b), .Held(at) => "held $at" }
+        let with = if what is .Seal { std.enc.hex_str(salt) } else { std.text.from_utf8_lossy(salt) }
+        std.hot.with_box_mut<Desk, u64>(desk, { mut d =>
+            d.last += 1
+            d.orders.push("${"$what".replace("Order.", "")} $key $n $flag [$given] [$with] [${std.text.from_utf8_lossy(about)}]")
+            d.last
+        })
+    }
+    fn random(mut out: [u8]) {
+        for i in 0..out.len { out[i] = 255 }
+        std.hot.with_box_mut<Desk, ()>(desk, { mut d => d.draws += 1 })
+    }
+    fn forget(number: u64) { std.hot.with_box_mut<Desk, ()>(desk, { mut d => d.forgotten.push(number) }) }
+}
+
+priv fn told(desk: u64) -> Vec<str> { std.hot.with_box_mut<Desk, Vec<str>>(desk, { mut d => { let all = d.orders.clone(); d.orders = []; all } }) }
+priv fn forgotten(desk: u64) -> Vec<u64> { std.hot.with_box<Desk, Vec<u64>>(desk, { d => d.forgotten.clone() }) }
+
+test "each order says what it needs, and its answer comes back once" {
+    let desk = std.hot.box_new<Desk>(Desk {})
+    provide { Browser.Stand(desk) } {
+        let c = Crypto {}
+        assert c.sha256(.Bytes("abc"), .Blood)? == 1
+        assert c.password_key(.Held(40), "salt", 1000)? == 2
+        assert c.derive_key(9, "salt", "info", true)? == 3
+        assert c.derive_bits(9, "salt", "info", 256, .Page)? == 4
+        assert c.import_key(.Secret, .Bytes("raw"), false)? == 5
+        assert c.export_key(9, .Page)? == 6
+        assert told(desk) == ["Digest 0 0 false [abc] [] []", "Password 0 1000 false [held 40] [salt] []", "Derive 9 0 true [] [salt] [info]"
+            "Bits 9 256 true [] [salt] [info]", "Secret 0 0 false [raw] [] []", "Export 9 0 true [] [] []"]
+        assert c.hear(1, 1, "hash") == .Done { ticket: 1, out: .Bytes(std.slice.to_vec(std.bytes.of_str("hash"))) }
+        assert c.hear(1, 1, "hash") == .Nothing && c.hear(77, 1, "") == .Nothing
+        assert c.hear(4, 2, "12") == .Done { ticket: 4, out: .Held(12) }
+        assert c.hear(3, 3, "13 256") == .Key { ticket: 3, key: 13 }
+        assert c.hear(2, 5, "NotSupportedError") == .Refused { ticket: 2, why: .NoAlgorithm }
+        assert c.hear(5, 5, "DataError") == .Refused { ticket: 5, why: .BadInput }
+        // A page that tells nonsense gives no key and no data.
+        assert c.hear(6, 3, "x") == .Refused { ticket: 6, why: .BadInput }
+    }
+}
+
+test "what does not open or was not signed is never data" {
+    let desk = std.hot.box_new<Desk>(Desk {})
+    provide { Browser.Stand(desk) } {
+        let c = Crypto {}
+        assert c.open(9, "twelve bytes", .Bytes("sealed"), "about", .Blood)? == 1
+        assert c.unwrap(9, .Bytes("sealed"), "label", .Page)? == 2
+        assert c.verify("spki", "signature", .Bytes("text"))? == 3 && c.verify("spki", "signature", .Bytes("text"))? == 4
+        assert told(desk) == ["Open 9 0 false [sealed] [twelve bytes] [about]", "Unwrap 9 0 true [sealed] [] [label]"
+            "Verify 0 0 false [text] [spki] [signature]", "Verify 0 0 false [text] [spki] [signature]"]
+        assert c.hear(1, 5, "OperationError") == .Unreadable { ticket: 1 } && c.hear(2, 5, "OperationError") == .Unreadable { ticket: 2 }
+        assert c.hear(3, 4, [1]) == .Signed { ticket: 3 } && c.hear(4, 4, [0]) == .Forged { ticket: 4 }
+        // Neither may an answer of another kind pass for a yes.
+        let t = c.verify("spki", "signature", .Bytes("text"))?
+        assert c.hear(t, 1, [1]) == .Refused { ticket: t, why: .BadInput }
+    }
+}
+
+test "a pair of keys, and a public key of another size than asked for" {
+    let desk = std.hot.box_new<Desk>(Desk {})
+    provide { Browser.Stand(desk) } {
+        let c = Crypto {}
+        assert c.make_pair(3072)? == 1 && c.import_public(.Bytes("spki"), 3072)? == 2 && c.import_public(.Bytes("spki"), 3072)? == 3 && c.wrap(8, .Held(5), "label", .Blood)? == 4
+        assert told(desk) == ["Pair 0 3072 false [] [] []", "Public 0 0 false [spki] [] []", "Public 0 0 false [spki] [] []", "Wrap 8 0 false [held 5] [] [label]"]
+        assert c.hear(1, 3, "10 3072 11 3072") == .Pair { ticket: 1, private: 10, public: 11 }
+        assert c.hear(2, 3, "12 3072") == .Key { ticket: 2, key: 12 }
+        assert c.hear(3, 3, "13 2048") == .Refused { ticket: 3, why: .WrongSize } && forgotten(desk) == [13]
+    }
+}
+
+test "what is missing is told by name before it is needed" {
+    let desk = std.hot.box_new<Desk>(Desk {})
+    provide { Browser.Stand(desk) } {
+        let c = Crypto {}
+        let all = c.check()?
+        let some = c.check()?
+        assert c.hear(all, 1, "") == .Missing { ticket: all, algorithms: [] }
+        assert c.hear(some, 1, "PBKDF2\nEd25519") == .Missing { ticket: some, algorithms: ["PBKDF2", "Ed25519"] }
+    }
+}
+
+test "a nonce goes on from a random start, also past its end, after an update and beside another key" {
+    let desk = std.hot.box_new<Desk>(Desk {})
+    provide { Browser.Stand(desk) } {
+        let c = Crypto {}
+        let first = c.seal(9, .Bytes("a"), "about", .Blood)?
+        let _ = c.seal(9, .Bytes("b"), "", .Page)?
+        assert told(desk) == ["Seal 9 0 false [a] [ffffffffffffffffffffffff] [about]", "Seal 9 0 true [b] [000000000000000000000000] []"]
+        assert c.hear(first, 1, "x") == .Sealed { ticket: first, nonce: Vec.filled<u8>(12, 255), out: .Bytes([120]) }
+        // What an app saves goes on in the next copy of its module, with the answer that is still to come.
+        let kept: Vec<u8> = []
+        c.pack(mut kept.items)
+        let r = bind.reader(kept)?
+        let again = bind.Pack.unpack<Crypto>(kept, mut r)?
+        assert again.hear(2, 2, "7") == .Sealed { ticket: 2, nonce: Vec.filled<u8>(12, 0), out: .Held(7) }
+        let _ = again.seal(9, .Bytes("c"), "", .Blood)?
+        assert told(desk) == ["Seal 9 0 false [c] [000000000000000000000001] []"]
+        std.hot.with_box<Desk, ()>(desk, { d => assert d.draws == 1 })
+        again.forget(9)
+        assert forgotten(desk) == [9]
+        // After as many as the standard allows, the key seals nothing more.
+        let _ = again.seal(8, .Bytes("d"), "", .Blood)?
+        again.nonces[0].used = std.u32.MAX
+        assert (try again.seal(8, .Bytes("e"), "", .Blood)) == .Err(Refusal.KeySpent)
+    }
+}
+
+test "too much at once is refused" {
+    let desk = std.hot.box_new<Desk>(Desk {})
+    provide { Browser.Stand(desk) } {
+        let c = Crypto {}
+        assert (try c.sha256(.Bytes(Vec.filled<u8>(MOST_BYTES + 1, 0).view_of()), .Blood)) == .Err(Refusal.TooLong)
+        for i in 1..=MOST_WAITING { assert c.sha256(.Bytes(""), .Blood)? == i }
+        assert (try c.sha256(.Bytes(""), .Blood)) == .Err(Refusal.Full) && c.hear(1, 5, "x") is .Refused { .. }
+        assert c.sha256(.Bytes(""), .Blood)? == MOST_WAITING + 1
+        c = Crypto {}
+        for i in 0..MOST_KEYS { let t = c.seal(i + 1, .Bytes(""), "", .Blood)?; let _ = c.hear(t, 1, "") }
+        assert (try c.seal(MOST_KEYS + 1, .Bytes(""), "", .Blood)) == .Err(Refusal.Full)
+        c.forget(1)
+        assert (try c.seal(MOST_KEYS + 1, .Bytes(""), "", .Blood)).is_ok()
+        let r = c.random(3)
+        assert r == [255, 255, 255]
+    }
+}
+
+// The model: what an app may hear, from the promises in README.md. It knows nothing of tickets, numbers and jobs.
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Told { Nothing, Sealed, Data, Unreadable, Signed, Forged, Refused }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Desired {
+    /// Orders whose answer has not come, at most one of each kind.
+    seals: bool = false
+    opens: bool = false
+    asks: bool = false
+    /// Seals with the one key so far, and whether one had a nonce of an earlier one.
+    sealed: u8 = 0
+    repeats: bool = false
+    /// The app went on in a new copy. Kept, so that everything is also tried after that.
+    updated: bool = false
+    told: Told = .Nothing
+}
+
+@derive(Copy, Eq, Show)
+priv enum Act {
+    Seal, Open, Ask
+    /// Answers: as it should be, a sealed text or signature that is wrong, and a browser that cannot do it.
+    Sealed, SealFails, Opens, Shut, OpenFails, Right, Wrong, AskFails
+    /// The last answer once more, and one to somebody else.
+    Again, Stray
+    /// The app goes on in a new copy of its module.
+    Update
+}
+priv const ACTS: [Act; 14] = [.Seal, .Open, .Ask, .Sealed, .SealFails, .Opens, .Shut, .OpenFails, .Right, .Wrong, .AskFails, .Again, .Stray, .Update]
+
+@derive(Copy)
+priv struct Promise {}
+
+impl verify.Named<Act> for Promise { fn action_name(_m: Self, a: Act) -> str { "$a" } }
+impl verify.Model<Desired, Act> for Promise {
+    fn init(_m: Self, mut out: Vec<Desired>) { out.push(Desired {}) }
+    fn actions(_m: Self, _s: Desired, mut out: Vec<Act>) { for a in ACTS { out.push(a) } }
+    fn step(_m: Self, s: Desired, a: Act) -> Option<Desired> {
+        let n = s
+        n.told = .Nothing
+        match a {
+            .Seal => { if s.seals || s.sealed == 4 { return .None }; n.seals = true; n.sealed += 1 }
+            .Open => { if s.opens { return .None }; n.opens = true }
+            .Ask => { if s.asks { return .None }; n.asks = true }
+            .Sealed | .SealFails => { if !s.seals { return .None }; n.seals = false; n.told = if a is .Sealed { .Sealed } else { .Refused } }
+            .Opens | .Shut | .OpenFails => { if !s.opens { return .None }; n.opens = false; n.told = if a is .Opens { .Data } else if a is .Shut { .Unreadable } else { .Refused } }
+            .Right | .Wrong | .AskFails => { if !s.asks { return .None }; n.asks = false; n.told = if a is .Right { .Signed } else if a is .Wrong { .Forged } else { .Refused } }
+            .Update => n.updated = true
+            .Again | .Stray => {}
+        }
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Slip { Nothing, OldNonces, SameNonce, HearsTwice, AnyTicket, ShutIsData, WrongIsRight, UpdateForgets }
+
+/// The package with a page that does what it is told. `slip` takes one of the rules away.
+priv struct Rig { desk: u64, slip: Slip = .Nothing, c: Crypto = Crypto {}, view: Desired = Desired {}, used: Vec<str> = [], tickets: [u64; 3] = [0, 0, 0], last: u64 = 0 }
+
+impl verify.Sut<Desired, Act> for Rig {
+    fn reset(mut r: Self) {
+        r.c = Crypto {}
+        r.view = Desired {}
+        r.used = []
+        r.tickets = [0, 0, 0]
+        r.last = 0
+    }
+    fn apply(mut r: Self, a: Act) fails { verify.Refused } {
+        let v = r.view
+        v.told = .Nothing
+        let _ = told(r.desk)
+        provide { Browser.Stand(r.desk) } {
+            match a {
+                // The model asks for one of a kind at a time, and for four seals.
+                .Seal if v.seals || v.sealed == 4 => { fail verify.Refused {} }
+                .Open if v.opens => { fail verify.Refused {} }
+                .Ask if v.asks => { fail verify.Refused {} }
+                .Seal => {
+                    if r.slip is .SameNonce && r.c.nonces.len() > 0 { r.c.nonces[0].last[11] -= 1 }
+                    let .Ok(t) = try r.c.seal(9, .Bytes("a"), "", .Blood) else { fail verify.Refused {} }
+                    let order = told(r.desk)
+                    r.tickets[0] = t
+                    v.seals = true
+                    v.sealed += 1
+                    if r.used.contains(order[0]) { v.repeats = true }
+                    r.used.push(order[0].clone())
+                }
+                .Open => { r.tickets[1] = (try r.c.open(9, "nonce", .Bytes("a"), "", .Blood)).ok() ?? 0; v.opens = true }
+                .Ask => { r.tickets[2] = (try r.c.verify("key", "signature", .Bytes("a"))).ok() ?? 0; v.asks = true }
+                .Update => {
+                    let kept: Vec<u8> = []
+                    r.c.pack(mut kept.items)
+                    let .Ok(reader) = try bind.reader(kept) else { fail verify.Refused {} }
+                    let .Ok(next) = try bind.Pack.unpack<Crypto>(kept, mut reader) else { fail verify.Refused {} }
+                    r.c = move next
+                    v.updated = true
+                    if r.slip is .UpdateForgets { r.c.jobs = [] }
+                    if r.slip is .OldNonces { r.c.nonces = [] }
+                }
+                _ => {
+                    let slot = match a { .Sealed | .SealFails => 0u64, .Opens | .Shut | .OpenFails => 1, _ => 2 }
+                    if a != .Again && a != .Stray && !(if slot == 0 { v.seals } else if slot == 1 { v.opens } else { v.asks }) { fail verify.Refused {} }
+                    let ticket = match a { .Again => r.last, .Stray => 1_000_000_000u64, _ => r.tickets[slot] }
+                    if r.slip is .HearsTwice && a is .Again && r.last != 0 { r.c.jobs.push(Job { ticket, what: .Open, bits: 0, nonce: [] }) }
+                    if r.slip is .AnyTicket && a is .Stray && r.c.jobs.len() > 0 { ticket = r.c.jobs[0].ticket }
+                    let (what, data): (u32, Vec<u8>) = match a {
+                        .Right => (4, [1]), .Wrong => (4, [if r.slip is .WrongIsRight { 1 } else { 0 }])
+                        .Shut if r.slip is .ShutIsData => (1, [7])
+                        .Shut => (5, std.slice.to_vec("OperationError")), .SealFails | .OpenFails | .AskFails => (5, std.slice.to_vec("NotSupportedError")), _ => (1, [7])
+                    }
+                    v.told = match r.c.hear(ticket, what, data) {
+                        .Nothing => .Nothing, .Sealed { .. } => .Sealed, .Done { .. } => .Data, .Unreadable { .. } => .Unreadable
+                        .Signed { .. } => .Signed, .Forged { .. } => .Forged, _ => .Refused
+                    }
+                    if a != .Again && a != .Stray {
+                        r.last = ticket
+                        if slot == 0 { v.seals = false } else if slot == 1 { v.opens = false } else { v.asks = false }
+                    }
+                }
+            }
+        }
+        r.view = v
+    }
+    fn observe(r: Self) -> Desired { r.view }
+}
+
+test "one answer to each order, no wrong one that passes for data, and no nonce twice" {
+    let spec = verify.spec<Promise, Desired, Act>(Promise {})
+    let space = spec.explore(.{ name: "crypto", deadlock: false })
+    let r = Rig { desk: std.hot.box_new<Desk>(Desk {}) }
+    spec.try_conform(space, mut r, .{ name: "crypto" }).assert_proved()
+    for slip in [Slip.OldNonces, .SameNonce, .HearsTwice, .AnyTicket, .ShutIsData, .WrongIsRight, .UpdateForgets] {
+        r.slip = slip
+        verify.breaks("$slip", spec.try_conform(space, mut r, .{ name: "crypto" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+// The limits, from the numbers in README.md. An order is a little below its limit, at it, or above.
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Limit { Data, Together, Nonce, Waiting, Keys }
+priv const LIMITS: [(Limit, u64); 5] = [(.Data, 67_108_864), (.Together, 67_108_864), (.Nonce, 67_108_864), (.Waiting, 256), (.Keys, 1_024)]
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Answer { Unasked, Taken, TooLong, Full }
+
+/// `by` is how far the order is from its limit, plus 1.
+@derive(Copy, Eq, Show)
+priv struct Sized { limit: u64, by: u64 }
+
+@derive(Copy)
+priv struct Bounds {}
+impl verify.Named<Sized> for Bounds { fn action_name(_m: Self, a: Sized) -> str { "${LIMITS[a.limit].0} ${a.by}" } }
+impl verify.Model<Answer, Sized> for Bounds {
+    fn init(_m: Self, mut out: Vec<Answer>) { out.push(.Unasked) }
+    fn actions(_m: Self, s: Answer, mut out: Vec<Sized>) { if s is .Unasked { for limit in 0..LIMITS.len { for by in 0u64..3 { out.push(Sized { limit, by }) } } } }
+    fn step(_m: Self, _s: Answer, a: Sized) -> Option<Answer> { .Some(if a.by < 2 { .Taken } else { if LIMITS[a.limit].0 is .Data | .Together | .Nonce { .TooLong } else { .Full } }) }
+}
+
+/// `off` makes the limit with this place one too large or, if `strict`, one too small.
+priv struct Scale { desk: u64, off: Option<u64> = .None, strict: bool = false, view: Answer = .Unasked }
+
+impl verify.Sut<Answer, Sized> for Scale {
+    fn reset(mut r: Self) { r.view = .Unasked }
+    fn apply(mut r: Self, a: Sized) fails { verify.Refused } {
+        if r.view != .Unasked { fail verify.Refused {} }
+        let (limit, most) = LIMITS[a.limit]
+        let size = most + a.by - 1
+        if r.off == .Some(a.limit) { size = if r.strict { size + 1 } else { size - 1 } }
+        provide { Browser.Stand(r.desk) } {
+            let c = Crypto {}
+            let bytes = Vec.filled<u8>(if limit is .Data | .Together | .Nonce { size } else { 0 }, 0)
+            let made = match limit {
+                .Data => try c.sha256(.Bytes(bytes.view_of()), .Blood)
+                // The salt and what the seal vouches for count as well, and so does a nonce that the package chose.
+                .Together => try c.open(9, bytes.view_of()[..12], .Bytes(bytes.view_of()[12..size - 5]), bytes.view_of()[size - 5..], .Blood)
+                .Nonce => try c.seal(9, .Bytes(bytes.view_of()[12..size - 5]), bytes.view_of()[size - 5..], .Blood)
+                .Waiting => { for _ in 1..size { let _ = try c.sha256(.Bytes(""), .Blood) }; try c.sha256(.Bytes(""), .Blood) }
+                .Keys => {
+                    for key in 1..size { if (try c.seal(key, .Bytes(""), "", .Blood)) is .Ok(t) { let _ = c.hear(t, 1, "") } }
+                    try c.seal(size, .Bytes(""), "", .Blood)
+                }
+            }
+            r.view = match made { .Ok(_) => .Taken, .Err(.TooLong) => .TooLong, .Err(_) => .Full }
+        }
+        let _ = told(r.desk)
+    }
+    fn observe(r: Self) -> Answer { r.view }
+}
+
+test "an order is taken up to each limit and refused above it" {
+    let spec = verify.spec<Bounds, Answer, Sized>(Bounds {})
+    let space = spec.explore(.{ name: "limits", deadlock: false })
+    let r = Scale { desk: std.hot.box_new<Desk>(Desk {}) }
+    spec.try_conform(space, mut r, .{ name: "limits" }).assert_proved()
+    for off in 0..LIMITS.len {
+        r.off = .Some(off)
+        for strict in [false, true] {
+            r.strict = strict
+            verify.breaks("${LIMITS[off].0}, too strict: $strict", spec.try_conform(space, mut r, .{ name: "limits" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+        }
+    }
+}
+
+test "a refused seal takes no nonce and no place for a key" {
+    let desk = std.hot.box_new<Desk>(Desk {})
+    provide { Browser.Stand(desk) } {
+        let c = Crypto {}
+        let _ = c.seal(9, .Bytes("a"), "", .Blood)?
+        let long = Vec.filled<u8>(MOST_BYTES, 0)
+        assert (try c.seal(9, .Bytes(long), "", .Blood)) == .Err(Refusal.TooLong)
+        for key in 10..MOST_KEYS + 10 { assert (try c.seal(key, .Bytes(long), "", .Blood)) == .Err(Refusal.TooLong) }
+        let _ = told(desk)
+        assert (try c.seal(5_000, .Bytes("b"), "", .Blood)).is_ok()
+        // The nonce right after the first one.
+        let _ = told(desk)
+        let _ = c.seal(9, .Bytes("c"), "", .Blood)?
+        assert told(desk) == ["Seal 9 0 false [c] [000000000000000000000000] []"]
+        while c.jobs.len() < MOST_WAITING { let _ = c.sha256(.Bytes(""), .Blood)? }
+        assert (try c.seal(9, .Bytes("d"), "", .Blood)) == .Err(Refusal.Full) && (try c.seal(5_001, .Bytes("d"), "", .Blood)) == .Err(Refusal.Full)
+        let _ = c.hear(1, 1, "")
+        let _ = told(desk)
+        let _ = c.seal(9, .Bytes("d"), "", .Blood)?
+        assert told(desk) == ["Seal 9 0 false [d] [000000000000000000000001] []"] && c.nonces.len() == 2
+    }
+}

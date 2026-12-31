@@ -6,7 +6,7 @@ const {createHash,generateKeyPairSync} = require("node:crypto"), {gzipSync} = re
 const {join,resolve} = require("node:path"), {tmpdir} = require("node:os");
 const {drive,pause} = require("./chrome.js");
 const [page,original,fixed,expected,output] = process.argv.slice(2);
-const accepted = expected === "updated";
+const accepted = expected === "updated" || expected === "dropped";
 const dir = fs.mkdtempSync(join(tmpdir(),"connections-"));
 const path = name => join(dir,name);
 const pin = pair => pair.publicKey.export({format:"der",type:"spki"}).toString("base64");
@@ -58,12 +58,20 @@ stageDesktopAssets = async bytes => {
     return false;
   }};
 };`;
+  // Count peer connections. After `cut` the pages of one browser no longer hear each other on their local channel, so
+  // only a direct connection carries anything.
+  script += `
+globalThis.peersMade = 0;
+const PeerFixture = RTCPeerConnection, AirFixture = BroadcastChannel;
+globalThis.RTCPeerConnection = class extends PeerFixture { constructor(...all) { super(...all); peersMade++; } };
+globalThis.BroadcastChannel = class extends AirFixture { postMessage(data) { if (!globalThis.cut) super.postMessage(data); } };`;
   // Observe the normal automatic update. Never invoke the installer from the test.
   script += `
 const installFixture = checkDesktopUpdate;
 checkDesktopUpdate = async (...args) => {
   const live = wasm, profile = front, workspace = tab, canvas = nativeUi.canvas;
   const result = await installFixture(...args);
+  ${expected === "dropped" ? "endDirect();" : ""}
   // Let any queued retirement run before checking which runtime survived.
   await Promise.resolve();
   globalThis.observed = {
@@ -155,7 +163,47 @@ checkDesktopUpdate = async (...args) => {
     await b.press("Send");
     await peer();
     await see("before update");
+    // The two pair directly with codes, so an open connection goes through the update.
+    const field = name => b.ask(`[...document.querySelectorAll("#surface textarea,#surface input")].find(e => e.ariaLabel === "${name}")?.value ?? ""`);
+    async function until(what, holds) {
+      for (let i = 0; i < 100; i++) { if (await holds()) return; await pause(100); }
+      throw Error("Missing " + what);
+    }
+    const tall = height => b.call(height ? "Emulation.setDeviceMetricsOverride" : "Emulation.clearDeviceMetricsOverride",height ? {width:1200,height,deviceScaleFactor:1,mobile:false} : {});
+    const own = "Your code. Send it privately.";
+    async function code(paste) {
+      if (paste) {
+        await b.press("Their offer or answer","textarea,input");
+        await b.call("Input.insertText",{text:paste});
+        await b.press("Apply code");
+      } else await b.press("Create offer");
+    }
+    const pairing = async () => {
+      await tall(2400);
+      await pause(300);
+      await b.press("Connections");
+      await b.press("Pair trusted devices");
+      await b.press("Allow direct connections for this session","button,input,[role=switch]");
+    };
+    const written = async () => { await until("a code",async () => (await field(own)).length > 50); return field(own); };
     await b.firstTab();
+    await pairing();
+    await code();
+    const offer = await written();
+    await peer();
+    await pairing();
+    await code(offer);
+    const answer = await written();
+    await b.firstTab();
+    await code(answer);
+    for (const tab of [peer,b.firstTab]) {
+      await tab();
+      await b.place("Use helper");
+      assert.equal(await b.ask("peersMade"),1);
+      await b.key("Escape",27);
+      await tall(0);
+      await pause(300);
+    }
     await compose("saved chat draft");
     const originalPosition = await b.place("Chat window");
     await b.press("Chat window");
@@ -198,7 +246,7 @@ checkDesktopUpdate = async (...args) => {
     assert.equal(after.includes("Connection summary"),accepted);
     if (accepted) {
       await b.press("Connection summary");
-      await see("Open links: 0 · Members: 2");
+      await see("Open links: 1 · Members: 2");
       await snap("summary");
     }
     await b.key("Escape",27);
@@ -212,16 +260,24 @@ checkDesktopUpdate = async (...args) => {
     assert.equal(await draft(),before);
     await see("before update");
     await snap("closed");
+    for (const tab of [peer,b.firstTab]) { await tab(); await b.ask("globalThis.cut = true"); }
     await b.press("Send");
     await peer();
+    if (expected === "dropped") {
+      await pause(4000);
+      assert(!(await visible()).some(line => line.includes("saved chat draft")),"a message arrived without a connection");
+      return console.log("signed Connections: caught an update that drops the direct connection");
+    }
     await see("saved chat draft");
     await compose("reply after update");
     await b.press("Send");
     await b.firstTab();
     await see("reply after update");
+    // The very same connection carried both, with no new offer.
+    for (const tab of [peer,b.firstTab]) { await tab(); assert.equal(await b.ask("peersMade"),1); }
     assert.deepEqual(b.errors,[]);
     await snap("reply");
-    console.log("signed Connections:",expected,"with windows, both drafts and two-way chat retained");
+    console.log("signed Connections:",expected,"with windows, both drafts, the direct connection and two-way chat retained");
   },{size:"1200,900",dense:1,ms:120000});
 }
 run().catch(error => {console.error(error);process.exitCode=1;}).finally(() => fs.rmSync(dir,{recursive:true,force:true}));

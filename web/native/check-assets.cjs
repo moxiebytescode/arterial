@@ -185,7 +185,7 @@ const script = [
    }`,
   // The generation bridge installs host callbacks as soon as it loads.
   read("web/native/js/bridge.js").split("// Live generations")[1]?.replace(/^.*\n/,""),
-  ...["native/js/integration","native/js/assets","static/embedded","static/guest","static/crypto","static/tor","static/peers"].map(name => read("web/"+name+".js")),
+  ...["native/js/ciphers_stand","native/js/integration","native/js/assets","static/embedded","static/guest","static/crypto","static/tor","static/peers"].map(name => read("web/"+name+".js")),
   exercise.toString(),
   'window.checkAssets = () => exercise(JSON.parse($("assets").textContent));'
 ].join("\n");

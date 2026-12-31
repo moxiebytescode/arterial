@@ -1,0 +1,94 @@
+/// The Wasm module of index.html. The page keeps the handle of a `Notes` and gives it back with every call.
+namespace notes
+
+extern service Screen {
+    /// `kind` 1 empties the list, 2 adds a note to it, 3 says how it went. The page asks for one thing at a time, and 3 ends
+    /// it, so nothing here has to tell two notes or two lists apart.
+    fn show(kind: u32, words: [u8]) = "host_show";
+}
+
+/// How many notes the page shows, the newest ones.
+priv const SHOWN: u32 = 1_000
+
+/// `next` is a guess at the number of the next note, as another tab may have used it. `words` is the note that is not saved
+/// yet, and `done` what to say in the end. `newest` is the ticket for the last number, `reading` how many notes still come.
+priv struct Notes { db: indexeddb.Database, next: u32 = 1, words: Option<str> = .None, done: str = "ready", newest: u64 = 0, reading: u64 = 0 }
+
+@export("notes_open")
+pub fn notes_open() -> u64 needs { indexeddb.Page } {
+    provide { indexeddb.Browser.Real } { std.hot.box_new<Notes>(Notes { db: indexeddb.Database.open("notes", 1, ["notes", "about"]) }) }
+}
+
+@export("notes_add")
+pub fn notes_add(notes: u64, words: [u8]) needs { indexeddb.Page, Screen } {
+    provide { indexeddb.Browser.Real } {
+        std.hot.with_box_mut<Notes, ()>(notes, { mut n => n.words = .Some(std.text.from_utf8_lossy(words)); let r = try n.write(); n.ordered(r) })
+    }
+}
+
+@export("notes_clear")
+pub fn notes_clear(notes: u64) needs { indexeddb.Page, Screen } {
+    provide { indexeddb.Browser.Real } {
+        std.hot.with_box_mut<Notes, ()>(notes, { mut n =>
+            n.done = "deleted"
+            let r = try n.db.save([.Delete { store: "notes", keys: .All }, .Delete { store: "about", keys: .All }])
+            n.ordered(r)
+        })
+    }
+}
+
+/// What indexeddb.js reported.
+@export("notes_heard")
+pub fn notes_heard(notes: u64, db: u64, ticket: u64, what: u32, data: [u8], number: u64) needs { indexeddb.Page, Screen } {
+    let n = std.hot.box_take<Notes>(notes)
+    provide { indexeddb.Browser.Real } { let r = try n.heard(db, ticket, what, data, number); n.ordered(r) }
+    std.hot.box_put<Notes>(notes, move n)
+}
+
+/// Gives the ticket of what was ordered next, or 0.
+priv fn Notes.heard(mut n: Notes, db: u64, ticket: u64, what: u32, data: [u8], number: u64) -> u64 needs { indexeddb.Browser, Screen } fails { indexeddb.Refused } {
+    match n.db.hear(db, ticket, what, data, number) {
+        .Saved(_) => { n.words = .None; n.look()? }
+        // Another tab took this number. See which one is free.
+        .Opened | .Failed(_, .Taken) => n.look()?
+        .Found(ticket, last) if ticket == n.newest => {
+            n.next = 1
+            if last is .Some(.Bytes(digits)) { n.next = ((try std.num.parse_u64(std.text.from_utf8_lossy(digits))).ok() ?? 0).to_u32() + 1 }
+            if n.words.is_some() { return n.write()? }
+            n.db.list("notes", .Between(.Number(std.num.max(n.next, SHOWN) - SHOWN), .Number(n.next)), SHOWN)?
+        }
+        .Listed(_, keys) => {
+            Screen.show(1, "")
+            n.reading = keys.len()
+            for key in keys { let _ = n.db.get("notes", key)? }
+            if keys.is_empty() { Screen.show(3, n.done) }
+            0
+        }
+        .Found(_, note) => {
+            if note is .Some(.Bytes(words)) { Screen.show(2, words) }
+            n.reading -= 1
+            if n.reading == 0 { Screen.show(3, n.done) }
+            0
+        }
+        .Failed(_, why) | .Closed(why) => { n.words = .None; Screen.show(3, "$why"); 0 }
+        _ => 0
+    }
+}
+
+priv fn Notes.look(mut n: Notes) -> u64 needs { indexeddb.Browser } fails { indexeddb.Refused } {
+    n.newest = n.db.get("about", .Text("last"))?
+    n.newest
+}
+
+/// The note and what is known about all of them change together.
+priv fn Notes.write(mut n: Notes) -> u64 needs { indexeddb.Browser } fails { indexeddb.Refused } {
+    n.done = "saved"
+    n.db.save([
+        .Add { store: "notes", key: .Number(n.next), value: .Bytes(std.slice.to_vec(std.bytes.of_str(n.words ?? ""))) }
+        .Put { store: "about", key: .Text("last"), value: .Bytes(std.slice.to_vec(std.bytes.of_str("${n.next}"))) }
+    ])?
+}
+
+priv fn Notes.ordered(mut n: Notes, r: Result<u64, indexeddb.Refused>) needs { Screen } {
+    if r is .Err(why) { n.words = .None; Screen.show(3, "$why") }
+}

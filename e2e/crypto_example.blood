@@ -1,0 +1,88 @@
+/// `arterial.e2e.crypto_example BROWSER URL WORK_DIR`: the example of `pkg/webcrypto` in a real browser, and
+/// webcrypto_test.js in the same page, with the browser's own cryptography. For pkg/webcrypto/example/check.
+namespace arterial.e2e.crypto_example
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let a = std.os.args()
+            if a.len() != 3 { fail arterial.e2e.Problem { what: "usage: arterial.e2e.crypto_example BROWSER URL WORK_DIR" } }
+            std.sys.Fs.make_dir_all(a[2])?
+            let b = arterial.e2e.Browser.start(a[0], "${a[2]}/profile", "example")?
+            defer b.quit()
+            note(mut b, a[1])?
+            0
+        } catch {
+            arterial.e2e.Problem { what } => { std.sys.Stdio.eprintln("FAIL $what"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("FAIL $kind at $path"); 1 }
+        }
+    }
+}
+
+fn press(mut b: arterial.e2e.Browser, name: str, what: str, state: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.eval("$('state').value=''; 0")?
+    b.click("button[name=$name]")?
+    b.wait_for(what, "$('state').value.startsWith('$state')")?
+}
+
+fn truth(mut b: arterial.e2e.Browser, what: str, js: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    if !(b.eval(js)?.as_bool() ?? false) { fail arterial.e2e.Problem { what: what.clone() } }
+}
+
+/// `kept` has the keys that webcrypto.js holds. What an export throws while it hears something is in `thrown`.
+const WATCH: str = r#"
+window.kept = new Set();
+window.thrown = "";
+window.addEventListener("unhandledrejection",e => { thrown += e.reason; });
+{
+    const {set,delete:drop} = Map.prototype;
+    Map.prototype.set = function(at,value) { if (value instanceof CryptoKey) kept.add(value); return set.call(this,at,value); };
+    Map.prototype.delete = function(at) { kept.delete(this.get(at)); return drop.call(this,at); };
+}
+0"#
+
+fn note(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.sys.Stdio } fails { arterial.e2e.Problem } {
+    b.visit(url)?
+    b.wait_for("a browser that lacks nothing", "typeof wasm==='object' && $('state').value==='ready'")?
+    truth(mut b, "the page can be used before it is ready", "fetch(location.href).then(file => file.text()).then(page => [...new DOMParser().parseFromString(page,'text/html').querySelectorAll('input,textarea,button')].every(x => x.disabled))")?
+    let _ = b.eval(WATCH)?
+    b.type_into("#password", "correct horse")?
+    b.type_into("#note", "the note")?
+    press(mut b, "lock", "a locked note", "locked")?
+    let first = b.text("$('locked').value")?
+    if b.text("$('note').value")? != "" { fail arterial.e2e.Problem { what: "the note stays on screen" } }
+    // The browser alone reads what the package wrote.
+    let read = r#"(async () => {
+        const all = toBytes($("locked").value), raw = await crypto.subtle.importKey("raw",utf8.encode("correct horse"),"PBKDF2",false,["deriveKey"]);
+        const key = await crypto.subtle.deriveKey({name:"PBKDF2",hash:"SHA-256",salt:all.slice(0,16),iterations:600000},raw,{name:"AES-GCM",length:256},false,["decrypt"]);
+        return text.decode(await crypto.subtle.decrypt({name:"AES-GCM",iv:all.slice(16,28),additionalData:utf8.encode("note example v1")},key,all.slice(28)));
+    })()"#
+    if b.text(read)? != "the note" { fail arterial.e2e.Problem { what: "the browser reads another note" } }
+    press(mut b, "unlock", "the open note", "open")?
+    if b.text("$('note').value")? != "the note" { fail arterial.e2e.Problem { what: "another note came out" } }
+    press(mut b, "lock", "a second lock", "locked")?
+    if b.text("$('locked').value")? == first { fail arterial.e2e.Problem { what: "two locks look the same" } }
+    let _ = b.eval("$('password').value='wrong'; 0")?
+    press(mut b, "unlock", "a refusal of the wrong password", "Another password")?
+    if b.text("$('note').value")? != "" { fail arterial.e2e.Problem { what: "a wrong password shows something" } }
+    std.sys.Stdio.eprintln("ok   a note is locked, read by the browser alone, opened, and refused to a wrong password")
+    // One thing at a time, so nothing that is typed meanwhile can be lost, and no note gets the key of another one.
+    let _ = b.eval("$('password').value='correct horse'; $('note').value='long '.repeat(60000); $('state').value=''; 0")?
+    truth(mut b, "something can be typed or pressed while a note is locked", "$('form').requestSubmit($('form').elements.lock); [...$('form').elements].every(x => x.disabled)")?
+    b.wait_for("a long locked note", "$('state').value==='locked' && ![...$('form').elements].some(x => x.disabled)")?
+    press(mut b, "unlock", "the long note", "open")?
+    truth(mut b, "a long note is another one", "$('note').value==='long '.repeat(60000)")?
+    // Too long for the password, and then for the note, when there is a key already.
+    let _ = b.eval("$('state').value=''; call('note_lock',desk,new Uint8Array(67108864),new Uint8Array()); 0")?
+    b.wait_for("a refusal of a long password", "$('state').value.startsWith('That is too long')")?
+    let _ = b.eval("$('state').value=''; call('note_lock',desk,utf8.encode('x'),new Uint8Array(67108864)); 0")?
+    b.wait_for("a refusal of a long note", "$('state').value.startsWith('That is too long')")?
+    truth(mut b, "a key stays when nothing needs it", "kept.size===0 && thrown===''")?
+    std.sys.Stdio.eprintln("ok   one thing at a time, a long note, and what is too long says so and leaves no key")
+    // The wrong and the right answers of the browser itself.
+    let _ = b.eval("window.said=''; { const s=document.createElement('script'); s.src='webcrypto_test.js'; s.onload=() => checkWebcrypto(webcrypto).then(x => { said=x; },e => { said='FAIL '+e.message; }); document.head.append(s); } 0")?
+    b.wait_for("the checks of webcrypto.js", "said")?
+    let said = b.text("said")?
+    if said != "webcrypto.js: PASS" { fail arterial.e2e.Problem { what: said } }
+    std.sys.Stdio.eprintln("ok   published examples, both directions, failures and cleared copies in webcrypto.js")
+}

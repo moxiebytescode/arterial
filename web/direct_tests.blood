@@ -1,0 +1,272 @@
+/// Direct connections between devices, with the stand-in for the browser of volunteer_tests.blood.
+namespace arterial.web
+
+priv const FRAME_ID: str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
+priv fn frame_head(length: u64, hop: u32 = 0, id: str = FRAME_ID) -> str { "{\"id\":\"$id\",\"reply\":false,\"length\":$length,\"rev\":7,\"hop\":$hop}" }
+
+/// Opens the next connection as if the other device had answered.
+priv fn line_up(mut d: DirectLinks, now: u64 = 0) -> u64 needs { webrtc.Browser } {
+    let line = d.connect("", "")
+    let _ = d.hear(line, 1, 5, "", now)
+    line
+}
+
+test "a packet travels in a header and pieces, and only whole ones count" {
+    let desk = std.hot.box_new<RtcDesk>(RtcDesk {})
+    provide { webrtc.Browser.Desk(desk) } {
+        let d = DirectLinks.open(7, "room", true)
+        let line = d.connect("stun:a", "")
+        assert rtc_told(desk) == ["open 1 with 7 at stun:a", "1 Channel room", "1 Describe"]
+        assert d.hear(line, 0, 1, "partial", 0).0.is_empty()
+        assert d.hear(line, 0, 2, "whole", 0).0 == [.Described { line, sdp: "whole" }]
+        assert d.accept(line, "theirs") && rtc_told(desk) == ["1 Answer theirs"]
+        assert d.hear(line, 0, 10, "", 0).0 == [.Accepted { line }] && d.hear(line, 0, 3, "connected", 0).0 == [.Reached { line }]
+        let packet = Packet { id: FRAME_ID, reply: true, rev: "7", bytes: Vec.filled<u8>(20_000, 3) }
+        assert !d.send(packet) && d.hear(line, 1, 5, "", 0).0 == [.Open { line, open: 1 }]
+        // Chrome can report one channel open twice.
+        assert d.hear(line, 1, 5, "", 0).0.is_empty() && d.send(packet)
+        assert rtc_told(desk) == ["1 Text {\"id\":\"$FRAME_ID\",\"reply\":true,\"length\":20000,\"rev\":7,\"hop\":0}", "1 Bytes 16384", "1 Bytes 3616"]
+        assert d.hear(line, 1, 6, frame_head(3), 0).0.is_empty() && d.hear(line, 1, 7, [1, 2], 0).0.is_empty()
+        // Half a packet goes on in the next copy of the module.
+        let kept = arterial.pack(d)
+        d = arterial.unpack<DirectLinks>(kept)?
+        assert d.hear(line, 1, 7, [3], 0) == ([.Packet { line, hop: 0, id: FRAME_ID, reply: false, rev: "7" }], [1, 2, 3])
+        assert d.answer(line, 0, packet) && !d.answer(line, 1, packet) && !d.answer(99, 0, packet)
+        let _ = rtc_told(desk)
+        // What waits is full, so not even the header leaves.
+        std.hot.with_box_mut<RtcDesk, ()>(desk, { mut r => r.waits = webrtc.MOST_WAITING })
+        assert !d.send(packet) && rtc_told(desk).is_empty()
+        d.drop(line)
+        assert rtc_told(desk) == ["1 Close"] && d.hear(line, 1, 7, [3], 0).0.is_empty()
+    }
+}
+
+test "a pairing carries text alone" {
+    let desk = std.hot.box_new<RtcDesk>(RtcDesk {})
+    provide { webrtc.Browser.Desk(desk) } {
+        let d = DirectLinks.open(7, "arterial-link", false)
+        let line = d.connect("stun:a", "their offer")
+        assert rtc_told(desk) == ["open 1 with 7 at stun:a", "1 Offer their offer", "1 Describe"]
+        assert d.hear(line, 1, 4, "room", 0).0.is_empty() && rtc_told(desk) == ["1 Shut"]
+        let _ = d.hear(line, 2, 4, "arterial-link", 0)
+        assert !d.say(line, "early") && d.hear(line, 2, 5, "", 0).0 == [.Open { line, open: 1 }]
+        assert d.say(line, "x".repeat(20_000)) && rtc_told(desk).len() == 2
+        assert d.hear(line, 2, 6, "hi", 0).0 == [.Text { line, text: "hi" }]
+        assert d.hear(line, 2, 7, [1], 0).0 == [.Lost { line, open: 0, was: true, why: "broken" }] && rtc_told(desk) == ["1 Close"]
+    }
+}
+
+test "eight devices are one too many, and a helper forwards within its limits" {
+    let desk = std.hot.box_new<RtcDesk>(RtcDesk {})
+    provide { webrtc.Browser.Desk(desk) } {
+        let d = DirectLinks.open(7, "room", true)
+        for i in 1..8u64 { assert d.connect("", "") == i }
+        assert d.connect("", "") == 0
+        d.drop(0)
+        let one = line_up(mut d)
+        let two = line_up(mut d)
+        d.relay(2)
+        let _ = rtc_told(desk)
+        let size: u64 = 262_144
+        let forwards: u32 = 0
+        for now in [0u64, 59_999, 60_000] {
+            loop {
+                let _ = d.hear(one, 1, 6, frame_head(size, 1), now)
+                let last: Vec<DirectNews> = []
+                for _ in 0..16u64 { last = d.hear(one, 1, 7, Vec.filled<u8>(webrtc.PIECE, 0), now).0 }
+                if last.is_empty() { break }
+                forwards += 1
+                assert last == [.Forwarded { line: one, total: forwards }] && rtc_told(desk)[0] == "$two Text ${frame_head(size, 2)}"
+            }
+            // 8 MiB in a minute, and then the next one.
+            assert forwards == (if now == 60_000 { 64u32 } else { 32 })
+        }
+        for i in 0..300u64 {
+            let _ = d.hear(one, 1, 6, frame_head(1, 1), 200_000)
+            assert d.hear(one, 1, 7, [1], 200_000).0.is_empty() == (i >= 256)
+        }
+    }
+}
+
+// The model of one connection's packets: a header, then exactly as many bytes. Anything else ends the connection.
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Taking { half: bool = false, cut: bool = false, whole: bool = false }
+
+@derive(Copy, Eq, Show)
+priv enum Bit {
+    Head, Rest, Half, Text, Empty, Big, TooMuch
+    LongHead, NoJson, ShortId, NoLength, LongPacket, LongHop, ThirdHop, HeadAsBytes
+}
+priv const BITS: [Bit; 15] = [.Head, .Rest, .Half, .Text, .Empty, .Big, .TooMuch, .LongHead, .NoJson, .ShortId, .NoLength, .LongPacket, .LongHop, .ThirdHop, .HeadAsBytes]
+
+@derive(Copy)
+priv struct Pieces {}
+impl verify.Named<Bit> for Pieces { fn action_name(_m: Self, a: Bit) -> str { "$a" } }
+impl verify.Model<Taking, Bit> for Pieces {
+    fn init(_m: Self, mut out: Vec<Taking>) { out.push(Taking {}) }
+    fn actions(_m: Self, s: Taking, mut out: Vec<Bit>) { if !s.cut { for a in BITS { out.push(a) } } }
+    fn step(_m: Self, s: Taking, a: Bit) -> Option<Taking> {
+        if s.cut { return .None }
+        // A packet has two bytes here. `Half` is one of them, and `Rest` the last.
+        .Some(if !s.half && a is .Head { Taking { half: true } }
+            else if s.half && a is .Rest { Taking { whole: true } }
+            else if s.half && a is .Half { Taking { half: true } }
+            else { Taking { cut: true } })
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum PieceSlip { Nothing, TakesText, TakesEmpty, TakesBig, TakesMuch, TakesHeads }
+
+priv struct Cable { desk: u64, d: DirectLinks, left: u64, line: u64, view: Taking, slip: PieceSlip }
+
+impl verify.Sut<Taking, Bit> for Cable {
+    fn reset(mut w: Self) {
+        provide { webrtc.Browser.Desk(w.desk) } {
+            w.d = DirectLinks.open(7, "room", true)
+            w.line = line_up(mut w.d)
+        }
+        w.left = 0
+        w.view = Taking {}
+    }
+    fn apply(mut w: Self, a: Bit) fails { verify.Refused } {
+        // The real length is long enough for any number of halves that the model takes.
+        let size: u64 = 100_000
+        let (what, data): (u32, Vec<u8>) = match a {
+            .Head => (6, std.bytes.of_str(frame_head(size))), .Text => (6, b"x"), .LongHead => (6, std.bytes.of_str("${frame_head(size)}${" ".repeat(200)}"))
+            .NoJson => (6, b"nonsense"), .ShortId => (6, std.bytes.of_str(frame_head(size, 0, "short"))), .NoLength => (6, std.bytes.of_str(frame_head(0)))
+            .LongPacket => (6, std.bytes.of_str(frame_head(MAX_PACKET + 1))), .LongHop => (6, std.bytes.of_str(frame_head(262_145, 1))), .ThirdHop => (6, std.bytes.of_str(frame_head(size, 3)))
+            .HeadAsBytes => (7, std.bytes.of_str("${frame_head(size)}${" ".repeat(20_000)}")), .Half => (7, b"x"), .Empty => (7, b""), .Big => (7, Vec.filled<u8>(webrtc.PIECE + 1, 0))
+            .Rest | .TooMuch => (7, b"x")
+        }
+        if w.view.cut { fail verify.Refused {} }
+        provide { webrtc.Browser.Desk(w.desk) } {
+            let drops = match w.slip {
+                .Nothing => false, .TakesText => a is .Text && w.view.half, .TakesEmpty => a is .Empty, .TakesBig => a is .Big && w.view.half
+                .TakesMuch => a is .TooMuch, .TakesHeads => !w.view.half && a is .LongPacket
+            }
+            if drops { w.view = Taking { half: w.view.half }; return }
+            let news: Vec<DirectNews> = []
+            if a is .Rest | .TooMuch && w.view.half {
+                while w.left > webrtc.PIECE {
+                    news = d_hear(mut w, 7, Vec.filled<u8>(webrtc.PIECE, 0))
+                    w.left -= webrtc.PIECE
+                }
+                news = d_hear(mut w, 7, Vec.filled<u8>(w.left + if a is .TooMuch { 1 } else { 0 }, 0))
+            } else { news = d_hear(mut w, what, data) }
+            let was = w.view
+            w.view = Taking { half: was.half }
+            for n in news { match n { .Packet { .. } => { w.view = Taking { whole: true } }, .Lost { .. } => { w.view = Taking { cut: true } }, _ => {} } }
+            if news.is_empty() && a is .Head { w.left = size; w.view.half = true }
+            if news.is_empty() && a is .Half { w.left -= 1 }
+        }
+    }
+    fn observe(w: Self) -> Taking { w.view }
+}
+priv fn d_hear(mut w: Cable, what: u32, data: [u8]) -> Vec<DirectNews> needs { webrtc.Browser } { w.d.hear(w.line, 1, what, data, 0).0 }
+
+test "anything but a header and its bytes ends the connection" {
+    let spec = verify.spec<Pieces, Taking, Bit>(Pieces {})
+    let space = spec.explore(.{ name: "pieces", deadlock: false })
+    let w = Cable { desk: std.hot.box_new<RtcDesk>(RtcDesk {}), d: DirectLinks.open(7, "room", true), left: 0, line: 0, view: Taking {}, slip: .Nothing }
+    spec.try_conform(space, mut w, .{ name: "pieces" }).assert_proved()
+    for slip in [PieceSlip.TakesText, .TakesEmpty, .TakesBig, .TakesMuch, .TakesHeads] {
+        w.slip = slip
+        verify.breaks("$slip", spec.try_conform(space, mut w, .{ name: "pieces" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+// The model of who gets a packet. Three devices at most. A change in the set of connections ends the relay.
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Party { open: u8 = 0, relay: u8 = 0, to: u8 = 0, hop: u8 = 0, own: bool = false }
+
+@derive(Copy, Eq, Show)
+priv enum Passing { Join, Leave, UseHelper, BeHelper, Stop, Say, SayLong, Plain, Asked, Passed }
+
+@derive(Copy)
+priv struct Helpers {}
+impl verify.Named<Passing> for Helpers { fn action_name(_m: Self, a: Passing) -> str { "$a" } }
+impl verify.Model<Party, Passing> for Helpers {
+    fn init(_m: Self, mut out: Vec<Party>) { out.push(Party {}) }
+    fn actions(_m: Self, s: Party, mut out: Vec<Passing>) {
+        if s.open < 3 { out.push(.Join) }
+        if s.open > 0 { for a in [Passing.Leave, .Plain, .Asked, .Passed] { out.push(a) } }
+        for a in [Passing.UseHelper, .BeHelper, .Stop, .Say, .SayLong] { out.push(a) }
+    }
+    fn step(_m: Self, s: Party, a: Passing) -> Option<Party> {
+        let n = Party { open: s.open, relay: s.relay }
+        match a {
+            .Join => { n.open += 1; n.relay = 0 }
+            .Leave => { n.open -= 1; n.relay = 0 }
+            // Each only with exactly the devices that it needs.
+            .UseHelper => n.relay = if s.open == 1 { 1 } else { 0 }
+            .BeHelper => n.relay = if s.open == 2 { 2 } else { 0 }
+            .Stop => n.relay = 0
+            // Whoever uses a helper asks it to pass everything on, and long packets do not go that way.
+            .Say => { n.to = s.open; n.hop = if s.relay == 1 { 1 } else { 0 } }
+            .SayLong => if s.relay != 1 { n.to = s.open }
+            .Plain => n.own = true
+            .Asked => if s.relay == 2 { n.to = 1; n.hop = 2 }
+            // What was passed on once goes no further.
+            .Passed => n.own = s.relay == 1
+        }
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum PartySlip { Nothing, KeepsRelay, PassesTwice, SaysPlainly }
+
+priv struct Room { desk: u64, d: DirectLinks, lines: Vec<u64>, view: Party, slip: PartySlip }
+
+impl verify.Sut<Party, Passing> for Room {
+    fn reset(mut r: Self) { r.d = DirectLinks.open(7, "room", true); r.lines = []; r.view = Party {} }
+    fn apply(mut r: Self, a: Passing) fails { verify.Refused } {
+        let relay = r.d.relay
+        let v = Party { open: r.view.open }
+        provide { webrtc.Browser.Desk(r.desk) } {
+            let packet = Packet { id: FRAME_ID, reply: false, rev: "7", bytes: Vec.filled<u8>(if a is .SayLong { 262_145 } else { 1 }, 0) }
+            let _ = rtc_told(r.desk)
+            match a {
+                .Join => r.lines.push(line_up(mut r.d))
+                .Leave => {
+                    let line = r.lines.pop() ?? fail verify.Refused {}
+                    let _ = r.d.hear(line, 1, 8, "", 0)
+                }
+                .UseHelper => r.d.relay(1), .BeHelper => r.d.relay(2), .Stop => r.d.relay(0)
+                .Say | .SayLong => {
+                    if r.slip is .SaysPlainly { r.d.relay = 0 }
+                    let _ = r.d.send(packet)
+                    r.d.relay = relay
+                }
+                .Plain | .Asked | .Passed => {
+                    if r.lines.is_empty() { fail verify.Refused {} }
+                    let hop: u32 = match a { .Plain => 0, .Asked => 1, _ => if r.slip is .PassesTwice { 1 } else { 2 } }
+                    let _ = r.d.hear(r.lines[0], 1, 6, frame_head(1, hop), 0)
+                    for n in r.d.hear(r.lines[0], 1, 7, [1], 0).0 { if n is .Packet { .. } { v.own = true } }
+                }
+            }
+            if r.slip is .KeepsRelay && a is .Join { r.d.relay = relay }
+        }
+        for order in rtc_told(r.desk) {
+            if order.contains(" Text ") { v.to += 1; v.hop = if order.contains("\"hop\":1") { 1 } else if order.contains("\"hop\":2") { 2 } else { 0 } }
+        }
+        v.open = r.lines.len().to_u8()
+        v.relay = r.d.relay.to_u8()
+        r.view = v
+    }
+    fn observe(r: Self) -> Party { r.view }
+}
+
+test "a relay passes a packet on once, and ends with any change of who is connected" {
+    let spec = verify.spec<Helpers, Party, Passing>(Helpers {})
+    let space = spec.explore(.{ name: "helpers", deadlock: false })
+    let r = Room { desk: std.hot.box_new<RtcDesk>(RtcDesk {}), d: DirectLinks.open(7, "room", true), lines: [], view: Party {}, slip: .Nothing }
+    spec.try_conform(space, mut r, .{ name: "helpers" }).assert_proved()
+    for slip in [PartySlip.KeepsRelay, .PassesTwice, .SaysPlainly] {
+        r.slip = slip
+        verify.breaks("$slip", spec.try_conform(space, mut r, .{ name: "helpers" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

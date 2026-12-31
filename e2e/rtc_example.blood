@@ -1,0 +1,240 @@
+/// `arterial.e2e.rtc_example BROWSER URL WORK_DIR`: the example of `pkg/webrtc` in a real browser. Two pages connect and
+/// talk, and webrtc.js keeps its promises to Blood. For pkg/webrtc/example/check.
+namespace arterial.e2e.rtc_example
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let a = std.os.args()
+            if a.len() != 3 { fail arterial.e2e.Problem { what: "usage: arterial.e2e.rtc_example BROWSER URL WORK_DIR" } }
+            std.sys.Fs.make_dir_all(a[2])?
+            let b = arterial.e2e.Browser.start(a[0], "${a[2]}/profile", "example")?
+            defer b.quit()
+            talk(mut b, a[1])?
+            0
+        } catch {
+            arterial.e2e.Problem { what } => { std.sys.Stdio.eprintln("FAIL $what"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("FAIL $kind at $path"); 1 }
+        }
+    }
+}
+
+/// Forty passes, so that one half of all numbers that are never known shows. This comes first, as a page whose own pass is
+/// not known cannot connect.
+const PASSES: str = r#"
+window.lab = {early:0, late:0, refused:[], opened:0, unknown:call("chat_open",5n,"")};
+for (let i=0;i<40;i++) {
+    const mine = rtc.lend(RTCPeerConnection,() => lab.late++);
+    if (call("chat_open",mine,"")) lab.opened++;
+    rtc.revoke(mine);
+}
+0"#
+
+/// Another page on the air, with a number below or above that of every real page. `air` has what this page said.
+const OTHER: str = r#"
+window.other = {on:new BroadcastChannel(air.name),said:[]};
+other.on.onmessage = ({data}) => other.said.push(Object.keys(data)[0]);
+0"#
+
+/// Orders to webrtc.js without a chat. `early` counts events during an order, `late` those after a pass was revoked.
+const LAB: str = r#"
+{
+    let busy = true;
+    lab.pass = rtc.lend(RTCPeerConnection,(_peer,_channel,what,data) => {
+        if (busy) lab.early++;
+        if (what === 9) lab.refused.push(text.decode(data));
+    });
+    lab.chat = call("chat_open",lab.pass,"no offer at all");
+    // The channel is not open, so the browser refuses this at once.
+    const id = rtc.imports.host_rtc_open(lab.pass,0,0,10n);
+    rtc.imports.host_rtc_order(id,0,1,0,0);
+    rtc.imports.host_rtc_order(id,1,5,0,0);
+    busy = false;
+}
+// Like Chrome before its certificate is in place: whoever describes a side before an offer or an answer was made is refused
+// for good. The last one always refuses.
+lab.told = {};
+(async () => {
+const giver = new RTCPeerConnection();
+giver.createDataChannel("offer");
+await giver.createOffer();
+await giver.setLocalDescription();
+const sdp = utf8.encode(giver.localDescription.sdp);
+for (const kind of ["calls","answers","never"]) {
+    let ready = false, spoilt = kind === "never";
+    class Slow extends RTCPeerConnection {
+        async createOffer() { const offer = await super.createOffer(); ready = true; return offer; }
+        async createAnswer() { const answer = await super.createAnswer(); ready = true; return answer; }
+        async setLocalDescription() {
+            spoilt ||= !ready;
+            if (spoilt) throw new DOMException("","OperationError");
+            return super.setLocalDescription();
+        }
+    }
+    lab.told[kind] = [];
+    const slow = rtc.imports.host_rtc_open(rtc.lend(Slow,(_peer,_channel,what,data) => lab.told[kind].push(what === 9 ? "refused " + text.decode(data) : what)),0,0,10n);
+    if (kind === "answers") {
+        const at = wasm.blood_alloc(sdp.length,16) >>> 0;
+        new Uint8Array(wasm.memory.buffer,at,sdp.length).set(sdp);
+        rtc.imports.host_rtc_order(slow,0,3,at,sdp.length);
+        wasm.blood_free(at,sdp.length);
+    } else rtc.imports.host_rtc_order(slow,0,1,0,0);
+    rtc.imports.host_rtc_order(slow,0,2,0,0);
+}
+})();
+0"#
+
+/// Messages around a limit of ten bytes, from a page that keeps to no limit. `sizes` is what webrtc.js handed over, with
+/// the number of each report. The é have two bytes, so six of them are too long although they are fewer characters.
+const LIMIT: str = r#"
+window.sizes = [];
+window.encoded = 0;
+{
+    const real = TextEncoder.prototype.encode;
+    TextEncoder.prototype.encode = function(words = "") { encoded = Math.max(encoded,words.length); return real.call(this,words); };
+}
+{
+    const other = window.far = new RTCPeerConnection(), {host_rtc_open:open,host_rtc_order:order} = rtc.imports;
+    // `ended` is whether the end of the channel was told, once the browser itself has ended it.
+    class Near extends RTCPeerConnection {
+        createDataChannel(label) {
+            const channel = super.createDataChannel(label);
+            channel.addEventListener("close",() => setTimeout(() => { window.ended = ends > 0; }));
+            return channel;
+        }
+    }
+    let ends = 0;
+    const pass = rtc.lend(Near,async (peer,channel,what,data) => {
+        if (what === 8) ends++;
+        if (what === 6 || what === 7 || what === 11) return sizes.push(what + ":" + data.length);
+        if (what !== 2) return;
+        await other.setRemoteDescription({type:"offer",sdp:text.decode(data)});
+        // As in webrtc.js, Chrome needs time for the certificate.
+        await other.createAnswer();
+        await other.setLocalDescription();
+        if (other.iceGatheringState !== "complete") await new Promise(done => { other.onicecandidate = ({candidate}) => { if (!candidate) done(); }; });
+        const sdp = utf8.encode(other.localDescription.sdp), at = wasm.blood_alloc(sdp.length,16) >>> 0;
+        new Uint8Array(wasm.memory.buffer,at,sdp.length).set(sdp);
+        order(peer,0,4,at,sdp.length);
+        wasm.blood_free(at,sdp.length);
+    });
+    other.ondatachannel = ({channel}) => {
+        // The answering side, so Chrome now and then loses what is said at once. See webrtc.js.
+        const say = async () => { await new Promise(done => setTimeout(done,100)); for (const words of ["x".repeat(10),"é".repeat(5),new Uint8Array(10),"é".repeat(6),"x".repeat(11),new Uint8Array(11),"x".repeat(200000),"end"]) channel.send(words); };
+        if (channel.readyState === "open") say(); else channel.onopen = say;
+    };
+    const id = open(pass,0,0,10n);
+    order(id,0,1,0,0);
+    order(id,0,2,0,0);
+}
+0"#
+
+/// webrtc.js answers two callers that keep to no rule: one says nothing, and one speaks as soon as it can. `heard` has what
+/// it told about each channel, and `late` how long after the browser's own opening.
+const ANSWER: str = r#"
+window.quiet = {heard:[]};
+window.eager = {heard:[]};
+for (const seen of [quiet,eager]) (async () => {
+    const caller = seen.caller = new RTCPeerConnection(), {host_rtc_open:open,host_rtc_order:order} = rtc.imports;
+    let began;
+    class Answering extends RTCPeerConnection {
+        constructor(...all) { super(...all); this.addEventListener("datachannel",() => { began = performance.now(); }); }
+    }
+    const pass = rtc.lend(Answering,async (peer,channel,what,data) => {
+        if (channel) seen.heard.push(what);
+        if (what === 5) seen.late = performance.now() - began;
+        if (what === 2) await caller.setRemoteDescription({type:"answer",sdp:text.decode(data)});
+    });
+    const channel = caller.createDataChannel("rough");
+    channel.onopen = () => { if (seen === eager) channel.send("at once"); };
+    await caller.createOffer();
+    await caller.setLocalDescription();
+    if (caller.iceGatheringState !== "complete") await new Promise(done => { caller.onicegatheringstatechange = () => { if (caller.iceGatheringState === "complete") done(); }; });
+    const sdp = utf8.encode(caller.localDescription.sdp), at = wasm.blood_alloc(sdp.length,16) >>> 0, id = open(pass,0,0,10n);
+    new Uint8Array(wasm.memory.buffer,at,sdp.length).set(sdp);
+    order(id,0,3,at,sdp.length);
+    wasm.blood_free(at,sdp.length);
+    order(id,0,2,0,0);
+})();
+0"#
+
+fn is(mut b: arterial.e2e.Browser, what: str, js: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    if !(b.eval(js)?.as_bool() ?? false) { fail arterial.e2e.Problem { what: what.clone() } }
+}
+
+fn passes(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.eval(PASSES)?
+    is(mut b, "a pass that nobody lent opens a connection", "lab.unknown===0n")?
+    is(mut b, "a lent pass is not known", "lab.opened===40")?
+}
+
+fn talk(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.sys.Stdio } fails { arterial.e2e.Problem } {
+    // Two pages that open together hear each other before either has called. One of them calls, whoever came first.
+    for (number, calls) in [("-1", false), ("2", true)] {
+        b.visit("$url?$number")?
+        b.wait_for("a page alone", "typeof wasm==='object' && air.onmessage && location.search==='?$number'")?
+        passes(mut b)?
+        let _ = b.eval(OTHER)?
+        let _ = b.eval("other.on.postMessage({hello:$number}); 0")?
+        b.wait_for("what the page says to another", "other.said.length")?
+        is(mut b, "two pages that open together both call, or neither", if calls { "called && other.said.join()==='offer'" } else { "!called && !chat && other.said.join()==='hello'" })?
+    }
+    b.visit(url)?
+    b.wait_for("the first page", "typeof wasm==='object' && air.onmessage && !location.search")?
+    passes(mut b)?
+    let first = b.new_tab()?
+    b.visit(url)?
+    b.wait_for("the second page", "typeof wasm==='object'")?
+    let second = b.session.clone()
+    for tab in [second.clone(), first.clone()] {
+        b.switch_tab(tab)
+        b.wait_for("a connection", "$('state').value==='open'")?
+    }
+    b.type_into("#words", "hello from the first")?
+    b.click("#form button")?
+    b.switch_tab(second)
+    b.wait_for("the first text", "[...$('log').children].map(l=>l.textContent).join()==='hello from the first'")?
+    let _ = b.eval("$('words').value='é'.repeat(30000); $('form').requestSubmit(); 0")?
+    b.switch_tab(first)
+    // Longer than one message may be, so it comes as several, whole and in order.
+    b.wait_for("the long text", "[...$('log').children].map(l=>l.textContent).join('')==='é'.repeat(30000)")?
+    is(mut b, "a long text was not split", "$('log').children.length===4")?
+    std.sys.Stdio.eprintln("ok   two pages connect and talk both ways, a long text in pieces")
+
+    let _ = b.eval(LAB)?
+    b.wait_for("both refusals", "lab.refused.length>=2")?
+    b.idle(1_000)?
+    is(mut b, "an event came during an order", "lab.early===0")?
+    is(mut b, "a revoked pass still hears", "lab.late===0")?
+    // The browser took no offer, so it also has no answer to give.
+    is(mut b, "the wrong orders were refused", "lab.refused.includes('3') && lab.refused.includes('5')")?
+    b.wait_for("each slow browser", "['calls','answers','never'].every(kind=>lab.told[kind]?.length)")?
+    is(mut b, "a browser that calls was not given time for its certificate", "lab.told.calls.includes(1) && !lab.told.calls.includes('refused 2')")?
+    is(mut b, "a browser that answers was not given time for its certificate", "lab.told.answers.includes(1) && !lab.told.answers.includes('refused 2')")?
+    is(mut b, "a browser that never describes its side is not told", "lab.told.never.join()==='refused 2'")?
+    is(mut b, "the chat was disturbed", "$('state').value==='open'")?
+    std.sys.Stdio.eprintln("ok   every lent pass works until it is revoked, and a refusal waits until the order is over")
+
+    let _ = b.eval(LIMIT)?
+    b.wait_for("the last of the long and short messages", "sizes.length>=8")?
+    let sizes = b.text("sizes.join(' ')")?
+    if sizes != "6:10 6:10 7:10 11:0 11:0 11:0 11:0 6:3" { fail arterial.e2e.Problem { what: "a message over the limit came through: $sizes" } }
+    is(mut b, "a far too long text was encoded", "encoded<200000")?
+    let _ = b.eval("far.close(); 0")?
+    b.wait_for("the browser to end the channel", "window.ended!==undefined")?
+    is(mut b, "the end of a channel is not told", "ended")?
+    std.sys.Stdio.eprintln("ok   a message over the limit is told and never handed over")
+
+    let _ = b.eval(ANSWER)?
+    b.wait_for("both callers", "quiet.heard.includes(5) && eager.heard.includes(6)")?
+    is(mut b, "an answering page was told to speak too early", "quiet.heard.join()==='4,5' && quiet.late>=95")?
+    is(mut b, "a caller was heard before its channel was open", "eager.heard.join()==='4,5,6'")?
+    std.sys.Stdio.eprintln("ok   whoever answers is told to speak a tenth of a second later, or once the caller speaks")
+
+    b.switch_tab(second)
+    let _ = b.eval("call('chat_leave',chat); chat=0n; 0")?
+    b.switch_tab(first)
+    b.wait_for("the end", "$('state').value==='over: End.Left'")?
+    is(mut b, "a text left after the end", "call('chat_say',chat,'late')===0")?
+    std.sys.Stdio.eprintln("ok   a page that leaves ends the connection for the other")
+}

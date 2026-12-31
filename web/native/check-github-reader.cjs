@@ -91,6 +91,7 @@ async function scheduling() {
     const front = {tor:true}, stopped = false, vault = {}, utf8 = new TextEncoder();
     ${source}
     ${read("web/static/device.js")}
+    ${read("web/native/js/ciphers_stand.js")}
     ${read("web/static/updates.js")}
     ${read("web/native/js/desktop_release.js")}
     torClient = client;

@@ -1,0 +1,99 @@
+/// What Arterial encrypts, with which algorithm and under which label, on the `webcrypto` package. The page has the keys,
+/// the passwords and the texts, and gives and gets only their numbers. So none of them enters this module.
+namespace arterial.web
+
+/// Rounds of PBKDF2 for a profile with a password.
+priv const PASSWORD_ROUNDS: u32 = 600_000
+priv const RSA_BITS: u32 = 3_072
+/// Before the profile and the credential that a wrapped key belongs to.
+priv const WRAP: str = "Arterial key wrap v1/"
+
+/// What the page asks for. `key` and `data` are numbers of the page, or 0. `salt` is also the nonce of what is opened, or
+/// the public key of a signature. `about` is what the thing belongs to, or the signature.
+pub struct CipherAsk { pub what: str, pub key: u64, pub data: u64, pub salt: Vec<u8>, pub about: Vec<u8> }
+
+/// The one answer. `held` is the number of bytes on the page, which takes them.
+@derive(Eq, Show, std.Json)
+pub enum CipherNews {
+    Bytes { held: u64 }
+    Sealed { nonce: Vec<u8>, held: u64 }
+    Key { key: u64 }
+    Pair { private: u64, public: u64 }
+    Signed { right: bool }
+    Missing { algorithms: Vec<str> }
+    /// By the name that the web has for such an error. What does not open is an OperationError.
+    Failed { name: str }
+}
+
+pub struct Ciphers { priv crypto: webcrypto.Crypto }
+
+pub fn Ciphers.new() -> Ciphers { Ciphers { crypto: webcrypto.Crypto.new() } }
+
+/// Whose seal it is. A text that is sealed for one use opens for no other.
+priv fn vouched(use_: str, about: [u8]) -> Option<Vec<u8>> {
+    let before = match use_ {
+        // The name of the profile, or of the record with Tor's relays. The topic and the side of an introduction.
+        "profile" | "introduction" => ""
+        "wrap" => WRAP
+        "attachment" => "arterial attachment v1"
+        _ => return .None
+    }
+    let all = std.slice.to_vec(std.bytes.of_str(before))
+    all.push_bytes(about)
+    .Some(all)
+}
+
+/// Starts it, and gives the ticket under which `hear` answers. 0 if nobody knows `what`, or too much is under way.
+pub fn Ciphers.ask(mut c: Ciphers, a: CipherAsk) -> u64 needs { webcrypto.Browser } {
+    let data = webcrypto.Data.Held(a.data)
+    let made = try {
+        match a.what {
+            "lacks" => c.crypto.check()?
+            "digest" => c.crypto.sha256(data, .Page)?
+            "signed" => c.crypto.verify(a.salt, a.about, data)?
+            "forget" => { c.crypto.forget(a.key); 0 }
+            // Profiles.
+            "password key" => c.crypto.password_key(data, a.salt, PASSWORD_ROUNDS)?
+            "profile key" => c.crypto.import_key(.Aes, data, false)?
+            // The only key that may leave: a second passkey wraps it, and earlier exports need it.
+            "passkey profile key" => c.crypto.derive_key(a.key, a.salt, "Arterial passkey snapshot v1/${std.text.from_utf8_lossy(a.about)}", true)?
+            "wrap key" => c.crypto.derive_key(a.key, a.salt, "$WRAP${std.text.from_utf8_lossy(a.about)}", false)?
+            "export" => c.crypto.export_key(a.key, .Page)?
+            // Introductions.
+            "secret" => c.crypto.import_key(.Secret, data, false)?
+            "introduction key" => c.crypto.derive_key(a.key, a.salt, "messages", false)?
+            "introduction bits" => c.crypto.derive_bits(a.key, a.salt, a.about, 256, .Page)?
+            // Invites and devices.
+            "pair" => c.crypto.make_pair(RSA_BITS)?
+            "public key" => c.crypto.import_public(data, RSA_BITS)?
+            "wrap" => c.crypto.wrap(a.key, data, a.about, .Page)?
+            "unwrap" => c.crypto.unwrap(a.key, data, a.about, .Page)?
+            _ => {
+                let .Ok(named) = try a.what.split_once(" ") else { return 0 }
+                let .Some(about) = vouched(named.after, a.about) else { return 0 }
+                if named.before == "seal" { c.crypto.seal(a.key, data, about, .Page)? }
+                else if named.before == "open" { c.crypto.open(a.key, a.salt, data, about, .Page)? }
+                else { 0 }
+            }
+        }
+    }
+    (move made).ok() ?? 0
+}
+
+/// What webcrypto.js reported.
+pub fn Ciphers.hear(mut c: Ciphers, ticket: u64, what: u32, data: [u8]) -> Option<CipherNews> needs { webcrypto.Browser } {
+    match c.crypto.hear(ticket, what, data) {
+        .Nothing => .None
+        .Done { out: .Held(held), .. } => .Some(.Bytes { held })
+        .Sealed { nonce, out: .Held(held), .. } => .Some(.Sealed { nonce, held })
+        .Key { key, .. } => .Some(.Key { key })
+        .Pair { private, public, .. } => .Some(.Pair { private, public })
+        .Signed { .. } => .Some(.Signed { right: true })
+        .Forged { .. } => .Some(.Signed { right: false })
+        .Missing { algorithms, .. } => .Some(.Missing { algorithms })
+        .Unreadable { .. } => .Some(.Failed { name: "OperationError" })
+        .Refused { why: .NoAlgorithm, .. } => .Some(.Failed { name: "NotSupportedError" })
+        // Everything here stays on the page, so bytes that came along are none that were asked for.
+        .Refused { .. } | .Done { .. } | .Sealed { .. } => .Some(.Failed { name: "DataError" })
+    }
+}

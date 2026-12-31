@@ -1,0 +1,56 @@
+#!/bin/sh
+# The example and webcrypto_test.js in Chrome and in Firefox, and copies of webcrypto.js with one fault each, which Node
+# has to catch. Needs python3. CHROME and FIREFOX name the browsers. Without FIREFOX only Chrome runs, and it says so. Port 17913 has to
+# be free. `--faults` runs only the part without a browser.
+set -eu
+cd "$(dirname "$0")/../../.."
+dir=$(mktemp -d)
+site=
+trap '[ -z "$site" ] || kill "$site" 2>/dev/null || true; rm -rf "$dir"' EXIT
+jobs=
+fault() { # NAME WHAT-IS-SAID FROM TO
+  python3 -c 'import sys;s=open("pkg/webcrypto/webcrypto.js").read();assert s.count(sys.argv[2])==1,sys.argv[2];open(sys.argv[1],"w").write(s.replace(sys.argv[2],sys.argv[3]))' "$dir/$1.js" "$3" "$4"
+  { if node pkg/webcrypto/webcrypto_test.js "$dir/$1.js" >"$dir/$1.log" 2>&1 || ! grep -q "$2" "$dir/$1.log"; then echo "NOT CAUGHT: $1"; cat "$dir/$1.log"; false; else echo "caught: $1"; fi; } &
+  jobs="$jobs $!"
+}
+node pkg/webcrypto/webcrypto_test.js
+fault copies "a copy stays" "for (const copy of copies) copy.fill(0);" ""
+fault failure "a copy stays: AES-GCM after a failure" "for (const copy of copies) copy.fill(0);" "if (kind !== 5) for (const copy of copies) copy.fill(0);"
+fault data "bytes of order 3\|a failure of order 3" "news = error.name;" "[kind,news] = [1,new Uint8Array()];"
+fault during "an event came during an order" "await null;" ""
+fault exported "a failure of order 9" "aes,false,sealing)," "aes,true,sealing),"
+fault adopted "an adopted secret stays" "finally { secret.fill(0); }" "finally { }"
+fault used "a copy stays: bytes that stayed" "if (made.has(data)) copies.push(data);" ""
+fault twice "two orders with the same bytes" "        held.delete(number);
+        if" "        queueMicrotask(() => held.delete(number));
+        if"
+fault dropped "bytes that were let go stay" "if (made.has(value)) value.fill(0);" ""
+fault forged "Ed25519" "Uint8Array.of(result)" "Uint8Array.of(1)"
+fault missing "one is missing" "catch { return [name]; }" "catch { return []; }"
+fault later "bytes of order 3: 5 is not 1" "view(parts[i],parts[i + 1]).slice()" "view(parts[i],parts[i + 1])"
+failed=
+for job in $jobs; do wait "$job" || failed=1; done
+if [ "${1:-}" != --faults ]; then
+  chrome=${CHROME:-$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || true)}
+  [ -x "$chrome" ] || { echo "webcrypto example: set CHROME to a Chrome binary" >&2; exit 1; }
+  firefox=${FIREFOX:-$(command -v firefox || true)}
+  blood=.toolchain/blood-0.0.28/blood
+  pkg/webcrypto/example/build "$dir/site" >/dev/null
+  cp pkg/webcrypto/webcrypto_test.js "$dir/site/"
+  "$blood" build arterial.e2e.crypto_example.main -o "$dir/drive" >/dev/null
+  "$blood" build arterial.e2e.site.main -o "$dir/serve" >/dev/null
+  [ -z "$firefox" ] || [ -x build/firefox-pipe ] || "$blood" build arterial.e2e.firefox.main -o build/firefox-pipe >/dev/null
+  "$dir/serve" "$dir/site" updates &
+  site=$!
+  run() { "$dir/drive" "$1" http://127.0.0.1:17913/updates/index.html "$dir/$2" >"$dir/$2.log" 2>&1; }
+  run "$chrome" chrome & real="$!:chrome"
+  if [ -n "$firefox" ]; then run "$firefox" firefox & real="$real $!:firefox"
+  else echo "webcrypto example: no Firefox found, so its part did not run" >&2; fi
+  for job in $real; do
+    wait "${job%:*}" || failed=1
+    echo "--- ${job#*:}"
+    cat "$dir/${job#*:}.log"
+  done
+fi
+[ -z "$failed" ] || { echo "webcrypto example: FAIL" >&2; exit 1; }
+echo "webcrypto example: PASS"
