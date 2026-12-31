@@ -53,3 +53,13 @@ function directConnections(label, packets = false) {
   };
   return self;
 }
+// The one line of a pairing. `hear` is that of `introduce`, and `text` gets what is said. `lost` is for a line that was
+// open or was refused. One that never opened is for web/introduction.blood to tell.
+function pairLine(connections, offer, hear, {over, opened, text, lost}) {
+  return connections.connect(introduction().stun,offer,{...hear,
+    Described: news => { if (!over()) hear.Described(news); },
+    Open: opened,
+    Text: news => text(news.text),
+    Lost(news) { hear.Lost(news); if (news.was || news.why !== "failed") lost(); },
+  });
+}

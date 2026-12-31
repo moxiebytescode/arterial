@@ -39,5 +39,8 @@ fault "the guest's side of a meeting" "factor,true,open" "factor,false,open"
 fault "a file carries links" 'location.protocol === "https:" ||' 'location.protocol !== "http:" ||'
 fault "a missing clipboard throws" "copy: async text" "copy: text"
 fault "no level for a Tor invite" "Number(home.tor),Number(!!introduction().by)" "0,Number(!!introduction().by)"
+fault "a new key that nobody forgets" "finally { forgetKey(key.material); }" "finally { }"
+fault "a new key that is forgotten before it is saved" "return await change(key.id" "return change(key.id"
+fault "the key in use is forgotten" "return change(id,false,[own()]);" "return change(id,false,[own()]).finally(() => forgetKey(vault.material));"
 wait
 [ "$(ls "$all"/*/caught | wc -l)" = "$n" ]

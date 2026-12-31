@@ -169,9 +169,11 @@ let desktopFile, sceneFile;
 async function bringDesktop(intent,tor,consent,home,session,line) {
   let result = {status:"failed"};
   try {
+    const lacks = await lacking("Ed25519");
     if (session !== vault || home !== front || (tor && torDesktopSource() && line !== torLine))
       throw Error("Community changed");
-    if (tor) {
+    if (lacks) result = {status:"invalid"};
+    else if (tor) {
       if (front?.tor === true && releaseSite?.desktopKey) result = await checkDesktopUpdate(null,intent,consent);
     } else {
       requireStandard();
@@ -187,6 +189,8 @@ async function bringUpdate(attempt, name, most) {
   const none = new Uint8Array();
   // Blood names the list of this kind of page. The signature comes before the text that it measures.
   const listed = name.endsWith(".txt");
+  // Without Ed25519 no signature is right, so nothing is asked for.
+  if (listed && await lacking("Ed25519").catch(() => true)) return call("app_update_heard",tab,attempt,1,none);
   let websiteFile = sceneFile, bytes = none;
   try {
     if (listed) {

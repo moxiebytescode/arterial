@@ -28,6 +28,7 @@ function page(core = {}, more = {}) {
     savedKeys: async () => utf8.encode(JSON.stringify([{slot:"p",keys:["AQ=="]},{slot:"q",keys:null}])), rememberedKeys: () => ["Ag=="],
     rememberKey: (id, on) => log.push("remember " + id.toBase64() + " " + on),
     changeKeys: async (open, ids, held) => { log.push(["change",ids,held.map(key => key.id.toBase64())]); },
+    forgetKey: key => log.push("forgot " + key),
     askKey: async (create, backup, exclude, _wait) => { log.push(["ask",create,backup,exclude.map(id => id.toBase64())]); return {id:Uint8Array.of(9),material:"new"}; },
     ...more
   });
@@ -145,7 +146,11 @@ test("a second key excludes every known one, and removing it keeps the one in us
   assert.equal(await native.addKey(new AbortController().signal,step => steps.push(step)),2);
   assert.deepEqual(steps,["Saving"]);
   assert.deepEqual(plain(p.log.filter(Array.isArray)),[["ask",true,true,["Ag==","AQ==","BQ=="]],["change",["BQ==","CQ=="],["BQ==","CQ=="]]]);
+  // The profile holds the key that opened it, and nobody holds the new one.
+  assert.deepEqual(p.log.filter(line => /^forgot/.test(line)),["forgot new"]);
+  assert.ok(p.log.indexOf("forgot new") > p.log.findIndex(line => line[0] === "change"));
   assert.equal(await native.removeKey(),1);
+  assert.equal(p.log.filter(line => /^forgot/.test(line)).length,1);
   assert.deepEqual(asked,[[9,1],[6,0]]);
   assert.deepEqual(p.log.filter(line => /^remember/.test(line)),["remember CQ== true","remember Bg== false"]);
 });
@@ -154,6 +159,7 @@ test("a key that Blood refuses changes nothing, and without a second key there i
   const used = Uint8Array.of(5);
   const p = page({app_change_keys: () => (p.put(31,"Full."),false)},{vault:{id:"peer-pk1/a",used,material:"m",record:{}}});
   await assert.rejects(p.nativeDialogPage(home()).addKey(new AbortController().signal,() => {}),{message:"Full."});
+  assert.deepEqual(p.log.filter(line => /^forgot/.test(line)),["forgot new"]);
   await assert.rejects(p.nativeDialogPage(home()).removeKey(),{message:"There is no other key to remove."});
   assert.ok(!p.log.some(line => line[0] === "change" || /^remember/.test(line)));
 });
@@ -168,6 +174,7 @@ test("whoever left adds no key, and a request hears of it", async () => {
   wait.abort();
   answer({id:Uint8Array.of(9),material:"new"});
   await assert.rejects(adding);
+  assert.deepEqual(p.log.filter(line => /^forgot/.test(line)),["forgot new"]);
   assert.ok(!p.log.some(line => line === "app_change_keys" || line[0] === "change" || /^remember/.test(line)));
 });
 

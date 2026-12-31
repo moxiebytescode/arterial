@@ -3,6 +3,7 @@
 //   crypt(what, {key, data, salt, about})   Promise of what came of it: bytes, a key, {iv,data}, or whether it is right.
 //                                           An error has the name that the web gives it.
 //   forgetKey(key)
+//   lacking(...names)                       Promise of whether the browser lacks one of these algorithms. `LACKS` says so.
 // It has an instance of the Wasm module to itself. A module that trapped runs no more, and a save from before still has
 // to reach the disk.
 const asked = new Map();
@@ -48,4 +49,9 @@ async function withKey(making, use) {
   const key = await making;
   try { return await use(key); } finally { forgetKey(key); }
 }
+async function lacking(...names) {
+  const lacks = await crypt("lacks");
+  return names.some(name => lacks.includes(name));
+}
+const LACKS = "This browser lacks a required storage or encryption feature. Try a recent browser over HTTPS or localhost.";
 const sha256 = data => crypt("digest",{data});

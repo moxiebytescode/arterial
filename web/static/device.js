@@ -81,12 +81,8 @@ function directPair(session,secret,desktop,open,receive) {
   control.signal.addEventListener("abort",() => connections.end());
   const meeting = introduce(secret,label,desktop,control,{left,fail,note:words => { if (agreed) session.note(words); },heard:receive,cover:() => session.cover,met() {
     open(chunk => isOpen ? link.say(chunk) : meeting.say(chunk));
-  },make:(offer,hear) => link = connections.connect(introduction().stun,offer,{...hear,
-    Described: news => { if (active()) hear.Described(news); },
-    Open() { isOpen = true; meeting.connected(); joined(); },
-    Text: ({text}) => receive(text),
-    Lost(news) { hear.Lost(news); if (news.was || news.why !== "failed") fail(); },
-  })});
+  },make:(offer,hear) => link = pairLine(connections,offer,hear,{over:() => !active(),
+    opened() { isOpen = true; meeting.connected(); joined(); },text:receive,lost:() => fail()})});
   session.shown = meeting.shown;
   session.direct = () => { agreed = true; meeting.agree(); return direct; };
 }
@@ -95,6 +91,7 @@ function directPair(session,secret,desktop,open,receive) {
 // the browser prepares its key. Only a fully prepared receiver may call.
 async function pairTransport(session,tor,seed,remote,factor,desktop,open,receive,prepare) {
   const {control,active,note,fail} = session;
+  if (await lacking("RSA-OAEP","HKDF","AES-GCM")) return fail(LACKS);
   if (!active()) return;
   if (!tor) {
     if (!desktop) await prepare();

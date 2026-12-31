@@ -102,10 +102,12 @@ function nativeDialogPage(home) {
       const listed = JSON.parse(text.decode(await savedKeys())).flatMap(profile => profile.keys ?? []);
       const known = new Set([...rememberedKeys(),...listed,vault.used.toBase64()]);
       const key = await askKey(true,true,[...known].map(asBytes),{signal,tell});
-      // The browser may say yes to somebody who left. After "Saving" nobody can.
-      tell("Saving");
-      signal.throwIfAborted();
-      return change(key.id,true,[own(),key]);
+      try {
+        // The browser may say yes to somebody who left. After "Saving" nobody can.
+        tell("Saving");
+        signal.throwIfAborted();
+        return await change(key.id,true,[own(),key]);
+      } finally { forgetKey(key.material); }
     },
     async removeKey() {
       const id = vault.record.keys?.map(key => key.id).find(key => key.toBase64() !== vault.used.toBase64());

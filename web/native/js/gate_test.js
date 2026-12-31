@@ -1,7 +1,8 @@
 // gate.js with a page of stand-ins. What Blood answers here is what gate_host_tests.blood says that it answers.
 const assert = require("node:assert"), {test} = require("node:test"), fs = require("node:fs"), vm = require("node:vm"), path = require("node:path");
 const source = fs.readFileSync(process.env.GATE || path.join(__dirname,"gate.js"),"utf8");
-const script = new vm.Script(source);
+const direct = fs.readFileSync(process.env.DIRECT || path.join(__dirname,"../../static/direct.js"),"utf8");
+const script = new vm.Script(source + "\n" + direct.match(/function pairLine\([^]*?\n}/)[0]);
 Uint8Array.fromBase64 ??= text => new Uint8Array(Buffer.from(text,"base64"));
 Uint8Array.prototype.toBase64 ??= function() { return Buffer.from(this).toString("base64"); };
 Uint8Array.prototype.toHex ??= function() { return Buffer.from(this).toString("hex"); };
@@ -32,9 +33,9 @@ function page({blood = () => [],kind = "arterial-friend",tor = false,covers = tr
     introduce(_keys,_label,_offers,control,parts) { g.parts = parts; g.control = control; return {agree:() => log.push("agree"),shown:() => log.push("shown"),say() {},connected() {}}; },
     directConnections:() => ({connect(_stun,_offer,hear) { g.link = hear; return {said:[],say(words) { this.said.push(words); }}; },end() { g.ended = true; }}),
     newTorLine:() => ({changed:new Set(),up:true,client:{pair:() => 3n,close:line => log.push(`line ${line} closed`),end:() => log.push("tor ended"),finishPair:() => true,send:() => true}}),
-    forgetKey() {},unwrapKey:async () => new Uint8Array(32),withKey:async (key,use) => use(await key),sha256:async () => new Uint8Array(32),snowflake() {},discardTor() {},takeTor() {},holdTor:() => log.push("held"),requestKey:() => new Promise(() => {}),
+    forgetKey:key => log.push("forgot " + key),lacking:async () => false,LACKS:"It lacks something.",closeStore:() => log.push("closed"),unwrapKey:async () => new Uint8Array(32),withKey:async (key,use) => use(await key),sha256:async () => new Uint8Array(32),snowflake() {},discardTor() {},takeTor() {},holdTor:() => log.push("held"),requestKey:() => new Promise(() => {}),
     openDatabase:async () => {},supportsPasskeys:async () => true,savedKeys:async () => new Uint8Array(1),rememberKey() {},
-    askKey:async () => { log.push("askKey"); return {id:new Uint8Array(1)}; },openStore:async () => { log.push("openStore"); },
+    askKey:async () => { log.push("askKey"); return {id:new Uint8Array(1),material:"key"}; },openStore:async () => { log.push("openStore"); },
     nativeOpen:({ats}) => log.push("open " + ats),nativePlace:(_slot,element) => log.push("place " + !!element),nativePasted:text => log.push("pasted " + text),
     navigator:{locks:{request:(_name,_how,f) => f({})},clipboard:{writeText:async () => { throw Error(); }},mediaDevices:{}},
     document:{createElement:() => ({play:async () => {},getContext:() => ({})})},...over};
@@ -187,7 +188,7 @@ test("whoever left gets no profile, and one that is open elsewhere is refused", 
 // Every request stays open until the test answers it.
 function asking() {
   const asked = [];
-  const g = page({askKey:(make,_backup,_exclude,{signal,tell}) => new Promise((ok,no) => asked.push({make,signal,tell,ok:() => ok({id:new Uint8Array(1)}),no}))});
+  const g = page({askKey:(make,_backup,_exclude,{signal,tell}) => new Promise((ok,no) => asked.push({make,signal,tell,ok:() => ok({id:new Uint8Array(1),material:"key"}),no}))});
   return Object.assign(g,{asked});
 }
 test("a request for a passkey says how far it is, and is taken back in the press", () => {
@@ -214,10 +215,37 @@ test("a yes or no to somebody who left opens no store and takes no lock, also be
     const before = g.log.length;
     g.asked[0][late](Error("No."));
     await rest();
-    assert.deepEqual([g.log.length,locks,b.said],[before,[],[]]);
+    assert.deepEqual([plain(g.log.slice(before)),locks,b.said],[late === "ok" ? ["forgot key"] : [],[],[]]);
     g.asked[1].ok();
     await rest();
     assert.equal(g.log.filter(x => x === "openStore").length,1);
+  }
+});
+test("a key that opens no profile is forgotten, and one that a profile has is left to it", async () => {
+  const forgets = async (over,left) => {
+    const g = page(over), a = errand();
+    g.nativeOrders.gate(enter({key:"Use",fresh:false}),a);
+    a.left = left;
+    await rest();
+    return plain(g.log.filter(x => x === "forgot key" || x === "closed"));
+  };
+  assert.deepEqual(await forgets({}),[]);
+  assert.deepEqual(await forgets({},true),["forgot key"]);
+  assert.deepEqual(await forgets({navigator:{locks:{request:(_name,_how,f) => f(null)}}}),["forgot key"]);
+  assert.deepEqual(await forgets({navigator:{}}),["forgot key"]);
+  assert.deepEqual(await forgets({openDatabase:async () => { throw Error(); }}),["forgot key"]);
+  // `openStore` has it from its call on, and forgets it itself when it fails.
+  assert.deepEqual(await forgets({openStore:async () => { throw Error(); }}),["closed"]);
+  assert.deepEqual(await forgets({nativeOpen() { throw Error(); }}),["closed"]);
+});
+test("nobody meets anybody in a browser that lacks what it takes", async () => {
+  for (const missing of ["RSA-OAEP","HKDF","AES-GCM",""]) {
+    const g = page({blood:guest,lacking:async (...names) => names.includes(missing)}), a = errand();
+    g.nativeOrders.gate("Start",errand());
+    await rest();
+    g.nativeOrders.gate(LINK,a);
+    assert.equal(!!g.parts,!missing);
+    assert.equal(a.said[0]?.Parted?.words,missing ? "It lacks something." : undefined);
   }
 });
 test("somebody who leaves while the page looks for the profile takes no lock from the next attempt", async () => {

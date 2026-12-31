@@ -125,6 +125,13 @@ const checks = {
     assert.deepEqual(await Promise.all([g.supportsPasskeys(),g.supportsPasskeys()]),[true,true]);
     g.PublicKeyCredential.getClientCapabilities = async () => ({"extension:prf":false});
     assert.equal(await g.supportsPasskeys(),false);
+    // A key would be made and could then open nothing.
+    for (const missing of ["HKDF","AES-GCM"]) {
+      const lacks = await make();
+      lacks.crypto = {getRandomValues:bytes => crypto.getRandomValues(bytes),subtle:new Proxy(crypto.subtle,{get:(subtle,name) => (...args) =>
+        args.some(arg => (arg?.name ?? arg) === missing) ? Promise.reject(new DOMException("","NotSupportedError")) : subtle[name](...args)})};
+      assert.equal(await lacks.supportsPasskeys(),false,missing);
+    }
   },
 };
 const failing = async change => {
@@ -142,6 +149,7 @@ const faults = [
   ["the known keys are forgotten","both requests",["exclude.map(id => [...id])","[]"]],
   ["another address","both requests",["utf8.encode(location.origin)","utf8.encode(location.hostname)"]],
   ["a second look that nobody answers","the gate learns",["keysAble ??= ",""]],
+  ["a key that can open nothing is offered","the gate learns",["able && !await lacking(\"HKDF\",\"AES-GCM\")","able"]],
   ["the reason is lost","a refusal",["fail(Error(Refused.words))","fail(Error())"]],
 ];
 await Promise.all(faults.map(async ([what,where,...swaps]) => {

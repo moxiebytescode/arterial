@@ -14,26 +14,41 @@ const from = (source, first, last) => {
   return source.slice(at,end);
 };
 const parts = [
-  from(host,"function lend(","\n// A browser can end a script"),from(host,"async function storageKey(","const entriesNow"),
-  from(host,"async function openExport(","\n// Capture both"),from(device,"async function requestKey(","async function digits("),
+  from(host,"function lend(","\n// A browser can end a script"),from(host,"async function storageKey(","\nfunction commit()"),
+  from(host,"async function openExport(","\n// Capture both"),from(device,"async function pairTransport(","\nconst rsaLink"),from(device,"async function requestKey(","async function digits("),
   read("static/updates.js").match(/async function signedText\([^]*?\n}/)[0],
   from(read("static/introduction.js"),"async function signalBox(","\n// Brings two pages"),
 ];
 // `wires` is the introducer between two pages.
 async function page(change = source => source) {
-  const names = ["storageKey","importProfileKey","wrapKey","wrapContext","profileKey","readSnapshot","sealSnapshot","openExport","requestKey","unwrapKey","sealFor","signedText","signalBox","crypt","ciphers","withKey","forgetKey","startCiphers"];
+  const names = ["storageKey","importProfileKey","wrapKey","wrapContext","profileKey","readSnapshot","sealSnapshot","openExport","requestKey","unwrapKey","sealFor","signedText","signalBox","crypt","ciphers","withKey","forgetKey","startCiphers","openStore","closeStore","changeKeys","save","pairTransport"];
   const made = Function(`
-    const utf8 = new TextEncoder(), text = new TextDecoder(), empty = new Uint8Array(), env = {}, EARLIER = "export-keys", saved = new Map();
+    const utf8 = new TextEncoder(), text = new TextDecoder(), empty = new Uint8Array(), env = {}, saved = new Map(), disk = new Map(), taken = [], randoms = [], shelf = {};
+    // Blood and the browser's storage, as far as a profile needs them. shelf.write takes the place of the next transaction.
+    const random = n => { const made = crypto.getRandomValues(new Uint8Array(n)); randoms.push(made); return made; };
+    const navigator = {locks:{}}, stop = () => {}, cutShort = () => false, openDatabase = async () => {}, refusal = () => Error("refused");
+    const call = (name,creating,found,verified) => creating ? !found : !!(found && verified);
+    async function transaction(id, record) {
+      if (record === undefined) return disk.get(id);
+      const write = shelf.write;
+      shelf.write = null;
+      const value = await record;
+      await write?.();
+      disk.set(id,value);
+    }
+    let vault, durable = Promise.resolve();
+    const directPair = () => { shelf.paired = true; };
     const stopped = false, front = null, torLine = null, wires = {}, introduction = () => ({by:"test"});
     const rendezvous = {test:async (derive,side,_signal,hear) => {
       wires.bits = (await derive("onion host")).toHex();
       wires["hear" + side] = hear;
       return data => { wires.last = data; };
     }};
-    ${change(read("../pkg/webcrypto/webcrypto.js").replace(/^if \(typeof module.*$/m,""))}
+    ${change(read("../pkg/webcrypto/webcrypto.js").replace(/^if \(typeof module.*$/m,""),"package").replace("const held = new Map()","const held = shelf.held = new Map()")}
     ${read("static/ciphers.js")}
-    ${parts.join("\n")}
-    return {${names.join()},saved,wires,env,wasm:() => cipherWasm};`)();
+    { const take = ciphers.take; ciphers.take = number => { const bytes = take(number); taken.push(bytes); return bytes; }; }
+    ${change(parts.join("\n"),"page")}
+    return {${names.join()},saved,wires,env,disk,taken,randoms,shelf,vault:() => vault,settled:() => durable,wasm:() => cipherWasm};`)();
   await made.startCiphers(module);
   return made;
 }
@@ -121,6 +136,93 @@ async function passkeys(p) {
   several.record.keys[0].data = random(48);
   await refuses(p.profileKey({...several,material:mine}),"OperationError");
 }
+// Which keys stay with the page, and what is left of the raw ones. Every run has a page to itself.
+const patched = async (name, change, work) => {
+  const real = crypto.subtle[name];
+  crypto.subtle[name] = (...all) => change(all) ?? real.apply(crypto.subtle,all);
+  try { return await work(); } finally { delete crypto.subtle[name]; }
+};
+const lacksOne = (name, work) => patched("importKey",([,,what]) => (what.name ?? what) === name ? Promise.reject(new DOMException("","NotSupportedError")) : undefined,work);
+const quiet = async work => { const {warn} = console; console.warn = () => {}; try { return await work(); } finally { console.warn = warn; } };
+async function keepers(p) {
+  const id = "peer-pk1/x", used = random(20), secret = random(32), other = random(20), backup = random(32);
+  const live = () => [...p.shelf.held.keys()].sort(), key = async (id = used, from = secret) => ({id,material:await p.ciphers.adopt(from.slice())});
+  // An AES key as bytes, or a new one that the page drew.
+  const raw = () => [...p.taken,...p.randoms].filter(bytes => bytes.length === 32);
+  const cleared = why => { assert(raw().length,why); assert(raw().every(bytes => bytes.every(x => !x)),"raw bytes of a key stay after " + why); p.taken.length = p.randoms.length = 0; };
+  const none = why => assert.deepEqual(live(),[],"a key stays after " + why);
+  const close = async () => { p.closeStore(); p.closeStore(); await p.settled(); await new Promise(done => setTimeout(done)); };
+  const importFails = nth => { let n = 0; return ([,,what]) => (what.name ?? what) === "AES-GCM" && ++n === nth ? Promise.reject(new DOMException("","OperationError")) : undefined; };
+
+  await lacksOne("HKDF",async () => refuses(p.openStore(id,{id:used,material:1n},true),"NotSupportedError"));
+  // Which ones it lacks is asked first, and that takes an AES key too.
+  await patched("importKey",importFails(2),async () => refuses(p.openStore(id,await key(),true),"DataError"));
+  cleared("a new profile that failed");
+  none("a new profile that failed");
+  await p.openStore(id,await key(),true);
+  cleared("a new profile");
+  p.saved.set("a",plain);
+  p.save();
+  // The save is still on its way and needs the key.
+  p.closeStore();
+  await p.settled();
+  assert(p.disk.has(id),"a save lost its key");
+  await close();
+  none("a profile that was closed");
+
+  await refuses(p.openStore(id,await key(used,random(32)),false),"Error");
+  p.taken.length = 0;
+  none("another passkey");
+  await assert.rejects(p.openStore("peer-v3/x",await key(),false),/Choose the unlock method/);
+  none("the wrong kind of key");
+  p.disk.set("peer-v3/y",{salt:random(16),...await p.sealSnapshot("peer-v3/y",1n,plain).catch(() => ({iv:random(12),data:random(32)}))});
+  await refuses(p.openStore("peer-v3/y","wrong",false),"Error");
+  none("a wrong password");
+
+  await p.openStore(id,await key(),false);
+  cleared("an unlock");
+  const open = p.vault(), before = live(), first = p.disk.get(id), extra = await key(other,backup);
+  assert.equal(before.length,2);
+  const held = [{id:used,material:open.material},extra], ids = held.map(({id}) => id.toBase64());
+  const fails = async (why, work) => {
+    await quiet(() => assert.rejects(work(),/nothing changed/));
+    cleared(why);
+    assert.deepEqual(live(),[...before,extra.material].sort(),"a key stays or went after " + why);
+    assert.equal(p.disk.get(id),first);
+    assert.equal(p.saved.has("export-keys") && p.saved.get("export-keys").length,0);
+  };
+  await fails("a change that was not saved",() => { p.shelf.write = async () => { throw Error("full"); }; return p.changeKeys(open,ids,held); });
+  await fails("a seal that failed",() => patched("encrypt",() => Promise.reject(new DOMException("","OperationError")),() => p.changeKeys(open,ids,held)));
+  await fails("a new key that failed",() => patched("importKey",importFails(1),() => p.changeKeys(open,ids,held)));
+  const old = open.key;
+  await p.changeKeys(open,ids,held);
+  cleared("a change");
+  assert(!live().includes(old) && live().includes(open.key) && live().includes(open.material),"the wrong key went");
+  p.forgetKey(extra.material);
+  // The key in use still saves, changes keys and opens, and so does the backup.
+  p.save();
+  await p.settled();
+  await p.changeKeys(open,ids.slice(0,1),held.slice(0,1));
+  p.save();
+  await p.settled();
+  await close();
+  none("the last change");
+  await p.openStore(id,await key(),false);
+  await close();
+  none("the end");
+}
+// Somebody who starts to pair reads at once that this browser cannot, and nobody is asked for anything.
+async function lacking(p) {
+  for (const name of ["RSA-OAEP","HKDF"]) {
+    const said = [], session = {control:new AbortController(),active:() => true,note() {},fail:why => said.push(why)};
+    p.shelf.paired = false;
+    await lacksOne(name,() => p.pairTransport(session,false,null,null,random(32),true,() => {},() => {},async () => {}));
+    assert.deepEqual([p.shelf.paired,said.length],[false,1],name);
+    assert.match(said[0],/^This browser lacks a required/);
+    await p.pairTransport(session,false,null,null,random(32),true,() => {},() => {},async () => {});
+    assert.deepEqual([p.shelf.paired,said.length],[true,1],name);
+  }
+}
 async function introductions(p) {
   const secret = random(32), end = new AbortController(), heard = [], theirs = await old.box(secret,"pair/x");
   const send = await p.signalBox(secret,"pair/x",1,end.signal,value => heard.push(value),() => {});
@@ -179,7 +281,9 @@ async function edges(p) {
 }
 
 const p = await page();
-const parties = {profiles,passkeys,introductions,devices,updates,edges};
+await keepers(await page());
+await lacking(p);
+const parties = {profiles,passkeys,introductions,devices,updates,edges,keepers,lacking};
 await Promise.all([profiles,passkeys,introductions,devices,updates].map(check => check(p)));
 await edges(p);
 const faults = {
@@ -188,9 +292,17 @@ const faults = {
   "RSA without its label": ["{name:\"RSA-OAEP\",label:about},key,data),\n    13","rsa,key,data),\n    13",devices],
   "every signature is right": ["Uint8Array.of(result)","Uint8Array.of(1)",updates],
   "a secret that is not cleared": ["finally { secret.fill(0); }","finally { }",passkeys],
+  "raw bytes after a failed unlock": ["finally { raw.fill(0); }\n    } else","finally { }\n    } else",keepers,"page"],
+  "raw bytes after a failed change": ["} finally { raw.fill(0); }\n    try {","raw.fill(0); } finally { }\n    try {",keepers,"page"],
+  "the old key beside the profile": ["    kept.fill(0,earlier.length);\n","",keepers,"page"],
+  "a new key that was not saved stays": ["      forgetKey(key);\n      throw error;","      throw error;",keepers,"page"],
+  "keys of a profile that did not open stay": ["    forgetStore(open);\n    throw error;","    throw error;",keepers,"page"],
+  "a key goes before its save": ["durable.catch(() => {}).then(() => forgetStore(open))","forgetStore(open)",keepers,"page"],
+  "the key in use goes with the old one": ["    forgetKey(open.key);\n    open.key = key;","    forgetStore(open);\n    open.key = key;",keepers,"page"],
+  "pairing starts without what it needs": ["if (await lacking(\"RSA-OAEP\",\"HKDF\",\"AES-GCM\"))","if (await lacking(\"AES-GCM\"))",lacking,"page"],
 };
-await Promise.all(Object.entries(faults).map(async ([what,[old,next,check]]) => {
-  const broken = await page(source => { assert.equal(source.split(old).length,2,what); return source.replace(old,next); });
+await Promise.all(Object.entries(faults).map(async ([what,[old,next,check,where = "package"]]) => {
+  const broken = await page((source, which) => { if (which !== where) return source; assert.equal(source.split(old).length,2,what); return source.replace(old,next); });
   const caught = await check(broken).then(() => false,() => true);
   assert(caught,"NOT CAUGHT: " + what);
 }));

@@ -2,7 +2,8 @@
 // web/native/gate_host.blood reads invites and codes, and decides what a talk with somebody else says. Each order gets
 // an `answer` of its own, see web/native/README.md.
 {
-  let made, talk = null, linked = null;
+  // `unable`: this browser lacks what it takes to meet anybody.
+  let made, talk = null, linked = null, unable = false;
   const gate = () => made ??= call("app_gate_open");
   const network = () => utf8.encode(torNetwork);
 
@@ -157,13 +158,9 @@
           send = words => pieces(words,part => isOpen ? link.say(part) : meeting.say(part));
           step(6);
         },
-        make: (offer,hear) => link = connections.connect(introduction().stun,offer,{...hear,
-          Described: news => { if (!over()) hear.Described(news); },
-          Open() { isOpen = true; meeting.connected(); },
-          Text: ({text}) => heard(text),
-          Lost(news) { hear.Lost(news); if (news.was || news.why !== "failed") lost(); },
-        })});
+        make: (offer,hear) => link = pairLine(connections,offer,hear,{over,opened() { isOpen = true; meeting.connected(); },text:heard,lost})});
     }
+    if (unable) return lost(LACKS);
     run(JSON.parse(decoded(30)));
     step(0);
   }
@@ -171,6 +168,7 @@
   async function start(answer) {
     answer.more({Doing:{title:"Opening Arterial",detail:"Checking saved profiles…"}});
     await openDatabase().catch(() => {});
+    unable = await lacking("RSA-OAEP","HKDF","AES-GCM").catch(() => false);
     const some = prefix => profileNames(prefix).then(ids => ids.length > 0,() => false);
     const [passwords,keys,able] = await Promise.all([some("peer-v3/"),some("peer-pk1/"),supportsPasskeys().catch(() => false)]);
     const joining = !!invite;
@@ -208,8 +206,10 @@
     keyRequest = new AbortController();
     const make = entry.key === "Make", asked = entry.key === "No" ? null : askKey(make,false,[],{signal:keyRequest.signal,tell:step => answer.more({Key:{0:step}})});
     const fail = words => answer({Failed:{0:words}});
+    // A key that no profile has yet.
+    let loose;
     try {
-      const credential = await asked;
+      const credential = loose = await asked;
       // The browser may say yes to somebody who left, and to an attempt before this one.
       if (answer.over()) return;
       await openDatabase();
@@ -230,6 +230,7 @@
         // Whoever left meanwhile gets no profile.
         if (answer.over()) return;
         try {
+          loose = null;
           await openStore(id,credential ?? entry.password,entry.fresh);
           let first = utf8.encode(entry.action === "create" ? entry.community : entry.ticket);
           if (entry.action === "device") {
@@ -250,15 +251,14 @@
           forget();
           nativeOpen({ats,action:entry.action,dial:entry.dial},answer);
         } catch (error) {
-          saved.clear();
-          vault = null;
-          return fail(error.name === "NotSupportedError"
-            ? "This browser lacks a required storage or encryption feature. Try a recent browser over HTTPS or localhost." : error.message);
+          closeStore();
+          return fail(error.name === "NotSupportedError" ? LACKS : error.message);
         }
         // The lock is held for as long as the page lives.
         await new Promise(() => {});
       });
     } catch (error) { fail(error.message); }
+    finally { if (loose) forgetKey(loose.material); }
   }
 
   async function scan(answer) {

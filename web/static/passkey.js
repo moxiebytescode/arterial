@@ -17,9 +17,11 @@ function keyTold() {
   if (Refused) fail(Error(Refused.words));
   else done(Key ? {id:Uint8Array.from(Key.id),material:BigInt(Key.key)} : Able.able);
 }
-// Blood looks once at a time, so whoever asks meanwhile gets the same answer.
+// Blood looks once at a time, so whoever asks meanwhile gets the same answer. A key is of no use without the algorithms
+// that open a profile with it, and the person must not register one first.
 let keysAble;
-const supportsPasskeys = () => keysAble ??= new Promise((done,fail) => { keyWaits.set(askKeys("check"),{done,fail}); }).finally(() => { keysAble = undefined; });
+const supportsPasskeys = () => keysAble ??= new Promise((done,fail) => { keyWaits.set(askKeys("check"),{done,fail}); })
+  .then(async able => able && !await lacking("HKDF","AES-GCM")).finally(() => { keysAble = undefined; });
 
 // Asks for a key and returns its credential {id, material}. `create` registers a new one, which none of the
 // authenticators holding a credential in `exclude` may do. `backup` is a second key of an open profile.

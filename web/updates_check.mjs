@@ -147,4 +147,23 @@ async function signedChecks() {
   assert(text.decode((await wait(()=>env.host_desktop_fetch(0)))[2]) === "available","independent desktop check");
 }
 await signedChecks();
+
+// Without Ed25519 no signature can be checked, so nothing is asked for that would then be thrown away.
+async function unsigned(code) {
+  const utf8 = new TextEncoder(), text = new TextDecoder(), env = {}, requests = [], heard = [];
+  const fetch = async url => { requests.push(url); throw Error("offline"); };
+  new Function("env","releaseSite","front","fetch","Date","text","utf8","tab","string","call","checkDesktopUpdate","crash","vault","torLine","console",code)(
+    env,{url:"github",key:"",desktopKey:"separate"},{tor:false},fetch,{now:()=>1e9},text,utf8,1n,()=>"scenes.txt",(...args)=>{ heard.push(args); },
+    ()=>{ throw Error("a check without a signature"); },e=>{ throw e; },{},{},{warn() {}});
+  env.host_view_fetch(1n,0,10,16384n);
+  env.host_desktop_fetch(1);
+  await new Promise(done=>setTimeout(done,20));
+  const list = heard.find(([name]) => name === "app_update_heard"), desktop = heard.find(([name]) => name === "app_desktop_heard");
+  return !requests.length && list[3] === 1 && text.decode(desktop[2]) === "invalid";
+}
+const swap = (code,from,to) => { assert(code.split(from).length === 2,"nothing to break: "+from); return code.replace(from,() => to); };
+const lacks = swap(source,"const lacking = async () => false;",'const lacking = async (...names) => names.includes("Ed25519");');
+assert(await unsigned(lacks),"a request without Ed25519");
+assert(!await unsigned(swap(lacks,'if (listed && await lacking("Ed25519").catch(() => true))',"if (false)")),"missed a list without Ed25519");
+assert(!await unsigned(swap(lacks,"if (lacks) result","if (false) result")),"missed a desktop check without Ed25519");
 console.log("signed update checks passed");

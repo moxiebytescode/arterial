@@ -138,12 +138,24 @@ async function readSnapshot(id, snapshot, key) {
 const sealSnapshot = (id, key, plain) => crypt("seal profile",{key,data:plain,about:id});
 const entriesNow = () => utf8.encode(JSON.stringify([...saved].map(([k,v]) => [k,v.toBase64()])));
 
-// `password` is what the person typed, or {id, material} of a passkey or security key.
+// `password` is what the person typed, or {id, material} of a passkey or security key. That key belongs to the profile from
+// here on, and is forgotten if none opens.
 async function openStore(id, password, creating) {
+  const open = {id,fresh:creating};
+  if (typeof password !== "string") Object.assign(open,{used:password.id,material:password.material});
+  try { await readStore(open,password); }
+  catch (error) {
+    forgetStore(open);
+    throw error;
+  }
+  vault = open;
+}
+function forgetStore({key,material}) { for (const held of [key,material]) if (held) forgetKey(held); }
+
+async function readStore(open, password) {
+  const {id,fresh:creating} = open, passkey = "used" in open;
   if (!crypto.subtle || !navigator.locks) throw Error("Use a local file, localhost or HTTPS.");
-  const passkey = typeof password !== "string";
-  const lacks = await crypt("lacks");
-  if (["AES-GCM",passkey ? "HKDF" : "PBKDF2"].some(name => lacks.includes(name))) throw new DOMException("","NotSupportedError");
+  if (await lacking("AES-GCM",passkey ? "HKDF" : "PBKDF2")) throw new DOMException("","NotSupportedError");
   if (passkey !== id.startsWith("peer-pk1/")) throw Error("Choose the unlock method used to create this profile.");
   await openDatabase();
   const snapshot = await transaction(id);
@@ -151,20 +163,25 @@ async function openStore(id, password, creating) {
   const mayOpen = verified => call("app_may_open",Number(creating),found,Number(verified),Number(passkey));
   if ((creating || !found) && !mayOpen(false)) throw refusal();
   const record = !found ? {salt:random(16)} : snapshot.keys ? {keys:snapshot.keys} : {salt:snapshot.salt};
-  const open = {id,record,fresh:creating};
-  if (passkey) Object.assign(open,{used:password.id,material:password.material});
+  open.record = record;
   let entries;
   try {
     if (passkey) {
       const raw = await profileKey(open);
-      open.key = await importProfileKey(raw);
-      raw.fill(0);
+      try { open.key = await importProfileKey(raw); } finally { raw.fill(0); }
     } else open.key = await storageKey(password, record.salt);
     if (found) entries = await readSnapshot(id, snapshot, open.key);
   } catch (error) { if (!found || error.name === "NotSupportedError") throw error; }
   if (found && !mayOpen(!!entries)) throw refusal();
   for (const [k,v] of entries ?? []) saved.set(k, Uint8Array.fromBase64(v));
-  vault = open;
+}
+
+/** Forgets the open profile, if there is one, and its keys once every save that was ordered is over. */
+function closeStore() {
+  const open = vault;
+  saved.clear();
+  vault = null;
+  if (open) durable.catch(() => {}).then(() => forgetStore(open));
 }
 
 /** Saves what the page changed by itself. `saved` may hold half of what a call wrote if that never came back. */
@@ -200,15 +217,22 @@ async function changeKeys(open, ids, held) {
   const before = durable;
   const work = before.then(async () => {
     const raw = random(32);
-    const keys = await Promise.all(ids.map(async name => {
-      const {id,material} = held.find(key => key.id.toBase64() === name);
-      const salt = random(16);
-      return {id,salt,...await withKey(wrapKey(open.id,material,salt),key => crypt("seal wrap",{key,data:raw,about:wrapContext(open.id,id)}))};
-    }));
-    const key = await importProfileKey(raw);
-    raw.fill(0);
-    if (cutShort("a change of keys")) throw Error("The page stopped.");
-    await transaction(open.id,{keys,...await sealSnapshot(open.id,key,entriesNow())});
+    let keys, key;
+    try {
+      keys = await Promise.all(ids.map(async name => {
+        const {id,material} = held.find(key => key.id.toBase64() === name);
+        const salt = random(16);
+        return {id,salt,...await withKey(wrapKey(open.id,material,salt),key => crypt("seal wrap",{key,data:raw,about:wrapContext(open.id,id)}))};
+      }));
+      key = await importProfileKey(raw);
+    } finally { raw.fill(0); }
+    try {
+      if (cutShort("a change of keys")) throw Error("The page stopped.");
+      await transaction(open.id,{keys,...await sealSnapshot(open.id,key,entriesNow())});
+    } catch (error) {
+      forgetKey(key);
+      throw error;
+    }
     forgetKey(open.key);
     open.key = key;
     open.record = {keys};
@@ -219,6 +243,8 @@ async function changeKeys(open, ids, held) {
   catch (error) {
     console.warn(error);
     saved.set(EARLIER,earlier);
+    // The earlier ones may be read right now. This one is still in use as a key.
+    kept.fill(0,earlier.length);
     throw Error("Could not save the change, so nothing changed. Check this device’s free space and try again.");
   }
 }
@@ -953,10 +979,9 @@ function unlock(id, password, create, ready) {
       await ready();
       await new Promise(() => {});
     } catch (error) {
-      saved.clear();
-      vault = null;
+      closeStore();
       problem(error.name === "NotSupportedError" && $("gate")
-        ? "This browser lacks a required storage or encryption feature. Try a recent browser over HTTPS or localhost."
+        ? LACKS
         : error.message);
     }
   }).catch(crash);
