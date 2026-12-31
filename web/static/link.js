@@ -328,25 +328,34 @@ function devices(workspace,receive,standard,at) {
     const left = () => Math.max(0,Math.ceil(wait_ms-Math.max(performance.now()-start,Date.now()-wall)));
     attempts.set(other,fail);
     let words;
-    const meeting = introduce(key,workspace,role === 1,control,{known:true,left,fail,note(now) { if (now !== words) say("paired",words = now); },make(ready) {
+    const meeting = introduce(key,workspace,role === 1,control,{known:true,left,fail,note(now) { if (now !== words) say("paired",words = now); },make(offer,hear) {
       // The other member started over, and its first connection is closed.
       peers.delete(pc);
-      pc = connection(2,ready,() => {
-        if (control.signal.aborted) return pc.close();
+      const mine = pc = connection(2,hear.Described,() => {
+        if (control.signal.aborted) return mine.close();
         meeting.connected();
         finish(true);
-        active.set(other,{pc,identity});
+        active.set(other,{pc:mine,identity});
         if (remembered() === other) retries = 0;
         updateRemembered();
       },() => {
-        if (active.get(other)?.pc !== pc) return;
+        if (active.get(other)?.pc !== mine) return;
         active.delete(other);
-        peers.delete(pc);
-        pc.close();
+        peers.delete(mine);
+        mine.close();
         updateRemembered();
         retry(other);
       });
-      return pc;
+      mine.addEventListener("connectionstatechange",() => {
+        if (mine.connectionState === "connected") hear.Reached();
+        if (mine.connectionState === "failed") hear.Lost({why:"failed"});
+      });
+      if (!offer) mine.ondatachannel({channel:mine.createDataChannel(workspace)});
+      (async () => {
+        if (offer) await mine.setRemoteDescription({type:"offer",sdp:offer});
+        await mine.setLocalDescription();
+      })().catch(hear.Rejected);
+      return {accept: sdp => mine.setRemoteDescription({type:"answer",sdp}),close: () => mine.close()};
     }});
     meeting.agree();
   }

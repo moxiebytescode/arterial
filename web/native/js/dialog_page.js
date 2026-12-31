@@ -15,14 +15,13 @@ devices = (workspace, receive, _standard, at) => {
       const role = call("app_introduction",at,slot,1,1);
       return role ? {key:outputs[30].slice(),identity:outputs[31].slice(),first:role === 1,wait:introduction().wait_ms} : null;
     },
-    relayAction: (...facts) => call("app_relay_action",...facts),
+    direct: directConnections(workspace,true),
     remembered() {
       const bytes = saved.get(record);
       return bytes?.length === 33 ? bytes : null;
     },
     remember(bytes) { saved.set(record,bytes); persist(); },
     forget() { if (saved.delete(record)) persist(); },
-    stopped: () => stopped,
   });
   function tell() {
     if (!hear || !wanted) return;

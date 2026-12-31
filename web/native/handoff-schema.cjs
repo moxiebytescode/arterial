@@ -10,7 +10,7 @@ const version = /^priv const HANDOFF_VERSION:\s*u32\s*=\s*(\d+)$/m.exec(read("we
 const frozen = {
   1: "97723b74348edc75abfea0a89965f2ab0bdd01fb95b828bd6c6755eeed667a4f",
   2: "0680558c01051e496c88eb24056ee2eb6879ca3f07c91e7cf11ade407b8c832a",
-  3: "dc0faff5640d7fcb9af4d623b39a211345cbbf2f4b08d7799f1c6d544249d115"
+  3: "6a761950c275ede70f9f5394e2b802bf55f94e7eca91d5ec6fceb25495108aa0"
 };
 
 // Blood declarations can contain nested initializers. Ignore comments and

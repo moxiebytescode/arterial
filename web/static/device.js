@@ -76,24 +76,17 @@ function pairSession(desktop) {
 function directPair(session,secret,desktop,open,receive) {
   const {control,fail,active,left} = session;
   const label = session.friend ? "arterial-friend" : "arterial-link";
-  let channel, joined, isOpen = false, agreed = false;
-  const direct = new Promise(done => { joined = done; });
+  let link, joined, isOpen = false, agreed = false;
+  const direct = new Promise(done => { joined = done; }), connections = directConnections(label);
+  control.signal.addEventListener("abort",() => connections.end());
   const meeting = introduce(secret,label,desktop,control,{left,fail,note:words => { if (agreed) session.note(words); },heard:receive,cover:() => session.cover,met() {
-    open(chunk => isOpen ? channel.send(chunk) : meeting.say(chunk));
-  },make(gathered) {
-    const pc = new RTCPeerConnection({iceServers:[{urls:introduction().stun}]});
-    control.signal.addEventListener("abort",()=>pc.close());
-    pc.onicecandidate = e => { if (!e.candidate && active()) gathered(pc.localDescription.toJSON()); };
-    pc.ondatachannel = e => {
-      const dc = e.channel;
-      if (channel || !active() || dc.label !== label) return dc.close();
-      channel = dc;
-      dc.onclose = dc.onerror = fail;
-      dc.onmessage = event => receive(event.data);
-      dc.onopen = () => { isOpen = true; meeting.connected(); joined(); };
-    };
-    return pc;
-  }});
+    open(chunk => isOpen ? link.say(chunk) : meeting.say(chunk));
+  },make:(offer,hear) => link = connections.connect(introduction().stun,offer,{...hear,
+    Described: news => { if (active()) hear.Described(news); },
+    Open() { isOpen = true; meeting.connected(); joined(); },
+    Text: ({text}) => receive(text),
+    Lost(news) { hear.Lost(news); if (news.was || news.why !== "failed") fail(); },
+  })});
   session.shown = meeting.shown;
   session.direct = () => { agreed = true; meeting.agree(); return direct; };
 }

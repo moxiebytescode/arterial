@@ -26,19 +26,21 @@ fault "a meeting that outlives Cancel" "stop: late => late ? setTimeout(() => co
 fault "QR codes that nobody sees go on" "if (answer.over()) return clearInterval(timer);" ""
 fault "two timers" "    clearInterval(beat);" ""
 fault "a member with another key is called" "if (again && found && !(" "if (false && !("
-fault "talks on after Disconnect" "    say = () => {};
-    allowed" "    allowed"
-fault "an old failure told to the next attempt" "catch { if (say === own) said(" "catch { said("
+fault "talks on after Disconnect" "    page.direct.end();" ""
+fault "a refused code looks taken" "if (why === \"refused\") refused();" ""
 fault "an error that quotes the invite" "error?.name === \"Error\"" "error instanceof Error"
 fault "nobody hears that the words are on screen" "try { session.shown(); }" "try { }"
 fault "the reason is lost" "typeof why === \"string\" ? why : \"\"" "\"\""
 fault "an exception shown as a reason" "typeof why === \"string\" ? why : \"\"" "String(why ?? \"\")"
 fault "two members have to compare" "known: true," "known: false,"
-fault "a restarted member uses up the connections" "peers.delete(pc);
-        return pc" "return pc"
+fault "a failed meeting keeps its connection" "      link?.close();
+      own(" "      own("
+fault "an answer counts twice" "pendingOffer = null; applied();" "applied();"
+fault "a code of another community" "workspace !== page.workspace ||" ""
+fault "a member who left stays connected" "            active.delete(slot);
+            own(" "            own("
 fault "a lost Tor connection stays unsaid" "answer.more({what:\"live-reach\",on})" "0"
-fault "a second report of an open channel closes it" "if (links.has(send)) return;" ""
-fault "a packet of any size" "length > 5242880" "false"
+fault "an answer that forgets how the packet came" "answer(line,hop,answer)" "answer(line,0,answer)"
 fault "a lock forgets the member" "if (!on) page.forget(); end();" "page.forget(); end();"
 fault "turned QR codes" "code.dark(x,y)" "code.dark(x+1,y)"
 wait

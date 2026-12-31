@@ -407,8 +407,10 @@ function openProfile(ats, action) {
   $("lock").hidden = false;
   $("clock").before($("links"), $("lock"));
   if (first.tor) {
-    // Nothing else in this tab may open a peer connection either.
-    globalThis.RTCPeerConnection = undefined;
+    // Nothing else in this tab may open a peer connection either. The volunteer connection keeps its pass.
+    endDirect();
+    for (const name of ["RTCPeerConnection","webkitRTCPeerConnection"])
+      Object.defineProperty(globalThis,name,{value:undefined,writable:false,configurable:false});
     $("status").after($("torState"),$("torPanel"));
     $("torState").hidden = false;
     // Time passes and members come and go without a change in the link.

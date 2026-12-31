@@ -24,6 +24,7 @@ function page(core = {}, more = {}) {
     titleOf() { scope.call("app_title"); return scope.decoded(15); },
     connect(at) { log.push("connect"); return {at,start: () => log.push("start")}; }, showHome: home => log.push("show " + home.at),
     introduce(...all) { log.push(["introduce",...all]); return {agree() {}}; }, pairTransport: (...all) => log.push(["pair",...all]), signalBox: () => {},
+    directConnections: (...all) => { log.push(["direct",...all]); return {send() {}, relay() {}, end() {}}; },
     savedKeys: async () => utf8.encode(JSON.stringify([{slot:"p",keys:["AQ=="]},{slot:"q",keys:null}])), rememberedKeys: () => ["Ag=="],
     rememberKey: (id, on) => log.push("remember " + id.toBase64() + " " + on),
     changeKeys: async (open, ids, held) => { log.push(["change",ids,held.map(key => key.id.toBase64())]); },
@@ -203,6 +204,7 @@ test("a Tor community has no direct connections", () => {
   p.devices("w",() => {},true,7n);
   assert.equal(p.nativeDialogPage(home({tor:true})).links,null);
   assert.ok(p.nativeDialogPage(home()).links);
+  assert.deepEqual([...p.log[0]],["direct","w",true]);
 });
 
 test("a member is reached with the key of the two, and a refused one is not", () => {
@@ -212,7 +214,7 @@ test("a member is reached with the key of the two, and a refused one is not", ()
   act({act:"link-reach",run:4,slot:3},e.answer);
   assert.deepEqual(plain(e.heard),[{what:"link-failed",slot:3,run:4}]);
   act({act:"link-reach",run:4,slot:2},e.answer);
-  const [,key,label,first,,{known,left}] = p.log.find(Array.isArray);
+  const [,key,label,first,,{known,left}] = p.log.findLast(Array.isArray);
   assert.deepEqual([[...key],label,first,known],[[1],"w",false,true]);
   assert.ok(left() > 899000 && left() <= 900000);
 });

@@ -135,7 +135,9 @@
 
     // The introducer carries what people compare, and the direct connection everything after they agreed.
     function direct() {
-      let channel, isOpen = false;
+      const connections = directConnections(label);
+      let link, isOpen = false;
+      signal.addEventListener("abort",() => connections.end());
       const left = () => call("app_guest_left",gate(),...clock());
       const heard = words => step(7,0n,words);
       // Without a key from the comparison no description leaves or is read.
@@ -153,22 +155,15 @@
         },
         cover:() => ({seal:(kind,words) => covered(false,kind,words),open:(kind,words) => covered(true,kind,words)}),
         met() {
-          send = words => pieces(words,part => isOpen ? channel.send(part) : meeting.say(part));
+          send = words => pieces(words,part => isOpen ? link.say(part) : meeting.say(part));
           step(6);
         },
-        make(gathered) {
-          const pc = new RTCPeerConnection({iceServers:[{urls:introduction().stun}]});
-          signal.addEventListener("abort",() => pc.close());
-          pc.onicecandidate = e => { if (!e.candidate && !over()) gathered(pc.localDescription.toJSON()); };
-          pc.ondatachannel = ({channel:dc}) => {
-            if (channel || over() || dc.label !== label) return dc.close();
-            channel = dc;
-            dc.onclose = dc.onerror = lost;
-            dc.onmessage = event => typeof event.data === "string" ? heard(event.data) : lost();
-            dc.onopen = () => { isOpen = true; meeting.connected(); };
-          };
-          return pc;
-        }});
+        make: (offer,hear) => link = connections.connect(introduction().stun,offer,{...hear,
+          Described: news => { if (!over()) hear.Described(news); },
+          Open() { isOpen = true; meeting.connected(); },
+          Text: ({text}) => heard(text),
+          Lost(news) { hear.Lost(news); if (news.was || news.why !== "failed") lost(); },
+        })});
     }
     run(JSON.parse(decoded(30)));
     step(0);

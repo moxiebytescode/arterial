@@ -192,85 +192,148 @@ test("a QR code that Blood draws from these modules is read back by the scanner"
   }
 });
 
-// Two devices whose data channels are joined. Everything else about WebRTC is left out.
-class Channel {
-  readyState = "open"; bufferedAmount = 0;
-  constructor(label) { this.label = label; this.id = 1; }
-  send(data) { this.other.onmessage?.({data:data instanceof Uint8Array ? data.slice().buffer : data}); }
-  close() { if (this.readyState === "closed") return; this.readyState = "closed"; this.onclose?.(); this.other?.close(); }
+// What web/static/direct.js promises: seven connections at once, and nothing is heard after `close` or `end`.
+function direct() {
+  const lines = new Map(), did = [];
+  let last = 0;
+  return {
+    did, made:[],
+    connect(stun, offer, hear) {
+      if (lines.size === 7) throw Error();
+      const line = ++last, link = {stun,offer,accept: sdp => did.push(["accept",line,sdp]),close: () => lines.delete(line),
+        tell: (name, news = {}, bytes) => lines.get(line)?.[name]?.({line,...news},bytes)};
+      lines.set(line,hear);
+      this.made.push(link);
+      return link;
+    },
+    send: packet => did.push(["send",packet]), answer: (...all) => did.push(["answer",...all]), relay: mode => did.push(["relay",mode]),
+    end() { did.push(["end"]); lines.clear(); },
+  };
 }
 function device(over = {}) {
   let kept = over.kept ?? null;
-  const got = [], met = [];
-  const page = {
-    workspace:"w", stopped: () => false, stun: () => "stun:x", receive: packet => got.push(packet), relayAction: () => 1,
+  const got = [], met = [], page = {
+    workspace:"w", stun: () => "stun:x", direct:direct(), receive: (packet, answer) => got.push({...packet,answer}),
     introduction: slot => ({key:new Uint8Array(32),identity:new Uint8Array(32).fill(slot),first:true,wait:1000}),
-    introduce(key, label, first, control, io) { const m = {io,known:io.known,control,agree() {}, connected() {}}; met.push(m); return m; },
+    introduce(key, label, first, control, io) { const m = {io,known:io.known,control,lost:[],agree() {}, connected() { m.over = true; }}; met.push(m); return m; },
     remembered: () => kept, remember(bytes) { kept = bytes; }, forget() { kept = null; }, ...over,
   };
-  return {links:directLinks(page),got,met,kept: () => kept};
+  return {links:directLinks(page),direct:page.direct,got,met,kept: () => kept};
 }
-globalThis.RTCPeerConnection = class { constructor(options) { this.options = options; } close() { this.closed = true; } };
 function connect(d, order = {}) {
   const e = errand();
   d.links.order({act:"link-reach",run:1,slot:2,...order},e.answer);
-  const pc = d.met.at(-1)?.io.make(() => {}), dc = new Channel("w"), other = dc.other = new Channel("w");
-  other.other = dc;
-  pc?.ondatachannel({channel:dc});
-  dc.onopen?.();
-  return {e,pc,dc,other};
+  const m = d.met.at(-1), link = m?.io.make("",{Lost: news => m.lost.push(news.why)});
+  link?.tell("Open",{open:1});
+  return {e,m,link};
 }
+const what = e => e.heard.map(news => news.what);
 
 test("a direct connection reports itself, and after its end nothing more is said or taken", () => {
-  const d = device(), {e,pc,dc,other} = connect(d);
-  assert.deepEqual(e.heard.map(x => x.what),["link-active","link-open"]);
-  other.send(JSON.stringify({id:"i".repeat(36),reply:false,length:2,rev:1,hop:0}));
-  other.send(new Uint8Array([1,2]));
-  assert.deepEqual([...d.got[0].bytes],[1,2]);
+  const d = device(), {e,m,link} = connect(d);
+  assert.deepEqual(what(e),["link-active","link-open"]);
+  assert.ok(m.over && m.control.signal.aborted);
+  link.tell("Packet",{hop:1,id:"i",reply:false,rev:"7"},Uint8Array.of(1,2));
+  const {answer,...packet} = d.got[0];
+  assert.deepEqual(packet,{id:"i",reply:false,rev:7,hop:1,bytes:Uint8Array.of(1,2)});
+  answer("reply");
+  assert.deepEqual(d.direct.did.at(-1),["answer",1,1,"reply"]);
+  d.links.send("packet");
+  assert.deepEqual(d.direct.did.at(-1),["send","packet"]);
+  link.tell("Forwarded",{total:3});
+  assert.deepEqual(e.heard.at(-1),{what:"link-forwarded",slot:3});
   const count = e.heard.length;
   d.links.order({act:"link-end",run:1,on:false},errand().answer);
-  assert.equal(pc.closed,true);
-  other.send(JSON.stringify({id:"i".repeat(36),reply:false,length:1,rev:1,hop:0}));
-  assert.equal(dc.readyState,"closed");
+  link.tell("Packet",{hop:0,id:"i",reply:false,rev:"7"},Uint8Array.of(1));
+  link.tell("Lost",{open:0,was:true,why:"left"});
   assert.equal(d.got.length,1);
   assert.equal(e.heard.length,count);
 });
 
-test("a browser that reports a channel open twice ends no connection and tells nothing twice", () => {
-  const d = device(), {e,pc,dc,other} = connect(d);
-  dc.onopen();
-  assert.equal(pc.closed,undefined);
-  assert.deepEqual(e.heard.map(x => x.what),["link-active","link-open"]);
-  other.send(JSON.stringify({id:"i".repeat(36),reply:false,length:1,rev:1,hop:0}));
-  other.send(new Uint8Array([7]));
-  assert.deepEqual([...d.got[0].bytes],[7]);
+test("a member who goes is no longer shown as connected", () => {
+  const d = device(), {e,m,link} = connect(d);
+  link.tell("Lost",{open:0,was:true,why:"left"});
+  assert.deepEqual(e.heard.slice(2),[{what:"link-open",slot:0},{what:"link-active",slot:2}]);
+  assert.deepEqual(m.lost,[]);
+  d.links.order({act:"link-remember",run:1,slot:2},errand().answer);
+  assert.equal(d.kept(),null);
 });
 
 test("two members have nothing to compare, and one may start over as often as it likes", () => {
-  const d = device();
-  d.links.order({act:"link-reach",run:1,slot:2},errand().answer);
-  const {io,known} = d.met[0];
+  const d = device(), e = errand();
+  d.links.order({act:"link-reach",run:1,slot:2},e.answer);
+  const {io,known,lost} = d.met[0], hear = {Lost: news => lost.push(news.why)};
   assert.equal(known,true);
-  for (let i=0;i<9;i++) io.make(() => {});
+  for (let i=0;i<9;i++) {
+    const link = io.make("",hear);
+    if (i < 8) link.close();
+    else link.tell("Lost",{open:0,was:false,why:"failed"});
+  }
+  assert.deepEqual(lost,["failed"]);
+  io.fail();
+  assert.deepEqual(what(e),["link-failed"]);
+  d.direct.made.at(-1).tell("Open",{open:1});
+  assert.deepEqual(what(e),["link-failed"]);
 });
 
-test("a pasted code that fails after Disconnect says nothing, not to the next attempt either", async () => {
-  const d = device(), a = errand(), b = errand(), text = JSON.stringify({workspace:"w",description:{type:"offer"}});
-  RTCPeerConnection.prototype.setRemoteDescription = () => rest().then(() => { throw Error(); });
+test("codes that people carry go both ways", () => {
+  const ada = device(), ben = device(), a = errand(), b = errand();
+  ada.links.order({act:"link-offer",run:1,slot:2},a.answer);
+  const call = ada.direct.made[0];
+  assert.deepEqual([call.stun,call.offer],["stun:x",""]);
+  call.tell("Described",{sdp:"o typ srflx o"});
+  const code = a.heard[0].text;
+  assert.deepEqual([what(a),JSON.parse(code)],[["link-mine"],{workspace:"w",description:{type:"offer",sdp:"o typ srflx o"}}]);
+  ben.links.order({act:"link-apply",run:1,slot:1,text:code},b.answer);
+  const answer = ben.direct.made[0];
+  assert.deepEqual([answer.stun,answer.offer],["","o typ srflx o"]);
+  answer.tell("Described",{sdp:"a"});
+  assert.deepEqual(what(b),["link-applied","link-mine"]);
+  // The browser refuses the first answer, and the offer still stands.
+  const apply = () => ada.links.order({act:"link-apply",run:1,slot:2,text:b.heard[1].text},errand().answer);
+  apply();
+  assert.deepEqual(ada.direct.did.at(-1),["accept",1,"a"]);
+  call.tell("Rejected");
+  assert.match(a.heard.at(-1).text,/^Cannot pair/);
+  apply();
+  assert.deepEqual(ada.direct.did.at(-1),["accept",1,"a"]);
+  call.tell("Accepted");
+  assert.equal(what(a).at(-1),"link-applied");
+  // It counts once.
+  const refusals = () => a.heard.filter(news => /^Cannot pair/.test(news.text)).length, before = refusals();
+  apply();
+  assert.equal(refusals(),before+1);
+  call.tell("Lost",{open:0,was:false,why:"failed"});
+  assert.match(a.heard.at(-1).text,/^Direct connection failed/);
+});
+
+test("without a public address the person hears it, and only where one is needed", () => {
+  for (const [slot,words] of [[2,1],[1,0]]) {
+    const d = device(), e = errand();
+    d.links.order({act:"link-offer",run:1,slot},e.answer);
+    d.direct.made[0].tell("Described",{sdp:"typ host"});
+    assert.equal(e.heard.filter(news => /^No public address/.test(news.text)).length,words);
+  }
+});
+
+test("a pasted code that fails after Disconnect says nothing, not to the next attempt either", () => {
+  const d = device(), a = errand(), b = errand(), text = JSON.stringify({workspace:"w",description:{type:"offer",sdp:"x"}});
+  const refuse = i => d.direct.made[i].tell("Lost",{open:0,was:false,why:"refused"});
   d.links.order({act:"link-apply",run:1,slot:1,text},a.answer);
   d.links.order({act:"link-end",run:1},errand().answer);
-  await rest(); await rest();
-  assert.deepEqual(a.heard,[]);
-  d.links.order({act:"link-apply",run:2,slot:1,text},a.answer);
-  d.links.order({act:"link-end",run:2},errand().answer);
-  d.links.order({act:"link-remember",run:3,slot:1},b.answer);
-  await rest(); await rest();
+  d.links.order({act:"link-remember",run:2,slot:1},b.answer);
+  refuse(0);
   assert.deepEqual([a.heard,b.heard],[[],[]]);
   const c = errand();
-  d.links.order({act:"link-apply",run:4,slot:1,text},c.answer);
-  await rest(); await rest();
-  assert.equal(c.heard[0].what,"link-said");
-  delete RTCPeerConnection.prototype.setRemoteDescription;
+  d.links.order({act:"link-apply",run:3,slot:1,text},c.answer);
+  refuse(1);
+  assert.match(c.heard[0].text,/^Cannot pair/);
+  for (const bad of ["x","{}",text.replace('"w"','"v"'),text.replace("offer","rollback"),text.replace('"x"','""'),text.replace("offer","answer")]) {
+    const e = errand();
+    d.links.order({act:"link-apply",run:"bad" + bad,slot:1,text:bad},e.answer);
+    assert.match(e.heard[0].text,/^Cannot pair/);
+    assert.equal(d.direct.made.length,2);
+  }
 });
 
 test("a remembered member whose key changed is forgotten and not called", () => {
@@ -282,14 +345,6 @@ test("a remembered member whose key changed is forgotten and not called", () => 
   assert.equal(other.met.length,0);
   assert.equal(other.kept(),null);
   assert.deepEqual(e.heard,[{what:"link-remembered",slot:0},{what:"link-failed",slot:2}]);
-});
-
-test("a device that sends too much is cut off", () => {
-  for (const bad of ["x".repeat(257),JSON.stringify({id:"i".repeat(36),reply:false,length:5242881,rev:1,hop:0}),JSON.stringify({id:"i".repeat(36),reply:false,length:9,rev:1,hop:3})]) {
-    const d = device(), {dc,other} = connect(d);
-    other.send(bad);
-    assert.equal(dc.readyState,"closed");
-  }
 });
 
 test("only a lock keeps the member to reconnect to", () => {

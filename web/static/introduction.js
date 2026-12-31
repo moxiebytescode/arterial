@@ -108,14 +108,15 @@ async function signalBox(secret, scope, side, signal, receive, failed, extra = {
 }
 
 // Brings two pages to a direct connection. web/introduction.blood decides what is said, when an address may leave and
-// when the introducer goes. `make(gathered)` makes the connection, `left()` is the time that remains, and `cover()`
+// when the introducer goes. `make(offer, hear)` answers an offer or makes one, and gives {accept(sdp), close()}. `hear` is for
+// `connect` in web/static/direct.js. `left()` is the time that remains, and `cover()`
 // gives the key for the descriptions, once people compared one. `known`: the secret belongs to two members, who have
 // nothing to compare. Otherwise `agree` counts only after `shown`. `note` gets the state in words, and `fail` the
 // reason if there is one to give. After `control` ends this stays for up to three seconds, to tell the other side.
 function introduce(secret, label, offers, control, {known = false, make, left, fail, note, met = () => {}, heard = () => {}, cover}) {
   const {signal} = control, line = new AbortController();
   const meeting = call("app_meeting_open",Number(!!offers),Number(known),utf8.encode(crypto.randomUUID()));
-  let pc, send, over = false, turn = 0;
+  let link, send, over = false, turn = 0;
   const rest = everySecond(() => step(0));
   function quit() {
     over = true;
@@ -143,30 +144,27 @@ function introduce(secret, label, offers, control, {known = false, make, left, f
     if (over || signal.aborted) return;
     if (act === "drop") {
       turn++;
-      return pc?.close();
+      return link?.close();
     }
     // The other side may start over while the browser works on this.
     const at = turn, gone = () => over || signal.aborted || at !== turn;
     if (act === "met") return met();
     if (act === "text") return heard(words);
     const seal = await cover?.();
-    const read = async kind => ({type:kind,sdp:seal ? await seal.open(kind,words) : words});
+    const read = async kind => seal ? seal.open(kind,words) : words;
     if (act === "accept") {
       const answer = await read("answer");
-      return gone() ? 0 : pc.setRemoteDescription(answer);
+      return gone() ? 0 : link.accept(answer);
     }
-    const offer = act === "answer" && await read("offer");
+    const offer = act === "answer" ? await read("offer") : "";
     if (gone()) return;
-    pc = make(({sdp}) => Promise.resolve(seal ? seal.seal(act,sdp) : sdp).then(own => { if (!gone()) step(4,own); }).catch(() => { if (!gone()) step(7); }));
-    const mine = pc;
-    mine.addEventListener("connectionstatechange",() => {
-      if (gone()) return;
-      if (mine.connectionState === "connected") step(5);
-      if (mine.connectionState === "failed") step(9);
+    const when = act => held => { if (!gone()) act(held); };
+    link = make(offer,{
+      Described: when(({sdp}) => { Promise.resolve(seal ? seal.seal(act,sdp) : sdp).then(when(own => step(4,own))).catch(when(() => step(7))); }),
+      Reached: when(() => step(5)),
+      Rejected: when(() => step(7)),
+      Lost: when(({why}) => { if (why !== "left") step(why === "failed" ? 9 : 7); }),
     });
-    if (offer) await mine.setRemoteDescription(offer);
-    else mine.ondatachannel({channel:mine.createDataChannel(label)});
-    await mine.setLocalDescription(offer ? await mine.createAnswer() : await mine.createOffer());
   }
   signal.addEventListener("abort",() => step(7),{once:true});
   signalBox(secret,"pair/"+label,offers ? 1 : 2,line.signal,words => { if (typeof words === "string") step(3,words); },() => step(6),{again:known})
