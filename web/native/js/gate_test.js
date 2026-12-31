@@ -30,6 +30,7 @@ function page({blood = () => [],kind = "arterial-friend",tor = false,covers = tr
     },
     everySecond(f) { g.beat = f; return () => log.push("clock stopped"); },
     introduce(_keys,_label,_offers,control,parts) { g.parts = parts; g.control = control; return {agree:() => log.push("agree"),shown:() => log.push("shown"),say() {},connected() {}}; },
+    directConnections:() => ({connect(_stun,_offer,hear) { g.link = hear; return {said:[],say(words) { this.said.push(words); }}; },end() { g.ended = true; }}),
     newTorLine:() => ({changed:new Set(),up:true,client:{pair:() => 3n,close:line => log.push(`line ${line} closed`),end:() => log.push("tor ended"),finishPair:() => true,send:() => true}}),
     snowflake() {},discardTor() {},takeTor() {},holdTor:() => log.push("held"),requestKey:() => new Promise(() => {}),
     openDatabase:async () => {},supportsPasskeys:async () => true,savedKeys:async () => new Uint8Array(1),rememberKey() {},
@@ -73,6 +74,23 @@ test("only the person's press agrees, after the words were shown", () => {
   assert.deepEqual(plain(a.said.slice(1)),[{Meeting:{note:"Connecting directly…",title:"",time:""}}]);
 });
 
+test("texts go over the direct connection once it is open, and its end is the end of the meeting", () => {
+  for (const [news,parted] of [[{why:"left",was:true},true],[{why:"failed",was:false},false],[{why:"failed",was:true},true]]) {
+    const g = page({blood:guest}), a = errand(), told = [];
+    g.nativeOrders.gate(LINK,a);
+    g.parts.make("offer",{Described: ({sdp}) => told.push(sdp),Lost: ({why}) => told.push(why)});
+    g.link.Described({sdp:"mine"});
+    g.link.Open();
+    g.link.Text({text:"challenge"});
+    assert.deepEqual(plain(a.said),[{Compare:{0:["a","b","c"]}}]);
+    // A way that is not there is for web/introduction.blood to tell, as long as nothing was open.
+    g.link.Lost(news);
+    assert.deepEqual(told,["mine",news.why]);
+    assert.equal(!!a.said[1]?.Parted,parted);
+    assert.equal(!!g.ended,parted);
+  }
+});
+
 test("words that nobody sees any more are not shown", () => {
   const g = page({blood:guest}), a = errand();
   g.nativeOrders.gate(LINK,a);
@@ -90,7 +108,7 @@ test("Forget, leaving the page and another link close everything that was open",
     g.nativeOrders.gate(LINK,errand());
     const {signal} = g.control;
     leave(g);
-    assert.ok(signal.aborted && g.log.includes("clock stopped"));
+    assert.ok(signal.aborted && g.ended && g.log.includes("clock stopped"));
   }
   const g = page({tor:true,blood:what => what === "open" ? ["StartTor"] : what === 13 ? ["End"] : []});
   g.nativeOrders.gate(LINK,errand());

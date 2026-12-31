@@ -29,6 +29,9 @@ fault "an address without its seal" "if (over() || !call(\"app_guest_cover\"" "i
 fault "the Tor client goes with the talk" "        tor.kept = true;" ""
 fault "a Tor client that nobody ends" "      tor.client.end();" ""
 fault "a guest who leaves without hanging up" "if (line) tor.client.close(line);" ""
+fault "a cancelled meeting stays connected" "signal.addEventListener(\"abort\",() => connections.end());" ""
+fault "a lost connection stays unsaid" "if (news.was || news.why !== \"failed\") lost();" ""
+fault "no way is told as a lost connection" "if (news.was || news.why !== \"failed\") lost();" "lost();"
 fault "a key prompt after the press" "asked = entry.key === \"No\" ? null : askKey(make," "asked = entry.key === \"No\" ? null : ((...all) => Promise.resolve().then(() => askKey(...all)))(make,"
 fault "a profile for whoever left" "        if (answer.over()) return;
         try {" "        try {"
