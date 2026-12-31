@@ -346,6 +346,10 @@ blood=.toolchain/blood-0.0.28/blood
   A second model follows a download from one person and from a private room, through its end, a switch of community and the loss of the
   room. Broken copies tell nothing, tell twice, take the community for the one on screen, or keep the row after the room is gone.
   Examples, not models, check hostile names, a repeated letter, a removed member and a row that is out of date.
+- **Encryption** in `pkg/webcrypto/webcrypto_tests.blood`. The model has two keys, answers that come late, twice or from nowhere,
+  text that does not open, and an update of the module in between. The real package follows it. Seven broken copies use a nonce
+  again, believe a wrong signature or take a refusal for data. `web/ciphers_tests.blood` has Arterial’s rounds and labels by
+  hand, and `web/ciphers_check.mjs` opens with the current page what the earlier code sealed, and the other way round.
 - **Browser notifications** in `web/outside_tests.blood`. The model covers the choice, the browser’s permission, the tab in
   front or behind, arrivals, reading, a click, a lock and an unlock. The page’s own part, such as closing one at a lock, is a stand-in here.
   Broken copies show one without the choice, one for each arrival or one while the tab is in front, leave one behind when
