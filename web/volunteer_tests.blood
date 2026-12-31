@@ -1,0 +1,71 @@
+/// The connection to a Snowflake volunteer with a stand-in for the browser. web/snow_tests.blood has the model of the attempts.
+namespace arterial.web
+
+/// Every order for the browser in turn. `last` is the number of the newest connection.
+pub struct RtcDesk { pub last: u64 = 0, pub orders: Vec<str> = [], pub waits: u64 = 0, pub refuses: bool = false }
+
+pub layer webrtc.Browser.Desk(desk: u64): webrtc.Browser {
+    fn open(pass: u64, stun: [u8]) -> u64 {
+        std.hot.with_box_mut<RtcDesk, u64>(desk, { mut d =>
+            if d.refuses { 0 } else {
+                d.last += 1
+                d.orders.push("open ${d.last} with $pass at ${std.text.from_utf8_lossy(stun).replace("\n", " ")}")
+                d.last
+            }
+        })
+    }
+    fn order(peer: u64, _channel: u32, what: webrtc.Order, data: [u8]) {
+        let words = if what is .Bytes { "${data.len}" } else { std.text.from_utf8_lossy(data) }
+        std.hot.with_box_mut<RtcDesk, ()>(desk, { mut d => d.orders.push("$peer ${"$what".replace("Order.", "")} $words".trim().clone()) })
+    }
+    fn waiting(_peer: u64, _channel: u32) -> u64 { std.hot.with_box<RtcDesk, u64>(desk, { d => d.waits }) }
+}
+
+pub fn rtc_told(desk: u64) -> Vec<str> {
+    std.hot.with_box_mut<RtcDesk, Vec<str>>(desk, { mut d => { let all = d.orders.clone(); d.orders = []; all } })
+}
+
+priv const GOOD: str = "{\"answer\":\"{\\\"type\\\":\\\"answer\\\",\\\"sdp\\\":\\\"theirs\\\"}\"}"
+
+test "one volunteer after another carries the bytes of Tor, and what the one before says is dropped" {
+    let desk = std.hot.box_new<RtcDesk>(RtcDesk {})
+    let network = TorNetwork { reach: .Private, broker: "", stun: ["stun:a", "stun:b"], bridge: "pin" }
+    provide { webrtc.Browser.Desk(desk) } {
+        let v = Volunteer.open(network, 7)
+        assert v.tick(1) == ("", "")
+        assert rtc_told(desk) == ["open 1 with 7 at stun:a stun:b", "1 Channel snowflake", "1 Describe"]
+        // An address in the home network is not enough to ask. A public one is, and the broker is asked once.
+        assert v.heard(1, 0, 1, Told.Home.line(), 2) == ("", "")
+        let (order, text) = v.heard(1, 0, 1, Told.Router.line(), 3)
+        assert order == "poll 1" && text.contains("198.51.100.7")
+        assert v.heard(1, 0, 2, Told.Router.line(), 4).0 == ""
+        assert v.broker(1, GOOD, 5, 0) == ("", "")
+        assert rtc_told(desk) == ["1 Answer theirs"]
+        assert v.send("early") && rtc_told(desk).is_empty()
+        assert v.heard(1, 1, 5, "", 6).0 == "open" && v.heard(1, 1, 7, "cells", 7).0 == "read"
+        assert v.send(Vec.filled<u8>(20_000, 0))
+        assert rtc_told(desk) == ["1 Bytes 16384", "1 Bytes 3616"]
+        // A connection that the browser calls disconnected is lost for Tor.
+        assert v.heard(1, 0, 3, "disconnected", 8).0 == "close" && rtc_told(desk) == ["1 Close"]
+        assert !v.is_open() && v.tick(9).0 == ""
+        assert v.tick(20_000).0 == "" && rtc_told(desk)[0] == "open 2 with 7 at stun:a stun:b"
+        for (channel, what) in [(1u32, 5u32), (1, 7), (1, 8), (0, 9), (0, 2)] { assert v.heard(1, channel, what, "old", 20_001).0 == "" }
+        assert rtc_told(desk).is_empty()
+        // No public address in time: the broker gets what is known.
+        assert v.heard(2, 0, 1, "v=0", 20_002).0 == ""
+        assert v.tick(25_000).0 == "poll 2"
+        assert v.broker(1, GOOD, 25_001, 0).0 == "" && v.broker(2, GOOD, 25_002, 0).0 == ""
+        assert v.heard(2, 1, 5, "", 25_003).0 == "reopen"
+        // What cannot be sent is lost to the stream, so the volunteer is no longer of use.
+        std.hot.with_box_mut<RtcDesk, ()>(desk, { mut d => d.waits = webrtc.MOST_WAITING + 1 })
+        assert !v.send("more") && v.choked(25_004).0 == "close"
+    }
+}
+
+test "a page that gives no WebRTC counts as a volunteer that cannot be reached" {
+    let desk = std.hot.box_new<RtcDesk>(RtcDesk { refuses: true })
+    provide { webrtc.Browser.Desk(desk) } {
+        let v = Volunteer.open(TorNetwork { reach: .Private, broker: "", stun: ["stun:a"], bridge: "pin" }, 7)
+        assert v.tick(1).0 == "close" && rtc_told(desk).is_empty()
+    }
+}

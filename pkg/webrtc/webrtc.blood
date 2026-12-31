@@ -1,0 +1,199 @@
+/// A peer connection of the browser with one data channel. The page keeps the browser's object under a number. Orders
+/// go out through `Browser`, and what happened comes back later through `Peer.hear`. pkg/webrtc/webrtc.js is the other half.
+namespace webrtc
+
+/// What the page can be told to do. The numbers in page.blood are those of `orders` in webrtc.js.
+@derive(Copy, Eq, Show)
+pub enum Order {
+    /// Make a data channel with this label. The first channel of a connection is 1.
+    Channel
+    /// Make our own description: an offer, or the answer to an offer that was set before.
+    Describe
+    /// Take the other side's offer, or its answer.
+    Offer
+    Answer
+    /// Send one message.
+    Text
+    Bytes
+    /// Close one channel, or the whole connection.
+    Shut
+    Close
+}
+
+/// The browser, as this package sees it. Tests put a stand-in here. The page does an order at once, and never calls back
+/// before the order is over.
+pub service Browser {
+    /// Makes a connection and gives its number, which is never used again. `pass` comes from `lend` in webrtc.js, and
+    /// `stun` has one server in each line. 0 if the page gives no WebRTC for this pass, or the browser refused.
+    fn open(pass: u64, stun: [u8]) -> u64
+    fn order(peer: u64, channel: u32, what: Order, data: [u8])
+    /// How many bytes were given to the browser and have not left yet.
+    fn waiting(peer: u64, channel: u32) -> u64
+}
+
+/// A longer text or longer bytes leave as several messages of at most this size.
+pub const PIECE: u64 = 16_384
+/// Nothing more is taken while more than this waits to leave.
+pub const MOST_WAITING: u64 = 8_388_608
+/// A longer message from the other side ends the connection.
+pub const MOST_MESSAGE: u64 = 262_144
+
+@derive(Copy, Eq, Show, bind.Pack)
+priv enum Stage { Making, Open, Over }
+
+/// One connection. It holds no browser object, so an app can save it with `bind.Pack` and go on with it in a new copy of
+/// its Wasm module, as long as the page stays.
+@derive(bind.Pack)
+pub struct Peer {
+    priv id: u64
+    priv label: str
+    /// Our channel, or 0 while the other side has not made it.
+    priv channel: u32
+    priv described: bool = false
+    priv stage: Stage = .Making
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    /// Of no concern: late, repeated, or about another connection or channel.
+    Nothing
+    /// Our description so far: first perhaps without an address, and again with each that the browser finds. An app can
+    /// send it early.
+    Address(str)
+    /// Our whole description. The browser knows no more addresses.
+    Described(str)
+    /// The two devices reach each other. The channel opens next.
+    Connected
+    /// The devices lost each other. They may find each other again by themselves.
+    Unsteady
+    /// The channel carries now. Told once.
+    Open
+    Text(str)
+    Bytes(Vec<u8>)
+    /// The browser took the other side's answer, or could make nothing of it. Another one can be given.
+    Accepted
+    Rejected
+    /// It is over, for whatever reason but our own `close`. Told once, and nothing follows.
+    Closed(End)
+}
+
+@derive(Copy, Eq, Show)
+pub enum End {
+    /// The other side closed the channel.
+    Left
+    /// There is no way between the two devices, or none any more.
+    Failed
+    /// The browser refused an order, such as an offer that is none, or more than it can send.
+    Refused
+    /// A message was longer than `MOST_MESSAGE`.
+    TooLong
+}
+
+@derive(Copy, Eq, Show)
+pub enum Refused {
+    NotOpen
+    /// More than `MOST_WAITING` waits to leave. Nothing of this was sent.
+    Full
+}
+
+priv fn begin(pass: u64, stun: [str], label: str) -> Option<Peer> needs { Browser } {
+    let id = Browser.open(pass, std.text.join(std.slice.to_vec(stun), "\n"))
+    if id == 0 { .None } else { .Some(Peer { id, label: label.clone(), channel: 0 }) }
+}
+
+/// Starts a connection. Give the description from `Address` or `Described` to the other side, and its answer to `accept`.
+/// `stun` names the servers that may learn this device's address, and can be empty. `.None`: this page gives no WebRTC.
+pub fn Peer.call(pass: u64, stun: [str], label: str) -> Option<Peer> needs { Browser } {
+    let p = begin(pass, stun, label)?
+    p.channel = 1
+    Browser.order(p.id, 0, .Channel, label)
+    Browser.order(p.id, 0, .Describe, "")
+    .Some(p)
+}
+
+/// Answers an offer. Our description is the answer.
+pub fn Peer.answer(pass: u64, stun: [str], label: str, offer: str) -> Option<Peer> needs { Browser } {
+    let p = begin(pass, stun, label)?
+    Browser.order(p.id, 0, .Offer, offer)
+    Browser.order(p.id, 0, .Describe, "")
+    .Some(p)
+}
+
+/// The other side's answer to our offer.
+pub fn Peer.accept(p: Peer, answer: str) needs { Browser } {
+    if p.stage != .Over { Browser.order(p.id, 0, .Answer, answer) }
+}
+
+/// The number of `Order.Answer`, as webrtc.js tells which order was refused.
+priv const ANSWER: str = "4"
+
+/// Everything that webrtc.js reports goes here. That file lists the numbers.
+pub fn Peer.hear(mut p: Peer, id: u64, channel: u32, what: u32, data: [u8]) -> Event needs { Browser } {
+    if id != p.id || p.stage is .Over { return .Nothing }
+    match what {
+        1 if !p.described => .Address(std.text.from_utf8_lossy(data))
+        2 if !p.described => { p.described = true; .Described(std.text.from_utf8_lossy(data)) }
+        3 => match std.text.from_utf8_lossy(data) {
+            "connected" => .Connected
+            "disconnected" => .Unsteady
+            "failed" | "closed" => p.end(.Failed)
+            _ => .Nothing
+        }
+        // Only the side that answers waits for a channel, and for one alone.
+        4 => {
+            if p.channel == 0 && std.text.from_utf8_lossy(data) == p.label { p.channel = channel } else { Browser.order(id, channel, .Shut, "") }
+            .Nothing
+        }
+        // Chrome can report one channel open twice.
+        5 if channel == p.channel && p.stage is .Making => { p.stage = .Open; .Open }
+        6 | 7 if channel == p.channel && p.stage is .Open => {
+            if data.len > MOST_MESSAGE { p.end(.TooLong) } else if what == 6 { .Text(std.text.from_utf8_lossy(data)) } else { .Bytes(std.slice.to_vec(data)) }
+        }
+        8 if channel == p.channel => p.end(.Left)
+        9 if std.text.from_utf8_lossy(data) == ANSWER => .Rejected
+        9 => p.end(.Refused)
+        10 => .Accepted
+        _ => .Nothing
+    }
+}
+
+priv fn Peer.end(mut p: Peer, why: End) -> Event needs { Browser } { p.close(); .Closed(why) }
+
+pub fn Peer.is_open(p: Peer) -> bool { p.stage is .Open }
+
+pub fn Peer.waiting(p: Peer) -> u64 needs { Browser } { if p.stage is .Open { Browser.waiting(p.id, p.channel) } else { 0 } }
+
+pub fn Peer.text(p: Peer, text: str) needs { Browser } fails { Refused } {
+    p.ready()?
+    let at = 0u64
+    loop {
+        let end = std.num.min(at + PIECE, text.len())
+        while !text.is_char_boundary(end) { end -= 1 }
+        Browser.order(p.id, p.channel, .Text, text[at..end])
+        at = end
+        if at == text.len() { return }
+    }
+}
+
+pub fn Peer.bytes(p: Peer, bytes: [u8]) needs { Browser } fails { Refused } {
+    p.ready()?
+    let at = 0u64
+    loop {
+        let end = std.num.min(at + PIECE, bytes.len)
+        Browser.order(p.id, p.channel, .Bytes, bytes[at..end])
+        at = end
+        if at == bytes.len { return }
+    }
+}
+
+priv fn Peer.ready(p: Peer) needs { Browser } fails { Refused } {
+    if p.stage != .Open { fail Refused.NotOpen }
+    if Browser.waiting(p.id, p.channel) > MOST_WAITING { fail Refused.Full }
+}
+
+/// Closes the connection. Nothing is told afterwards.
+pub fn Peer.close(mut p: Peer) needs { Browser } {
+    if p.stage is .Over { return }
+    p.stage = .Over
+    Browser.order(p.id, 0, .Close, "")
+}

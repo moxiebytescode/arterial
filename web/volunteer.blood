@@ -1,0 +1,79 @@
+/// The connection of the Tor client to a Snowflake volunteer: the attempts of web/snow.blood, on the `webrtc` package.
+/// In a Tor profile nothing else has a pass for WebRTC.
+namespace arterial.web
+
+@derive(bind.Pack)
+pub struct Volunteer {
+    priv snow: Snow
+    priv network: TorNetwork
+    priv pass: u64
+    priv peer: Option<webrtc.Peer> = .None
+    /// The description of this browser as far as it is known.
+    priv offer: str = ""
+}
+
+pub fn Volunteer.open(move network: TorNetwork, pass: u64) -> Volunteer { Volunteer { snow: Snow.open(), network, pass } }
+
+// The next five say what happened, and return an order for the page with its text: `poll N` asks the broker with this
+// request, and the answer has the number N. `open`, `reopen`, `read`, `close` and `end` are for the Tor client.
+
+/// Time passed.
+pub fn Volunteer.tick(mut v: Volunteer, now: u64) -> (str, str) needs { webrtc.Browser } { v.act(0, 0, now, "", 0) }
+
+/// What the broker answered to request `id`.
+pub fn Volunteer.broker(mut v: Volunteer, id: u32, answer: [u8], now: u64, entropy: u32) -> (str, str) needs { webrtc.Browser } {
+    v.act(2, id, now, answer, entropy)
+}
+
+/// Attempt `id` failed for a reason of the page.
+pub fn Volunteer.failed(mut v: Volunteer, id: u32, now: u64) -> (str, str) needs { webrtc.Browser } { v.act(4, id, now, "", 0) }
+
+/// `send` gave false.
+pub fn Volunteer.choked(mut v: Volunteer, now: u64) -> (str, str) needs { webrtc.Browser } { v.act(4, v.snow.generation, now, "", 0) }
+
+/// What pkg/webrtc/webrtc.js reported.
+pub fn Volunteer.heard(mut v: Volunteer, id: u64, channel: u32, what: u32, data: [u8], now: u64) -> (str, str) needs { webrtc.Browser } {
+    let .Some(peer) = v.peer.take() else { return ("", "") }
+    let event = peer.hear(id, channel, what, data)
+    v.peer = .Some(move peer)
+    let try_now = v.snow.generation
+    match event {
+        .Address(sdp) => { v.offer = sdp.clone(); v.act(8, try_now, now, sdp, 0) }
+        .Described(sdp) => { v.offer = sdp.clone(); v.act(1, try_now, now, sdp, 0) }
+        .Open => v.act(3, try_now, now, "", 0)
+        .Bytes(_) => v.act(5, try_now, now, "", 0)
+        // Tor would wait in vain for a volunteer that may come back.
+        .Unsteady | .Closed(_) | .Rejected => v.act(4, try_now, now, "", 0)
+        .Nothing | .Connected | .Accepted | .Text(_) => ("", "")
+    }
+}
+
+/// Cells for the volunteer. Before the channel is open they are dropped, as Tor sends nothing then. False if too much
+/// waits: some of the stream would be missing, so this volunteer has failed.
+pub fn Volunteer.send(v: Volunteer, cells: [u8]) -> bool needs { webrtc.Browser } {
+    let .Some(peer) = v.peer else { return true }
+    match try peer.bytes(cells) { .Err(.Full) => false, _ => true }
+}
+
+pub fn Volunteer.is_open(v: Volunteer) -> bool { if v.peer is .Some(peer) { peer.is_open() } else { false } }
+
+/// How soon after `close` to try again, or 0 for the usual tick.
+pub fn Volunteer.retry_ms(v: Volunteer, now: u64) -> u32 { v.snow.early_retry_ms(now) }
+
+priv fn Volunteer.act(mut v: Volunteer, event: u32, id: u32, now: u64, data: [u8], entropy: u32) -> (str, str) needs { webrtc.Browser } {
+    let (order, text) = v.snow.hear(event, id, now, data, v.network, entropy)
+    let own = v.snow.generation
+    if order.starts_with("dial") {
+        v.offer = ""
+        v.peer = webrtc.Peer.call(v.pass, text.split(" "), "snowflake")
+        return if v.peer.is_none() { v.act(4, own, now, "", 0) } else { ("", "") }
+    }
+    // The browser may wait long for a STUN server, so the offer has what is known by now.
+    if order.starts_with("offer") { let sdp = v.offer.clone(); return v.act(1, own, now, sdp, 0) }
+    if order == "poll" { return ("poll $own", text) }
+    let .Some(peer) = v.peer.take() else { return (order, text) }
+    if order == "answer" { peer.accept(text) }
+    if order == "close" || order == "end" { peer.close() }
+    v.peer = .Some(move peer)
+    if order == "answer" { ("", "") } else { (order, text) }
+}
