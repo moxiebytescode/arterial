@@ -149,7 +149,7 @@ function githubRelease(bytes) {
     const bytes = direct ?? await request(releasesMirror + latest.id + "/" + name,file.size,false);
     if (bytes.length !== file.size) throw Error("Incomplete release asset");
     if (file.digest != null) {
-      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256",bytes));
+      const digest = await sha256(bytes);
       const hex = Array.from(digest,b => b.toString(16).padStart(2,"0")).join("");
       if (file.digest !== "sha256:" + hex) throw Error("Wrong release asset");
     }
@@ -161,8 +161,7 @@ function githubRelease(bytes) {
 async function signedText(bytes,publicKey = releaseSite.key) {
   const end = bytes.indexOf(10), body = bytes.subarray(end + 1), first = text.decode(bytes.subarray(0,Math.max(end,0)));
   if (!first.startsWith("signature ")) return null;
-  const key = await crypto.subtle.importKey("spki",Uint8Array.fromBase64(publicKey),"Ed25519",false,["verify"]);
-  return await crypto.subtle.verify("Ed25519",key,Uint8Array.fromBase64(first.slice(10)),body) ? body : null;
+  return await crypt("signed",{data:body,salt:Uint8Array.fromBase64(publicKey),about:Uint8Array.fromBase64(first.slice(10))}) ? body : null;
 }
 
 // Each list pins one reader. A failed discovery must never apply an earlier desktop offer.

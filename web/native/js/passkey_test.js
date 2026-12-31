@@ -14,7 +14,7 @@ function page(obeys = false) {
     if (obeys) signal?.addEventListener("abort",() => no(new DOMException("","AbortError")));
   });
   const g = vm.createContext({
-    utf8:new TextEncoder(),location:{origin:"https://garden.example"},random:size => new Uint8Array(size),crypto,DOMException,Uint8Array,
+    utf8:new TextEncoder(),location:{origin:"https://garden.example"},random:size => new Uint8Array(size),ciphers:{adopt:async () => 1n},DOMException,Uint8Array,
     navigator:{credentials:{create:wait("create"),get:wait("get")}},
     setTimeout(run,ms,...args) { timers.set(++n,{ms,run:() => run(...args)}); return n; },clearTimeout: id => timers.delete(id),
     call(name,...args) { if (name === "app_key_problem") problems.push(new TextDecoder().decode(args[0])); return name === "app_passkey_ready"; },

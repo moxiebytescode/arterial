@@ -57,8 +57,7 @@ async function askKey(create, backup = false, exclude = [], {signal, tell} = {})
     const secret = new Uint8Array(credential.getClientExtensionResults().prf?.results?.first ?? 0);
     try {
       if (!call("app_passkey_ready",new Uint8Array(auth)[32] ?? 0,secret.length,credential.rawId.byteLength)) throw refuse("");
-      const material = await crypto.subtle.importKey("raw",secret,"HKDF",false,["deriveKey"]);
-      return {id:new Uint8Array(credential.rawId),material};
+      return {id:new Uint8Array(credential.rawId),material:await ciphers.adopt(secret)};
     } finally { secret.fill(0); }
   } catch (error) {
     throw error instanceof DOMException ? refuse(error.name) : error;

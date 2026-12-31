@@ -77,7 +77,12 @@ test("an error that quotes a pasted invite is not shown", async () => {
 
 test("a wrapped key opens with the private key and its label alone, and a short key ends the meeting", async () => {
   let session;
-  const act = dialogOrders({transport(...all) { session = all; }});
+  // As `sealFor` with the package, whose own tests have the size and the label.
+  const act = dialogOrders({transport(...all) { session = all; },async sealFor(spki,data,label) {
+    const key = await crypto.subtle.importKey("spki",spki,{name:"RSA-OAEP",hash:"SHA-256"},false,["encrypt"]);
+    if (key.algorithm.modulusLength !== 3072) throw Error();
+    return new Uint8Array(await crypto.subtle.encrypt({name:"RSA-OAEP",label:new TextEncoder().encode(label)},key,data));
+  }});
   const [secret,pub] = await spki(3072), [,short] = await spki(2048);
   const raw = crypto.getRandomValues(new Uint8Array(32)), m = errand();
   act({act:"meet",run:7,name:"friend",tag:"tor",slot:900000,text:[raw,raw,raw].map(x => x.toBase64()).join(".")},m.answer);
