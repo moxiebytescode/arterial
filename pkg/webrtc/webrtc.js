@@ -37,7 +37,8 @@ function webrtc(memory) {
     peer.described = what => peer.tell(0,what,pc.localDescription?.sdp);
     pc.onicecandidate = ({candidate}) => { if (candidate) peer.described(1); };
     pc.onicegatheringstatechange = () => { if (pc.iceGatheringState === "complete") peer.described(2); };
-    pc.onconnectionstatechange = () => peer.tell(0,3,pc.connectionState);
+    // A listener, because Firefox gives a handler property no event that a script made, and browser checks make this one.
+    pc.addEventListener("connectionstatechange",() => peer.tell(0,3,pc.connectionState));
     pc.ondatachannel = ({channel}) => peer.tell(peer.watch(channel),4,channel.label);
     peers.set(id,peer);
     return id;
