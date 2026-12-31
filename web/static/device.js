@@ -193,7 +193,18 @@ async function pairTransport(session,tor,seed,remote,factor,desktop,open,receive
 const rsaLink = {name:"RSA-OAEP",hash:"SHA-256"};
 async function requestKey() {
   const [secret,shown] = await crypt("pair");
-  return [secret,await withKey(shown,key => crypt("export",{key}))];
+  try { return [secret,await withKey(shown,key => crypt("export",{key}))]; }
+  catch (error) {
+    forgetKey(secret);
+    throw error;
+  }
+}
+// For one pairing. The private key is forgotten when `signal` ends, or at once if it has. Nothing is opened after that.
+async function pairingRequest(signal) {
+  const made = await requestKey(), end = () => forgetKey(made[0]);
+  if (signal.aborted) end();
+  else signal.addEventListener("abort",end,{once:true});
+  return made;
 }
 const unwrapKey = (key, data, about) => crypt("unwrap",{key,data,about});
 // Fails unless `spki` is a key of the size that requestKey makes.
@@ -352,7 +363,7 @@ async function pairChannel(session,desktop,tor,seed,remote,factor) {
   }
   let pub,code;
   return pairTransport(session,tor,seed,remote,factor,desktop,open,receive,async () => {
-    [privateKey,pub] = await requestKey();
+    [privateKey,pub] = await pairingRequest(control.signal);
     code = await digits(pub);
   });
 }

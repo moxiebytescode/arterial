@@ -15,19 +15,24 @@ const from = (source, first, last) => {
 };
 const parts = [
   from(host,"function lend(","\n// A browser can end a script"),from(host,"async function storageKey(","\nfunction commit()"),
-  from(host,"async function openExport(","\n// Capture both"),from(device,"async function pairTransport(","\nconst rsaLink"),from(device,"async function requestKey(","async function digits("),
+  from(host,"async function openExport(","\n// Capture both"),from(device,"async function pairTransport(","\nfunction drawPairQR("),
+  read("static/friend.js").match(/async function friendChannel\([^]*?\n}/)[0],
   read("static/updates.js").match(/async function signedText\([^]*?\n}/)[0],
   from(read("static/introduction.js"),"async function signalBox(","\n// Brings two pages"),
 ];
 // `wires` is the introducer between two pages.
 async function page(change = source => source) {
-  const names = ["storageKey","importProfileKey","wrapKey","wrapContext","profileKey","readSnapshot","sealSnapshot","openExport","requestKey","unwrapKey","sealFor","signedText","signalBox","crypt","ciphers","withKey","forgetKey","startCiphers","openStore","closeStore","changeKeys","save","pairTransport"];
+  const names = ["storageKey","importProfileKey","wrapKey","wrapContext","profileKey","readSnapshot","sealSnapshot","openExport","requestKey","unwrapKey","sealFor","signedText","signalBox","crypt","ciphers","withKey","forgetKey","startCiphers","openStore","closeStore","changeKeys","save","pairTransport","pairChannel","friendChannel"];
   const made = Function(`
     const utf8 = new TextEncoder(), text = new TextDecoder(), empty = new Uint8Array(), env = {}, saved = new Map(), disk = new Map(), taken = [], randoms = [], shelf = {};
     // Blood and the browser's storage, as far as a profile needs them. shelf.write takes the place of the next transaction.
     const random = n => { const made = crypto.getRandomValues(new Uint8Array(n)); randoms.push(made); return made; };
-    const navigator = {locks:{}}, stop = () => {}, cutShort = () => false, openDatabase = async () => {}, refusal = () => Error("refused");
-    const call = (name,creating,found,verified) => creating ? !found : !!(found && verified);
+    const navigator = {locks:{}}, stop = () => { shelf.stopped = true; }, cutShort = () => false, openDatabase = async () => {}, refusal = () => Error("refused");
+    const call = (name,creating,found,verified) => name !== "app_may_open" || (creating ? !found : !!(found && verified));
+    // What the screens of a pairing need. Blood takes everything there.
+    const elements = {}, $ = id => elements[id] ??= {focus() {}}, decoded = () => '{"onion":false}', torNetwork = "", linkLimit = 1024 * 1024, keys = {};
+    const clearDevice = () => {}, inspectInvite = () => {};
+    let phonePair, deviceTicket;
     async function transaction(id, record) {
       if (record === undefined) return disk.get(id);
       const write = shelf.write;
@@ -37,7 +42,7 @@ async function page(change = source => source) {
       disk.set(id,value);
     }
     let vault, durable = Promise.resolve();
-    const directPair = () => { shelf.paired = true; };
+    const directPair = (_session,_secret,_desktop,open,receive) => { shelf.paired = {open,receive}; };
     const stopped = false, front = null, torLine = null, wires = {}, introduction = () => ({by:"test"});
     const rendezvous = {test:async (derive,side,_signal,hear) => {
       wires.bits = (await derive("onion host")).toHex();
@@ -45,12 +50,14 @@ async function page(change = source => source) {
       return data => { wires.last = data; };
     }};
     ${change(read("../pkg/webcrypto/webcrypto.js").replace(/^if \(typeof module.*$/m,""),"package").replace("const held = new Map()","const held = shelf.held = new Map()")}
-    ${read("static/ciphers.js")}
+    ${change(read("static/ciphers.js"),"ciphers")}
     { const take = ciphers.take; ciphers.take = number => { const bytes = take(number); taken.push(bytes); return bytes; }; }
     ${change(parts.join("\n"),"page")}
-    return {${names.join()},saved,wires,env,disk,taken,randoms,shelf,vault:() => vault,settled:() => durable,wasm:() => cipherWasm};`)();
+    return {${names.join()},saved,wires,env,disk,taken,randoms,shelf,vault:() => vault,settled:() => durable,wasm:() => cipherWasm,
+      // The module breaks on the next answer. Promise of when it came.
+      breaks:() => new Promise(done => { cipherWasm = {...cipherWasm,app_cipher_heard() { done(); throw Error("trapped"); }}; })};`)();
   await made.startCiphers(module);
-  return made;
+  return Object.assign(made,{again:() => page(change)});
 }
 
 // The code from before, word for word but for `utf8`, `text` and `random`.
@@ -102,12 +109,14 @@ const old = (() => {
     material:raw => crypto.subtle.importKey("raw",raw,"HKDF",false,["deriveKey"])};
 })();
 const {utf8,random} = old, plain = utf8.encode('[["a","YQ=="]]'), entries = [["a","YQ=="]], join = (a, b) => Uint8Array.of(...a,...new Uint8Array(b));
+// Turns a refusal to open something into the finding that it is. Any other error is none.
+const opens = (work, why) => work.catch(error => { if (error.name === "OperationError" || error.name === "DataError") assert.fail(why + " does not open: " + error.name); throw error; });
 const refuses = (work, name) => assert.rejects(work,error => error.name === name);
 
 async function profiles(p) {
   const id = "peer-v3/x", salt = random(16), [mine,theirs] = await Promise.all([p,old].map(x => x.storageKey("pass word",salt)));
   assert.equal(typeof mine,"bigint");
-  assert.deepEqual(await p.readSnapshot(id,await old.sealSnapshot(id,theirs,plain),mine),entries);
+  assert.deepEqual(await opens(p.readSnapshot(id,await old.sealSnapshot(id,theirs,plain),mine),"an earlier profile"),entries);
   const saved = await p.sealSnapshot(id,mine,plain);
   assert.deepEqual(await old.readSnapshot(id,saved,theirs),entries);
   assert.equal(saved.iv.length,12);
@@ -149,6 +158,9 @@ async function keepers(p) {
   const live = () => [...p.shelf.held.keys()].sort(), key = async (id = used, from = secret) => ({id,material:await p.ciphers.adopt(from.slice())});
   // An AES key as bytes, or a new one that the page drew.
   const raw = () => [...p.taken,...p.randoms].filter(bytes => bytes.length === 32);
+  // Every list of earlier keys that was put into the profile.
+  const lists = [], put = p.saved.set;
+  p.saved.set = (name, value) => { if (name === "export-keys") lists.push(value); return put.call(p.saved,name,value); };
   const cleared = why => { assert(raw().length,why); assert(raw().every(bytes => bytes.every(x => !x)),"raw bytes of a key stay after " + why); p.taken.length = p.randoms.length = 0; };
   const none = why => assert.deepEqual(live(),[],"a key stays after " + why);
   const close = async () => { p.closeStore(); p.closeStore(); await p.settled(); await new Promise(done => setTimeout(done)); };
@@ -165,7 +177,7 @@ async function keepers(p) {
   p.save();
   // The save is still on its way and needs the key.
   p.closeStore();
-  await p.settled();
+  await opens(p.settled(),"the profile of a save on its way");
   assert(p.disk.has(id),"a save lost its key");
   await close();
   none("a profile that was closed");
@@ -188,6 +200,8 @@ async function keepers(p) {
     await quiet(() => assert.rejects(work(),/nothing changed/));
     cleared(why);
     assert.deepEqual(live(),[...before,extra.material].sort(),"a key stays or went after " + why);
+    assert(lists.length || !why.endsWith("not saved"),"no list of earlier keys");
+    for (const list of lists.splice(0)) assert(list.every(x => !x),"the old key stays beside the profile after " + why);
     assert.equal(p.disk.get(id),first);
     assert.equal(p.saved.has("export-keys") && p.saved.get("export-keys").length,0);
   };
@@ -211,16 +225,100 @@ async function keepers(p) {
   await close();
   none("the end");
 }
+const turn = () => new Promise(done => setTimeout(done));
+const until = async (done, why) => { for (let i=0; i<400 && !done(); i++) await new Promise(next => setTimeout(next,5)); assert(done(),why); };
+// `save` as the page has it, for three saves that were ordered at once. web/storage_tests.blood has the model: a save that
+// does not follow a saved one is not written, and the page stops.
+async function saves(first) {
+  for (let ways=0; ways<8; ways++) {
+    const p = await first.again(), id = "peer-v3/x", good = n => !(ways >> n & 1);
+    await p.openStore(id,"pass word",true);
+    for (const n of [0,1,2]) {
+      p.saved.set("a",Uint8Array.of(n));
+      p.shelf.write = async () => { if (!good(n)) throw Error("full"); };
+      p.save();
+    }
+    const ended = await p.settled().then(() => true,() => false);
+    await turn();
+    const whole = [0,1,2].findIndex(n => !good(n)), last = whole < 0 ? 2 : whole - 1, record = p.disk.get(id);
+    const found = record ? (await p.readSnapshot(id,record,p.vault().key))[0][1] : null;
+    assert.equal(found,last < 0 ? null : Buffer.of(last).toString("base64"),"the last save on the disk");
+    assert.deepEqual([ended,!!p.shelf.stopped],[ways === 0,ways !== 0],"what the page believes");
+  }
+}
+// A module that breaks on an answer ends the save that waits for it, and the page stops.
+async function trapped(first) {
+  const p = await first.again();
+  await p.openStore("peer-v3/x","pass word",true);
+  const broke = p.breaks();
+  let ended = "waiting";
+  p.save();
+  p.settled().then(() => { ended = "saved"; },() => { ended = "failed"; });
+  await broke;
+  await turn();
+  assert.deepEqual([ended,!!p.shelf.stopped,p.disk.size],["failed",true,0],"a save whose answer broke the module");
+}
+// The private key of a phone and of a guest opens everything that is sealed for it, and is gone after the pairing.
+async function pairings(p) {
+  const rsa = {name:"RSA-OAEP",hash:"SHA-256"}, b64 = bytes => new Uint8Array(bytes).toBase64(), live = () => p.shelf.held.size;
+  const begin = async how => {
+    const control = new AbortController(), said = [], failed = [], compared = [];
+    const session = {control,active:() => !control.signal.aborted,note() {},shown() {},direct() {},fail:why => failed.push(why)};
+    const work = how === "device" ? p.pairChannel(session,null,false,null,null,random(32))
+      : p.friendChannel(session,"#friend=s",null,null,random(32),"Ada",() => compared.push(1),() => {},() => {});
+    return {control,said,failed,compared,session,work};
+  };
+  const wrap = async (pub, raw, label) => b64(await crypto.subtle.encrypt({...rsa,...label && {label:utf8.encode(label)}},await crypto.subtle.importKey("spki",Uint8Array.fromBase64(pub),rsa,false,["encrypt"]),raw));
+
+  for (const how of ["device","friend"]) {
+    const before = live(), g = await begin(how);
+    await g.work;
+    p.shelf.paired.open(line => g.said.push(line));
+    const hears = line => p.shelf.paired.receive(line + "\n");
+    if (how === "device") {
+      const pub = g.said[0].trim(), raw = random(32), iv = random(12);
+      hears(await wrap(pub,random(32)));
+      await opens(g.session.cover,"the cover");
+      const aes = await crypto.subtle.importKey("raw",raw,"AES-GCM",false,["encrypt"]);
+      hears([await wrap(pub,raw),b64(iv),b64(await crypto.subtle.encrypt({name:"AES-GCM",iv},aes,random(40)))].join("."));
+      await until(() => g.said.length > 1 || g.failed.length,"nothing came of the profile");
+      assert.deepEqual([g.said[1],g.failed],["received\n",[]],"the profile arrives");
+    } else {
+      const [name,pub] = JSON.parse(g.said[0]);
+      hears(JSON.stringify(await wrap(pub,random(32),JSON.stringify(["friend-v1","#friend=s",name,pub]))));
+      await until(() => g.compared.length || g.failed.length,"nothing came of the words");
+      assert.deepEqual([g.compared,g.failed],[[1],[]],"the words are compared");
+    }
+    g.control.abort();
+    assert.equal(live(),before,"a private key after the pairing: " + how);
+
+    const late = await begin(how);
+    await patched("generateKey",() => { late.control.abort(); },() => late.work);
+    assert.equal(live(),before,"a private key that came after Cancel: " + how);
+
+    const half = await begin(how);
+    await patched("exportKey",() => Promise.reject(new DOMException("","OperationError")),() => assert.rejects(half.work));
+    half.control.abort();
+    assert.equal(live(),before,"a private key without its public one: " + how);
+  }
+}
+async function introductionFails(p) {
+  const before = p.shelf.held.size, end = new AbortController();
+  await patched("deriveKey",() => Promise.reject(new DOMException("","OperationError")),
+    () => refuses(p.signalBox(random(32),"pair/x",1,end.signal,() => {},() => {}),"DataError"));
+  end.abort();
+  assert.equal(p.shelf.held.size,before,"the secret of an introduction that failed");
+}
 // Somebody who starts to pair reads at once that this browser cannot, and nobody is asked for anything.
 async function lacking(p) {
   for (const name of ["RSA-OAEP","HKDF"]) {
     const said = [], session = {control:new AbortController(),active:() => true,note() {},fail:why => said.push(why)};
     p.shelf.paired = false;
     await lacksOne(name,() => p.pairTransport(session,false,null,null,random(32),true,() => {},() => {},async () => {}));
-    assert.deepEqual([p.shelf.paired,said.length],[false,1],name);
+    assert.deepEqual([!!p.shelf.paired,said.length],[false,1],name);
     assert.match(said[0],/^This browser lacks a required/);
     await p.pairTransport(session,false,null,null,random(32),true,() => {},() => {},async () => {});
-    assert.deepEqual([p.shelf.paired,said.length],[true,1],name);
+    assert.deepEqual([!!p.shelf.paired,said.length],[true,1],name);
   }
 }
 async function introductions(p) {
@@ -238,7 +336,7 @@ async function introductions(p) {
   for (let i=0;i<200 && heard.length<2;i++) await new Promise(done => setTimeout(done,5));
   assert.deepEqual(heard,["hello","again"]);
   await send({a:1});
-  const {last} = p.wires, open = await crypto.subtle.decrypt({name:"AES-GCM",iv:last.slice(0,12),additionalData:utf8.encode(theirs.topic + 1)},theirs.key,last.slice(12));
+  const {last} = p.wires, open = await opens(crypto.subtle.decrypt({name:"AES-GCM",iv:last.slice(0,12),additionalData:utf8.encode(theirs.topic + 1)},theirs.key,last.slice(12)),"what an introduction says");
   assert.deepEqual(JSON.parse(old.text.decode(open)),{a:1});
   end.abort();
   await refuses(p.signalBox(secret,"pair/x",1,end.signal,() => {},() => {}),"Error");
@@ -252,7 +350,7 @@ async function devices(p) {
   assert.deepEqual(await p.unwrapKey(secret,sealed,"label"),raw);
   await refuses(p.unwrapKey(secret,sealed),"OperationError");
   const spki = async ({publicKey}) => new Uint8Array(await crypto.subtle.exportKey("spki",publicKey));
-  assert.deepEqual(new Uint8Array(await crypto.subtle.decrypt({...rsa,label},theirs.privateKey,await p.sealFor(await spki(theirs),raw,"label"))),raw);
+  assert.deepEqual(new Uint8Array(await opens(crypto.subtle.decrypt({...rsa,label},theirs.privateKey,await p.sealFor(await spki(theirs),raw,"label")),"what was sealed for a device")),raw);
   await refuses(p.sealFor(await spki(short),raw,"label"),"DataError");
 }
 async function updates(p) {
@@ -261,7 +359,7 @@ async function updates(p) {
   const list = utf8.encode("signature " + new Uint8Array(await crypto.subtle.sign("Ed25519",pair.privateKey,body)).toBase64() + "\nrelease 1\n");
   assert.deepEqual(await p.signedText(list,key),body);
   list[list.length - 2] ^= 1;
-  assert.equal(await p.signedText(list,key),null);
+  assert.equal(await p.signedText(list,key),null,"a release that was changed");
 }
 async function edges(p) {
   assert.deepEqual(await p.crypt("lacks"),[]);
@@ -283,27 +381,38 @@ async function edges(p) {
 const p = await page();
 await keepers(await page());
 await lacking(p);
-const parties = {profiles,passkeys,introductions,devices,updates,edges,keepers,lacking};
+const parties = {profiles,passkeys,introductions,devices,updates,edges,keepers,lacking,saves,trapped,pairings,introductionFails};
 await Promise.all([profiles,passkeys,introductions,devices,updates].map(check => check(p)));
-await edges(p);
+// These change what the browser does for everybody, so each runs alone.
+for (const check of [edges,saves,trapped,pairings,introductionFails]) await check(p);
+// What the check has to say, and what to replace by what. One after the other, because some of them change the browser.
 const faults = {
-  "another number of rounds": ["iterations:n","iterations:n + 1",profiles],
-  "no label": ["additionalData:about},key,data),\n    3:","additionalData:new Uint8Array()},key,data),\n    3:",introductions],
-  "RSA without its label": ["{name:\"RSA-OAEP\",label:about},key,data),\n    13","rsa,key,data),\n    13",devices],
-  "every signature is right": ["Uint8Array.of(result)","Uint8Array.of(1)",updates],
-  "a secret that is not cleared": ["finally { secret.fill(0); }","finally { }",passkeys],
-  "raw bytes after a failed unlock": ["finally { raw.fill(0); }\n    } else","finally { }\n    } else",keepers,"page"],
-  "raw bytes after a failed change": ["} finally { raw.fill(0); }\n    try {","raw.fill(0); } finally { }\n    try {",keepers,"page"],
-  "the old key beside the profile": ["    kept.fill(0,earlier.length);\n","",keepers,"page"],
-  "a new key that was not saved stays": ["      forgetKey(key);\n      throw error;","      throw error;",keepers,"page"],
-  "keys of a profile that did not open stay": ["    forgetStore(open);\n    throw error;","    throw error;",keepers,"page"],
-  "a key goes before its save": ["durable.catch(() => {}).then(() => forgetStore(open))","forgetStore(open)",keepers,"page"],
-  "the key in use goes with the old one": ["    forgetKey(open.key);\n    open.key = key;","    forgetStore(open);\n    open.key = key;",keepers,"page"],
-  "pairing starts without what it needs": ["if (await lacking(\"RSA-OAEP\",\"HKDF\",\"AES-GCM\"))","if (await lacking(\"AES-GCM\"))",lacking,"page"],
+  "another number of rounds": ["an earlier profile does not open","iterations:n","iterations:n + 1",profiles],
+  "no label": ["what an introduction says does not open","additionalData:about},key,data),\n    3:","additionalData:new Uint8Array()},key,data),\n    3:",introductions],
+  "RSA without its label": ["what was sealed for a device does not open","{name:\"RSA-OAEP\",label:about},key,data),\n    13","rsa,key,data),\n    13",devices],
+  "every signature is right": ["a release that was changed","Uint8Array.of(result)","Uint8Array.of(1)",updates],
+  "a secret that is not cleared": ["the secret stays","finally { secret.fill(0); }","finally { }",passkeys],
+  "raw bytes after a failed unlock": ["raw bytes of a key stay after a new profile that failed","finally { raw.fill(0); }\n    } else","finally { }\n    } else",keepers,"page"],
+  "raw bytes after a failed change": ["raw bytes of a key stay after a seal that failed","} finally { raw.fill(0); }\n    try {","raw.fill(0); } finally { }\n    try {",keepers,"page"],
+  "the old key beside the profile": ["the old key stays beside the profile","    kept.fill(0,earlier.length);\n","",keepers,"page"],
+  "a new key that was not saved stays": ["a key stays or went after a change that was not saved","      forgetKey(key);\n      throw error;","      throw error;",keepers,"page"],
+  "keys of a profile that did not open stay": ["a key stays after a new profile that failed","    forgetStore(open);\n    throw error;","    throw error;",keepers,"page"],
+  "a key goes before its save": ["the profile of a save on its way does not open","durable.catch(() => {}).then(() => forgetStore(open))","forgetStore(open)",keepers,"page"],
+  "the key in use goes with the old one": ["the wrong key went","    forgetKey(open.key);\n    open.key = key;","    forgetStore(open);\n    open.key = key;",keepers,"page"],
+  "pairing starts without what it needs": ["RSA-OAEP","if (await lacking(\"RSA-OAEP\",\"HKDF\",\"AES-GCM\"))","if (await lacking(\"AES-GCM\"))",lacking,"page"],
+  "a save goes on after one that failed": ["the last save on the disk","before.then(async () => ({","before.catch(() => {}).then(async () => ({",saves,"page"],
+  "a save that nobody hears of again": ["a save whose answer broke the module","    asked.get(ticket)?.fail(error);\n","",trapped,"ciphers"],
+  "the private key of a pairing stays": ["a private key after the pairing: device","  else signal.addEventListener(\"abort\",end,{once:true});\n","",pairings,"page"],
+  "a private key that comes after Cancel stays": ["a private key that came after Cancel","  if (signal.aborted) end();\n  else ","  ",pairings,"page"],
+  "a private key without its public one stays": ["a private key without its public one","    forgetKey(secret);\n","",pairings,"page"],
+  "a private key goes while it is needed": ["the cover does not open","  if (signal.aborted) end();","  end();\n  if (0);",pairings,"page"],
+  "a guest whose private key stays": ["a private key after the pairing: friend","await pairingRequest(session.control.signal)","await requestKey()",pairings,"page"],
+  "the secret of a failed introduction stays": ["the secret of an introduction that failed","    forgetKey(material);\n    throw error;","    throw error;",introductionFails,"page"],
 };
-await Promise.all(Object.entries(faults).map(async ([what,[old,next,check,where = "package"]]) => {
+for (const [what,[says,old,next,check,where = "package"]] of Object.entries(faults)) {
   const broken = await page((source, which) => { if (which !== where) return source; assert.equal(source.split(old).length,2,what); return source.replace(old,next); });
-  const caught = await check(broken).then(() => false,() => true);
+  const caught = await check(broken).then(() => null,error => error);
   assert(caught,"NOT CAUGHT: " + what);
-}));
+  if (caught.code !== "ERR_ASSERTION" || !caught.message.startsWith(says)) throw Error("caught for another reason: " + what,{cause:caught});
+}
 console.log("ciphers: " + Object.keys(parties).join(", ") + " pass, and " + Object.keys(faults).length + " faults are caught");

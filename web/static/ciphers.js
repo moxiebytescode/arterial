@@ -9,7 +9,13 @@
 const asked = new Map();
 let cipherWasm, cipherDesk, cipherNews;
 const ciphers = webcrypto(() => cipherWasm.memory,(ticket,what,bytes) => {
-  if (!lend(cipherWasm,"app_cipher_heard",[cipherDesk,ticket,what,bytes])) return;
+  try { if (!lend(cipherWasm,"app_cipher_heard",[cipherDesk,ticket,what,bytes])) return; }
+  catch (error) {
+    // The module broke on the answer. Whoever waits for it hears that, and a save stops the page.
+    asked.get(ticket)?.fail(error);
+    asked.delete(ticket);
+    return;
+  }
   const {done,fail} = asked.get(ticket), [[kind,held]] = Object.entries(JSON.parse(cipherNews));
   asked.delete(ticket);
   const taken = () => ciphers.take(BigInt(held.held));

@@ -74,7 +74,10 @@ async function onionLine(derive, side, signal, hear, failed, {again, reach}) {
 async function signalBox(secret, scope, side, signal, receive, failed, extra = {}) {
   const salt = utf8.encode(scope), material = await crypt("secret",{data:secret});
   const derive = about => crypt("introduction bits",{key:material,salt,about});
-  const key = await crypt("introduction key",{key:material,salt});
+  const key = await crypt("introduction key",{key:material,salt}).catch(error => {
+    forgetKey(material);
+    throw error;
+  });
   const end = () => { forgetKey(material); forgetKey(key); };
   if (signal.aborted) {
     end();

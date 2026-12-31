@@ -365,11 +365,13 @@ blood=.toolchain/blood-0.0.28/blood
   again, believe a wrong signature or take a refusal for data. This model also covers `web/ciphers.blood`, which only chooses
   what the package is asked for. `web/ciphers_tests.blood` has those rounds and labels by hand, and `web/ciphers_check.mjs` opens
   with the current page what the earlier code sealed, and the other way round. It also counts the keys and raw bytes that stay
-  after a profile opened, failed to open or got other keys, and starts no pairing in a browser that lacks an algorithm.
+  after a profile opened, failed to open or got other keys, and starts no pairing in a browser that lacks an algorithm. The private
+  key of a pairing has to be gone after it, also one that came after Cancel. The same check drives the page’s own `save` through
+  each way in which three saves can fail, and through a module that breaks on an answer.
 - **Passkeys** in `pkg/passkey/passkey_tests.blood`. The model has a new and a known key, a second request, keys that did not
   check the person or are another one, taking back at every point, late and repeated answers, and an update of the module in
   between. The real package follows it, and nine broken copies do not. This model also covers `web/passkeys.blood`, which only
-  chooses what a key is asked for and the words. `web/passkeys_tests.blood` has Arterial’s input and label for a key by hand. `pkg/passkey/example/check` runs the package’s example in Chrome with a virtual authenticator, and
+  chooses what a key is asked for and the words. `web/passkeys_tests.blood` has Arterial’s input and label for a key by hand, and a model of which refusals offer a password. `pkg/passkey/example/check` runs the package’s example in Chrome with a virtual authenticator, and
   looks for the secret in the memory of the module. In Firefox it asks and takes the request back, but no key answers.
   `e2e/gate_keys.blood`, part of `e2e/gate-check`, adds, uses and removes a backup key on the current desktop in Chrome, also
   with a full disk, and catches a page that saves no backup and one that does not exclude the keys in use. No real key and

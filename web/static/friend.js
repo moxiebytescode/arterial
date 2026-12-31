@@ -306,7 +306,7 @@ async function friendChannel(session,hash,seed,remote,factor,name,compare,step,d
     buffer = "";
   }
   await pairTransport(session,tor,seed,remote,factor,!!home,open,receive,async () => {
-    const [secret,pub] = await requestKey();
+    const [secret,pub] = await pairingRequest(session.control.signal);
     privateKey = secret;
     publicKey = pub.toBase64();
   });
