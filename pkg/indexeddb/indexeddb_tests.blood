@@ -13,7 +13,7 @@ priv layer Browser.Stand(desk: u64): Browser {
     fn open(name: str, version: u32, stores: str) -> u64 {
         std.hot.with_box_mut<Desk, u64>(desk, { mut d =>
             d.last += 1
-            d.orders.push("open ${d.last} $name $version ${stores.replace("\n", "+")}")
+            d.orders.push("open ${d.last} $name $version $stores")
             d.last
         })
     }
@@ -42,7 +42,7 @@ test "changes go out as one transaction, and each answer comes once" {
     let desk = std.hot.box_new<Desk>(Desk {})
     provide { Browser.Stand(desk) } {
         let db = Database.open("notes", 1, ["notes", "marks"])
-        assert told(desk) == ["open 1 notes 1 notes+marks"]
+        assert told(desk) == ["open 1 notes 1 [\"notes\",\"marks\"]"]
         assert (try db.get("notes", .Text("a"))) == .Err(Refused.NotOpen)
         assert db.hear(1, 0, 1, "", 0) == .Opened && db.hear(1, 0, 1, "", 0) == .Nothing && db.is_open()
         let ticket = db.save([
@@ -54,8 +54,8 @@ test "changes go out as one transaction, and each answer comes once" {
         ])?
         assert ticket == 2
         assert told(desk) == [
-            "1 Put notes \"a\\\"b\" 2 0", "1 Add marks [\"a\",7] 0 99", "1 Delete notes [[\"a\",7],[\"a\",7,[]]] 0 0"
-            "1 Delete notes [\"old/\",\"old/\u{FFFF}\"] 0 0", "1 Clear marks [] 0 0", "run 2"
+            "1 Put notes \"a\\\"b\" 2 0", "1 Add marks [\"a\",7] 0 99", "1 Delete notes [[\"a\",7],[\"a\",8],false,true] 0 0"
+            "1 Delete notes [\"old/\",\"old\\u0030\",false,true] 0 0", "1 Clear marks [] 0 0", "run 2"
         ]
         let read = db.get("notes", .Text("a"))?
         let list = db.list("notes", .Between(.Number(1), .Text("z")), 10)?
@@ -74,6 +74,51 @@ test "changes go out as one transaction, and each answer comes once" {
         // Written by somebody else, with a key that is no text, whole number or list.
         let odd = db.list("notes", .All, 1)?
         assert db.hear(1, odd, 8, "[1.5]", 0) == .Failed(odd, .Refused)
+    }
+}
+
+test "names of stores stay apart, whatever is in them" {
+    let desk = std.hot.box_new<Desk>(Desk {})
+    provide { Browser.Stand(desk) } {
+        let _ = Database.open("notes", 1, ["a\nb", "c"])
+        let _ = Database.open("notes", 1, [])
+        assert told(desk) == ["open 1 notes 1 [\"a\\nb\",\"c\"]", "open 2 notes 1 []"]
+    }
+}
+
+/// Worked out by hand from the order of keys in the IndexedDB standard, which compares texts by their UTF-16 units.
+/// example/check tries the same ranges in browsers.
+priv const RANGES: [(str, str); 12] = [
+    ("p", "[\"p\",\"\\u0071\",false,true]")
+    // What follows a text of U+FFFF alone begins with the unit before it.
+    ("p\u{FFFF}", "[\"p\u{FFFF}\",\"\\u0071\",false,true]")
+    ("\u{D7FF}", "[\"\u{D7FF}\",\"\\ud800\",false,true]")
+    ("\u{1F600}", "[\"\u{1F600}\",\"\\ud83d\\ude01\",false,true]")
+    ("\u{103FF}", "[\"\u{103FF}\",\"\\ud800\\ue000\",false,true]")
+    // No text is above these, but every list is.
+    ("", "[\"\",[],false,true]")
+    ("\u{FFFF}", "[\"\u{FFFF}\",[],false,true]")
+    ("[]", "[[]]")
+    ("[p]", "[[\"p\"],[\"p\\u0000\"],false,true]")
+    ("[7]", "[[7],[8],false,true]")
+    ("[p,[1]]", "[[\"p\",[1]],[\"p\",[1,0]],false,true]")
+    ("7", "[7,7]")
+]
+
+test "a prefix takes everything under it, also texts beyond U+FFFF and lists in lists" {
+    let desk = std.hot.box_new<Desk>(Desk {})
+    provide { Browser.Stand(desk) } {
+        let db = Database.open("notes", 1, ["notes"])
+        let _ = db.hear(1, 0, 1, "", 0)
+        let _ = told(desk)
+        for (start, range) in RANGES {
+            let key: Key = match start {
+                "[]" => .List([]), "[p]" => .List([.Text("p")]), "[7]" => .List([.Number(7)])
+                "[p,[1]]" => .List([.Text("p"), .List([.Number(1)])]), "7" => .Number(7), _ => .Text(start.clone())
+            }
+            let _ = db.count("notes", .Under(key))?
+            assert told(desk)[0] == "1 Count notes $range 0 0"
+        }
     }
 }
 
@@ -363,5 +408,75 @@ test "saved means committed, all or nothing, and every order has one answer" {
     for slip in [Slip.Half, .Early, .Repeats, .AnyDatabase, .OrdersClosed, .ForgetsWaiting] {
         r.slip = slip
         verify.breaks("$slip", spec.try_conform(space, mut r, .{ name: "shelf" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+// The limits, from the numbers in README.md. An order is a little below its limit, at it, or above.
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Limit { Changes, Bytes, SavedKey, ReadKey, OneKey, Prefix, RangeEnd, Listed, Waiting }
+priv const LIMITS: [(Limit, u64); 9] = [(.Changes, 1_024), (.Bytes, 67_108_864), (.SavedKey, 4_096), (.ReadKey, 4_096), (.OneKey, 4_096), (.Prefix, 4_096), (.RangeEnd, 4_096), (.Listed, 65_536), (.Waiting, 4_096)]
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Answer { Unasked, Taken, TooLarge, Busy }
+
+/// `by` is how far the order is from its limit, plus 1.
+@derive(Copy, Eq, Show)
+priv struct Sized { limit: u64, by: u64 }
+
+@derive(Copy)
+priv struct Bounds {}
+impl verify.Named<Sized> for Bounds { fn action_name(_m: Self, a: Sized) -> str { "${LIMITS[a.limit].0} ${a.by}" } }
+impl verify.Model<Answer, Sized> for Bounds {
+    fn init(_m: Self, mut out: Vec<Answer>) { out.push(.Unasked) }
+    fn actions(_m: Self, s: Answer, mut out: Vec<Sized>) { if s is .Unasked { for limit in 0..LIMITS.len { for by in 0u64..3 { out.push(Sized { limit, by }) } } } }
+    fn step(_m: Self, _s: Answer, a: Sized) -> Option<Answer> { .Some(if a.by < 2 { .Taken } else if LIMITS[a.limit].0 is .Waiting { .Busy } else { .TooLarge }) }
+}
+
+/// `off` makes the limit with this place one too large or, if `strict`, one too small.
+priv struct Scale { desk: u64, off: Option<u64> = .None, strict: bool = false, view: Answer = .Unasked }
+
+impl verify.Sut<Answer, Sized> for Scale {
+    fn reset(mut r: Self) { r.view = .Unasked }
+    fn apply(mut r: Self, a: Sized) fails { verify.Refused } {
+        if r.view != .Unasked { fail verify.Refused {} }
+        let (limit, most) = LIMITS[a.limit]
+        let size = most + a.by - 1
+        if r.off == .Some(a.limit) { size = if r.strict { size + 1 } else { size - 1 } }
+        // A text has two quotes around it as JSON.
+        let key = Key.Text(if limit is .SavedKey | .ReadKey | .OneKey | .Prefix | .RangeEnd { "x".repeat(size - 2) } else { "" })
+        provide { Browser.Stand(r.desk) } {
+            let db = Database.open("notes", 1, ["notes"])
+            let _ = db.hear(db.number(), 0, 1, "", 0)
+            let made = match limit {
+                .Changes => { let many: Vec<Change> = []; for _ in 0..size { many.push(.Delete { store: "notes", keys: .All }) }; try db.save(many) }
+                // Together, not each.
+                .Bytes => try db.save([.Put { store: "notes", key: .Number(1), value: .Bytes(Vec.filled<u8>(size / 2, 0)) }, .Add { store: "notes", key: .Number(2), value: .Bytes(Vec.filled<u8>(size - size / 2, 0)) }])
+                .SavedKey => try db.save([.Put { store: "notes", key, value: .Bytes([]) }])
+                .ReadKey => try db.get("notes", key)
+                .OneKey => try db.save([.Delete { store: "notes", keys: .One(key) }])
+                .Prefix => try db.list("notes", .Under(key), 1)
+                .RangeEnd => try db.count("notes", .Between(.Number(1), key))
+                .Listed => try db.list("notes", .All, size.to_u32())
+                .Waiting => { for _ in 1..size { let _ = try db.count("notes", .All) }; try db.count("notes", .All) }
+            }
+            r.view = match made { .Ok(_) => .Taken, .Err(.TooLarge) => .TooLarge, .Err(_) => .Busy }
+        }
+        std.hot.with_box_mut<Desk, ()>(r.desk, { mut d => d.orders = []; d.noted = []; d.runs = [] })
+    }
+    fn observe(r: Self) -> Answer { r.view }
+}
+
+test "an order is taken up to each limit and refused above it" {
+    let spec = verify.spec<Bounds, Answer, Sized>(Bounds {})
+    let space = spec.explore(.{ name: "limits", deadlock: false })
+    let r = Scale { desk: std.hot.box_new<Desk>(Desk {}) }
+    spec.try_conform(space, mut r, .{ name: "limits" }).assert_proved()
+    for off in 0..LIMITS.len {
+        r.off = .Some(off)
+        for strict in [false, true] {
+            r.strict = strict
+            verify.breaks("${LIMITS[off].0}, too strict: $strict", spec.try_conform(space, mut r, .{ name: "limits" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+        }
     }
 }

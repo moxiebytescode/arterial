@@ -53,10 +53,10 @@ pkg/indexeddb/example/build build/notes    # then serve build/notes and open it 
 
 1. `Database.open` names the stores. Missing ones are made. Raise the version, which starts at 1, to add a store later. `Opened` or `Closed` follows.
 2. `save` takes changes: `Put` writes, `Add` writes only if the key is new, and `Delete` takes one record, a range or all.
-3. `get`, `list` and `count` read. `Keys` picks `All`, `One`, everything `Under` a text or list, or a range `Between` two keys.
+3. `get`, `list` and `count` read. `Keys` picks `All`, `One`, everything `Under` the start of a text or list, or a range `Between` two keys.
 4. Each order returns a ticket, and one event with that ticket ends it: `Saved`, `Found`, `Listed`, `Counted` or `Failed`.
 
-Keys are texts, numbers up to 32 bits, or lists of them. A value is `Bytes`, or `Held`: something else that the page has, such as a `CryptoKey`. `disk.hold(value)` gives its number, and `disk.take(number)` returns one that `Found` names, only while that event is reported. A held promise is written once it is fulfilled. If it fails, nothing changes.
+Keys are texts, numbers up to 32 bits, or lists of them. A value is `Bytes`, or `Held`: something else that the page has, such as a `CryptoKey`. `disk.hold(value)` gives its number, and `disk.take(number)` returns one that `Found` names, only while that event is reported. A held promise is written once it is fulfilled. If it fails, or the database closes first, nothing changes and `Failed` comes.
 
 ## What it promises
 
@@ -74,8 +74,9 @@ Keys are texts, numbers up to 32 bits, or lists of them. A value is `Bytes`, or 
 | `Interrupted` | The browser ended the transaction and gave no reason |
 | `Refused` | The browser does not allow it here, or cannot do it |
 
-- **Everything is bounded.** `save` and the reads return `Refused.Busy` if `MOST_WAITING`, 4096, transactions wait, and `Refused.TooLarge` above `MOST_CHANGES`, 1024, `MOST_BYTES`, 64 MiB, or `MOST_KEY`, 4096 bytes. `list` gives at most as many keys as it is asked for, none for 0, and never more than `MOST_LISTED`, 65536. The package cannot see how large a held value is, so the app limits those.
+- **Everything is bounded.** `save` and the reads return `Refused.Busy` if `MOST_WAITING`, 4096, transactions wait, and `Refused.TooLarge` above `MOST_CHANGES`, 1024, `MOST_BYTES`, 64 MiB, or `MOST_KEY`, 4096 bytes for one key or one end of a range as JSON. `list` gives at most as many keys as it is asked for, none for 0, and never more than `MOST_LISTED`, 65536. The package cannot see how large a held value is, so the app limits those.
 - **Events never come during an order.**
+- **Keys of others are not sorted out.** `Under` is exact for the keys that this package writes. If other code saves dates, bytes or fractions as keys in the same store, a prefix may include some of them.
 - **A database survives a new Wasm module.** `Database` has `bind.Pack` and holds no browser object. Save it, load it in the new module, and let `memory()` give the new memory. `indexeddb.js` has to stay.
 
 ## Several tabs
@@ -89,7 +90,7 @@ A tab with a higher version, or one that deletes the database, needs the others 
 ```sh
 blood test pkg/indexeddb          # a model, the package against it, and broken copies
 pkg/indexeddb/example/check       # Chrome and Firefox: the example, indexeddb.js alone, tabs and browsers that end in the
-                                  # middle of a save, and six broken copies of indexeddb.js
+                                  # middle of a save, and eight broken copies of indexeddb.js
 ```
 
 For your own tests, write a `layer` for `indexeddb.Browser` that records the orders, and call `Database.hear` with the numbers at the top of `indexeddb.js`. The start of `indexeddb_tests.blood` has one.
