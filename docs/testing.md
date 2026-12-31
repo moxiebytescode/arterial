@@ -319,6 +319,16 @@ blood=.toolchain/blood-0.0.28/blood
   `build/baseline "$browser" "$PWD/build/legacy.html" "$dir" linktest` after building the browser fixtures.
 
 - **Files** in `web/files_tests.blood`. The one-part model tracks consent, the return address, the hash list, a failed write, retry and reload. A separate check tries all 16 combinations of owner and reader access at publication and at download. It drives the real file request, authorization, sealing, storage and decoding code. Broken copies send without a request, send to a helper as well, keep a damaged part or count a failed write. The three-member browser check observes the third tab’s incoming traffic, profile writes and part store. It also forces a storage failure and retries. The preparation model in `web/web_tests.blood` changes conversations, folders, windows, communities and access before finishing. It catches copies that use the current view, change the selection, lose progress or expose a fingerprint. The browser holds the second part while the sender opens another chat and community, then checks the original offer and the new draft.
+- **The browser's database** in `pkg/indexeddb/indexeddb_tests.blood`. The model has several saves and reads on the way, two
+  databases, a browser that commits, refuses, ends without a reason, repeats itself or closes, and an order when too much
+  waits. The real package follows it. Six broken copies save half, report before the commit, tell twice, take another
+  database's news, take orders after the end, or forget who waits. `pkg/indexeddb/example/check` runs an app of its own in two
+  tabs of Chrome and Firefox and `indexeddb.js` alone, and closes tabs and kills the browser in the middle of saves. Six
+  broken copies of the script must be caught.
+- **Arterial's records** in `web/storage_tests.blood`. The model has a profile that is created and saved while saves are
+  refused, and says what opens again. Four broken copies write over somebody's profile, go on after a refusal, believe a save
+  too early, or do not hear a closed database. On the current desktop `page-storage` does this with the real page, see
+  [native-ui-parity.md](native-ui-parity.md).
 - **A failed attachment** in `web/web_tests.blood`. The model follows two conversations and a second community while a file is saved,
   fails, returns and is sent again. The draft keeps its For all choice and waits in memory until its own conversation is on
   screen. It returns once, only to an empty composer, and is dropped if the member lost the room. Another file starts as Download.
@@ -826,8 +836,8 @@ so there is no comparable full-suite baseline. Public Tor was outside this run.
 
 **Native preview** builds a desktop with a synthetic network, and the programs that drive it, once. Each piece of
 [`check-pieces`](../web/native/check-pieces) then tests those same files on a runner of its own: scripts and
-desktop releases, three sets of pictures, the shared fields in each browser, alone and at the gate, the gate, Wasm migration and each
-candidate of a signed update. Only the migration and candidate pieces compile, and the others take their programs from [`prebuilt`](../web/native/prebuilt), which refuses a program
+desktop releases, three sets of pictures, the shared fields in each browser, alone and at the gate, the gate, the example of [`pkg/indexeddb`](../pkg/indexeddb/README.md), Wasm migration and each
+candidate of a signed update. Only the example, migration and candidate pieces compile, and the others take their programs from [`prebuilt`](../web/native/prebuilt), which refuses a program
 or flags that it did not build. Both browser gates require every piece, and require that the pieces tested the same
 page as the [native browser scenarios](native-ui-parity.md), by SHA-256.
 The model in `e2e/native_pieces_tests.blood` runs the real scripts beside stand-ins. It requires every check in

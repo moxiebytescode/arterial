@@ -1,0 +1,123 @@
+/// What a browser keeps for Arterial, on the `indexeddb` package: encrypted profiles, sealed parts of files, and the files
+/// of a desktop release. The page seals and opens the records. This says where they are and what a failure means.
+namespace arterial.web
+
+/// Each is a database with one store, so that a slow file never holds up a profile.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum Shelf { Profiles, Files, Releases }
+
+@derive(bind.Pack)
+priv struct Shelved { shelf: Shelf, db: indexeddb.Database }
+
+@derive(bind.Pack)
+pub struct Storage { priv shelves: Vec<Shelved> = [] }
+
+/// `held` is a record that the page holds, or a promise of it.
+@derive(Eq, Show)
+pub enum StorageAsk {
+    Profile(str)
+    /// The only place that writes over a profile. The page has the lock of the profile.
+    SaveProfile { name: str, held: u64 }
+    /// Never writes over one that is there.
+    NewProfile { name: str, held: u64 }
+    ProfileNames { prefix: str }
+    Part { profile: str, place: str, index: u32 }
+    SavePart { profile: str, place: str, index: u32, held: u64 }
+    /// All parts of one file.
+    EraseParts { profile: str, place: str }
+    Release(str)
+    SaveRelease { name: str, held: u64 }
+}
+
+/// How an order ended. `of` is the number that `open` or `ask` gave.
+@derive(Eq, Show, std.Json)
+pub enum StorageNews {
+    /// It is saved or open, or there is no such record.
+    Done { of: u64 }
+    /// The page holds the record under this number.
+    Found { of: u64, held: u64 }
+    /// The record is bytes, which come beside the news.
+    Bytes { of: u64 }
+    Names { of: u64, names: Vec<str> }
+    Failed { of: u64, full: bool, words: str }
+}
+
+priv const MOST_PROFILES: u32 = 1_024
+
+pub fn Storage.new() -> Storage { Storage {} }
+
+/// Opens a shelf and gives the number of the order.
+pub fn Storage.open(mut s: Storage, shelf: Shelf) -> u64 needs { indexeddb.Browser } {
+    let (name, store) = match shelf { .Profiles => ("arterial-v2", "vaults"), .Files => ("arterial-files", "parts"), .Releases => ("arterial.desktop", "releases") }
+    let db = indexeddb.Database.open(name, 1, [store])
+    let of = db.number()
+    s.shelves = s.shelves.filter({ k => k.shelf != shelf })
+    s.shelves.push(Shelved { shelf, db })
+    of
+}
+
+priv fn part_of(profile: str, place: str) -> Vec<indexeddb.Key> { [.Text(profile.clone()), .Text(place.clone())] }
+priv fn part_key(profile: str, place: str, index: u32) -> indexeddb.Key {
+    let key = part_of(profile, place)
+    key.push(.Number(index))
+    .List(key)
+}
+
+priv fn put(store: str, key: indexeddb.Key, held: u64) -> indexeddb.Change {
+    .Put { store: store.clone(), key: key.clone(), value: .Held(held) }
+}
+
+/// Gives the number of the order. Refused if the shelf is not open or too much waits.
+pub fn Storage.ask(mut s: Storage, what: StorageAsk) -> u64 needs { indexeddb.Browser } fails { indexeddb.Refused } {
+    let shelf = match what {
+        .Profile(_) | .SaveProfile { .. } | .NewProfile { .. } | .ProfileNames { .. } => Shelf.Profiles
+        .Part { .. } | .SavePart { .. } | .EraseParts { .. } => Shelf.Files
+        .Release(_) | .SaveRelease { .. } => Shelf.Releases
+    }
+    let .Some(at) = s.shelves.find_index({ k => k.shelf == shelf }) else { fail indexeddb.Refused.NotOpen }
+    match what {
+        .Profile(name) => s.shelves[at].db.get("vaults", .Text(name.clone()))?
+        .SaveProfile { name, held } => s.shelves[at].db.save([put("vaults", .Text(name.clone()), held)])?
+        .NewProfile { name, held } => s.shelves[at].db.save([.Add { store: "vaults", key: .Text(name.clone()), value: .Held(held) }])?
+        .ProfileNames { prefix } => s.shelves[at].db.list("vaults", .Under(.Text(prefix.clone())), MOST_PROFILES)?
+        .Part { profile, place, index } => s.shelves[at].db.get("parts", part_key(profile, place, index))?
+        .SavePart { profile, place, index, held } => s.shelves[at].db.save([put("parts", part_key(profile, place, index), held)])?
+        .EraseParts { profile, place } => s.shelves[at].db.save([.Delete { store: "parts", keys: .Under(.List(part_of(profile, place))) }])?
+        .Release(name) => s.shelves[at].db.get("releases", .Text(name.clone()))?
+        .SaveRelease { name, held } => s.shelves[at].db.save([put("releases", .Text(name.clone()), held)])?
+    }
+}
+
+/// Everything that indexeddb.js reports goes here. The bytes are those of `Bytes`.
+pub fn Storage.hear(mut s: Storage, id: u64, ticket: u64, what: u32, data: [u8], number: u64) -> (Option<StorageNews>, Vec<u8>) needs { indexeddb.Browser } {
+    let .Some(at) = s.shelves.find_index({ k => k.db.number() == id }) else { return (.None, []) }
+    match s.shelves[at].db.hear(id, ticket, what, data, number) {
+        .Nothing => (.None, [])
+        .Opened => (.Some(.Done { of: id }), [])
+        // Whoever waits is told now. A later try opens it anew.
+        .Blocked => { s.shelves[at].db.close(); (.Some(.Failed { of: id, full: false, words: BLOCKED.clone() }), []) }
+        .Closed(why) => (.Some(failed(id, why)), [])
+        .Saved(of) | .Counted(of, _) | .Found(of, .None) => (.Some(.Done { of }), [])
+        .Found(of, .Some(.Held(held))) => (.Some(.Found { of, held }), [])
+        .Found(of, .Some(.Bytes(bytes))) => (.Some(.Bytes { of }), bytes)
+        .Listed(of, keys) => {
+            let names: Vec<str> = []
+            for key in keys { if key is .Text(name) { names.push(name.clone()) } }
+            (.Some(.Names { of, names }), [])
+        }
+        .Failed(of, why) => (.Some(failed(of, why)), [])
+    }
+}
+
+priv const BLOCKED: str = "Another tab is changing what Arterial saved here. Close the other tabs and try again."
+
+priv fn failed(of: u64, why: indexeddb.Fault) -> StorageNews {
+    .Failed { of, full: why is .Full, words: match why {
+        .Full => "This browser has no room left. Free some browser storage and try again."
+        .Taken => "This profile already exists. Unlock it instead."
+        .Newer => "A newer version of Arterial saved data here. Reload the page."
+        .Closed => "The browser closed Arterial’s storage. Reload the page."
+        .Interrupted => "The browser stopped before storage was done. Try again."
+        .Refused => "The browser could not use Arterial’s storage. Check that this page may save data, and try again."
+    } }
+}

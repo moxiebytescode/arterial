@@ -9,7 +9,8 @@ const read = file => readFileSync(join(root,file),"utf8");
 const version = /^priv const HANDOFF_VERSION:\s*u32\s*=\s*(\d+)$/m.exec(read("web/native/wasm/generation.blood"))[1];
 const frozen = {
   1: "97723b74348edc75abfea0a89965f2ab0bdd01fb95b828bd6c6755eeed667a4f",
-  2: "0680558c01051e496c88eb24056ee2eb6879ca3f07c91e7cf11ade407b8c832a"
+  2: "0680558c01051e496c88eb24056ee2eb6879ca3f07c91e7cf11ade407b8c832a",
+  3: "bcee75a1e2c18373d2cbc45d57d0c4ce75212a59a240327ce208fe1533aa6538"
 };
 
 // Blood declarations can contain nested initializers. Ignore comments and
@@ -24,7 +25,7 @@ function body(source, start) {
 }
 
 const schema = [ /toolchain:\s*"([^"]+)"/.exec(read("workspace.blood"))[1] ];
-for (const folder of ["core","mailbox","view","web"]) {
+for (const folder of ["core","mailbox","pkg","view","web"]) {
   for (const file of readdirSync(join(root,folder),{recursive:true})) {
     if (!file.endsWith(".blood") || file.endsWith("_tests.blood")) continue;
     const source = read(join(folder,file)).replace(/^\s*\/\/.*$/gm,"");

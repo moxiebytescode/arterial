@@ -1,0 +1,299 @@
+/// A database of the browser, with named stores of records. Orders go out through `Browser`, and what came of them comes
+/// back later through `Database.hear`. pkg/indexeddb/indexeddb.js is the other half.
+namespace indexeddb
+
+/// One step of a transaction. The numbers in page.blood are those of `steps` in indexeddb.js.
+@derive(Copy, Eq, Show)
+pub enum Order { Put, Add, Delete, Clear, Get, List, Count }
+
+/// The browser, as this package sees it. Tests put a stand-in here. The page never calls back before an order is over.
+pub service Browser {
+    /// Opens a database and gives its number. `stores` has one name in each line, and those that are missing are made.
+    fn open(name: str, version: u32, stores: str) -> u64
+    /// Notes one step for the next `run`. `keys` is JSON: a key for `Put` and `Add`, otherwise a range as [first,last], or
+    /// [] for all. `number` is the value that the page holds, or how many keys `List` may give.
+    fn order(db: u64, what: Order, store: str, keys: str, data: [u8], number: u64)
+    /// Does the noted steps in one transaction and gives its ticket. Tickets and databases never share a number.
+    fn run(db: u64) -> u64
+    fn close(db: u64)
+}
+
+/// Transactions that wait for the browser. More are refused.
+pub const MOST_WAITING: u64 = 4_096
+/// Changes in one transaction, and the bytes that they bring from Blood.
+pub const MOST_CHANGES: u64 = 1_024
+pub const MOST_BYTES: u64 = 67_108_864
+/// A key or a range, as JSON.
+pub const MOST_KEY: u64 = 4_096
+/// What one `list` gives.
+pub const MOST_LISTED: u32 = 65_536
+
+@derive(Eq, Show)
+pub enum Key {
+    Text(str)
+    Number(u32)
+    /// Keys in a row, compared one after the other.
+    List(Vec<Key>)
+}
+
+/// Which records. The browser sorts numbers before texts and texts before lists.
+@derive(Eq, Show)
+pub enum Keys {
+    All
+    One(Key)
+    /// Every text that begins with this text, or every list that begins with this list.
+    Under(Key)
+    /// From the first to the last, both included.
+    Between(Key, Key)
+}
+
+@derive(Eq, Show)
+pub enum Value {
+    Bytes(Vec<u8>)
+    /// Something else that the page holds under this number, such as a `CryptoKey`. See `hold` in indexeddb.js.
+    Held(u64)
+}
+
+@derive(Eq, Show)
+pub enum Change {
+    /// Writes a record, over an earlier one with this key.
+    Put { store: str, key: Key, value: Value }
+    /// Writes a new record. If there is one with this key, nothing of the transaction is saved.
+    Add { store: str, key: Key, value: Value }
+    Delete { store: str, keys: Keys }
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    /// Of no concern: late, repeated, or about another database.
+    Nothing
+    Opened
+    /// Another tab uses an older version or deletes the database. `Opened` follows if that ends.
+    Blocked
+    /// It could not be opened, or it was open and the browser or another tab closed it. Told once. Whatever still waits
+    /// for an answer gets one.
+    Closed(Fault)
+    /// The browser has committed all changes of this ticket.
+    Saved(u64)
+    Found(u64, Option<Value>)
+    Listed(u64, Vec<Key>)
+    Counted(u64, u64)
+    /// Nothing of this ticket was saved, or it could not be read.
+    Failed(u64, Fault)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    /// There is no room.
+    Full
+    /// `Add` found a record with this key.
+    Taken
+    /// This database was made by a newer version of the app.
+    Newer
+    /// The database closed first.
+    Closed
+    /// The browser ended the transaction and gave no reason.
+    Interrupted
+    /// The browser does not allow it here, or cannot do it.
+    Refused
+}
+
+@derive(Copy, Eq, Show)
+pub enum Refused {
+    NotOpen
+    /// `MOST_WAITING` transactions wait.
+    Busy
+    /// More than `MOST_CHANGES`, `MOST_BYTES` or `MOST_KEY`.
+    TooLarge
+}
+
+@derive(Copy, Eq, Show, bind.Pack)
+priv enum Stage { Opening, Open, Over }
+
+@derive(Copy, Eq, Show, bind.Pack)
+priv enum Asked { Change, Get, List, Count }
+
+@derive(Copy, bind.Pack)
+priv struct Waiting { ticket: u64, asked: Asked }
+
+/// One open database. It holds no browser object, so an app can save it with `bind.Pack` and go on with it in a new copy of
+/// its Wasm module, as long as the page stays.
+@derive(bind.Pack)
+pub struct Database {
+    priv id: u64
+    priv stage: Stage = .Opening
+    priv waiting: Vec<Waiting> = []
+}
+
+/// Opens a database, or makes it. `Opened` or `Closed` follows. Give a higher `version`, which starts at 1, to add stores.
+/// Records and stores that are there stay.
+pub fn Database.open(name: str, version: u32, stores: [str]) -> Database needs { Browser } {
+    Database { id: Browser.open(name, version, std.text.join(std.slice.to_vec(stores), "\n")) }
+}
+
+/// The number of this database, which every report names.
+pub fn Database.number(d: Database) -> u64 { d.id }
+
+pub fn Database.is_open(d: Database) -> bool { d.stage is .Open }
+
+/// Saves all changes together or none, and gives their ticket.
+pub fn Database.save(mut d: Database, changes: [Change]) -> u64 needs { Browser } fails { Refused } {
+    d.ready()?
+    if changes.len > MOST_CHANGES { fail Refused.TooLarge }
+    let bytes = 0u64
+    // Before the first order, because the page keeps what it was told until the next `run`.
+    for c in changes {
+        let keys = match c {
+            .Put { store: _, key, value } | .Add { store: _, key, value } => {
+                if value is .Bytes(data) { bytes += data.len() }
+                key.json()
+            }
+            .Delete { store: _, keys } => keys.json()
+        }
+        if keys.len() > MOST_KEY || bytes > MOST_BYTES { fail Refused.TooLarge }
+    }
+    for c in changes {
+        match c {
+            .Put { store, key, value } => write(d.id, .Put, store, key, value)
+            .Add { store, key, value } => write(d.id, .Add, store, key, value)
+            .Delete { store, keys: .All } => Browser.order(d.id, .Clear, store, "[]", "", 0)
+            .Delete { store, keys } => Browser.order(d.id, .Delete, store, keys.json(), "", 0)
+        }
+    }
+    d.run(.Change)
+}
+
+priv fn write(id: u64, what: Order, store: str, key: Key, value: Value) needs { Browser } {
+    match value {
+        .Bytes(data) => Browser.order(id, what, store, key.json(), data, 0)
+        .Held(number) => Browser.order(id, what, store, key.json(), "", number)
+    }
+}
+
+/// Reads one record. `Found` has it, or `.None`.
+pub fn Database.get(mut d: Database, store: str, key: Key) -> u64 needs { Browser } fails { Refused } {
+    let one = key.json()
+    d.read(.Get, .Get, store, "[$one,$one]", 0)?
+}
+
+/// The keys of at most `most` records, sorted.
+pub fn Database.list(mut d: Database, store: str, keys: Keys, most: u32) -> u64 needs { Browser } fails { Refused } {
+    if most > MOST_LISTED { fail Refused.TooLarge }
+    d.read(.List, .List, store, keys.json(), most.to_u64())?
+}
+
+pub fn Database.count(mut d: Database, store: str, keys: Keys) -> u64 needs { Browser } fails { Refused } {
+    d.read(.Count, .Count, store, keys.json(), 0)?
+}
+
+priv fn Database.read(mut d: Database, what: Order, asked: Asked, store: str, range: str, number: u64) -> u64 needs { Browser } fails { Refused } {
+    d.ready()?
+    if range.len() > MOST_KEY { fail Refused.TooLarge }
+    Browser.order(d.id, what, store, range, "", number)
+    d.run(asked)
+}
+
+priv fn Database.ready(d: Database) fails { Refused } {
+    if d.stage != .Open { fail Refused.NotOpen }
+    if d.waiting.len() >= MOST_WAITING { fail Refused.Busy }
+}
+
+priv fn Database.run(mut d: Database, asked: Asked) -> u64 needs { Browser } {
+    let ticket = Browser.run(d.id)
+    d.waiting.push(Waiting { ticket, asked })
+    ticket
+}
+
+/// Everything that indexeddb.js reports goes here. That file lists the numbers.
+pub fn Database.hear(mut d: Database, id: u64, ticket: u64, what: u32, data: [u8], number: u64) -> Event needs { Browser } {
+    if id != d.id { return .Nothing }
+    if ticket == 0 {
+        return match what {
+            1 if d.stage is .Opening => { d.stage = .Open; .Opened }
+            2 if d.stage is .Opening => .Blocked
+            3 if d.stage is .Opening => {
+                d.stage = .Over
+                .Closed(match std.text.from_utf8_lossy(data) { "QuotaExceededError" => .Full, "VersionError" => .Newer, _ => .Refused })
+            }
+            // Closing also lets another tab go on that waits for this one.
+            4 if d.stage is .Open => { d.close(); .Closed(.Closed) }
+            _ => .Nothing
+        }
+    }
+    let .Some(at) = d.waiting.find_index({ w => w.ticket == ticket }) else { return .Nothing }
+    let asked = d.waiting[at].asked
+    d.waiting = d.waiting.filter({ w => w.ticket != ticket })
+    match (asked, what) {
+        (_, 9) => .Failed(ticket, fault(std.text.from_utf8_lossy(data)))
+        (.Change, 5) => .Saved(ticket)
+        (.Get, 5) => .Found(ticket, .None)
+        (.Get, 6) => .Found(ticket, .Some(.Bytes(std.slice.to_vec(data))))
+        (.Get, 7) => .Found(ticket, .Some(.Held(number)))
+        (.Count, 8) => .Counted(ticket, number)
+        (.List, 8) => if keys_of(std.text.from_utf8_lossy(data)) is .Some(keys) { .Listed(ticket, keys) } else { .Failed(ticket, .Refused) }
+        _ => .Failed(ticket, .Refused)
+    }
+}
+
+/// The browser's name for what went wrong.
+priv fn fault(name: str) -> Fault {
+    match name {
+        "QuotaExceededError" => .Full
+        "ConstraintError" => .Taken
+        "InvalidStateError" => .Closed
+        "" | "AbortError" => .Interrupted
+        _ => .Refused
+    }
+}
+
+/// Closes the database. What was ordered before still ends, and its answer is still told.
+pub fn Database.close(mut d: Database) needs { Browser } {
+    if d.stage is .Over { return }
+    d.stage = .Over
+    Browser.close(d.id)
+}
+
+priv fn Key.json(k: Key) -> str {
+    match k {
+        .Text(words) => std.json.encode(words)
+        .Number(n) => "$n"
+        .List(parts) => "[${std.text.join(parts.map({ p => p.json() }), ",")}]"
+    }
+}
+
+priv fn Keys.json(keys: Keys) -> str {
+    match keys {
+        .All => "[]"
+        .One(key) => "[${key.json()},${key.json()}]"
+        .Under(.Number(n)) => "[$n,$n]"
+        .Under(.Text(start)) => "[${std.json.encode(start)},${std.json.encode("$start\u{FFFF}")}]"
+        // An empty list sorts after every text and number.
+        .Under(.List(start)) => {
+            let last = start.map({ k => k.json() })
+            last.push("[]")
+            "[${Key.List(start.clone()).json()},[${std.text.join(last, ",")}]]"
+        }
+        .Between(first, last) => "[${first.json()},${last.json()}]"
+    }
+}
+
+/// `.None` if a key is of a kind that this package never writes.
+priv fn keys_of(json: str) -> Option<Vec<Key>> {
+    let .Ok(.List(all)) = try std.json.decode<std.json.Value>(json) else { return .None }
+    let out: Vec<Key> = []
+    for i in 0..all.len() { out.push(key_of(all[i])?) }
+    .Some(out)
+}
+
+priv fn key_of(v: std.json.Value) -> Option<Key> {
+    match v {
+        .Str(words) => .Some(.Text(words.clone()))
+        .Number(_) => { let n = v.as_u64()?; if n > 0xffff_ffff { .None } else { .Some(.Number(n.to_u32())) } }
+        .List(parts) => {
+            let out: Vec<Key> = []
+            for i in 0..parts.len() { out.push(key_of(parts[i])?) }
+            .Some(.List(out))
+        }
+        _ => .None
+    }
+}

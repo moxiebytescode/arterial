@@ -1,0 +1,70 @@
+/// The Wasm module of index.html. The page keeps the handle of a `Notes` and gives it back with every call.
+namespace notes
+
+extern service Screen {
+    /// `kind` 1 empties the list, 2 adds a note to it, 3 says how things are.
+    fn show(kind: u32, words: [u8]) = "host_show";
+}
+
+/// `next` is the number of the next note, and `words` a note that is not saved yet.
+priv struct Notes { db: indexeddb.Database, next: u32 = 1, words: Option<str> = .None }
+
+@export("notes_open")
+pub fn notes_open() -> u64 needs { indexeddb.Page } {
+    provide { indexeddb.Browser.Real } { std.hot.box_new<Notes>(Notes { db: indexeddb.Database.open("notes", 1, ["notes", "about"]) }) }
+}
+
+@export("notes_add")
+pub fn notes_add(notes: u64, words: [u8]) needs { indexeddb.Page, Screen } {
+    let n = std.hot.box_take<Notes>(notes)
+    n.words = .Some(std.text.from_utf8_lossy(words))
+    provide { indexeddb.Browser.Real } { n.write() }
+    std.hot.box_put<Notes>(notes, move n)
+}
+
+@export("notes_clear")
+pub fn notes_clear(notes: u64) needs { indexeddb.Page, Screen } {
+    provide { indexeddb.Browser.Real } {
+        std.hot.with_box_mut<Notes, ()>(notes, { mut n => ordered(try n.db.save([.Delete { store: "notes", keys: .All }, .Delete { store: "about", keys: .All }])) })
+    }
+}
+
+/// What indexeddb.js reported.
+@export("notes_heard")
+pub fn notes_heard(notes: u64, db: u64, ticket: u64, what: u32, data: [u8], number: u64) needs { indexeddb.Page, Screen } {
+    let n = std.hot.box_take<Notes>(notes)
+    provide { indexeddb.Browser.Real } {
+        match n.db.hear(db, ticket, what, data, number) {
+            .Opened => n.list()
+            .Saved(_) => { n.words = .None; Screen.show(3, "saved"); n.list() }
+            .Listed(_, keys) => {
+                Screen.show(1, "")
+                n.next = 1
+                for key in keys {
+                    if key is .Number(k) { n.next = k + 1 }
+                    ordered(try n.db.get("notes", key))
+                }
+                if n.words is .Some(_) { n.write() }
+            }
+            .Found(_, .Some(.Bytes(words))) => Screen.show(2, words)
+            // Another tab took this number. See what is there, and try the next one.
+            .Failed(_, .Taken) => n.list()
+            .Failed(_, why) | .Closed(why) => { n.words = .None; Screen.show(3, "$why") }
+            _ => {}
+        }
+    }
+    std.hot.box_put<Notes>(notes, move n)
+}
+
+priv fn Notes.list(mut n: Notes) needs { indexeddb.Browser, Screen } { ordered(try n.db.list("notes", .All, 1_000)) }
+
+/// The note and what is known about all of them change together.
+priv fn Notes.write(mut n: Notes) needs { indexeddb.Browser, Screen } {
+    let .Some(words) = n.words else { return }
+    ordered(try n.db.save([
+        .Add { store: "notes", key: .Number(n.next), value: .Bytes(std.slice.to_vec(std.bytes.of_str(words))) }
+        .Put { store: "about", key: .Text("last"), value: .Bytes(std.slice.to_vec(std.bytes.of_str("${n.next}"))) }
+    ]))
+}
+
+priv fn ordered(r: Result<u64, indexeddb.Refused>) needs { Screen } { if r is .Err(why) { Screen.show(3, "$why") } }
