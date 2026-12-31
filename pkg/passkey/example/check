@@ -1,0 +1,55 @@
+#!/bin/sh
+# passkey_test.js in Node, copies of passkey.js with one fault each that it has to catch, and the example in Chrome with
+# a virtual authenticator and in Firefox without one. CHROME and FIREFOX name the browsers. Without FIREFOX only Chrome
+# runs, and it says so. Port 17913 has to be free. `--faults` runs only the part without a browser.
+set -eu
+cd "$(dirname "$0")/../../.."
+dir=$(mktemp -d)
+site=
+trap '[ -z "$site" ] || kill "$site" 2>/dev/null || true; rm -rf "$dir"' EXIT
+jobs=
+fault() { # NAME TEST-THAT-FAILS FROM TO
+  python3 -c 'import sys;s=open("pkg/passkey/passkey.js").read();assert s.count(sys.argv[2])==1,sys.argv[2];open(sys.argv[1],"w").write(s.replace(sys.argv[2],sys.argv[3]))' "$dir/$1.js" "$3" "$4"
+  { if PASSKEY="$dir/$1.js" node --test --test-reporter=tap pkg/passkey/passkey_test.js >"$dir/$1.log" 2>&1 || ! grep -q "^not ok .* $2" "$dir/$1.log"; then echo "NOT CAUGHT: $1"; cat "$dir/$1.log"; false; else echo "caught: $1"; fi; } &
+  jobs="$jobs $!"
+}
+node --test pkg/passkey/passkey_test.js >"$dir/log" 2>&1 || { cat "$dir/log"; exit 1; }
+fault press "a new key is asked for during the order" "    try {
+      const key = await ask" "    try {
+      await null;
+      const key = await ask"
+fault signal "a request is taken back" "credentials.create({signal," "credentials.create({"
+fault untold "a request is taken back" "asked.get(about)?.abort();" ""
+fault during "a new key is asked for" "try { news = await orders[what]" 'hear(number,5,utf8.encode("")); try { news = await orders[what]'
+fault unverified "a new key is asked for" 'requireResidentKey:true,userVerification:"required"' 'requireResidentKey:true,userVerification:"preferred"'
+fault again "a new key is asked for" "excludeCredentials:keys(wish.keys)," ""
+fault any "a key is asked for by its ID" "allowCredentials:keys(wish.keys)" "allowCredentials:[]"
+fault cleared "a secret becomes a key" "secrets.get(number)?.fill(0);" ""
+fault view "a secret becomes a key" "ArrayBuffer.isView(first)" "false"
+fault unable "the page says what it is" '"extension:prf"] ?? ""' '"extension:prf"] ?? true'
+failed=
+for job in $jobs; do wait "$job" || failed=1; done
+if [ "${1:-}" != --faults ]; then
+  chrome=${CHROME:-$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || true)}
+  [ -x "$chrome" ] || { echo "passkey example: set CHROME to a Chrome binary" >&2; exit 1; }
+  firefox=${FIREFOX:-$(command -v firefox || true)}
+  blood=.toolchain/blood-0.0.28/blood
+  pkg/passkey/example/build "$dir/site" >/dev/null
+  "$blood" build arterial.e2e.passkey_example.main -o "$dir/drive" >/dev/null
+  "$blood" build arterial.e2e.site.main -o "$dir/serve" >/dev/null
+  [ -z "$firefox" ] || [ -x build/firefox-pipe ] || "$blood" build arterial.e2e.firefox.main -o build/firefox-pipe >/dev/null
+  "$dir/serve" "$dir/site" updates &
+  site=$!
+  # A passkey belongs to a name, so this is no IP address.
+  run() { "$dir/drive" "$1" http://localhost:17913/updates/index.html "$dir/$2" "$2" >"$dir/$2.log" 2>&1; }
+  run "$chrome" chrome & real="$!:chrome"
+  if [ -n "$firefox" ]; then run "$firefox" firefox & real="$real $!:firefox"
+  else echo "passkey example: no Firefox found, so its part did not run" >&2; fi
+  for job in $real; do
+    wait "${job%:*}" || failed=1
+    echo "--- ${job#*:}"
+    cat "$dir/${job#*:}.log"
+  done
+fi
+[ -z "$failed" ] || { echo "passkey example: FAIL" >&2; exit 1; }
+echo "passkey example: PASS"

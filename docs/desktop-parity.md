@@ -195,7 +195,7 @@ This describes `0d86f99`. On the branch, [`windows.blood`](../web/windows.blood)
 | Directory and admins | `web_tests`, `admins_tests` | `admins`, `focus` | |
 | Several communities | `communities_tests`, `window_tests` | `switching`, `isolation` | |
 | Invites, friend links, QR, linked devices | `friend_tests`, `device_link_tests`, `live_invite_tests` | `devices`, `admins` | A real camera |
-| Unlock keys | `keys_tests` | `passkeys`, Chrome only | A real key |
+| Unlock keys | `keys_tests` | `passkeys` and `keys` of `gate-check`, Chrome only | A real key |
 | Onion, its panel, Tor startup | `onion_tests`, `startup_tests` | `onion` | Real Tor: `web/check tor` |
 | Connections and pairing | `link_tests`, `pair_tests` | `direct`, `relay`, `devices` | |
 | Help and its topics | `web_tests` | `tabs`, `focus`, `switching` | The topic list on a phone |

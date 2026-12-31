@@ -288,8 +288,8 @@ blood=.toolchain/blood-0.0.28/blood
   every wait for a passkey can be left at once. That a wait ends is proved only if the person presses Cancel. The model is replayed on the drawn
   gate at Create, Join, Link a device and Unlock, and on Unlock keys, with a browser that ignores being told to give up.
   Models without Cancel, that take a late answer, or whose Cancel waits for the browser each fail for their own reason, and so do
-  copies of the page's state that do the same, empty the form or stay silent. `web/native/js/passkey_test.js` checks the two
-  requests, their signal and the ten seconds. `e2e/gate_leave.blood`, part of `e2e/gate-check`, does all of it in Chrome on the
+  copies of the page's state that do the same, empty the form or stay silent. `web/passkeys_check.mjs` checks the two
+  requests, taking them back and the ten seconds with the module of the page. `e2e/gate_leave.blood`, part of `e2e/gate-check`, does all of it in Chrome on the
   real page, and compares the saved profiles before and after. Its answers are made in the page. **Safari with Touch ID is
   untested**: these checks show that the wait is never a dead end, and nothing about why a browser would not answer.
 
@@ -350,6 +350,14 @@ blood=.toolchain/blood-0.0.28/blood
   text that does not open, and an update of the module in between. The real package follows it. Seven broken copies use a nonce
   again, believe a wrong signature or take a refusal for data. `web/ciphers_tests.blood` has Arterial’s rounds and labels by
   hand, and `web/ciphers_check.mjs` opens with the current page what the earlier code sealed, and the other way round.
+- **Passkeys** in `pkg/passkey/passkey_tests.blood`. The model has a new and a known key, a second request, keys that did not
+  check the person or are another one, taking back at every point, late and repeated answers, and an update of the module in
+  between. The real package follows it, and nine broken copies do not. `web/passkeys_tests.blood` has Arterial’s input and
+  label for a key by hand. `pkg/passkey/example/check` runs the package’s example in Chrome with a virtual authenticator, and
+  looks for the secret in the memory of the module. In Firefox it asks and takes the request back, but no key answers.
+  `e2e/gate_keys.blood`, part of `e2e/gate-check`, adds, uses and removes a backup key on the current desktop in Chrome, also
+  with a full disk, and catches a page that saves no backup and one that does not exclude the keys in use. No real key and
+  nothing in Safari was tested.
 - **Browser notifications** in `web/outside_tests.blood`. The model covers the choice, the browser’s permission, the tab in
   front or behind, arrivals, reading, a click, a lock and an unlock. The page’s own part, such as closing one at a lock, is a stand-in here.
   Broken copies show one without the choice, one for each arrival or one while the tab is in front, leave one behind when

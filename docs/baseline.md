@@ -521,9 +521,9 @@ profiles and did not measure animation speed on physical phones.
 The [community access model](../web/web_tests.blood) compares the actual
 landing screen and invitation page with 66 transitions over six states.
 It catches a variant that sends a guest to Unlock when other profiles exist.
-The [passkey model](../web/vault_tests.blood) checks 20 transitions over two
-states, including user presence, verification, missing output and invalid
-lengths. It catches a variant accepting an absent PRF result. These are
+The [passkey model](../pkg/passkey/passkey_tests.blood) covers registering, a second
+request, user presence and verification, another key, taking back and late answers. It
+catches nine variants, such as one accepting an unverified key. These are
 exhaustive within their finite input classes. The existing [ticket model](../replay/community_tests.blood)
 covers volunteer and member authority. Help page tests check topic selection
 and the absence of app actions. Neither model verifies the browser or provider.

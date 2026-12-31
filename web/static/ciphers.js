@@ -21,8 +21,10 @@ const ciphers = webcrypto(() => cipherWasm.memory,(ticket,what,bytes) => {
 // The instance that has the workspace never gives these orders.
 for (const name of Object.keys(ciphers.imports)) env[name] = () => { throw Error("Not here: " + name); };
 
+// What this instance has beside `host_emit`. passkey.js adds its own.
+const cipherImports = {...ciphers.imports};
 async function startCiphers(module) {
-  const own = {...ciphers.imports,host_emit(_field,at,n) { cipherNews = text.decode(new Uint8Array(cipherWasm.memory.buffer,at >>> 0,n)); }};
+  const own = {...cipherImports,host_emit(_field,at,n) { cipherNews = text.decode(new Uint8Array(cipherWasm.memory.buffer,at >>> 0,n)); }};
   const imports = Object.fromEntries(WebAssembly.Module.imports(module).map(({name}) => [name,own[name] ?? (() => { throw Error("Not here: " + name); })]));
   cipherWasm = (await WebAssembly.instantiate(module,{env:imports})).exports;
   cipherWasm.__wasm_call_ctors?.();

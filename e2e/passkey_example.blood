@@ -1,0 +1,111 @@
+/// `arterial.e2e.passkey_example BROWSER URL WORK_DIR chrome|firefox`: the example of `pkg/passkey` in a real browser. For
+/// pkg/passkey/example/check. Only Chrome can simulate an authenticator. In Firefox nobody answers, so there the example
+/// only starts, asks and takes back.
+namespace arterial.e2e.passkey_example
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let a = std.os.args()
+            if a.len() != 4 { fail arterial.e2e.Problem { what: "usage: arterial.e2e.passkey_example BROWSER URL WORK_DIR chrome|firefox" } }
+            std.sys.Fs.make_dir_all(a[2])?
+            let b = arterial.e2e.Browser.start(a[0], "${a[2]}/profile", "example")?
+            defer b.quit()
+            b.visit(a[1])?
+            b.wait_for("a browser that can do it", "$('state').value.startsWith('ready')")?
+            std.sys.Stdio.eprintln("ok   the example starts: ${b.text("$('state').value")?}")
+            if a[3] == "chrome" { keys(mut b)? }
+            nobody(mut b)?
+            if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "console error: ${b.errors[0]}" } }
+            0
+        } catch {
+            arterial.e2e.Problem { what } => { std.sys.Stdio.eprintln("FAIL $what"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("FAIL $kind at $path"); 1 }
+        }
+    }
+}
+
+/// Presses a button and waits for what the page says in the end.
+fn press(mut b: arterial.e2e.Browser, button: str, state: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.eval("$('state').value=''; 0")?
+    b.click("#$button")?
+    b.wait_for("“$state” after $button", "$('state').value.startsWith(${arterial.e2e.quote(state)})")?
+}
+fn truth(mut b: arterial.e2e.Browser, what: str, js: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    if !(b.eval(js)?.as_bool() ?? false) { fail arterial.e2e.Problem { what: what.clone() } }
+}
+
+/// A request that nobody answers. It is over when the person says so, and leaves the note alone.
+fn nobody(mut b: arterial.e2e.Browser) needs { std.sys.Clock, std.sys.Stdio } fails { arterial.e2e.Problem } {
+    let _ = b.eval("$('note').value='mine'; window.aborted=0; { const real=AbortController.prototype.abort; AbortController.prototype.abort=function(...all) { aborted++; return real.apply(this,all); }; } 0")?
+    press(mut b, "lock", "waiting")?
+    b.wait_for("the ten seconds", "$('state').value.startsWith('Look for')", 14_000)?
+    truth(mut b, "a slow request was ended", "aborted===0")?
+    press(mut b, "lock", "Another request is open")?
+    press(mut b, "leave", "canceled")?
+    b.idle(500)?
+    truth(mut b, "the browser was not told, or its answer counted", "aborted===1 && $('state').value==='canceled' && $('note').value==='mine'")?
+    std.sys.Stdio.eprintln("ok   a request that nobody answers is told to be slow, and is over when it is taken back")
+}
+
+fn authenticator(mut b: arterial.e2e.Browser, prf: bool) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let made = b.call("WebAuthn.addVirtualAuthenticator", "{\"options\":{\"protocol\":\"ctap2\",\"ctap2Version\":\"ctap2_1\",\"transport\":\"usb\",\"hasResidentKey\":true,\"hasUserVerification\":true,\"isUserVerified\":true,\"hasPrf\":$prf,\"hasHmacSecret\":$prf}}")?
+    let id = made.get_view("authenticatorId") ?? fail arterial.e2e.Problem { what: "no authenticator" }
+    id.as_str() ?? fail arterial.e2e.Problem { what: "no authenticator ID" }
+}
+fn set(mut b: arterial.e2e.Browser, id: str, what: str, name: str, on: bool) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.call("WebAuthn.$what", "{\"authenticatorId\":${arterial.e2e.quote(id)},\"$name\":$on}")?
+}
+fn remove(mut b: arterial.e2e.Browser, id: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.call("WebAuthn.removeVirtualAuthenticator", "{\"authenticatorId\":${arterial.e2e.quote(id)}}")?
+}
+
+fn keys(mut b: arterial.e2e.Browser) needs { std.sys.Clock, std.sys.Stdio } fails { arterial.e2e.Problem } {
+    // A copy of each secret, from before webcrypto.js clears it, to look for it later. And every line that the page shows.
+    let _ = b.eval(r#"(() => { const real = crypt.adopt; window.secrets = []; window.given = []; window.lines = [];
+        crypt.adopt = secret => { secrets.push(secret.slice()); given.push(secret); return real(secret); };
+        const show3 = show[3]; show[3] = words => { lines.push(text.decode(words)); show3(words); };
+        window.inMemory = bytes => { const all = new Uint8Array(wasm.memory.buffer);
+            for (let at = all.indexOf(bytes[0]); at >= 0; at = all.indexOf(bytes[0],at + 1)) if (bytes.every((x,i) => all[at + i] === x)) return true;
+            return false; };
+        return true; })()"#)?
+    let _ = b.call("WebAuthn.enable", "{}")?
+    let first = authenticator(mut b, true)?
+    let _ = b.eval("$('note').value='the note'; 0")?
+    press(mut b, "lock", "locked")?
+    truth(mut b, "the note stays on screen", "$('note').value==='' && sealed.length===12+8+16 && id.length>0")?
+    // The browser alone reads what the package wrote, with what it knows of the secret.
+    let read = r#"(async () => {
+        const raw = await crypto.subtle.importKey("raw",secrets[0],"HKDF",false,["deriveKey"]), about = utf8.encode("passkey example v1");
+        const key = await crypto.subtle.deriveKey({name:"HKDF",hash:"SHA-256",salt:empty,info:about},raw,{name:"AES-GCM",length:256},false,["decrypt"]);
+        return text.decode(await crypto.subtle.decrypt({name:"AES-GCM",iv:sealed.slice(0,12),additionalData:about},key,sealed.slice(12)));
+    })()"#
+    if b.text(read)? != "the note" { fail arterial.e2e.Problem { what: "the browser reads another note" } }
+    let again = b.eval("lines.some(line => line.startsWith('Confirm once more'))")?.as_bool() ?? false
+    press(mut b, "unlock", "open")?
+    truth(mut b, "another note came out", "$('note').value==='the note'")?
+    truth(mut b, "another secret came the second time", "secrets.length===2 && secrets.every(s => s.length===32 && s.every((x,i) => x===secrets[0][i]))")?
+    // The search finds what is there: the ID of the key did go through the module.
+    truth(mut b, "a secret stays on the page or was in the module", "given.every(s => s.every(x => x===0)) && !inMemory(secrets[0])")?
+    truth(mut b, "the search finds nothing at all", "(() => { const at=wasm.blood_alloc(32,16)>>>0; new Uint8Array(wasm.memory.buffer,at,32).set(secrets[0]); const found=inMemory(secrets[0]); new Uint8Array(wasm.memory.buffer,at,32).fill(0); wasm.blood_free(at,32); return found; })()")?
+    std.sys.Stdio.eprintln("ok   a note is locked and opened ${if again { "with a second request for the secret" } else { "with one request" }}, and the secret is cleared and never in the module")
+    press(mut b, "lock", "This key has a note already")?
+    set(mut b, first, "setUserVerified", "isUserVerified", false)?
+    press(mut b, "unlock", "The browser used no key")?
+    set(mut b, first, "setUserVerified", "isUserVerified", true)?
+    // The browser would say yes a little later.
+    set(mut b, first, "setAutomaticPresenceSimulation", "enabled", false)?
+    press(mut b, "unlock", "waiting")?
+    press(mut b, "leave", "canceled")?
+    set(mut b, first, "setAutomaticPresenceSimulation", "enabled", true)?
+    b.idle(500)?
+    truth(mut b, "a request that was taken back counted", "$('state').value==='canceled'")?
+    press(mut b, "unlock", "open")?
+    remove(mut b, first)?
+    let old = authenticator(mut b, false)?
+    press(mut b, "lock", "This key cannot lock a note")?
+    remove(mut b, old)?
+    let silent = authenticator(mut b, true)?
+    set(mut b, silent, "setAutomaticPresenceSimulation", "enabled", false)?
+    std.sys.Stdio.eprintln("ok   a used key, one that does not check the person, one without a secret and a request taken back each say so")
+}
