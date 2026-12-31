@@ -69,7 +69,8 @@ async function checkWebcrypto(webcrypto) {
   for (const [what,change] of [["the data",{data:hex("00" + sealed.slice(2))}],["the nonce",{salt:hex("00" + toHex(iv).slice(2))}],["the subject",{about:none}],["the length",{data:hex("00")}]])
     same(await fails(3,{key:aes,data:hex(sealed),salt:iv,about,...change}),"OperationError","a change of " + what);
   wiped("AES-GCM after a failure");
-  same(await fails(9,{key:aes}),"InvalidAccessError","export of a key that may not leave");
+  // Some versions of Node call it InvalidAccessException.
+  same((await fails(9,{key:aes})).replace("Exception","Error"),"InvalidAccessError","export of a key that may not leave");
   same(await fails(3,{key:9999n,data:hex(sealed),salt:iv}),"TypeError","no such key");
   const [open] = await keys(7,{data:raw,keep:1});
   same(await bytes(9,{key:open}),toHex(raw),"export");

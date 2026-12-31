@@ -1,0 +1,76 @@
+/// How Arterial uses the `passkey` package: what a key is asked for, and what the page tells somebody when none came.
+/// `web/vault.blood` decides which keys open which profile.
+namespace arterial.web
+
+@derive(Eq, Show, std.Json)
+pub enum KeyNews {
+    /// Whether this browser can do it, as far as it says.
+    Able { able: bool }
+    /// The browser is asked now.
+    Asked
+    Again
+    Slow
+    /// `key` is a number of webcrypto.js.
+    Key { id: Vec<u8>, key: u64 }
+    Refused { words: str }
+}
+/// `ticket` is the request that it is about, or 0 if there was none.
+@derive(Eq, Show, std.Json)
+pub struct KeyTold { pub ticket: u64, pub news: KeyNews }
+
+pub struct KeyDesk { priv keys: passkey.Passkeys, priv new_profile: bool = false }
+
+pub fn KeyDesk.new() -> KeyDesk { KeyDesk { keys: passkey.Passkeys.new() } }
+
+/// The ticket, or 0 if the browser is being asked already.
+pub fn KeyDesk.check(mut k: KeyDesk) -> u64 needs { passkey.Browser } { (try k.keys.check()).ok() ?? 0 }
+
+/// Asks for a key: a new one, which none of the authenticators holding one of `known` may make, or any that this page
+/// made. `backup` is a second key of an open profile. `known` is a list of IDs as JSON.
+pub fn KeyDesk.ask(mut k: KeyDesk, create: bool, backup: bool, origin: str, known: str) -> KeyTold needs { passkey.Browser } {
+    // Another input or address gives another secret, which opens nothing.
+    let salt = std.slice.to_vec(std.bytes.of_str("Arterial local encryption v1/$origin"))
+    let asked = if create {
+        // The prompt and the provider learn no name of a person or a community.
+        let user = k.keys.random(32)
+        let name = "Arterial ${std.enc.hex_str(user[..4])}"
+        try k.keys.register(passkey.NewKey { app: "Arterial", name, user, salt, known: (try std.json.decode<Vec<Vec<u8>>>(known)).ok() ?? [] })
+    } else { try k.keys.ask(salt, []) }
+    let .Ok(ticket) = asked else { return KeyTold { ticket: 0, news: .Refused { words: key_problem(.Failed, create && !backup) } } }
+    k.new_profile = create && !backup
+    KeyTold { ticket, news: .Asked }
+}
+
+pub fn KeyDesk.leave(mut k: KeyDesk, ticket: u64) -> Option<KeyTold> needs { passkey.Browser } { let over = k.keys.take_back(ticket); k.told(over) }
+
+/// What passkey.js reported.
+pub fn KeyDesk.hear(mut k: KeyDesk, number: u64, what: u32, data: [u8]) -> Option<KeyTold> needs { passkey.Browser } {
+    let event = k.keys.hear(number, what, data)
+    k.told(event)
+}
+
+priv fn KeyDesk.told(k: KeyDesk, move event: passkey.Event) -> Option<KeyTold> {
+    match event {
+        .Nothing => .None
+        .Support { ticket, able } => .Some(KeyTold { ticket, news: .Able { able: able != .No } })
+        .Again { ticket } => .Some(KeyTold { ticket, news: .Again })
+        .Slow { ticket } => .Some(KeyTold { ticket, news: .Slow })
+        .Key { ticket, id, key } => .Some(KeyTold { ticket, news: .Key { id, key } })
+        .Over { ticket, why } => .Some(KeyTold { ticket, news: .Refused { words: key_problem(why, k.new_profile) } })
+    }
+}
+
+/// What to say when no key came. `new_profile` offers a password, which cannot join a key profile.
+pub fn key_problem(why: passkey.Why, new_profile: bool) -> str {
+    match why {
+        // Whoever left reads something else at once, see web/native/key_wait.blood.
+        .NotAllowed | .TakenBack => "No key was used. Try again and follow your browser’s prompt. If it says your security key can’t be used, the key may be too old."
+        .AlreadyKnown => KeyRefusal.Taken.words()
+        .NoSecret | .NotVerified => {
+            let other = if new_profile { " Try a newer key or another passkey, or choose a password." } else { " Try a newer key or another passkey." }
+            "This key can’t encrypt a profile. It lacks the PRF feature, called hmac-secret on security keys, so it may be too old.$other"
+        }
+        .OtherKey => "Use the key you just added."
+        .Failed => "The browser could not use this key. Close any other key prompt and try again."
+    }
+}

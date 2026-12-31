@@ -1,68 +1,39 @@
-// Passkeys and hardware security keys, for local encryption only. The public credential ID finds a profile
-// and can never replace the secret returned by WebAuthn's PRF extension. web/vault.blood decides which keys
-// open which profile.
-async function supportsPasskeys() {
-  if (!isSecureContext || !window.PublicKeyCredential || !navigator.credentials ||
-      !(location.protocol === "https:" || location.hostname === "localhost") ||
-      /^[0-9.]+$/.test(location.hostname) || location.hostname.startsWith("[")) return false;
-  const caps = await PublicKeyCredential.getClientCapabilities?.();
-  return caps?.["extension:prf"] !== false;
+// Passkeys and hardware security keys, for local encryption only, through pkg/passkey. The public credential ID finds a
+// profile and can never replace the secret, which becomes a key of web/static/ciphers.js. web/passkeys.blood decides what
+// a key is asked for and what is said when none came, and web/vault.blood which keys open which profile.
+const keyWaits = new Map();
+let keyDesk;
+const passkeys = passkey(() => cipherWasm.memory,(...news) => { if (askKeys("heard",...news)) keyTold(); },ciphers);
+Object.assign(cipherImports,passkeys.imports);
+// The instance that has the workspace never gives these orders.
+for (const name of Object.keys(passkeys.imports)) env[name] = () => { throw Error("Not here: " + name); };
+const askKeys = (name, ...args) => lend(cipherWasm,"app_passkey_" + name,[keyDesk ??= lend(cipherWasm,"app_passkeys",[]),...args]);
+
+function keyTold() {
+  const {ticket,news} = JSON.parse(cipherNews), {done,fail,tell} = keyWaits.get(BigInt(ticket));
+  if (typeof news === "string") return tell?.(news);
+  keyWaits.delete(BigInt(ticket));
+  const {Able,Key,Refused} = news;
+  if (Refused) fail(Error(Refused.words));
+  else done(Key ? {id:Uint8Array.from(Key.id),material:BigInt(Key.key)} : Able.able);
 }
+// Blood looks once at a time, so whoever asks meanwhile gets the same answer.
+let keysAble;
+const supportsPasskeys = () => keysAble ??= new Promise((done,fail) => { keyWaits.set(askKeys("check"),{done,fail}); }).finally(() => { keysAble = undefined; });
 
 // Asks for a key and returns its credential {id, material}. `create` registers a new one, which none of the
 // authenticators holding a credential in `exclude` may do. `backup` is a second key of an open profile.
 // A browser may never say how its prompt ended. `signal` takes the request back, though not every browser then ends it.
 // `tell` hears "Again" when a second request begins, and "Slow" when one has gone unanswered for a while.
-const KEY_SLOW_MS = 10000;
-async function askKey(create, backup = false, exclude = [], {signal, tell} = {}) {
-  let clock;
-  const quiet = () => clearTimeout(clock);
-  const watch = () => { quiet(); if (tell) clock = setTimeout(tell,KEY_SLOW_MS,"Slow"); };
-  signal?.addEventListener("abort",quiet);
-  const extensions = {prf:{eval:{first:utf8.encode("Arterial local encryption v1/" + location.origin)}}};
-  const request = {userVerification:"required", timeout:60000, extensions};
-  const refuse = name => {
-    call("app_key_problem",utf8.encode(name),Number(create && !backup));
-    return refusal();
-  };
-  try {
-    let registration;
-    signal?.throwIfAborted();
-    watch();
-    if (create) {
-      const user = random(32);
-      const label = "Arterial " + user.subarray(0,4).toHex();
-      registration = await navigator.credentials.create({signal,publicKey:{
-        rp:{name:"Arterial"}, user:{id:user,name:label,displayName:label},
-        challenge:random(32), timeout:60000, attestation:"none",
-        pubKeyCredParams:[{type:"public-key",alg:-7},{type:"public-key",alg:-257}],
-        authenticatorSelection:{residentKey:"required",requireResidentKey:true,userVerification:"required"},
-        excludeCredentials:exclude.map(id => ({type:"public-key",id})),
-        extensions:{...extensions,credProps:true}
-      }});
-      if (!registration?.getClientExtensionResults().prf?.enabled ||
-          registration.getClientExtensionResults().credProps?.rk === false) throw refuse("");
-      request.allowCredentials = [{type:"public-key",id:registration.rawId}];
-    }
-    // Some authenticators can only evaluate PRF on a subsequent assertion.
-    let credential = registration;
-    if (!registration?.getClientExtensionResults().prf?.results?.first) {
-      // Whoever left is not asked again.
-      signal?.throwIfAborted();
-      if (registration) { tell?.("Again"); watch(); }
-      credential = await navigator.credentials.get({signal,publicKey:{...request,challenge:random(32)}});
-    }
-    if (!credential || (registration && credential.id !== registration.id)) throw Error("Use the key you just added.");
-    const auth = credential === registration ? credential.response.getAuthenticatorData() : credential.response.authenticatorData;
-    const secret = new Uint8Array(credential.getClientExtensionResults().prf?.results?.first ?? 0);
-    try {
-      if (!call("app_passkey_ready",new Uint8Array(auth)[32] ?? 0,secret.length,credential.rawId.byteLength)) throw refuse("");
-      return {id:new Uint8Array(credential.rawId),material:await ciphers.adopt(secret)};
-    } finally { secret.fill(0); }
-  } catch (error) {
-    throw error instanceof DOMException ? refuse(error.name) : error;
-  } finally { quiet(); }
-}
+// The first request begins during this call, inside the person's press.
+const askKey = (create, backup = false, exclude = [], {signal, tell} = {}) => new Promise((done,fail) => {
+  signal?.throwIfAborted();
+  askKeys("ask",Number(create),Number(backup),utf8.encode(location.origin),utf8.encode(JSON.stringify(exclude.map(id => [...id]))));
+  const {ticket,news} = JSON.parse(cipherNews), at = BigInt(ticket);
+  if (!ticket) return fail(Error(news.Refused.words));
+  keyWaits.set(at,{done,fail,tell});
+  signal?.addEventListener("abort",() => { if (askKeys("leave",at)) keyTold(); });
+});
 
 // Every key profile saved here, with the credential IDs in its record. A profile that never had a second key
 // lists none.

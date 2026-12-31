@@ -1,0 +1,130 @@
+/// The Wasm module of index.html. The page keeps the handle of a `Desk` and gives it back with every call.
+namespace keynote
+
+extern service Screen {
+    /// Shows something. `kind` is 1 the ID of the key and the sealed note, 2 the open note, 3 how it went.
+    fn show(kind: u32, words: [u8]) = "host_show";
+}
+
+priv const NONCE: u64 = 12
+priv const ABOUT: str = "passkey example v1"
+
+/// What the key is for, once there is one.
+priv enum Work { Nothing, Lock { note: Vec<u8> }, Unlock { sealed: Vec<u8> } }
+priv struct Desk { keys: passkey.Passkeys, crypto: webcrypto.Crypto, ticket: u64 = 0, work: Work = .Nothing, id: Vec<u8> = [], secret: u64 = 0 }
+/// What to show, or nothing if `kind` is 0.
+priv struct Say { kind: u32 = 0, words: Vec<u8> = [] }
+
+priv fn say(words: str) -> Say { Say { kind: 3, words: std.slice.to_vec(std.bytes.of_str(words)) } }
+
+priv fn failed(why: passkey.Why) -> Say {
+    say(match why {
+        .TakenBack => "canceled"
+        .NotAllowed => "The browser used no key. It does not say why."
+        .AlreadyKnown => "This key has a note already. Use another one."
+        .NoSecret => "This key cannot lock a note."
+        .NotVerified => "The key did not check who you are."
+        .OtherKey => "This is another key."
+        .Failed => "The browser could not use this key."
+    })
+}
+
+@export("keynote_open")
+pub fn keynote_open() -> u64 needs { passkey.Page } {
+    let d = Desk { keys: passkey.Passkeys.new(), crypto: webcrypto.Crypto.new() }
+    let _ = provide { passkey.Browser.Real } { (try d.keys.check()).ok() }
+    std.hot.box_new<Desk>(d)
+}
+
+/// Makes a key and locks the note with it. `known` is the ID of the key of the note before, or empty.
+@export("keynote_lock")
+pub fn keynote_lock(desk: u64, note: [u8], known: [u8]) needs { passkey.Page, Screen } {
+    let d = std.hot.box_take<Desk>(desk)
+    provide { passkey.Browser.Real } {
+        let new = passkey.NewKey {
+            app: "Note example", name: "A note", user: d.keys.random(32), salt: std.slice.to_vec(std.bytes.of_str(ABOUT))
+            known: if known.len == 0 { [] } else { [std.slice.to_vec(known)] }
+        }
+        if (try d.keys.register(new)).ok() is .Some(ticket) { d.ticket = ticket; d.work = .Lock { note: std.slice.to_vec(note) } }
+        else { Screen.show(3, "Another request is open.") }
+    }
+    std.hot.box_put<Desk>(desk, move d)
+}
+
+@export("keynote_unlock")
+pub fn keynote_unlock(desk: u64, id: [u8], sealed: [u8]) needs { passkey.Page, Screen } {
+    if sealed.len < NONCE { Screen.show(3, "There is no locked note."); return }
+    let d = std.hot.box_take<Desk>(desk)
+    provide { passkey.Browser.Real } {
+        if (try d.keys.ask(std.bytes.of_str(ABOUT), id)).ok() is .Some(ticket) { d.ticket = ticket; d.work = .Unlock { sealed: std.slice.to_vec(sealed) } }
+        else { Screen.show(3, "Another request is open.") }
+    }
+    std.hot.box_put<Desk>(desk, move d)
+}
+
+@export("keynote_leave")
+pub fn keynote_leave(desk: u64) needs { passkey.Page, Screen } {
+    let d = std.hot.box_take<Desk>(desk)
+    let over = provide { passkey.Browser.Real } { d.keys.take_back(d.ticket) }
+    std.hot.box_put<Desk>(desk, move d)
+    if over is .Over { why, .. } { let s = failed(why); Screen.show(s.kind, s.words) }
+}
+
+/// What passkey.js reported.
+@export("keynote_key")
+pub fn keynote_key(desk: u64, number: u64, what: u32, data: [u8]) needs { passkey.Page, webcrypto.Page, Screen } {
+    let d = std.hot.box_take<Desk>(desk)
+    let s = match provide { passkey.Browser.Real } { d.keys.hear(number, what, data) } {
+        .Support { able, .. } => say(match able { .Yes => "ready", .Unsaid => "ready, if your key can do it", .No => "This browser cannot lock a note with a passkey here." })
+        .Again { .. } => say("Confirm once more, so that the key can lock the note.")
+        .Slow { .. } => say("Look for your browser’s prompt, or cancel.")
+        .Key { id, key, .. } => {
+            d.id = id
+            d.secret = key
+            let asked = provide { webcrypto.Browser.Real } { try d.crypto.derive_key(key, [], std.bytes.of_str(ABOUT), false) }
+            if asked.is_ok() { Say {} } else { say("Too much at once.") }
+        }
+        .Over { why, .. } => failed(why)
+        .Nothing => Say {}
+    }
+    std.hot.box_put<Desk>(desk, move d)
+    if s.kind != 0 { Screen.show(s.kind, s.words) }
+}
+
+/// What webcrypto.js reported.
+@export("keynote_crypto")
+pub fn keynote_crypto(desk: u64, ticket: u64, what: u32, data: [u8]) needs { webcrypto.Page, Screen } {
+    let d = std.hot.box_take<Desk>(desk)
+    let s = provide { webcrypto.Browser.Real } { d.heard(ticket, what, data) }
+    std.hot.box_put<Desk>(desk, move d)
+    if s.kind != 0 { Screen.show(s.kind, s.words) }
+}
+
+priv fn Desk.heard(mut d: Desk, ticket: u64, what: u32, data: [u8]) -> Say needs { webcrypto.Browser } {
+    match d.crypto.hear(ticket, what, data) {
+        // `key` is the one that `keynote_key` had derived. The secret of the passkey is not needed any more.
+        .Key { key, .. } => {
+            d.crypto.forget(d.secret)
+            let asked = match std.mem.replace(mut d.work, .Nothing) {
+                .Lock { note } => (try d.crypto.seal(key, .Bytes(note), ABOUT, .Blood)).is_ok()
+                .Unlock { sealed } => (try d.crypto.open(key, sealed[..NONCE], .Bytes(sealed[NONCE..]), ABOUT, .Blood)).is_ok()
+                .Nothing => false
+            }
+            d.secret = key
+            if asked { Say {} } else { say("Too much at once.") }
+        }
+        .Sealed { nonce, out: .Bytes(bytes), .. } => {
+            d.crypto.forget(d.secret)
+            // The ID has at most 1,023 bytes.
+            let all: Vec<u8> = [(d.id.len() / 256).to_u8(), (d.id.len() % 256).to_u8()]
+            all.push_bytes(d.id)
+            all.push_bytes(nonce)
+            all.push_bytes(bytes)
+            Say { kind: 1, words: all }
+        }
+        .Done { out: .Bytes(bytes), .. } => { d.crypto.forget(d.secret); Say { kind: 2, words: bytes } }
+        .Unreadable { .. } => { d.crypto.forget(d.secret); say("The note was changed.") }
+        .Refused { .. } => say("The browser lacks AES or HKDF.")
+        _ => Say {}
+    }
+}
