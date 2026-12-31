@@ -11,26 +11,31 @@
 //   1 our description as it is now, again with each address that is found   2 the same with every address
 //   3 the state of the connection   4 the other side made the channel with this label
 //   5 a channel is open   6 text came   7 bytes came   8 a channel closed or failed   9 the browser refused the order with this number
-//   10 the browser took the other side's answer
+//   10 the browser took the other side's answer   11 a message came with more bytes than Blood wants, which stays here
 function webrtc(memory) {
   const passes = new Map(), peers = new Map(), utf8 = new TextEncoder(), text = new TextDecoder();
   let last = 0n;
   const view = (at, n) => new Uint8Array(memory().buffer,at >>> 0,n);
 
-  function open(pass, at, n) {
+  function open(pass, at, n, most) {
     const user = passes.get(pass), urls = text.decode(view(at,n)).split("\n").filter(Boolean);
     let pc;
     try { pc = new user.Peer({iceServers:urls.length ? [{urls}] : []}); } catch { return 0n; }
     const id = ++last, peer = {pass,pc,channels:new Map(),made:0};
     peer.tell = (channel, what, data = "") => {
-      if (peers.has(id)) user.hear(id,channel,what,typeof data === "string" ? utf8.encode(data) : new Uint8Array(data));
+      if (peers.has(id)) user.hear(id,channel,what,typeof data === "string" ? utf8.encode(data) : data);
     };
     peer.watch = channel => {
       const number = ++peer.made;
       peer.channels.set(number,channel);
       channel.binaryType = "arraybuffer";
       channel.onopen = () => peer.tell(number,5);
-      channel.onmessage = ({data}) => peer.tell(number,typeof data === "string" ? 6 : 7,data);
+      channel.onmessage = ({data}) => {
+        const what = typeof data === "string" ? 6 : 7;
+        // A text has no fewer bytes than characters, so a far too long one is not even encoded.
+        const bytes = what === 7 ? new Uint8Array(data) : data.length <= most ? utf8.encode(data) : null;
+        if (!bytes || bytes.length > most) peer.tell(number,11); else peer.tell(number,what,bytes);
+      };
       channel.onclose = channel.onerror = () => peer.tell(number,8);
       return number;
     };
