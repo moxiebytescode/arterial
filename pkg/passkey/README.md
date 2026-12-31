@@ -81,4 +81,6 @@ Forget the key with `Crypto.forget` once you derived what you need.
 authenticator. In Firefox it only starts the example, asks and takes the request back, because Firefox has no virtual
 authenticator here. `example/check --faults` needs only Node.
 
+Chrome’s simulated key gives its secret at once, so the second request was tested only with made-up answers.
+
 **Not tested: a passkey or security key in Firefox, anything in Safari, and any real authenticator.**
