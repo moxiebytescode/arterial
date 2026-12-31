@@ -198,7 +198,7 @@ async function checkDesktopUpdate(readFile, intent, consent = desktopOptOut) {
     async function part(name,assets) {
       if (cancelled()) throw Error("Profile changed");
       const bytes = await readFile(name,64 << 20,manifest);
-      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256",bytes));
+      const digest = await sha256(bytes);
       if (cancelled()) throw Error("Profile changed");
       if (!call("app_native_part",body,assets,bytes.length,digest)) {
         if (remote) failure = "invalid";

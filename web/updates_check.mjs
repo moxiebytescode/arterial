@@ -1,6 +1,7 @@
 // Run under Node or in a module script in a browser, with only fetch and the open profile standing in.
 const source = typeof document === "undefined"
-  ? (await import("node:fs")).readFileSync(new URL("static/updates.js",import.meta.url),"utf8")
+  ? (await import("node:fs")).readFileSync(new URL("static/updates.js",import.meta.url),"utf8") +
+    (await import("node:fs")).readFileSync(new URL("native/js/ciphers_stand.js",import.meta.url),"utf8")
   : document.getElementById("source").textContent;
 if (typeof document === "undefined") {
   globalThis.crypto ??= (await import("node:crypto")).webcrypto;

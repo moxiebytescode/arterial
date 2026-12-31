@@ -270,7 +270,7 @@ async function friendChannel(session,hash,seed,remote,factor,name,compare,step,d
         expected = "proof";
         write(new Uint8Array(challenge).toBase64());
       } else {
-        words = await install(new Uint8Array(await crypto.subtle.decrypt(wrap,privateKey,Uint8Array.fromBase64(message))));
+        words = await install(await unwrapKey(privateKey,Uint8Array.fromBase64(message),wrap.label));
         const proof = await seal("proof","ready");
         expected = "invite";
         write(proof);

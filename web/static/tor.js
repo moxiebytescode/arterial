@@ -73,8 +73,7 @@ const relayContext = profile => relayRecord + "/" + profile.id + "/" + torNetwor
 async function loadRelayRecord(profile) {
   const record = await recordPart(relayRecord,0);
   if (!record || profile !== vault || record.data.byteLength > 16*1024*1024+16) return;
-  const plain = await crypto.subtle.decrypt({name:"AES-GCM",iv:record.iv,additionalData:utf8.encode(relayContext(profile))},profile.key,record.data);
-  return new Uint8Array(plain);
+  return crypt("open profile",{key:profile.key,data:record.data,salt:record.iv,about:relayContext(profile)});
 }
 async function saveRelayRecord(profile,bytes) {
   const record = await sealSnapshot(relayContext(profile),profile.key,bytes);

@@ -116,6 +116,7 @@ function nativeDialogPage(home) {
     // This side shows the code, and has nothing to prepare.
     transport: (session,tor,seed,remote,factor,open,receive) => pairTransport(session,tor,seed,remote,factor,true,open,receive),
     box: signalBox,
+    sealFor,
     links: home.tor ? null : nativeLinks.get(at) ?? null,
     listings: () => [...saved].filter(([key]) => key.startsWith(listing())).map(([,token]) => text.decode(token)),
     saveListing(key, token) { saved.set(listing() + key,utf8.encode(token)); persist(); },
