@@ -93,8 +93,9 @@ const checks = {
       await rest();
       assert.deepEqual([g.asked.length,steps],[1,[]]);
       // Unlock keys looks for the known keys first.
-      await assert.rejects(g.askKey(true,true,[],more));
-      assert.equal(g.asked.length,1);
+      const barred = assert.rejects(g.askKey(true,true,[],more));
+      assert.equal(g.asked.length,1,"whoever left is asked again");
+      await barred;
       // The next try is not in its way.
       const again = g.askKey(false);
       g.asked[1].ok(key(2));
@@ -122,7 +123,12 @@ const checks = {
   },
   async "the gate learns whether to offer it"(make) {
     const g = await make();
-    assert.deepEqual(await Promise.all([g.supportsPasskeys(),g.supportsPasskeys()]),[true,true]);
+    // Both hear it at once.
+    const heard = [], first = g.supportsPasskeys();
+    for (const look of [first,g.supportsPasskeys()]) look.then(able => heard.push(able));
+    await first;
+    await rest();
+    assert.deepEqual(heard,[true,true],"who heard whether it can");
     g.PublicKeyCredential.getClientCapabilities = async () => ({"extension:prf":false});
     assert.equal(await g.supportsPasskeys(),false);
     // A key would be made and could then open nothing.
@@ -154,6 +160,8 @@ const faults = [
 ];
 await Promise.all(faults.map(async ([what,where,...swaps]) => {
   const found = await failing(text => swaps.reduce((text,[from,to]) => { if (text.split(from).length !== 2) { console.error("nothing to break: " + from); process.exit(1); } return text.replace(from,() => to); },text));
-  if (!found.some(([name]) => name.startsWith(where))) { console.error("NOT CAUGHT: " + what); process.exitCode = 1; }
+  const [,error] = found.find(([name]) => name.startsWith(where)) ?? [];
+  // A wait that ran out, or a check that broke, shows nothing.
+  if (error?.code !== "ERR_ASSERTION") { console.error((error ? "caught for another reason: " : "NOT CAUGHT: ") + what,error ?? ""); process.exitCode = 1; }
 }));
 if (!process.exitCode) console.log(`passkeys: ${Object.keys(checks).length} checks pass, and ${faults.length} faults are caught`);

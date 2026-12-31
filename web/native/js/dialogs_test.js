@@ -96,7 +96,9 @@ test("a wrapped key opens with the private key and its label alone, and a short 
   act({act:"meet-wrap",run:7,text:pub,name:"label",tag:raw.toBase64()},errand().answer);
   await heard(m,"meet-wrapped");
   const sealed = Uint8Array.fromBase64(m.heard.at(-1).text), label = new TextEncoder().encode("label");
-  assert.deepEqual(new Uint8Array(await crypto.subtle.decrypt({name:"RSA-OAEP",label},secret,sealed)),raw);
+  const opened = await crypto.subtle.decrypt({name:"RSA-OAEP",label},secret,sealed).catch(() => null);
+  assert.ok(opened,"the label is not the one that was asked for");
+  assert.deepEqual(new Uint8Array(opened),raw);
   await assert.rejects(crypto.subtle.decrypt({name:"RSA-OAEP"},secret,sealed));
   act({act:"meet-wrap",run:7,text:short,name:"",tag:raw.toBase64()},errand().answer);
   await heard(m,"meet-lost");
@@ -180,7 +182,8 @@ test("a QR code that Blood draws from these modules is read back by the scanner"
     const code = scope.qrcode(0,"M");
     code.addData(text,"Byte");
     code.make();
-    return {size:code.getModuleCount(),dark:(x,y) => code.isDark(y,x)};
+    const size = code.getModuleCount();
+    return {size,dark(x,y) { assert.ok(x < size && y < size,"no such module"); return code.isDark(y,x); }};
   }});
   for (const text of ["art-pair-1.s."+"A".repeat(43)+"=","https://garden.example/#friend=t"+"b".repeat(128),"art1:"+"0f".repeat(32)+":512:511:"+"q".repeat(400)]) {
     const a = errand();
@@ -332,11 +335,11 @@ test("a pasted code that fails after Disconnect says nothing, not to the next at
   const c = errand();
   d.links.order({act:"link-apply",run:3,slot:1,text},c.answer);
   refuse(1);
-  assert.match(c.heard[0].text,/^Cannot pair/);
+  assert.match(c.heard[0]?.text ?? "nothing",/^Cannot pair/);
   for (const bad of ["x","{}",text.replace('"w"','"v"'),text.replace("offer","rollback"),text.replace('"x"','""'),text.replace("offer","answer")]) {
     const e = errand();
     d.links.order({act:"link-apply",run:"bad" + bad,slot:1,text:bad},e.answer);
-    assert.match(e.heard[0].text,/^Cannot pair/);
+    assert.match(e.heard[0]?.text ?? "nothing",/^Cannot pair/);
     assert.equal(d.direct.made.length,2);
   }
 });

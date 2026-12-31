@@ -170,7 +170,7 @@ test("whoever left adds no key, and a request hears of it", async () => {
   const p = page({},{vault:{id:"peer-pk1/a",used,material:"m",record:{}},askKey: (_create,_backup,_exclude,more) => { given = more; return new Promise(done => { answer = done; }); }});
   const adding = p.nativeDialogPage(home()).addKey(wait.signal,() => {});
   await rest();
-  assert.equal(given.signal,wait.signal);
+  assert.equal(given?.signal,wait.signal);
   wait.abort();
   answer({id:Uint8Array.of(9),material:"new"});
   await assert.rejects(adding);
@@ -192,7 +192,7 @@ test("listings stay with their community", () => {
 test("without a clipboard the answer is a refusal, and with one it is asked during the press", async () => {
   const e = errand();
   const p = page();
-  p.dialogOrders(p.nativeDialogPage(home()))({act:"copy",run:1,tag:"code",text:"x"},e.answer);
+  assert.doesNotThrow(() => p.dialogOrders(p.nativeDialogPage(home()))({act:"copy",run:1,tag:"code",text:"x"},e.answer));
   await rest();
   assert.deepEqual(plain(e.heard),[{what:"copied",tag:"code",run:1}]);
   const got = [], q = page({},{navigator:{clipboard:{writeText: async words => { got.push(words); }}}});
@@ -209,7 +209,7 @@ test("a meeting is the member's side", () => {
 test("a Tor community has no direct connections", () => {
   const p = page();
   p.devices("w",() => {},true,7n);
-  assert.equal(p.nativeDialogPage(home({tor:true})).links,null);
+  assert.ok(p.nativeDialogPage(home({tor:true})).links === null);
   assert.ok(p.nativeDialogPage(home()).links);
   assert.deepEqual([...p.log[0]],["direct","w",true]);
 });
@@ -218,7 +218,7 @@ test("a member is reached with the key of the two, and a refused one is not", ()
   const p = page({app_introduction: (at, slot, ...ticks) => { assert.deepEqual([at,...ticks],[7n,1,1]); if (slot !== 2) return 0; p.put(30,Uint8Array.of(1)); p.put(31,Uint8Array.of(2)); return 2; }});
   p.devices("w",() => {},true,7n);
   const act = p.dialogOrders(p.nativeDialogPage(home())), e = errand();
-  act({act:"link-reach",run:4,slot:3},e.answer);
+  assert.doesNotThrow(() => act({act:"link-reach",run:4,slot:3},e.answer));
   assert.deepEqual(plain(e.heard),[{what:"link-failed",slot:3,run:4}]);
   act({act:"link-reach",run:4,slot:2},e.answer);
   const [,key,label,first,,{known,left}] = p.log.findLast(Array.isArray);
