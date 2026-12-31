@@ -1,0 +1,328 @@
+/// What the current desktop keeps when the disk is full, a save is refused, or its tab is left in the middle of a save.
+/// The rule below is the person's: what was saved is there after the next unlock, and what was refused is not, and is
+/// never passed off as saved. The faults are made in the browser's own IndexedDB, below everything that Arterial does.
+namespace arterial.e2e.native_storage
+
+pub const PART: str = "page-storage"
+
+@derive(Copy, Eq, Hash, Show)
+enum At { Gate, Desk, Stopped }
+/// `made`: the profile is on the disk. `room`: so is a room, and `file` a file.
+@derive(Copy, Eq, Hash, Show)
+struct Kept { at: At, made: bool, room: bool, file: bool }
+const NOTHING: Kept = Kept { at: .Gate, made: false, room: false, file: false }
+
+/// `Full` is a refusal for want of room, `Ended` a transaction that the browser ends without a reason, and `Leave` a tab
+/// that goes while a save has not been committed.
+@derive(Copy, Eq, Show)
+enum Step { CreateFull, Create, RoomFull, RoomEnded, RoomLeave, AddFull, Again, Room, Add }
+/// What is kept for good comes last, because no step leads back from it.
+const STEPS: [Step; 9] = [.CreateFull, .Create, .RoomFull, .RoomEnded, .RoomLeave, .AddFull, .Again, .Room, .Add]
+
+fn after(s: Kept, a: Step) -> Option<Kept> {
+    let desk = s.at is .Desk
+    match a {
+        .CreateFull if s == NOTHING => .Some(Kept { at: .Stopped, ..s })
+        .Create if s == NOTHING => .Some(Kept { at: .Desk, made: true, ..s })
+        .Room if desk && !s.room => .Some(Kept { room: true, ..s })
+        .RoomFull | .RoomEnded if desk => .Some(Kept { at: .Stopped, ..s })
+        .RoomLeave if desk => .Some(Kept { at: .Gate, ..s })
+        // A file that found no room stops nothing, because the profile is as it was.
+        .AddFull if desk && s.room && !s.file => .Some(s)
+        .Add if desk && s.room && !s.file => .Some(Kept { file: true, ..s })
+        // A reload, and the password if there is a profile.
+        .Again if s.at is .Stopped || s.made && s.at is .Gate => .Some(Kept { at: if s.made { .Desk } else { .Gate }, ..s })
+        _ => .None
+    }
+}
+
+@derive(Copy)
+struct Keeping {}
+impl verify.Named<Step> for Keeping { fn action_name(_m: Self, a: Step) -> str { "$a" } }
+impl verify.Model<Kept, Step> for Keeping {
+    fn init(_m: Self, mut out: Vec<Kept>) { out.push(NOTHING) }
+    fn actions(_m: Self, s: Kept, mut out: Vec<Step>) { for a in STEPS { if after(s, a).is_some() { out.push(a) } } }
+    fn step(_m: Self, s: Kept, a: Step) -> Option<Kept> { after(s, a) }
+}
+
+/// Every step of the rule once, each by the shortest way to one not taken yet.
+fn tour() -> Vec<Step> {
+    let steps: Vec<Step> = []
+    let taken: Vec<(Kept, Step)> = []
+    let s = NOTHING
+    loop {
+        let known: Vec<(Kept, Vec<Step>)> = [(s, [])]
+        let i = 0u64
+        let found: Option<Vec<Step>> = .None
+        while found.is_none() && i < known.len() {
+            let (at, way) = known[i].clone()
+            for a in STEPS {
+                let .Some(next) = after(at, a) else { continue }
+                let more = way.clone()
+                more.push(a)
+                if !taken.contains((at, a)) { found = .Some(move more); break }
+                if !known.any({ k => k.0 == next }) { known.push((next, move more)) }
+            }
+            i += 1
+        }
+        let .Some(way) = found else { return steps }
+        for a in way {
+            if !taken.contains((s, a)) { taken.push((s, a)) }
+            steps.push(a)
+            s = after(s, a) ?? s
+        }
+    }
+}
+
+test "the walk of a profile takes every step of its rule" {
+    let space = verify.spec<Keeping, Kept, Step>(Keeping {}).explore(.{ name: "what a profile keeps", deadlock: true })
+    let taken: Vec<(Kept, Step)> = []
+    let s = NOTHING
+    for a in tour() {
+        let next = after(s, a)
+        assert next.is_some()
+        if !taken.contains((s, a)) { taken.push((s, a)) }
+        s = next ?? s
+    }
+    assert space.states_len() == 11
+    assert taken.len() == space.generated_edges()
+}
+
+const MADE: str = "keeps"
+const LOST: str = "loses"
+const NOTE: str = "kept.txt"
+const WORDS: str = "Plain words in a file"
+const PASS: str = "synthetic vault only"
+const STOPPED: str = "Could not save profile"
+
+/// What is wrong with what a person sees in Chat and in Files, or nothing.
+fn fault(chat: str, files: str, s: Kept) -> str {
+    if chat.contains(LOST) { return "a refused room came back" }
+    if chat.contains(MADE) != s.room { return if s.room { "the saved room is gone" } else { "a room is there that nobody made" } }
+    if files.contains(NOTE) != s.file { return if s.file { "the saved file is gone" } else { "a refused file is listed" } }
+    if files.contains(WORDS) != s.file { return if s.file { "the saved file cannot be read" } else { "a refused file can be read" } }
+    ""
+}
+test "each loss is found" {
+    let all = Kept { at: .Desk, made: true, room: true, file: true }
+    assert fault(MADE, "$NOTE $WORDS", all) == ""
+    assert fault("", "", Kept { room: false, file: false, ..all }) == ""
+    assert fault("", "$NOTE $WORDS", all) == "the saved room is gone"
+    assert fault("$MADE $LOST", "$NOTE $WORDS", all) == "a refused room came back"
+    assert fault(MADE, "", all) == "the saved file is gone"
+    assert fault(MADE, NOTE, all) == "the saved file cannot be read"
+    assert fault(MADE, NOTE, Kept { file: false, ..all }) == "a refused file is listed"
+}
+
+fn problem(b: arterial.e2e.Browser, what: str) -> arterial.e2e.Problem { arterial.e2e.Problem { what: "${b.name}: $what" } }
+
+/// `disk.next` spoils the next write into a store: `full` refuses it, `ended` ends its transaction without a reason, and
+/// `held` never lets it commit. `disk.met` says that this has happened. `disk.done` counts the profile saves that the
+/// browser has committed, and `disk.quiet` tells whether none is on its way and none came for a while.
+const DISK: str = r#"(() => {
+  if (globalThis.disk) return 0;
+  globalThis.disk = {next:"",store:"",met:false,done:0,open:0,last:performance.now(),
+    quiet() { return !this.open && performance.now() - this.last > 800; }};
+  for (const name of ["put","add"]) {
+    const own = IDBObjectStore.prototype[name];
+    IDBObjectStore.prototype[name] = function (...args) {
+      const how = this.name === disk.store ? disk.next : "";
+      if (this.name === "vaults" && how !== "full") {
+        disk.open++;
+        const over = done => { disk.open--; disk.done += done; disk.last = performance.now(); };
+        this.transaction.addEventListener("complete",() => over(1));
+        this.transaction.addEventListener("abort",() => over(0));
+      }
+      if (!how) return own.apply(this,args);
+      disk.next = "";
+      disk.met = true;
+      if (how === "full") throw new DOMException("Full","QuotaExceededError");
+      const request = own.apply(this,args), tx = this.transaction;
+      const wait = () => { this.get("").onsuccess = wait; };
+      if (how === "held") wait(); else this.get("").onsuccess = () => tx.abort();
+      return request;
+    };
+  }
+  return 0;
+})()"#
+fn spoil(mut b: arterial.e2e.Browser, store: str, how: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.eval("Object.assign(disk,{next:'$how',store:'$store',met:false}); 0")?
+}
+/// Everything before this is on the disk, as the browser tells it and not the page.
+fn saved(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.wait_for("the last save", "disk.quiet()", 30_000)?
+}
+
+fn gate(mut b: arterial.e2e.Browser, url: str, first: bool) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    if first { arterial.e2e.native.open(mut b, url)? } else { b.visit(url)? }
+    b.foreground()?
+    arterial.e2e.native.resize(mut b, 1200, 880, 1)?
+    b.wait_for("the gate on the canvas", "document.body?.dataset.ready==='yes' && nativeProbe.controls().some(c=>c.name==='Unlock')", 60_000)?
+    let _ = b.eval(DISK)?
+}
+
+/// Brings an app to the front with its launcher.
+fn front(mut b: arterial.e2e.Browser, app: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let is = "nativeProbe.controls().some(c=>c.name==='$app window') && !nativeProbe.controls().some(c=>c.name==='Minimize $app')"
+    if b.eval(is)?.as_bool() ?? false { return }
+    let named = "nativeProbe.controls().filter(c=>c.kind==='button' && (c.name==='$app' || c.name.startsWith('$app,')))"
+    b.wait_for("one launcher of $app", "$named.length===1")?
+    arterial.e2e.native.click(mut b, b.text("$named[0].name")?, app)?
+    b.wait_for("$app in front", is)?
+}
+
+fn text(mut b: arterial.e2e.Browser) -> str needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    std.text.join(arterial.e2e.native.read(mut b)?.map({ w => w.text.trim().clone() }), " ")
+}
+
+/// The one change that somebody who is alone makes in Chat.
+fn room(mut b: arterial.e2e.Browser, name: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    front(mut b, "Chat")?
+    arterial.e2e.native.click(mut b, "Create room", "New")?
+    arterial.e2e.native.wait_text(mut b, "Room name")?
+    arterial.e2e.native_people.enter(mut b, "Room name", name)?
+    arterial.e2e.native.click(mut b, "Create room", "CREATE ROOM")?
+}
+
+fn import(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    front(mut b, "Files")?
+    let known = arterial.e2e.native.asked(mut b)?.len()
+    arterial.e2e.native.click(mut b, "Import")?
+    let n = arterial.e2e.native.asked_directly(mut b, "files", known)?
+    let _ = b.eval("nativeProbe.answer($n,[[${arterial.e2e.quote(NOTE)},${arterial.e2e.quote(WORDS)}]]); 0")?
+}
+
+fn create(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    arterial.e2e.native_people.enter(mut b, "Community name", "Arterial lab")?
+    arterial.e2e.native_people.enter(mut b, "Your display name", "Ada")?
+    for c in arterial.e2e.native.controls(mut b)?.filter({ c => c.name.starts_with("Standard.") }) { arterial.e2e.native.click(mut b, c.name, "", c.kind)? }
+    arterial.e2e.native_people.enter(mut b, "Choose a password", PASS)?
+    arterial.e2e.native.click(mut b, "Create community", "CREATE COMMUNITY")?
+}
+
+const DESK: str = "nativeProbe.controls().some(c=>c.name==='Your profile')"
+
+/// The browser refused a save, so the page has to say so and stop.
+fn stops(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    b.wait_for("a write to refuse", "disk.met", 30_000)?
+    let stopped = try { b.wait_for("the page to stop", "document.querySelector('#stopped')", 5_000)?; true } catch { arterial.e2e.Problem { .. } => false }
+    if !stopped { fail problem(b, "the page goes on after a refused save") }
+    let said = b.text("document.querySelector('#stopped').textContent")?
+    if !said.contains(STOPPED) { fail problem(b, "the page stops with “$said”") }
+}
+
+fn take(mut b: arterial.e2e.Browser, url: str, s: Kept, a: Step) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    match a {
+        .CreateFull => { spoil(mut b, "vaults", "full")?; create(mut b)?; stops(mut b)? }
+        .Create => {
+            create(mut b)?
+            b.wait_for("the desktop", DESK, 60_000)?
+        }
+        .Room => {
+            saved(mut b)?
+            let done = b.count("disk.done")?
+            room(mut b, MADE)?
+            b.wait_for("the room to be saved", "disk.done > $done")?
+        }
+        .RoomFull => { saved(mut b)?; spoil(mut b, "vaults", "full")?; room(mut b, LOST)?; stops(mut b)? }
+        .RoomEnded => { saved(mut b)?; spoil(mut b, "vaults", "ended")?; room(mut b, LOST)?; stops(mut b)? }
+        .RoomLeave => {
+            saved(mut b)?
+            spoil(mut b, "vaults", "held")?
+            room(mut b, LOST)?
+            b.wait_for("a save in the middle", "disk.met")?
+            gate(mut b, url, false)?
+        }
+        .AddFull => {
+            spoil(mut b, "parts", "full")?
+            import(mut b)?
+            let until = std.sys.Clock.now() + 8_000_000_000
+            while !arterial.e2e.native.shows(mut b, "Could not save this file. Free some")? {
+                if std.sys.Clock.now() > until { fail problem(b, "nobody is told that the file found no room: ${text(mut b)?}") }
+                b.idle(100)?
+            }
+        }
+        .Add => {
+            saved(mut b)?
+            let done = b.count("disk.done")?
+            import(mut b)?
+            b.wait_for("the file to be saved", "disk.done > $done")?
+        }
+        .Again => {
+            // Only the gate asks for the password. A page that stopped has to be loaded again.
+            if s.at is .Stopped { gate(mut b, url, false)? }
+            if !s.made { return }
+            if arterial.e2e.native.control(mut b, "button", "Unlock desktop")?.is_none() { fail problem(b, "the profile is gone") }
+            arterial.e2e.native_people.enter(mut b, "Your password", PASS)?
+            arterial.e2e.native.press(mut b, "Enter")?
+            b.wait_for("the desktop, or word that there is none", "$DESK || nativeProbe.texts().some(w=>w.text.includes('No profile opened'))", 60_000)?
+            if !(b.eval(DESK)?.as_bool() ?? false) { fail problem(b, "the profile is gone") }
+        }
+    }
+}
+
+/// Waits until a person sees what the rule says, in both apps.
+fn settles(mut b: arterial.e2e.Browser, s: Kept, a: Step) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    if s.at is .Gate {
+        if arterial.e2e.native.control(mut b, "button", if s.made { "Unlock desktop" } else { "Create community" })?.is_none() { fail problem(b, "after $a: the gate does not know ${if s.made { "the profile" } else { "that there is none" }}") }
+    }
+    if !(s.at is .Desk) { return }
+    front(mut b, "Chat")?
+    if arterial.e2e.native.control(mut b, "button", "Room general")? is .Some(_) { arterial.e2e.native.click(mut b, "Room general", "general")? }
+    let until = std.sys.Clock.now() + 10_000_000_000
+    if s.room { while std.sys.Clock.now() < until && !arterial.e2e.native.shows(mut b, MADE)? { b.idle(100)? } } else { b.idle(300)? }
+    let chat = text(mut b)?
+    front(mut b, "Files")?
+    if s.file {
+        b.wait_for("the file or its absence", "nativeProbe.controls().some(c=>c.name.startsWith('$NOTE, ')) || nativeProbe.texts().some(w=>w.text.includes('empty'))")?
+        if arterial.e2e.native.controls(mut b)?.find({ c => c.name.starts_with("$NOTE, ") }) is .Some(c) && !arterial.e2e.native.shows(mut b, WORDS)? { arterial.e2e.native.click(mut b, c.name)? }
+        while std.sys.Clock.now() < until && !arterial.e2e.native.shows(mut b, WORDS)? { b.idle(100)? }
+    }
+    let wrong = fault(chat, text(mut b)?, s)
+    if wrong != "" { fail problem(b, "after $a: $wrong") }
+}
+
+/// Copies of the page that must be caught, each with what gives it away. One goes on after a refused save, one writes the
+/// new profile apart from taking away the old one, and one takes a full disk for a saved file.
+pub const FAULTS: [(str, str, str, str); 3] = [
+    ("deaf", "durable.catch(() => stop(\"Could not save profile\",", "durable.catch(() => console.warn(\"Could not save profile\",", "the page goes on after a refused save")
+    ("torn", "    const tx = db.transaction(", "    if (list[0]?.store === \"vaults\" && list[0].what < 3) db.transaction(\"vaults\",\"readwrite\").objectStore(\"vaults\").clear();\n    const tx = db.transaction(", "the profile is gone")
+    ("sure", "    tx.onabort = () => tell(id,ticket,9,", "    tx.onabort = () => list[0]?.store === \"parts\" ? tell(id,ticket,5) : tell(id,ticket,9,", "nobody is told that the file found no room")
+]
+
+/// Breaks the page of a part before it is opened, if the part asks for that.
+pub fn prepare(path: str, part: str) needs { std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    for (name, old, new, _) in FAULTS {
+        if part != "$PART-$name" { continue }
+        let source = arterial.e2e.rules.any_script(std.text.from_utf8_lossy(std.sys.Fs.read(path)?))?
+        std.sys.Fs.write(path, std.bytes.of_str(arterial.e2e.rules.swap(source, old, new)?))?
+    }
+}
+
+fn walk(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    gate(mut b, url, true)?
+    arterial.e2e.native.hold(mut b)?
+    let s = NOTHING
+    for a in tour() {
+        take(mut b, url, s, a)?
+        s = after(s, a) ?? fail problem(b, "the walk leaves the rule at $a")
+        settles(mut b, s, a)?
+        if s.at is .Desk { saved(mut b)? }
+    }
+}
+
+/// `page-storage` for the page itself, or `page-storage-FAULT` for a copy that must be caught.
+pub fn judge(mut b: arterial.e2e.Browser, url: str, part: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    if part == PART {
+        walk(mut b, url)?
+        return "a full disk, a refused save and a tab that leaves in the middle of one lose nothing that was saved, and are told"
+    }
+    for (name, _, _, sign) in FAULTS {
+        if part != "$PART-$name" { continue }
+        let what = try { walk(mut b, url)?; "" } catch { arterial.e2e.Problem { what } => what, _ => ? }
+        if what.is_empty() { fail problem(b, "the $name copy got through") }
+        if !what.contains(sign) { fail problem(b, "the $name copy failed elsewhere: $what") }
+        return "the $name copy of storage is caught"
+    }
+    fail problem(b, "no part $part")
+}

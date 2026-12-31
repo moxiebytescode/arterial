@@ -185,7 +185,8 @@ Blood cannot do these on a canvas. Each keeps its present check, and the native 
 | Clipboard | `tabs`, for the password and the invite | `asked_directly("copy")`, and what to do when it is refused |
 | Camera for QR codes | `devices`, without a real camera | `asked_directly("camera")`. Its place on the canvas covers only its frame. [Off with its dialog](#late-answers) |
 | Notifications | `alerts` with a stand-in | `asked_directly("notify")` |
-| IndexedDB, WebCrypto, tab locks | `durability`, `signatures`, `isolation` | None of it changes |
+| IndexedDB | `durability`, `drafts`, `page-storage`, and [`pkg/indexeddb/example/check`](../pkg/indexeddb/README.md) | Both desktops use [`pkg/indexeddb`](../pkg/indexeddb/README.md) through `web/storage.blood` |
+| WebCrypto, tab locks | `durability`, `signatures`, `isolation` | None of it changes |
 | WebRTC, Tor, broker | `direct`, `relay`, `onion`, `web/check tor` | None of it changes |
 | Worker for people’s own apps | `guest`, `faults` | None of it changes |
 | Policy of the page | `scripts` | The single file works offline and asks nobody. The adapter’s style element is allowed without opening the policy to others |
@@ -272,6 +273,7 @@ These parts open the page that `web/native/bundle` made, as in `PAGE=build/nativ
 
 | `page-directory` | Two people in two tabs list themselves and take themselves off, the creator makes an admin and undoes it, thinks again at the question, and both come back after a reload. The walk takes every step of a model from every state. Faults: a canvas that does not hear of the other tab, and names that say the opposite |
 | `page-files` | Files with a text and a picture: an empty folder in the middle in a wide window and a narrow one, a chooser with and without a choice, both previews in the picture, a readable copy only after a yes, and an encrypted copy that comes back. The walk takes every step of a model from every state. Faults: a title beside the middle, an import that is lost, a preview without its bytes, and a picture that is not drawn. Not looked at: an import that fails in another community |
+| `page-storage` | What the browser’s database does to a profile on this desktop: a full disk while a community is created, a full disk and an end without a reason while a room is created, a tab that leaves before a save is committed, and a full disk for a file. Each time the page says so or is gone, and after the next unlock everything saved is there and nothing refused is. The walk takes every step of a model from every state. Faults: a page that goes on after a refused save, a save in two transactions, and a full disk that passes for a saved file. The faults are made in the page’s IndexedDB. No disk was really full |
 | `page-updates`, `page-updates-away` | Signed releases, see [above](#signed-live-updates) |
 | `page-enter`, `page-follow` | Enter sends once and Shift+Enter makes a line, and a full conversation follows new messages. Faults in `page-enter-spoilt`: keys that send nothing, twice, on Shift or while a word is composed. Only in Chrome |
 | `page-links` | Reject a bad listing and an offer without consent, then allow direct connections, read the offer and check that Disconnect clears it |
