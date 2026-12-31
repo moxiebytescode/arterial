@@ -68,21 +68,14 @@ async function askKey(create, backup = false, exclude = [], {signal, tell} = {})
 // Every key profile saved here, with the credential IDs in its record. A profile that never had a second key
 // lists none.
 async function savedKeys() {
-  const profiles = await new Promise((resolve, reject) => {
-    const rows = [];
-    const scan = db.transaction("vaults").objectStore("vaults").openCursor(IDBKeyRange.bound("peer-pk1/","peer-pk1/\uffff"));
-    scan.onerror = () => reject(scan.error);
-    scan.onsuccess = () => {
-      const row = scan.result;
-      if (!row) return resolve(rows);
-      const {keys} = row.value;
-      let ids = null;
-      // A damaged record opens with no key. It must not keep the other profiles closed.
-      try { if (keys !== undefined) ids = Array.from(keys,key => key.id.toBase64()); } catch { ids = []; }
-      rows.push({slot:row.key,keys:ids});
-      row.continue();
-    };
-  });
+  const profiles = [];
+  for (const slot of await profileNames("peer-pk1/")) {
+    const keys = (await transaction(slot))?.keys;
+    let ids = null;
+    // A damaged record opens with no key. It must not keep the other profiles closed.
+    try { if (keys !== undefined) ids = Array.from(keys,key => key.id.toBase64()); } catch { ids = []; }
+    profiles.push({slot,keys:ids});
+  }
   return utf8.encode(JSON.stringify(profiles));
 }
 

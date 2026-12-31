@@ -15,7 +15,7 @@ function page({blood = () => [],kind = "arterial-friend",tor = false,covers = tr
     outputs:{24:new Uint8Array(tor ? 96 : 32)},empty:new Uint8Array(),stopped:false,random:n => new Uint8Array(n),rsaLink:{name:"RSA-OAEP",hash:"SHA-256"},
     location:{hash:"",href:"http://localhost/"},history:{replaceState() {}},matchMedia:() => ({matches:false}),addEventListener:(name,f) => { on[name] = f; },
     introduction:() => ({by:"onion",stun:[],approve:"You see each other.",places:[]}),handle:BigInt,refusal:() => Error("refused"),durable:Promise.resolve(),
-    stop() {},vault:{used:null},saved:new Map(),db:null,decoded:n => fields[n],
+    stop() {},vault:{used:null},saved:new Map(),profileNames:async () => [],decoded:n => fields[n],
     call(name,...args) {
       log.push(name);
       if (name === "app_gate_open") return 1n;

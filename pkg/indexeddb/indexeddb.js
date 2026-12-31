@@ -77,7 +77,9 @@ function indexeddb(memory, hear) {
     imports: {
       host_indexeddb_open: open,
       host_indexeddb_order(id, what, store, s, keys, k, data, n, number) {
-        databases.get(id).steps.push({what,store:string(store,s),keys:string(keys,k),number,value:what < 3 && number ? take(number) : bytes(data,n)});
+        // Never write a record without its value.
+        const value = !number || what > 2 ? bytes(data,n) : held.has(number) ? take(number) : Promise.reject(Error("Nothing is held under this number"));
+        databases.get(id).steps.push({what,store:string(store,s),keys:string(keys,k),number,value});
       },
       host_indexeddb_run(id) {
         const ticket = ++last, base = databases.get(id), list = base.steps;

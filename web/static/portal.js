@@ -495,15 +495,8 @@ function showListing(token) {
 // Read one candidate at a time. Nothing from a candidate enters the active
 // workspace until we take its exclusive lock and authenticate it again.
 async function matchingProfiles(password) {
-  await openDatabase();
-  const ids = await new Promise((resolve,reject) => {
-    const request = db.transaction("vaults").objectStore("vaults").getAllKeys();
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
   const matches = [];
-  for (const id of ids) {
-    if (typeof id !== "string" || !id.startsWith("peer-v3/")) continue;
+  for (const id of await profileNames("peer-v3/")) {
     const snapshot = await transaction(id);
     if (!snapshot) continue;
     try {
@@ -742,14 +735,7 @@ function inspectInvite(link = false) {
   if (!deviceTicket && !$("gate").inert) ($("keyInfo").hidden ? $("pass") : hosting ? $("volunteer") : $("accept")).focus();
 }
 
-async function hasSavedProfile(prefix) {
-  if (!db) return false;
-  return new Promise((resolve, reject) => {
-    const request = db.transaction("vaults").objectStore("vaults").count(IDBKeyRange.bound(prefix,prefix+"\uffff"));
-    request.onsuccess = () => resolve(request.result > 0);
-    request.onerror = () => reject(request.error);
-  });
-}
+const hasSavedProfile = async prefix => (await profileNames(prefix)).length > 0;
 
 let generated = false;
 function desktop() {

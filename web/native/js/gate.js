@@ -174,18 +174,10 @@
     step(0);
   }
 
-  async function profiles(prefix) {
-    return new Promise((resolve,reject) => {
-      const request = db.transaction("vaults").objectStore("vaults").getAllKeys(IDBKeyRange.bound(prefix,prefix+"\uffff"));
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
-    });
-  }
-
   async function start(answer) {
     answer.more({Doing:{title:"Opening Arterial",detail:"Checking saved profiles…"}});
     await openDatabase().catch(() => {});
-    const some = prefix => profiles(prefix).then(ids => ids.length > 0,() => false);
+    const some = prefix => profileNames(prefix).then(ids => ids.length > 0,() => false);
     const [passwords,keys,able] = await Promise.all([some("peer-v3/"),some("peer-pk1/"),supportsPasskeys().catch(() => false)]);
     const joining = !!invite;
     if (joining && invite !== "#join") answer.more({Pasted:{0:invite}});
@@ -200,7 +192,7 @@
 
   async function matching(password) {
     const matches = [];
-    for (const id of await profiles("peer-v3/")) {
+    for (const id of await profileNames("peer-v3/")) {
       const snapshot = await transaction(id);
       if (!snapshot) continue;
       try {

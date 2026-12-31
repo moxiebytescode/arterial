@@ -77,13 +77,16 @@ function cutShort(what) {
 }
 
 /** Calls the core, then saves and sends what it asked for. */
-function call(name, ...args) {
-  if (stopped || cutShort(name)) return false;
+function call(name, ...args) { return !stopped && intoBlood(name,args,commit); }
+
+/** Also once the page has stopped, because what was ordered before is still saved. */
+function intoBlood(name, args, after) {
+  if (cutShort(name)) return false;
   inside = true;
   try {
     const result = lend(wasm, name, args);
-    commit();
     inside = false;
+    after?.();
     return result;
   } catch (error) {
     crash(error);
@@ -91,11 +94,10 @@ function call(name, ...args) {
   }
 }
 
-// Storage. IndexedDB is read once into `saved`. The writes of one Wasm call are one transaction,
-// and requests wait for every transaction before them.
+// Storage. A profile is read once into `saved`. The writes of one Wasm call are one transaction, and requests wait for
+// every transaction before them. web/static/storage.js reads and writes the browser's database.
 
 const saved = new Map();
-let db;
 let writes = [];
 let sends = [];
 let durable = Promise.resolve();
@@ -108,25 +110,6 @@ let vault;
 const random = n => crypto.getRandomValues(new Uint8Array(n));
 const field = id => $(id).value.trim();
 const refusal = () => Error(decoded(31));
-function transaction(id, snapshot, creating = false) {
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction("vaults", snapshot ? "readwrite" : "readonly", { durability: "strict" });
-    const kv = tx.objectStore("vaults");
-    const req = snapshot ? (creating ? kv.add(snapshot, id) : kv.put(snapshot, id)) : kv.get(id);
-    tx.oncomplete = () => resolve(req.result);
-    tx.onabort = () => reject(tx.error);
-  });
-}
-
-async function openDatabase() {
-  if (db) return;
-  db = await new Promise((resolve, reject) => {
-    const req = indexedDB.open("arterial-v2", 1);
-    req.onupgradeneeded = () => req.result.createObjectStore("vaults");
-    req.onerror = () => reject(req.error);
-    req.onsuccess = () => resolve(req.result);
-  });
-}
 
 async function storageKey(password, salt) {
   const material = await crypto.subtle.importKey("raw", utf8.encode(password), "PBKDF2", false, ["deriveKey"]);
@@ -196,9 +179,10 @@ function persist() {
 function save() {
   const plain = entriesNow();
   const open = vault;
-  const creating = open.fresh;
+  const creating = open.fresh, before = durable;
   open.fresh = false;
-  durable = durable.then(async () => transaction(open.id,{...open.record,...await sealSnapshot(open.id,open.key,plain)},creating));
+  // Ordered at once, so that it is saved even if a later call into Blood never comes back.
+  durable = transaction(open.id,before.then(async () => ({...open.record,...await sealSnapshot(open.id,open.key,plain)})),creating);
   durable.catch(() => stop("Could not save profile", "The session stopped. Check available storage before reopening."));
 }
 
