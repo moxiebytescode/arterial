@@ -79,7 +79,7 @@ Forget the key with `Crypto.forget` once you derived what you need.
 `blood test pkg/passkey` runs the model, the package against it, and copies with one rule taken away. `example/check` runs
 `passkey_test.js` in Node with copies of `passkey.js` that have one fault each, then the example in Chrome with a virtual
 authenticator. In Firefox it only starts the example, asks and takes the request back, because Firefox has no virtual
-authenticator here. `example/check --faults` needs only Node.
+authenticator here. `example/check --faults` needs only Node and Python 3.
 
 Chrome’s simulated key gives its secret at once, so the second request was tested only with made-up answers.
 

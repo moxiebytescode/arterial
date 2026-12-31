@@ -8,11 +8,11 @@ const utf8 = new TextEncoder(), plain = value => JSON.parse(JSON.stringify(value
 
 // `ordered(number, what)` stands for the Blood code, and runs when an event comes.
 function page({change = {},ordered = () => {}} = {}) {
-  const asked = [], heard = [], timers = [], adopted = [], forgotten = [], memory = new WebAssembly.Memory({initial:1});
+  const asked = [], heard = [], timers = [], adopted = [], forgotten = [], memory = new WebAssembly.Memory({initial:3});
   const wait = what => options => new Promise((ok,no) => asked.push({what,...options,ok,no}));
   const g = vm.createContext({
     TextEncoder,TextDecoder,DOMException,Uint8Array,AbortController,JSON,isSecureContext:true,location:{protocol:"https:",hostname:"garden.example"},
-    crypto:{getRandomValues:part => part.fill(3)},setTimeout:(run,ms) => timers.push({run,ms}),
+    crypto:{getRandomValues(part) { if (part.length > 65536) throw new DOMException("","QuotaExceededError"); return part.fill(3); }},setTimeout:(run,ms) => timers.push({run,ms}),
     navigator:{credentials:{create:wait("create"),get:wait("get")}},PublicKeyCredential:{getClientCapabilities:async () => ({"extension:prf":true})},...change
   });
   const crypt = {adopt:async secret => { adopted.push([...secret]); await null; secret.fill(0); return 44n; },forget:key => forgotten.push(key)};
@@ -110,6 +110,10 @@ test("a clock, random bytes and numbers that never come again", async () => {
   assert.deepEqual(p.heard,[[Number(n),4,""]]);
   p.made.imports.host_passkey_random(100,3);
   assert.deepEqual([...new Uint8Array(p.memory.buffer,99,5)],[0,3,3,3,0]);
+  // More than the browser gives at once.
+  p.made.imports.host_passkey_random(1,150000);
+  const drawn = new Uint8Array(p.memory.buffer,0,150002);
+  assert(drawn[0] === 0 && drawn[150001] === 0 && drawn.subarray(1,150001).every(x => x === 3));
 });
 
 test("the page says what it is, also where there are no passkeys", async () => {

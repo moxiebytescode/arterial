@@ -368,3 +368,71 @@ test "one answer to each request, only from the verified key that was asked, and
         verify.breaks("$slip", spec.try_conform(space, mut r, .{ name: "passkey" }), .{ kind: .Some(.ConformAccepted) }).assert_caught()
     }
 }
+
+// The limits, from the numbers in README.md. An order is a little below its limit, at it, or above.
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Limit { App, Name, User, Salt, Known, KnownId, AskSalt, AskId }
+priv const LIMITS: [(Limit, u64); 8] = [(.App, 4_096), (.Name, 4_096), (.User, 4_096), (.Salt, 4_096), (.Known, 1_024), (.KnownId, 1_023), (.AskSalt, 4_096), (.AskId, 1_023)]
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Answer { Unasked, Taken, TooLong }
+
+/// `by` is how far the order is from its limit, plus 1.
+@derive(Copy, Eq, Show)
+priv struct Sized { limit: u64, by: u64 }
+
+@derive(Copy)
+priv struct Bounds {}
+impl verify.Named<Sized> for Bounds { fn action_name(_m: Self, a: Sized) -> str { "${LIMITS[a.limit].0} ${a.by}" } }
+impl verify.Model<Answer, Sized> for Bounds {
+    fn init(_m: Self, mut out: Vec<Answer>) { out.push(.Unasked) }
+    fn actions(_m: Self, s: Answer, mut out: Vec<Sized>) { if s is .Unasked { for limit in 0..LIMITS.len { for by in 0u64..3 { out.push(Sized { limit, by }) } } } }
+    fn step(_m: Self, _s: Answer, a: Sized) -> Option<Answer> { .Some(if a.by < 2 { .Taken } else { .TooLong }) }
+}
+
+/// `off` makes the limit with this place one too large or, if `strict`, one too small.
+priv struct Scale { desk: u64, off: Option<u64> = .None, strict: bool = false, view: Answer = .Unasked }
+
+impl verify.Sut<Answer, Sized> for Scale {
+    fn reset(mut r: Self) { r.view = .Unasked }
+    fn apply(mut r: Self, a: Sized) fails { verify.Refused } {
+        if r.view != .Unasked { fail verify.Refused {} }
+        let (limit, most) = LIMITS[a.limit]
+        let size = most + a.by - 1
+        if r.off == .Some(a.limit) { size = if r.strict { size + 1 } else { size - 1 } }
+        provide { Browser.Stand(r.desk) } {
+            let p = Passkeys.new()
+            let bytes = Vec.filled<u8>(size, 1)
+            let made = match limit {
+                .App => try p.register(NewKey { app: "x".repeat(size), ..person() })
+                .Name => try p.register(NewKey { name: "x".repeat(size), ..person() })
+                .User => try p.register(NewKey { user: bytes, ..person() })
+                .Salt => try p.register(NewKey { salt: bytes, ..person() })
+                .Known => try p.register(NewKey { known: Vec.filled<Vec<u8>>(size, [1]), ..person() })
+                .KnownId => try p.register(NewKey { known: [[1], bytes], ..person() })
+                .AskSalt => try p.ask(bytes, [1])
+                .AskId => try p.ask([4], bytes)
+            }
+            r.view = if made.is_ok() { .Taken } else { .TooLong }
+            // Nobody is asked for what is refused.
+            if made.is_ok() == told(r.desk).is_empty() { fail verify.Refused {} }
+        }
+        let _ = told(r.desk)
+    }
+    fn observe(r: Self) -> Answer { r.view }
+}
+
+test "a request is made up to each limit and refused above it" {
+    let spec = verify.spec<Bounds, Answer, Sized>(Bounds {})
+    let space = spec.explore(.{ name: "limits", deadlock: false })
+    let r = Scale { desk: std.hot.box_new<Desk>(Desk {}) }
+    spec.try_conform(space, mut r, .{ name: "limits" }).assert_proved()
+    for off in 0..LIMITS.len {
+        r.off = .Some(off)
+        for strict in [false, true] {
+            r.strict = strict
+            verify.breaks("${LIMITS[off].0}, too strict: $strict", spec.try_conform(space, mut r, .{ name: "limits" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+        }
+    }
+}

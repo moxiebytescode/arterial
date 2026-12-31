@@ -68,7 +68,10 @@ function passkey(memory, hear, crypt) {
         run(what,number,about,n ? JSON.parse(new TextDecoder().decode(view(at,n))) : null);
         return number;
       },
-      host_passkey_random: (at, n) => void crypto.getRandomValues(view(at,n)),
+      host_passkey_random(at, n) {
+        // The browser gives at most this much at once.
+        for (let from = 0; from < n; from += 65536) crypto.getRandomValues(view(at + from,Math.min(65536,n - from)));
+      },
     },
   };
 }

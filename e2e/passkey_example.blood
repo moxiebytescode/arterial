@@ -14,6 +14,7 @@ pub fn main() -> u8 {
             b.visit(a[1])?
             b.wait_for("a browser that can do it", "typeof wasm==='object' && $('state').value.startsWith('ready')")?
             std.sys.Stdio.eprintln("ok   the example starts: ${b.text("$('state').value")?}")
+            truth(mut b, "the page can be used before it is ready", "fetch(location.href).then(file => file.text()).then(page => [...new DOMParser().parseFromString(page,'text/html').querySelectorAll('input,textarea,button')].every(x => x.disabled))")?
             if a[3] == "chrome" { keys(mut b)? }
             nobody(mut b)?
             if !b.errors.is_empty() { fail arterial.e2e.Problem { what: "console error: ${b.errors[0]}" } }
@@ -39,10 +40,12 @@ fn truth(mut b: arterial.e2e.Browser, what: str, js: str) needs { std.sys.Clock 
 fn nobody(mut b: arterial.e2e.Browser) needs { std.sys.Clock, std.sys.Stdio } fails { arterial.e2e.Problem } {
     let _ = b.eval("$('note').value='mine'; window.aborted=0; { const real=AbortController.prototype.abort; AbortController.prototype.abort=function(...all) { aborted++; return real.apply(this,all); }; } 0")?
     press(mut b, "lock", "waiting")?
+    truth(mut b, "something can be typed or pressed during a request", "['note','lock','unlock'].every(x => $(x).disabled) && !$('leave').disabled")?
     b.wait_for("the ten seconds", "$('state').value.startsWith('Look for')", 14_000)?
     truth(mut b, "a slow request was ended", "aborted===0")?
-    press(mut b, "lock", "Another request is open")?
+    truth(mut b, "a slow request opens the page again", "$('note').disabled")?
     press(mut b, "leave", "canceled")?
+    truth(mut b, "the page stays closed", "['note','lock','unlock'].every(x => !$(x).disabled) && $('leave').disabled")?
     b.idle(500)?
     truth(mut b, "the browser was not told, or its answer counted", "aborted===1 && $('state').value==='canceled' && $('note').value==='mine'")?
     std.sys.Stdio.eprintln("ok   a request that nobody answers is told to be slow, and is over when it is taken back")
@@ -62,7 +65,10 @@ fn remove(mut b: arterial.e2e.Browser, id: str) needs { std.sys.Clock } fails { 
 
 fn keys(mut b: arterial.e2e.Browser) needs { std.sys.Clock, std.sys.Stdio } fails { arterial.e2e.Problem } {
     // A copy of each secret, from before webcrypto.js clears it, to look for it later. And every line that the page shows.
-    let _ = b.eval(r#"(() => { const real = crypt.adopt; window.secrets = []; window.given = []; window.lines = [];
+    let _ = b.eval(r#"(() => { const {set,delete:drop} = Map.prototype; window.kept = new Set();
+        Map.prototype.set = function(at,value) { if (value instanceof CryptoKey) kept.add(value); return set.call(this,at,value); };
+        Map.prototype.delete = function(at) { kept.delete(this.get(at)); return drop.call(this,at); };
+        const real = crypt.adopt; window.secrets = []; window.given = []; window.lines = [];
         crypt.adopt = secret => { secrets.push(secret.slice()); given.push(secret); return real(secret); };
         const show3 = show[3]; show[3] = words => { lines.push(text.decode(words)); show3(words); };
         window.inMemory = bytes => { const all = new Uint8Array(wasm.memory.buffer);
@@ -98,6 +104,13 @@ fn keys(mut b: arterial.e2e.Browser) needs { std.sys.Clock, std.sys.Stdio } fail
     b.idle(500)?
     truth(mut b, "a request that was taken back counted", "$('state').value==='canceled'")?
     press(mut b, "unlock", "open")?
+    // Browsers that refuse in the middle, after there is a key.
+    for step in ["deriveKey", "encrypt"] {
+        if step == "encrypt" { remove(mut b, first)?; first = authenticator(mut b, true)? }
+        let _ = b.eval("{ const web=crypto.subtle, name='$step'; web[name]=() => { delete web[name]; return Promise.reject(new DOMException('','NotSupportedError')); }; } 0")?
+        press(mut b, if step == "encrypt" { "lock" } else { "unlock" }, "The browser lacks AES or HKDF")?
+    }
+    truth(mut b, "a key stays when nothing needs it", "kept.size===0")?
     remove(mut b, first)?
     // One of its own, because Chrome’s simulated key went on refusing after it did not know the person.
     let stranger = authenticator(mut b, true)?

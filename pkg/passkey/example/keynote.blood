@@ -2,12 +2,14 @@
 namespace keynote
 
 extern service Screen {
-    /// Shows something. `kind` is 1 the ID of the key and the sealed note, 2 the open note, 3 how it went.
+    /// Shows something. `kind` is 1 the ID of the key and the sealed note, 2 the open note, 3 how it went, 4 how it goes. The
+    /// page asks for one thing at a time, and all but 4 end it, so nothing here has to tell two notes apart.
     fn show(kind: u32, words: [u8]) = "host_show";
 }
 
 priv const NONCE: u64 = 12
 priv const ABOUT: str = "passkey example v1"
+priv const TOO_MUCH: str = "That is too long, or too much at once."
 
 /// What the key is for, once there is one.
 priv enum Work { Nothing, Lock { note: Vec<u8> }, Unlock { sealed: Vec<u8> } }
@@ -46,7 +48,7 @@ pub fn keynote_lock(desk: u64, note: [u8], known: [u8]) needs { passkey.Page, Sc
             known: if known.len == 0 { [] } else { [std.slice.to_vec(known)] }
         }
         if (try d.keys.register(new)).ok() is .Some(ticket) { d.ticket = ticket; d.work = .Lock { note: std.slice.to_vec(note) } }
-        else { Screen.show(3, "Another request is open.") }
+        else { Screen.show(3, TOO_MUCH) }
     }
     std.hot.box_put<Desk>(desk, move d)
 }
@@ -57,7 +59,7 @@ pub fn keynote_unlock(desk: u64, id: [u8], sealed: [u8]) needs { passkey.Page, S
     let d = std.hot.box_take<Desk>(desk)
     provide { passkey.Browser.Real } {
         if (try d.keys.ask(std.bytes.of_str(ABOUT), id)).ok() is .Some(ticket) { d.ticket = ticket; d.work = .Unlock { sealed: std.slice.to_vec(sealed) } }
-        else { Screen.show(3, "Another request is open.") }
+        else { Screen.show(3, TOO_MUCH) }
     }
     std.hot.box_put<Desk>(desk, move d)
 }
@@ -76,13 +78,15 @@ pub fn keynote_key(desk: u64, number: u64, what: u32, data: [u8]) needs { passke
     let d = std.hot.box_take<Desk>(desk)
     let s = match provide { passkey.Browser.Real } { d.keys.hear(number, what, data) } {
         .Support { able, .. } => say(match able { .Yes => "ready", .Unsaid => "ready, if your key can do it", .No => "This browser cannot lock a note with a passkey here." })
-        .Again { .. } => say("Confirm once more, so that the key can lock the note.")
-        .Slow { .. } => say("Look for your browser’s prompt, or cancel.")
+        .Again { .. } => Say { kind: 4, ..say("Confirm once more, so that the key can lock the note.") }
+        .Slow { .. } => Say { kind: 4, ..say("Look for your browser’s prompt, or cancel.") }
         .Key { id, key, .. } => {
             d.id = id
             d.secret = key
-            let asked = provide { webcrypto.Browser.Real } { try d.crypto.derive_key(key, [], std.bytes.of_str(ABOUT), false) }
-            if asked.is_ok() { Say {} } else { say("Too much at once.") }
+            provide { webcrypto.Browser.Real } {
+                let asked = try d.crypto.derive_key(key, [], std.bytes.of_str(ABOUT), false)
+                if asked.is_ok() { Say {} } else { d.crypto.forget(key); say(TOO_MUCH) }
+            }
         }
         .Over { why, .. } => failed(why)
         .Nothing => Say {}
@@ -101,7 +105,7 @@ pub fn keynote_crypto(desk: u64, ticket: u64, what: u32, data: [u8]) needs { web
 }
 
 priv fn Desk.heard(mut d: Desk, ticket: u64, what: u32, data: [u8]) -> Say needs { webcrypto.Browser } {
-    match d.crypto.hear(ticket, what, data) {
+    let said = match d.crypto.hear(ticket, what, data) {
         // `key` is the one that `keynote_key` had derived. The secret of the passkey is not needed any more.
         .Key { key, .. } => {
             d.crypto.forget(d.secret)
@@ -111,10 +115,10 @@ priv fn Desk.heard(mut d: Desk, ticket: u64, what: u32, data: [u8]) -> Say needs
                 .Nothing => false
             }
             d.secret = key
-            if asked { Say {} } else { say("Too much at once.") }
+            if asked { return Say {} }
+            say(TOO_MUCH)
         }
         .Sealed { nonce, out: .Bytes(bytes), .. } => {
-            d.crypto.forget(d.secret)
             // The ID has at most 1,023 bytes.
             let all: Vec<u8> = [(d.id.len() / 256).to_u8(), (d.id.len() % 256).to_u8()]
             all.push_bytes(d.id)
@@ -122,9 +126,12 @@ priv fn Desk.heard(mut d: Desk, ticket: u64, what: u32, data: [u8]) -> Say needs
             all.push_bytes(bytes)
             Say { kind: 1, words: all }
         }
-        .Done { out: .Bytes(bytes), .. } => { d.crypto.forget(d.secret); Say { kind: 2, words: bytes } }
-        .Unreadable { .. } => { d.crypto.forget(d.secret); say("The note was changed.") }
+        .Done { out: .Bytes(bytes), .. } => Say { kind: 2, words: bytes }
+        .Unreadable { .. } => say("The note was changed.")
         .Refused { .. } => say("The browser lacks AES or HKDF.")
-        _ => Say {}
+        _ => return Say {}
     }
+    // It is over, also if it failed, and nothing needs the key.
+    d.crypto.forget(d.secret)
+    said
 }
