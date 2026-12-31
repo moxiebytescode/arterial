@@ -119,13 +119,43 @@ window.encoded = 0;
         wasm.blood_free(at,sdp.length);
     });
     other.ondatachannel = ({channel}) => {
-        const say = () => { for (const words of ["x".repeat(10),"é".repeat(5),new Uint8Array(10),"é".repeat(6),"x".repeat(11),new Uint8Array(11),"x".repeat(200000),"end"]) channel.send(words); };
+        // The answering side, so Chrome now and then loses what is said at once. See webrtc.js.
+        const say = async () => { await new Promise(done => setTimeout(done,100)); for (const words of ["x".repeat(10),"é".repeat(5),new Uint8Array(10),"é".repeat(6),"x".repeat(11),new Uint8Array(11),"x".repeat(200000),"end"]) channel.send(words); };
         if (channel.readyState === "open") say(); else channel.onopen = say;
     };
     const id = open(pass,0,0,10n);
     order(id,0,1,0,0);
     order(id,0,2,0,0);
 }
+0"#
+
+/// webrtc.js answers two callers that keep to no rule: one says nothing, and one speaks as soon as it can. `heard` has what
+/// it told about each channel, and `late` how long after the browser's own opening.
+const ANSWER: str = r#"
+window.quiet = {heard:[]};
+window.eager = {heard:[]};
+for (const seen of [quiet,eager]) (async () => {
+    const caller = seen.caller = new RTCPeerConnection(), {host_rtc_open:open,host_rtc_order:order} = rtc.imports;
+    let began;
+    class Answering extends RTCPeerConnection {
+        constructor(...all) { super(...all); this.addEventListener("datachannel",() => { began = performance.now(); }); }
+    }
+    const pass = rtc.lend(Answering,async (peer,channel,what,data) => {
+        if (channel) seen.heard.push(what);
+        if (what === 5) seen.late = performance.now() - began;
+        if (what === 2) await caller.setRemoteDescription({type:"answer",sdp:text.decode(data)});
+    });
+    const channel = caller.createDataChannel("rough");
+    channel.onopen = () => { if (seen === eager) channel.send("at once"); };
+    await caller.createOffer();
+    await caller.setLocalDescription();
+    if (caller.iceGatheringState !== "complete") await new Promise(done => { caller.onicegatheringstatechange = () => { if (caller.iceGatheringState === "complete") done(); }; });
+    const sdp = utf8.encode(caller.localDescription.sdp), at = wasm.blood_alloc(sdp.length,16) >>> 0, id = open(pass,0,0,10n);
+    new Uint8Array(wasm.memory.buffer,at,sdp.length).set(sdp);
+    order(id,0,3,at,sdp.length);
+    wasm.blood_free(at,sdp.length);
+    order(id,0,2,0,0);
+})();
 0"#
 
 fn is(mut b: arterial.e2e.Browser, what: str, js: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
@@ -194,6 +224,12 @@ fn talk(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.sys.St
     b.wait_for("the browser to end the channel", "window.ended!==undefined")?
     is(mut b, "the end of a channel is not told", "ended")?
     std.sys.Stdio.eprintln("ok   a message over the limit is told and never handed over")
+
+    let _ = b.eval(ANSWER)?
+    b.wait_for("both callers", "quiet.heard.includes(5) && eager.heard.includes(6)")?
+    is(mut b, "an answering page was told to speak too early", "quiet.heard.join()==='4,5' && quiet.late>=95")?
+    is(mut b, "a caller was heard before its channel was open", "eager.heard.join()==='4,5,6'")?
+    std.sys.Stdio.eprintln("ok   whoever answers is told to speak a tenth of a second later, or once the caller speaks")
 
     b.switch_tab(second)
     let _ = b.eval("call('chat_leave',chat); chat=0n; 0")?

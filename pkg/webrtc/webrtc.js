@@ -25,18 +25,20 @@ function webrtc(memory) {
     peer.tell = (channel, what, data = "") => {
       if (peers.has(id)) user.hear(id,channel,what,typeof data === "string" ? utf8.encode(data) : data);
     };
-    peer.watch = channel => {
+    peer.watch = (channel, wait = 0) => {
       const number = ++peer.made;
       peer.channels.set(number,channel);
       channel.binaryType = "arraybuffer";
-      channel.onopen = () => peer.tell(number,5);
+      let opened = () => { opened = () => {}; peer.tell(number,5); };
+      channel.onopen = () => { if (wait) setTimeout(() => opened(),wait); else opened(); };
       channel.onmessage = ({data}) => {
+        opened(); // Whoever hears something may also speak.
         const what = typeof data === "string" ? 6 : 7;
         // A text has no fewer bytes than characters, so a far too long one is not even encoded.
         const bytes = what === 7 ? new Uint8Array(data) : data.length <= most ? utf8.encode(data) : null;
         if (!bytes || bytes.length > most) peer.tell(number,11); else peer.tell(number,what,bytes);
       };
-      channel.onclose = channel.onerror = () => peer.tell(number,8);
+      channel.onclose = channel.onerror = () => { opened = () => {}; peer.tell(number,8); };
       return number;
     };
     peer.described = what => peer.tell(0,what,pc.localDescription?.sdp);
@@ -44,7 +46,9 @@ function webrtc(memory) {
     pc.onicegatheringstatechange = () => { if (pc.iceGatheringState === "complete") peer.described(2); };
     // A listener, because Firefox gives a handler property no event that a script made, and browser checks make this one.
     pc.addEventListener("connectionstatechange",() => peer.tell(0,3,pc.connectionState));
-    pc.ondatachannel = ({channel}) => peer.tell(peer.watch(channel),4,channel.label);
+    // Chrome takes what the answering side sends right after the opening, and now and then loses it without a word. After
+    // a tenth of a second that is about one in ten thousand, and it does not get rarer later.
+    pc.ondatachannel = ({channel}) => peer.tell(peer.watch(channel,100),4,channel.label);
     peers.set(id,peer);
     return id;
   }

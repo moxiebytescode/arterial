@@ -155,7 +155,7 @@ function devices(workspace,receive,standard,at) {
       relayPanel();
     }
   }
-  function attach(dc, connected, lost) {
+  function attach(dc, connected, lost, wait = 0) {
     dc.binaryType = "arraybuffer";
     let frame, offset;
     function send({id,reply,bytes,rev},hop = 0) {
@@ -166,21 +166,23 @@ function devices(workspace,receive,standard,at) {
         return true;
       } catch { dc.close(); }
     }
-    dc.onopen = () => {
+    const opened = () => {
       // Chrome can report one channel open twice. The second time the introduction is over, and would close it.
-      if (links.has(send)) return;
+      if (links.has(send) || dc.readyState !== "open") return;
       if (!allowed() || stopped) return dc.close();
       connected?.();
       links.add(send);
       setRelay(0);
       report();
     };
+    dc.onopen = () => { if (wait) setTimeout(opened,wait); else opened(); };
     dc.onclose = () => {
       // One that never opened changes no count, and why it failed stays on screen.
       if (links.delete(send)) { setRelay(0); report(); }
       lost?.();
     };
     dc.onmessage = ({data}) => {
+      opened();
       if (!allowed() || stopped) return dc.close();
       try {
         if (!frame) {
@@ -210,7 +212,8 @@ function devices(workspace,receive,standard,at) {
     peers.add(pc);
     pc.ondatachannel = e => {
       if (e.channel.label !== workspace || e.channel.id > 1) return e.channel.close();
-      attach(e.channel,connected,lost);
+      // As in pkg/webrtc/webrtc.js, Chrome may lose what the answering side sends at once.
+      attach(e.channel,connected,lost,100);
     };
     pc.oniceconnectionstatechange = () => {
       if (peers.has(pc) && pc.iceConnectionState === "failed" && !links.size)

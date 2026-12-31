@@ -56,7 +56,7 @@ pkg/webrtc/example/build build/chat    # then serve build/chat and open it twice
 1. One side calls `Peer.call`, the other `Peer.answer` with the offer.
 2. Each sends its description to the other when `Described` comes. How it gets there is up to the app. With `Address`, an app can send it earlier.
 3. The caller gives the answer to `accept`. `Rejected` means that the browser could not use it, and another can follow.
-4. After `Open`, `text` and `bytes` send. `Text` and `Bytes` arrive.
+4. After `Open`, `text` and `bytes` send. On the answering side it comes a tenth of a second after the browser opened the channel, or as soon as the caller speaks, because Chrome sometimes loses what that side sends at once. In 9,600 connections it still lost one after that wait, so an app that cannot miss its first message should ask for an answer to it. `Text` and `Bytes` arrive.
 5. `Closed` comes once, with the reason. After your own `close` nothing comes.
 
 ## What it promises
