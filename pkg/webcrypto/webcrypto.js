@@ -57,7 +57,7 @@ function webcrypto(memory, hear) {
       return utf8.encode(missing.flat().join("\n"));
     },
   };
-  async function run(ticket, what, order, number, copies) {
+  async function run(ticket, what, order, copies) {
     let kind = 5, news;
     try {
       const result = await orders[what](order);
@@ -73,7 +73,6 @@ function webcrypto(memory, hear) {
       await null;
     } finally {
       for (const copy of copies) copy.fill(0);
-      if (number) forget(number);
     }
     if (kind === 1 && order.flag) {
       made.add(news);
@@ -86,8 +85,11 @@ function webcrypto(memory, hear) {
     imports: {
       host_crypto_order(what, key, n, flag, number, ...parts) {
         // Copies, as Blood goes on while the browser works.
-        const copies = [0,2,4].map(i => view(parts[i],parts[i + 1]).slice()), [bytes,salt,about] = copies, ticket = ++last;
-        run(ticket,what,{key:held.get(key),n,flag:!!flag,data:number ? held.get(number) : bytes,salt,about},number,copies);
+        const copies = [0,2,4].map(i => view(parts[i],parts[i + 1]).slice()), [bytes,salt,about] = copies, data = number ? held.get(number) : bytes, ticket = ++last;
+        // Used up from now on. What the page lent stays its own, and what was made here is cleared like the copies.
+        held.delete(number);
+        if (made.has(data)) copies.push(data);
+        run(ticket,what,{key:held.get(key),n,flag:!!flag,data,salt,about},copies);
         return ticket;
       },
       host_crypto_random(at, n) {

@@ -134,6 +134,18 @@ async function checkWebcrypto(webcrypto) {
   same(await bytes(1,{held:at}),toHex(new Uint8Array(await real.digest("SHA-256",hex(plain)))),"what stayed");
   wiped("bytes that stayed");
   same(await fails(1,{held:at}),"TypeError","a second use");
+  // The first of two orders uses it up at once, while both still run.
+  const once = c.lend(utf8.encode("abc")), both = [order(1,{held:once}),order(1,{held:once})];
+  same((await Promise.all(both)).map(([kind]) => kind),"1,5","two orders with the same bytes");
+  // What nobody took is cleared when it is let go.
+  let opened;
+  const decrypt = web.decrypt;
+  web.decrypt = async (...args) => opened = await decrypt(...args);
+  const dropped = BigInt(text.decode((await order(3,{key:aes,data:hex(sealed),salt:iv,about,keep:1}))[1]));
+  web.decrypt = decrypt;
+  same(toHex(new Uint8Array(opened)),plain,"what will be let go");
+  c.forget(dropped);
+  same(new Uint8Array(opened).some(x => x),false,"bytes that were let go stay");
   const again = BigInt(text.decode((await order(3,{key:aes,data:hex(sealed),salt:iv,about,keep:1}))[1])), mine = c.take(again);
   c.forget(again);
   same(toHex(mine),plain,"taken bytes are the page's");

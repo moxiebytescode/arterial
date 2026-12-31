@@ -268,3 +268,93 @@ test "one answer to each order, no wrong one that passes for data, and no nonce 
         verify.breaks("$slip", spec.try_conform(space, mut r, .{ name: "crypto" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
     }
 }
+
+// The limits, from the numbers in README.md. An order is a little below its limit, at it, or above.
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Limit { Data, Together, Nonce, Waiting, Keys }
+priv const LIMITS: [(Limit, u64); 5] = [(.Data, 67_108_864), (.Together, 67_108_864), (.Nonce, 67_108_864), (.Waiting, 256), (.Keys, 1_024)]
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Answer { Unasked, Taken, TooLong, Full }
+
+/// `by` is how far the order is from its limit, plus 1.
+@derive(Copy, Eq, Show)
+priv struct Sized { limit: u64, by: u64 }
+
+@derive(Copy)
+priv struct Bounds {}
+impl verify.Named<Sized> for Bounds { fn action_name(_m: Self, a: Sized) -> str { "${LIMITS[a.limit].0} ${a.by}" } }
+impl verify.Model<Answer, Sized> for Bounds {
+    fn init(_m: Self, mut out: Vec<Answer>) { out.push(.Unasked) }
+    fn actions(_m: Self, s: Answer, mut out: Vec<Sized>) { if s is .Unasked { for limit in 0..LIMITS.len { for by in 0u64..3 { out.push(Sized { limit, by }) } } } }
+    fn step(_m: Self, _s: Answer, a: Sized) -> Option<Answer> { .Some(if a.by < 2 { .Taken } else { if LIMITS[a.limit].0 is .Data | .Together | .Nonce { .TooLong } else { .Full } }) }
+}
+
+/// `off` makes the limit with this place one too large or, if `strict`, one too small.
+priv struct Scale { desk: u64, off: Option<u64> = .None, strict: bool = false, view: Answer = .Unasked }
+
+impl verify.Sut<Answer, Sized> for Scale {
+    fn reset(mut r: Self) { r.view = .Unasked }
+    fn apply(mut r: Self, a: Sized) fails { verify.Refused } {
+        if r.view != .Unasked { fail verify.Refused {} }
+        let (limit, most) = LIMITS[a.limit]
+        let size = most + a.by - 1
+        if r.off == .Some(a.limit) { size = if r.strict { size + 1 } else { size - 1 } }
+        provide { Browser.Stand(r.desk) } {
+            let c = Crypto {}
+            let bytes = Vec.filled<u8>(if limit is .Data | .Together | .Nonce { size } else { 0 }, 0)
+            let made = match limit {
+                .Data => try c.sha256(.Bytes(bytes.view_of()), .Blood)
+                // The salt and what the seal vouches for count as well, and so does a nonce that the package chose.
+                .Together => try c.open(9, bytes.view_of()[..12], .Bytes(bytes.view_of()[12..size - 5]), bytes.view_of()[size - 5..], .Blood)
+                .Nonce => try c.seal(9, .Bytes(bytes.view_of()[12..size - 5]), bytes.view_of()[size - 5..], .Blood)
+                .Waiting => { for _ in 1..size { let _ = try c.sha256(.Bytes(""), .Blood) }; try c.sha256(.Bytes(""), .Blood) }
+                .Keys => {
+                    for key in 1..size { if (try c.seal(key, .Bytes(""), "", .Blood)) is .Ok(t) { let _ = c.hear(t, 1, "") } }
+                    try c.seal(size, .Bytes(""), "", .Blood)
+                }
+            }
+            r.view = match made { .Ok(_) => .Taken, .Err(.TooLong) => .TooLong, .Err(_) => .Full }
+        }
+        let _ = told(r.desk)
+    }
+    fn observe(r: Self) -> Answer { r.view }
+}
+
+test "an order is taken up to each limit and refused above it" {
+    let spec = verify.spec<Bounds, Answer, Sized>(Bounds {})
+    let space = spec.explore(.{ name: "limits", deadlock: false })
+    let r = Scale { desk: std.hot.box_new<Desk>(Desk {}) }
+    spec.try_conform(space, mut r, .{ name: "limits" }).assert_proved()
+    for off in 0..LIMITS.len {
+        r.off = .Some(off)
+        for strict in [false, true] {
+            r.strict = strict
+            verify.breaks("${LIMITS[off].0}, too strict: $strict", spec.try_conform(space, mut r, .{ name: "limits" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+        }
+    }
+}
+
+test "a refused seal takes no nonce and no place for a key" {
+    let desk = std.hot.box_new<Desk>(Desk {})
+    provide { Browser.Stand(desk) } {
+        let c = Crypto {}
+        let _ = c.seal(9, .Bytes("a"), "", .Blood)?
+        let long = Vec.filled<u8>(MOST_BYTES, 0)
+        assert (try c.seal(9, .Bytes(long), "", .Blood)) == .Err(Refusal.TooLong)
+        for key in 10..MOST_KEYS + 10 { assert (try c.seal(key, .Bytes(long), "", .Blood)) == .Err(Refusal.TooLong) }
+        let _ = told(desk)
+        assert (try c.seal(5_000, .Bytes("b"), "", .Blood)).is_ok()
+        // The nonce right after the first one.
+        let _ = told(desk)
+        let _ = c.seal(9, .Bytes("c"), "", .Blood)?
+        assert told(desk) == ["Seal 9 0 false [c] [000000000000000000000000] []"]
+        while c.jobs.len() < MOST_WAITING { let _ = c.sha256(.Bytes(""), .Blood)? }
+        assert (try c.seal(9, .Bytes("d"), "", .Blood)) == .Err(Refusal.Full) && (try c.seal(5_001, .Bytes("d"), "", .Blood)) == .Err(Refusal.Full)
+        let _ = c.hear(1, 1, "")
+        let _ = told(desk)
+        let _ = c.seal(9, .Bytes("d"), "", .Blood)?
+        assert told(desk) == ["Seal 9 0 false [d] [000000000000000000000001] []"] && c.nonces.len() == 2
+    }
+}

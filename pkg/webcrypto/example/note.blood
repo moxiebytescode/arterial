@@ -2,7 +2,8 @@
 namespace note
 
 extern service Screen {
-    /// Shows something. `kind` is 1 the sealed note, 2 the open one, 3 how it went.
+    /// Shows something. `kind` is 1 the sealed note, 2 the open one, 3 how it went. The page asks for one thing at a time,
+    /// and each of these ends it, so nothing here has to tell two notes apart.
     fn show(kind: u32, words: [u8]) = "host_show";
 }
 
@@ -10,7 +11,7 @@ priv const SALT: u64 = 16
 priv const NONCE: u64 = 12
 priv const ROUNDS: u32 = 600_000
 priv const ABOUT: str = "note example v1"
-priv const BUSY: str = "Too much at once."
+priv const TOO_MUCH: str = "That is too long, or too much at once."
 
 /// What waits for the key that the browser makes from the password.
 priv enum Step { Nothing, Lock { salt: Vec<u8>, note: Vec<u8> }, Unlock { sealed: Vec<u8> } }
@@ -20,7 +21,7 @@ priv struct Desk { crypto: webcrypto.Crypto, step: Step = .Nothing, salt: Vec<u8
 pub fn note_open() -> u64 needs { webcrypto.Page, Screen } {
     let d = Desk { crypto: webcrypto.Crypto.new() }
     // Before anybody types a note into a page that cannot seal it.
-    if !provide { webcrypto.Browser.Real } { (try d.crypto.check()).is_ok() } { Screen.show(3, BUSY) }
+    if !provide { webcrypto.Browser.Real } { (try d.crypto.check()).is_ok() } { Screen.show(3, TOO_MUCH) }
     std.hot.box_new<Desk>(d)
 }
 
@@ -30,7 +31,7 @@ pub fn note_lock(desk: u64, password: [u8], note: [u8]) needs { webcrypto.Page, 
         std.hot.with_box_mut<Desk, ()>(desk, { mut d => {
             let salt = d.crypto.random(SALT)
             let asked = (try d.crypto.password_key(.Bytes(password), salt, ROUNDS)).is_ok()
-            if asked { d.step = .Lock { salt, note: std.slice.to_vec(note) } }
+            if asked { d.step = .Lock { salt, note: std.slice.to_vec(note) } } else { Screen.show(3, TOO_MUCH) }
         } })
     }
 }
@@ -41,7 +42,7 @@ pub fn note_unlock(desk: u64, password: [u8], sealed: [u8]) needs { webcrypto.Pa
     provide { webcrypto.Browser.Real } {
         std.hot.with_box_mut<Desk, ()>(desk, { mut d => {
             let asked = (try d.crypto.password_key(.Bytes(password), sealed[..SALT], ROUNDS)).is_ok()
-            if asked { d.step = .Unlock { sealed: std.slice.to_vec(sealed) } }
+            if asked { d.step = .Unlock { sealed: std.slice.to_vec(sealed) } } else { Screen.show(3, TOO_MUCH) }
         } })
     }
 }
@@ -56,7 +57,7 @@ pub fn note_heard(desk: u64, ticket: u64, what: u32, data: [u8]) needs { webcryp
 }
 
 priv fn Desk.heard(mut d: Desk, ticket: u64, what: u32, data: [u8]) -> (u32, Vec<u8>) needs { webcrypto.Browser } {
-    match d.crypto.hear(ticket, what, data) {
+    let said: (u32, Vec<u8>) = match d.crypto.hear(ticket, what, data) {
         .Missing { algorithms, .. } => (3, std.slice.to_vec(if algorithms.is_empty() { "ready" } else { "This browser lacks ${std.text.join(algorithms, ", ")}." }))
         .Key { key, .. } => {
             d.key = key
@@ -68,19 +69,22 @@ priv fn Desk.heard(mut d: Desk, ticket: u64, what: u32, data: [u8]) -> (u32, Vec
                 }
                 .Nothing => false
             }
-            if asked { (0, []) } else { (3, std.slice.to_vec(BUSY)) }
+            if asked { return (0, []) }
+            (3, std.slice.to_vec(TOO_MUCH))
         }
         .Sealed { nonce, out: .Bytes(bytes), .. } => {
-            d.crypto.forget(d.key)
             let all = d.salt.clone()
             all.push_bytes(nonce)
             all.push_bytes(bytes)
             (1, all)
         }
-        .Done { out: .Bytes(bytes), .. } => { d.crypto.forget(d.key); (2, bytes) }
+        .Done { out: .Bytes(bytes), .. } => (2, bytes)
         // More is not known, and nothing of the note is shown.
-        .Unreadable { .. } => { d.crypto.forget(d.key); (3, std.slice.to_vec("Another password, or the note was changed.")) }
+        .Unreadable { .. } => (3, std.slice.to_vec("Another password, or the note was changed."))
         .Refused { why, .. } => (3, std.slice.to_vec("The browser refused: $why"))
-        _ => (0, [])
+        _ => return (0, [])
     }
+    // It is over, also if it failed, and nothing needs the key.
+    d.crypto.forget(d.key)
+    said
 }

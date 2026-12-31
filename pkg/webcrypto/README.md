@@ -47,7 +47,11 @@ Wrap the calls in `provide { webcrypto.Browser.Real }`. Your tests provide a lay
 - `seal` chooses the nonce: a random start for each key, then one more each time. So a key never has one twice, even if
   the browser drew the same bytes again. After 2^32 - 1 seals the key is refused.
 - `check` names the algorithms that this browser lacks. Ask before somebody relies on one.
-- Too many orders at once, too many keys and too long data are refused by `Refusal`, and nothing was started.
+- Three things have a limit, and what is above it is refused by `Refusal` with nothing started: `MOST_WAITING`, 256, orders
+  that wait. `MOST_BYTES`, 64 MiB, from your module in one order, with its nonce, salt and label. `MOST_KEYS`, 1024, keys that sealed
+  something and were not forgotten.
+- Nothing limits how many keys the page keeps or how large held bytes are. `forget` each key that you no longer need, and
+  bound the bytes that you lend.
 - `Crypto` can be saved with `bind.Pack`. A new copy of your Wasm module goes on with the same keys while the page stays.
 
 ## Secrets that Blood should not see
@@ -79,6 +83,6 @@ memory afterwards, as `call` in the example does.
 `blood test pkg/webcrypto` runs the model, the package against it, and copies with one rule taken away.
 `example/check` runs the example and `webcrypto_test.js` in Chrome and in Firefox, with published examples for SHA-256,
 AES-GCM, HKDF, PBKDF2 and Ed25519. RSA-OAEP has none, as the private key cannot be put in. It is checked against the
-browser itself, in both directions. `example/check --faults` needs only Node.
+browser itself, in both directions. `example/check --faults` needs only Node and Python 3.
 
 Safari was not tested.
