@@ -19,14 +19,25 @@ pub fn main() -> u8 {
     }
 }
 
-/// Orders to webrtc.js without a chat. `early` counts events during an order, `late` those after a pass was revoked.
-const LAB: str = r#"
+/// Forty passes, so that one half of all numbers that are never known shows. This comes first, as a page whose own pass is
+/// not known cannot connect.
+const PASSES: str = r#"
 window.lab = {early:0, late:0, refused:[], opened:0, unknown:call("chat_open",5n,"")};
 for (let i=0;i<40;i++) {
     const mine = rtc.lend(RTCPeerConnection,() => lab.late++);
     if (call("chat_open",mine,"")) lab.opened++;
     rtc.revoke(mine);
 }
+0"#
+
+/// Another page on the air, with a number below or above that of every real page. `air` has what this page said.
+const OTHER: str = r#"
+window.other = {on:new BroadcastChannel(air.name),said:[]};
+other.on.onmessage = ({data}) => other.said.push(Object.keys(data)[0]);
+0"#
+
+/// Orders to webrtc.js without a chat. `early` counts events during an order, `late` those after a pass was revoked.
+const LAB: str = r#"
 {
     let busy = true;
     lab.pass = rtc.lend(RTCPeerConnection,(_peer,_channel,what,data) => {
@@ -82,8 +93,18 @@ window.encoded = 0;
     TextEncoder.prototype.encode = function(words = "") { encoded = Math.max(encoded,words.length); return real.call(this,words); };
 }
 {
-    const other = new RTCPeerConnection(), {host_rtc_open:open,host_rtc_order:order} = rtc.imports;
-    const pass = rtc.lend(RTCPeerConnection,async (peer,channel,what,data) => {
+    const other = window.far = new RTCPeerConnection(), {host_rtc_open:open,host_rtc_order:order} = rtc.imports;
+    // `ended` is whether the end of the channel was told, once the browser itself has ended it.
+    class Near extends RTCPeerConnection {
+        createDataChannel(label) {
+            const channel = super.createDataChannel(label);
+            channel.addEventListener("close",() => setTimeout(() => { window.ended = ends > 0; }));
+            return channel;
+        }
+    }
+    let ends = 0;
+    const pass = rtc.lend(Near,async (peer,channel,what,data) => {
+        if (what === 8) ends++;
         if (what === 6 || what === 7 || what === 11) return sizes.push(what + ":" + data.length);
         if (what !== 2) return;
         await other.setRemoteDescription({type:"offer",sdp:text.decode(data)});
@@ -108,9 +129,26 @@ fn is(mut b: arterial.e2e.Browser, what: str, js: str) needs { std.sys.Clock } f
     if !(b.eval(js)?.as_bool() ?? false) { fail arterial.e2e.Problem { what: what.clone() } }
 }
 
+fn passes(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let _ = b.eval(PASSES)?
+    is(mut b, "a pass that nobody lent opens a connection", "lab.unknown===0n")?
+    is(mut b, "a lent pass is not known", "lab.opened===40")?
+}
+
 fn talk(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.sys.Stdio } fails { arterial.e2e.Problem } {
+    // Two pages that open together hear each other before either has called. One of them calls, whoever came first.
+    for (number, calls) in [("-1", false), ("2", true)] {
+        b.visit("$url?$number")?
+        b.wait_for("a page alone", "typeof wasm==='object' && air.onmessage && location.search==='?$number'")?
+        passes(mut b)?
+        let _ = b.eval(OTHER)?
+        let _ = b.eval("other.on.postMessage({hello:$number}); 0")?
+        b.wait_for("what the page says to another", "other.said.length")?
+        is(mut b, "two pages that open together both call, or neither", if calls { "called && other.said.join()==='offer'" } else { "!called && !chat && other.said.join()==='hello'" })?
+    }
     b.visit(url)?
-    b.wait_for("the first page", "typeof wasm==='object'")?
+    b.wait_for("the first page", "typeof wasm==='object' && air.onmessage && !location.search")?
+    passes(mut b)?
     let first = b.new_tab()?
     b.visit(url)?
     b.wait_for("the second page", "typeof wasm==='object'")?
@@ -119,8 +157,6 @@ fn talk(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.sys.St
         b.switch_tab(tab)
         b.wait_for("a connection", "$('state').value==='open'")?
     }
-    // The first page heard the second one come, so it called.
-    is(mut b, "the wrong page called", "called")?
     b.type_into("#words", "hello from the first")?
     b.click("#form button")?
     b.switch_tab(second)
@@ -133,8 +169,6 @@ fn talk(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.sys.St
     std.sys.Stdio.eprintln("ok   two pages connect and talk both ways, a long text in pieces")
 
     let _ = b.eval(LAB)?
-    is(mut b, "a pass that nobody lent opens a connection", "lab.unknown===0n")?
-    is(mut b, "a lent pass is not known", "lab.opened===40 && lab.chat!==0n")?
     b.wait_for("both refusals", "lab.refused.length>=2")?
     b.idle(1_000)?
     is(mut b, "an event came during an order", "lab.early===0")?
@@ -153,6 +187,9 @@ fn talk(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.sys.St
     let sizes = b.text("sizes.join(' ')")?
     if sizes != "6:10 6:10 7:10 11:0 11:0 11:0 11:0 6:3" { fail arterial.e2e.Problem { what: "a message over the limit came through: $sizes" } }
     is(mut b, "a far too long text was encoded", "encoded<200000")?
+    let _ = b.eval("far.close(); 0")?
+    b.wait_for("the browser to end the channel", "window.ended!==undefined")?
+    is(mut b, "the end of a channel is not told", "ended")?
     std.sys.Stdio.eprintln("ok   a message over the limit is told and never handed over")
 
     b.switch_tab(second)

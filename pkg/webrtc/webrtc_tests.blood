@@ -1,7 +1,7 @@
 namespace webrtc
 
-/// What a page would have: each order in turn, and how much waits. `last` is the number of the newest connection.
-priv struct Desk { last: u64 = 0, orders: Vec<str> = [], waits: u64 = 0, refuses: bool = false }
+/// What a page would have: each order in turn, the bytes that were sent, and how much waits. `spoils` sends other bytes. `last` is the number of the newest connection.
+priv struct Desk { last: u64 = 0, orders: Vec<str> = [], waits: u64 = 0, refuses: bool = false, sent: Vec<u8> = [], spoils: bool = false }
 
 priv layer Browser.Stand(desk: u64): Browser {
     fn open(pass: u64, stun: [u8], most: u64) -> u64 {
@@ -14,7 +14,10 @@ priv layer Browser.Stand(desk: u64): Browser {
         })
     }
     fn order(peer: u64, channel: u32, what: Order, data: [u8]) {
-        std.hot.with_box_mut<Desk, ()>(desk, { mut d => d.orders.push("$peer.$channel ${name(what)} ${if what is .Bytes { "${data.len}" } else { std.text.from_utf8_lossy(data) }}") })
+        std.hot.with_box_mut<Desk, ()>(desk, { mut d =>
+            if what is .Bytes { for b in data { d.sent.push(if d.spoils { 0 } else { b }) } }
+            d.orders.push("$peer.$channel ${name(what)} ${if what is .Bytes { "${data.len}" } else { std.text.from_utf8_lossy(data) }}")
+        })
     }
     fn waiting(_peer: u64, _channel: u32) -> u64 { std.hot.with_box<Desk, u64>(desk, { d => d.waits }) }
 }
@@ -81,6 +84,23 @@ test "the side that answers takes one channel with the right label, and text is 
         std.hot.with_box_mut<Desk, ()>(desk, { mut d => d.refuses = true })
         assert Peer.call(8, [], "chat").is_none()
     }
+}
+
+priv fn arrives(bytes: Vec<u8>, spoils: bool) -> bool fails { Refused } {
+    let desk = std.hot.box_new<Desk>(Desk { spoils })
+    provide { Browser.Stand(desk) } {
+        let .Some(p) = Peer.call(7, [], "chat") else { return false }
+        let _ = p.hear(1, 1, 5, "")
+        p.bytes(bytes)?
+        std.hot.with_box<Desk, bool>(desk, { d => d.sent == bytes })
+    }
+}
+
+test "bytes leave as they are and in order" {
+    // No piece is like another one.
+    let bytes: Vec<u8> = []
+    for n in 0u64..40_000 { bytes.push((n % 251).to_u8()) }
+    assert arrives(bytes, false)? && arrives([], false)? && !arrives(bytes, true)?
 }
 
 // The model: what an app may hear and send, from the promises in README.md. It knows nothing of numbers and of `Stage`.
@@ -244,6 +264,72 @@ test "an app hears its own connection, each thing once, and one end" {
             if calls && slip is .KeepsForeign { continue }
             r.slip = slip
             verify.breaks("$slip", spec.try_conform(space, mut r, .{ name: "talk" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+        }
+    }
+}
+
+// The limits, from the numbers in README.md. An order is a little below its limit, at it, or above.
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Limit { Text, Bytes, Waits, Piece, TextPiece }
+priv const LIMITS: [(Limit, u64); 5] = [(.Text, 262_144), (.Bytes, 262_144), (.Waits, 8_388_608), (.Piece, 16_384), (.TextPiece, 16_384)]
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Answer { Unasked, Taken, TooLong, Full, Split }
+
+/// `by` is how far the order is from its limit, plus 1.
+@derive(Copy, Eq, Show)
+priv struct Sized { limit: u64, by: u64 }
+
+@derive(Copy)
+priv struct Bounds {}
+impl verify.Named<Sized> for Bounds { fn action_name(_m: Self, a: Sized) -> str { "${LIMITS[a.limit].0} ${a.by}" } }
+impl verify.Model<Answer, Sized> for Bounds {
+    fn init(_m: Self, mut out: Vec<Answer>) { out.push(.Unasked) }
+    fn actions(_m: Self, s: Answer, mut out: Vec<Sized>) { if s is .Unasked { for limit in 0..LIMITS.len { for by in 0u64..3 { out.push(Sized { limit, by }) } } } }
+    fn step(_m: Self, _s: Answer, a: Sized) -> Option<Answer> { .Some(if a.by < 2 { .Taken } else { match LIMITS[a.limit].0 { .Text | .Bytes => .TooLong, .Waits => .Full, .Piece | .TextPiece => .Split } }) }
+}
+
+/// `off` makes the limit with this place one too large or, if `strict`, one too small.
+priv struct Scale { desk: u64, off: Option<u64> = .None, strict: bool = false, view: Answer = .Unasked }
+
+impl verify.Sut<Answer, Sized> for Scale {
+    fn reset(mut r: Self) { r.view = .Unasked }
+    fn apply(mut r: Self, a: Sized) fails { verify.Refused } {
+        if r.view != .Unasked { fail verify.Refused {} }
+        let (limit, most) = LIMITS[a.limit]
+        let size = most + a.by - 1
+        if r.off == .Some(a.limit) { size = if r.strict { size + 1 } else { size - 1 } }
+        provide { Browser.Stand(r.desk) } {
+            let .Some(p) = Peer.call(1, [], "ours") else { fail verify.Refused {} }
+            let id = p.id
+            let _ = p.hear(id, 1, 5, "")
+            let _ = told(r.desk)
+            std.hot.with_box_mut<Desk, ()>(r.desk, { mut d => d.waits = if limit is .Waits { size } else { 0 } })
+            r.view = match limit {
+                .Text | .Bytes => match p.hear(id, 1, if limit is .Text { 6 } else { 7 }, Vec.filled<u8>(size, 'x')) { .Text(_) | .Bytes(_) => .Taken, _ => .TooLong }
+                .Waits => if (try p.text("hi")).is_ok() { .Taken } else { .Full }
+                .Piece | .TextPiece => {
+                    let _ = if limit is .Piece { try p.bytes(Vec.filled<u8>(size, 1)) } else { try p.text("x".repeat(size)) }
+                    if told(r.desk).len() == 1 { .Taken } else { .Split }
+                }
+            }
+        }
+        let _ = told(r.desk)
+    }
+    fn observe(r: Self) -> Answer { r.view }
+}
+
+test "a message goes and comes up to each limit" {
+    let spec = verify.spec<Bounds, Answer, Sized>(Bounds {})
+    let space = spec.explore(.{ name: "limits", deadlock: false })
+    let r = Scale { desk: std.hot.box_new<Desk>(Desk {}) }
+    spec.try_conform(space, mut r, .{ name: "limits" }).assert_proved()
+    for off in 0..LIMITS.len {
+        r.off = .Some(off)
+        for strict in [false, true] {
+            r.strict = strict
+            verify.breaks("${LIMITS[off].0}, too strict: $strict", spec.try_conform(space, mut r, .{ name: "limits" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
         }
     }
 }

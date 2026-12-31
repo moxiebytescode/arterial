@@ -14,27 +14,30 @@ const rtc = webrtc(() => wasm.memory);
 
 // Calls the Wasm module, lending it every text and byte array.
 function call(name, ...args) {
-  const lent = [], flat = args.flatMap(arg => {
-    if (typeof arg === "bigint" || typeof arg === "number") return [arg];
-    const bytes = typeof arg === "string" ? utf8.encode(arg) : arg;
-    if (!bytes.length) return [0,0];
-    const at = wasm.blood_alloc(bytes.length,16) >>> 0;
-    new Uint8Array(wasm.memory.buffer,at,bytes.length).set(bytes);
-    lent.push([at,bytes.length]);
-    return [at,bytes.length];
-  });
-  const result = wasm[name](...flat);
-  for (const [at,n] of lent) wasm.blood_free(at,n);
-  return result;
+  const lent = [];
+  try {
+    return wasm[name](...args.flatMap(arg => {
+      if (typeof arg === "bigint" || typeof arg === "number") return [arg];
+      const bytes = typeof arg === "string" ? utf8.encode(arg) : arg;
+      if (!bytes.length) return [0,0];
+      const at = wasm.blood_alloc(bytes.length,16) >>> 0;
+      lent.push([at,bytes.length]);
+      new Uint8Array(wasm.memory.buffer,at,bytes.length).set(bytes);
+      return [at,bytes.length];
+    }));
+  } finally { for (const [at,n] of lent) wasm.blood_free(at,n); }
 }
 // Only this page's Wasm module gets the pass, so nothing else here can use the constructor through it.
 const pass = rtc.lend(RTCPeerConnection,(...news) => { if (chat) call("chat_heard",chat,...news); });
 const open = offer => { chat = call("chat_open",pass,offer); };
 
-// How the two descriptions get across is up to the app. Here both pages are in one browser.
-const air = new BroadcastChannel("chat");
-air.onmessage = ({data:{hello,offer,answer}}) => {
-  if (hello && !chat) { called = true; open(""); }
+// How the two descriptions get across is up to the app. Here both pages are in one browser. The one with the lower number
+// calls, so that two pages that open together never both call. The other one says hello back, in case it was there first.
+const air = new BroadcastChannel("chat"), number = Math.random();
+const hear = ({data:{hello,offer,answer}}) => {
+  if (hello !== undefined && !chat) {
+    if (hello < number) air.postMessage({hello:number}); else { called = true; open(""); }
+  }
   if (offer && !chat) open(offer);
   if (answer && called) call("chat_accept",chat,answer);
 };
@@ -50,6 +53,8 @@ $("form").onsubmit = e => {
 fetch("chat.wasm").then(file => file.arrayBuffer()).then(async file => {
   const env = {...rtc.imports,host_show:(kind,at,n) => show[kind](text.decode(new Uint8Array(wasm.memory.buffer,at >>> 0,n)))};
   wasm = (await WebAssembly.instantiate(file,{env})).instance.exports;
-  air.postMessage({hello:true});
+  // Only now, as whatever comes earlier could not be answered. The hello tells the other page to try again.
+  air.onmessage = hear;
+  air.postMessage({hello:number});
 });
 </script>

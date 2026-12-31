@@ -61,7 +61,7 @@ pkg/webrtc/example/build build/chat    # then serve build/chat and open it twice
 
 ## What it promises
 
-- **No old news.** Connections have numbers that are never used again. An event of another connection or channel, a repeated one, or one after the end is `Nothing`.
+- **No old news.** Connections have numbers that are never used again. An event of another connection or channel, or one after the end, is `Nothing`. `Described`, `Open` and `Closed` come once. The others can come again: `Address` with each address that is found, `Connected` and `Unsteady` when the devices lose and find each other, and `Accepted` or `Rejected` for each answer.
 - **Everything is bounded.** A message leaves in pieces of at most `PIECE`, 16 KiB. Text is never cut inside a character. If more than `MOST_WAITING`, 8 MiB, waits to leave, the call returns `Refused.Full` and sends nothing. A longer message than `MOST_MESSAGE`, 256 KiB, ends the connection. Blood gives that limit to `webrtc.js`, which never copies more than that into the module. `waiting` tells how much waits. An app puts pieces together itself, since only it knows its limits.
 - **Events never come during an order.** What the browser refuses at once is reported when Blood is done.
 - **The constructor goes only where you lend it.** `lend` gives a random pass. Without it nobody can use the constructor through this package, and `revoke` closes everything made with it. A page can therefore delete `RTCPeerConnection` and keep one connection, as Arterial does for Tor. The package takes nothing while the page loads.
@@ -71,7 +71,7 @@ pkg/webrtc/example/build build/chat    # then serve build/chat and open it twice
 
 ```sh
 blood test pkg/webrtc          # a model, the package against it, and eight broken copies
-pkg/webrtc/example/check       # the example in Chrome and Firefox, and six broken copies of webrtc.js
+pkg/webrtc/example/check       # the example in Chrome and Firefox, and eight broken copies of webrtc.js
 ```
 
 For your own tests, write a `layer` for `webrtc.Browser` that records the orders, and call `Peer.hear` with the numbers at the top of `webrtc.js`. The start of `webrtc_tests.blood` has one.
