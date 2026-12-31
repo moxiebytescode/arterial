@@ -174,7 +174,7 @@ This describes `0d86f99`. On the branch, [`windows.blood`](../web/windows.blood)
 | [`page.blood`](../web/page.blood), [`desk.blood`](../web/desk.blood), [`shell.blood`](../web/shell.blood) | Which window is in front, maximized, the conversation, saved layout. One window shows at a time. There is no stacking |
 | [`render.blood`](../web/render.blood), [`alerts.blood`](../web/alerts.blood), [`explorer.blood`](../web/explorer.blood), [`window.blood`](../web/window.blood) | HTML for 13 panes, and the list of communities |
 | [`updates.blood`](../web/updates.blood), [`view/`](../view) | Choice, migration and rollback of releases. A release draws `thread` and `announce` only |
-| [`host.js`](../web/host/host.js) | Dragging, focus, scroll, drafts, phone height, dialogs, notifications, WebCrypto. IndexedDB is in [`storage.js`](../web/static/storage.js) and [`pkg/indexeddb`](../pkg/indexeddb/README.md) |
+| [`host.js`](../web/host/host.js) | Dragging, focus, scroll, drafts, phone height, dialogs, notifications. IndexedDB is in [`storage.js`](../web/static/storage.js) and [`pkg/indexeddb`](../pkg/indexeddb/README.md). WebCrypto is in [`ciphers.js`](../web/static/ciphers.js), [`ciphers.blood`](../web/ciphers.blood) and [`pkg/webcrypto`](../pkg/webcrypto/README.md) |
 | [`style.css`](../web/host/style.css) | Window sizes, and which pane shows, through `:has()` on `data-app`, `data-front` and `data-wide` |
 
 ## Coverage

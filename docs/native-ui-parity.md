@@ -181,13 +181,15 @@ Blood cannot do these on a canvas. Each keeps its present check, and the native 
 | Function | Checked today | Native check |
 | --- | --- | --- |
 | File chooser and saved files | `files`, `rooms` | `asked_directly("files")` |
-| Passkeys and security keys | `passkeys` | `asked_directly("passkey")` |
+| Passkeys and security keys | `passkeys`, and [`pkg/passkey/example/check`](../pkg/passkey/README.md) | `asked_directly("passkey")`. Both desktops use [`pkg/passkey`](../pkg/passkey/README.md) through `web/passkeys.blood` |
 | Clipboard | `tabs`, for the password and the invite | `asked_directly("copy")`, and what to do when it is refused |
 | Camera for QR codes | `devices`, without a real camera | `asked_directly("camera")`. Its place on the canvas covers only its frame. [Off with its dialog](#late-answers) |
 | Notifications | `alerts` with a stand-in | `asked_directly("notify")` |
 | IndexedDB | `durability`, `drafts`, `page-storage`, and [`pkg/indexeddb/example/check`](../pkg/indexeddb/README.md) | Both desktops use [`pkg/indexeddb`](../pkg/indexeddb/README.md) through `web/storage.blood` |
-| WebCrypto, tab locks | `durability`, `signatures`, `isolation` | None of it changes |
-| WebRTC, Tor, broker | `direct`, `relay`, `onion`, `web/check tor` | None of it changes |
+| WebCrypto | `durability`, `signatures`, `isolation`, and [`pkg/webcrypto/example/check`](../pkg/webcrypto/README.md) | Both desktops use [`pkg/webcrypto`](../pkg/webcrypto/README.md) through `web/ciphers.blood` |
+| Tab locks | `isolation` | None of it changes |
+| WebRTC | `direct`, `relay`, `web/check tor`, and [`pkg/webrtc/example/check`](../pkg/webrtc/README.md) | Both desktops use [`pkg/webrtc`](../pkg/webrtc/README.md) through `web/direct.blood` and `web/volunteer.blood` |
+| Tor, broker | `onion`, `web/check tor` | None of it changes |
 | Worker for people’s own apps | `guest`, `faults` | None of it changes |
 | Policy of the page | `scripts` | The single file works offline and asks nobody. The adapter’s style element is allowed without opening the policy to others |
 

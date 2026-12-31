@@ -51,7 +51,8 @@ Neither can read the messages. Two members have the same onion address each time
 | Tor itself, and the volunteer connection | `tor/`, [`web/volunteer.blood`](../web/volunteer.blood) | Snowflake's `fetch` in `carrier.js` |
 | Direct connections: how many, splitting, limits, relaying | [`web/direct.blood`](../web/direct.blood) | [`web/static/direct.js`](../web/static/direct.js) |
 | The browser's peer connections | [`pkg/webrtc`](../pkg/webrtc/README.md) | `webrtc.js` beside it |
-| Sealing and the MQTT client | | [`web/static/introduction.js`](../web/static/introduction.js) |
+| Sealing: algorithms, labels and nonces | [`web/ciphers.blood`](../web/ciphers.blood), on [`pkg/webcrypto`](../pkg/webcrypto/README.md) | `webcrypto.js` beside it, through [`web/static/ciphers.js`](../web/static/ciphers.js) |
+| The MQTT client, and which bytes are sealed | | [`web/static/introduction.js`](../web/static/introduction.js) |
 
 JavaScript remains where only the browser has the function: `RTCPeerConnection`, `WebSocket`, Web Crypto, workers and the page's elements.
 
@@ -73,4 +74,4 @@ It may lose, repeat or reorder messages, and it only ever gets sealed bytes of u
 
 `web/introduction_tests.blood` has an independent model of two people: who is here, who compared, who agreed, whose address left, and how it ended. It runs once for people who compare and once for two members, who can start over. The same real code runs on both sides over three introducers: the onion line in small pieces, one that loses two of three messages and repeats and reorders the rest, and a board that exists only in the test. Broken versions must be caught that send an address early, keep the introducer, never end, change to another introducer, leave silently, take a closed page for a refusal, say things only once, agree for their person, take an agreement before a comparison, wait on when there is no way, or keep a member out who starts over. `web/onion_line_tests.blood` models the hosting side, and catches one that lets a stranger in and one that says a link works before callers can find its address. `tor/handoff_tests.blood` checks a temporary address on a client with and without a community, and that it leaves no stamp.
 
-The model assumes that any introducer in use delivers some of the messages of each side. It does not cover the sealing or Tor. Direct connections have models of their own, see [testing.md](testing.md). The browser checks do, see [testing.md](testing.md).
+The model assumes that any introducer in use delivers some of the messages of each side. It does not cover the sealing or Tor. The browser checks do, and sealing and direct connections also have models of their own. See [testing.md](testing.md).
