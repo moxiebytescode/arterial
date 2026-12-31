@@ -1,4 +1,5 @@
-/// The connection to a Snowflake volunteer with a stand-in for the browser. web/snow_tests.blood has the model of the attempts.
+/// The connection to a Snowflake volunteer with a stand-in for the browser, and a model of what it promises.
+/// web/snow_tests.blood has the model of when an attempt is made, and of what the broker is told.
 namespace arterial.web
 
 /// Every order for the browser in turn. `last` is the number of the newest connection.
@@ -47,7 +48,7 @@ test "one volunteer after another carries the bytes of Tor, and what the one bef
         assert rtc_told(desk) == ["1 Bytes 16384", "1 Bytes 3616"]
         // A connection that the browser calls disconnected is lost for Tor.
         assert v.heard(1, 0, 3, "disconnected", 8).0 == "close" && rtc_told(desk) == ["1 Close"]
-        assert !v.is_open() && v.tick(9).0 == ""
+        assert v.send("late") && rtc_told(desk).is_empty() && v.tick(9).0 == ""
         assert v.tick(20_000).0 == "" && rtc_told(desk)[0] == "open 2 with 7 at stun:a stun:b"
         for (channel, what) in [(1u32, 5u32), (1, 7), (1, 8), (0, 9), (0, 2)] { assert v.heard(1, channel, what, "old", 20_001).0 == "" }
         assert rtc_told(desk).is_empty()
@@ -67,5 +68,191 @@ test "a page that gives no WebRTC counts as a volunteer that cannot be reached" 
     provide { webrtc.Browser.Desk(desk) } {
         let v = Volunteer.open(TorNetwork { reach: .Private, broker: "", stun: ["stun:a"], bridge: "pin" }, 7)
         assert v.tick(1).0 == "close" && rtc_told(desk).is_empty()
+    }
+}
+
+// The model: one attempt after another, and what the Tor client, the broker and the browser are asked for. It knows
+// nothing of clocks, of web/snow.blood or of pkg/webrtc.
+
+@derive(Copy, Eq, Hash, Show)
+priv enum SnowWay { Idle, Looking, Asked, Answered, Open }
+@derive(Copy, Eq, Hash, Show)
+priv enum SnowSaid { Nothing, Asks, Opens, Reopens, Reads, Closes }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct SnowLine {
+    way: SnowWay = .Idle
+    tries: u8 = 0
+    /// Something about this browser that the broker could be told.
+    known: bool = false
+    /// The Tor client has had a volunteer.
+    ever: bool = false
+    /// Connections that the browser still holds.
+    held: u8 = 0
+    asked: u8 = 0
+    said: SnowSaid = .Nothing
+    /// The last cells left for the volunteer.
+    sent: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum SnowTurn {
+    /// Longer than any step may take. `Barred` is the same on a page that gives no WebRTC.
+    Wait, Barred
+    /// What the browser finds: an address at home, a public one, and all there are.
+    Home, Public, Whole
+    Answer, NoAnswer, OldAnswer
+    Opens, Cells, Unsteady, Left, Refuses
+    /// The browser could make nothing of the volunteer's answer.
+    Misread
+    Send, Choked, PageFails
+    /// Everything that the connection before this one could still report.
+    Old
+}
+priv const SNOW_TURNS: [SnowTurn; 18] = [.Wait, .Barred, .Home, .Public, .Whole, .Answer, .NoAnswer, .OldAnswer, .Opens, .Cells, .Unsteady, .Left, .Refuses, .Misread, .Send, .Choked, .PageFails, .Old]
+/// The first volunteer and its replacement.
+priv const SNOW_TRIES: u8 = 2
+
+priv fn SnowLine.lost(mut n: SnowLine) { n.way = .Idle; n.held = 0; n.known = false; n.said = .Closes }
+priv fn SnowLine.asks(mut n: SnowLine) { n.way = .Asked; n.asked += 1; n.said = .Asks }
+
+@derive(Copy)
+priv struct VolunteerPromise {}
+impl verify.Named<SnowTurn> for VolunteerPromise { fn action_name(_m: Self, a: SnowTurn) -> str { "$a" } }
+impl verify.Model<SnowLine, SnowTurn> for VolunteerPromise {
+    fn init(_m: Self, mut out: Vec<SnowLine>) { out.push(SnowLine {}) }
+    fn actions(m: Self, s: SnowLine, mut out: Vec<SnowTurn>) { for a in SNOW_TURNS { if m.step(s, a).is_some() { out.push(a) } } }
+    fn step(_m: Self, s: SnowLine, a: SnowTurn) -> Option<SnowLine> {
+        let n = s
+        n.said = .Nothing
+        n.sent = false
+        match a {
+            .Wait | .Barred if s.way is .Idle => {
+                if s.tries == SNOW_TRIES { return .None }
+                n.tries += 1
+                n.asked = 0
+                if a is .Barred { n.lost() } else { n.way = .Looking; n.held = 1 }
+            }
+            .Barred => return .None
+            // The broker gets what is known by now. Whoever knows nothing, hears nothing or carries nothing starts over.
+            .Wait => if s.way is .Looking && s.known { n.asks() } else { n.lost() }
+            .Home => if s.way is .Looking { n.known = true }
+            // The first volunteer is asked for as soon as one could reach this browser.
+            .Public => if s.way is .Looking { n.known = true; if s.tries == 1 { n.asks() } }
+            .Whole => if s.way is .Looking { n.known = true; n.asks() }
+            .Answer => if s.way is .Asked { n.way = .Answered }
+            .NoAnswer => if s.way is .Asked { n.lost() }
+            .Opens => if s.way is .Answered { n.way = .Open; n.said = if s.ever { .Reopens } else { .Opens }; n.ever = true }
+            .Cells => if s.way is .Open { n.said = .Reads }
+            .Unsteady | .Left | .Refuses | .Misread | .Choked | .PageFails => if s.way != .Idle { n.lost() }
+            .Send => n.sent = s.way is .Open
+            .OldAnswer | .Old => {}
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: SnowLine, mut broken: Vec<verify.FailureId>) {
+        if s.held > 1 || (s.held == 0) != (s.way is .Idle) { broken.push(verify.FailureId.invariant("one connection for an attempt, and none between two", .Custom("broken"))) }
+        if s.asked > 1 { broken.push(verify.FailureId.invariant("the broker is asked twice for one attempt", .Custom("broken"))) }
+        if s.said is .Reads | .Opens | .Reopens && !(s.way is .Open) || s.sent && !(s.way is .Open) { broken.push(verify.FailureId.invariant("Tor speaks without a volunteer", .Custom("broken"))) }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum SnowSlip { Nothing, KeepsConnection, HearsOld, TakesOldAnswer, WaitsForUnsteady, IgnoresMisread, SilentWithoutWebRtc, ForgetsAddress, AsksAgain }
+
+/// The real code. What it shows comes from its orders and from the browser's stand-in alone.
+priv struct Snowman { desk: u64, slip: SnowSlip, v: Volunteer, now: u64 = 0, view: SnowLine }
+
+priv fn Snowman.report(mut r: Snowman, id: u64, channel: u32, what: u32, data: str) -> str needs { webrtc.Browser } {
+    r.v.heard(id, channel, what, std.bytes.of_str(data), r.now).0
+}
+
+impl verify.Sut<SnowLine, SnowTurn> for Snowman {
+    fn reset(mut r: Self) {
+        std.hot.with_box_mut<RtcDesk, ()>(r.desk, { mut d => d.last = 0; d.orders = []; d.waits = 0; d.refuses = false })
+        r.v = Volunteer.open(TorNetwork { reach: .Private, broker: "", stun: ["stun:a"], bridge: "pin" }, 7)
+        r.now = 0
+        r.view = SnowLine {}
+    }
+    fn apply(mut r: Self, a: SnowTurn) fails { verify.Refused } {
+        let n = r.view
+        let id = std.hot.with_box<RtcDesk, u64>(r.desk, { d => d.last })
+        let attempt = n.tries.to_u32()
+        std.hot.with_box_mut<RtcDesk, ()>(r.desk, { mut d => d.refuses = a is .Barred })
+        // An open one may be silent for longer than any other step takes. After two silent minutes the client ends.
+        r.now += if !(a is .Wait | .Barred) { 1 } else if n.way is .Open { 31_000 } else { 16_000 }
+        n.sent = false
+        // The rule that a broken copy lacks.
+        match r.slip {
+            .KeepsConnection => if a is .Choked { r.v.peer = .None }
+            .ForgetsAddress => if a is .Wait { r.v.offer = "" }
+            .AsksAgain => if a is .Whole && n.way is .Asked { r.v.snow.phase = .Gathering }
+            _ => {}
+        }
+        let order = provide { webrtc.Browser.Desk(r.desk) } {
+            match a {
+                .Wait | .Barred => {
+                    if n.way is .Idle { n.tries += 1; n.asked = 0 }
+                    let got = r.v.tick(r.now).0
+                    if r.slip is .SilentWithoutWebRtc && a is .Barred { "" } else { got }
+                }
+                .Home => r.report(id, 0, 1, Told.Home.line())
+                .Public => r.report(id, 0, 1, Told.Router.line())
+                .Whole => r.report(id, 0, 2, Told.Router.line())
+                .Answer => r.v.broker(attempt, GOOD_ANSWER, r.now, 0).0
+                .NoAnswer => r.v.broker(attempt, "{}", r.now, 0).0
+                .OldAnswer => {
+                    if attempt == 0 { "" } else { r.v.broker(if r.slip is .TakesOldAnswer { attempt } else { attempt - 1 }, GOOD_ANSWER, r.now, 0).0 }
+                }
+                .Opens => r.report(id, 1, 5, "")
+                .Cells => r.report(id, 1, 7, "cells")
+                .Unsteady => if r.slip is .WaitsForUnsteady { "" } else { r.report(id, 0, 3, "disconnected") }
+                .Left => r.report(id, 1, 8, "")
+                .Refuses => r.report(id, 0, 9, "2")
+                .Misread => if r.slip is .IgnoresMisread { "" } else { r.report(id, 0, 9, "4") }
+                .Send => { assert r.v.send("cells"); "" }
+                .Choked => r.v.choked(r.now).0
+                .PageFails => r.v.failed(attempt, r.now).0
+                .Old => {
+                    let first = ""
+                    if id > 0 {
+                        let old = if r.slip is .HearsOld { id } else { id - 1 }
+                        for (channel, what, words) in [(0u32, 1u32, Told.Router.line()), (0, 2, Told.Router.line()), (0, 3, "disconnected"), (1, 5, ""), (1, 7, "old"), (1, 8, ""), (0, 9, "4")] {
+                            let got = r.report(old, channel, what, words)
+                            if first.is_empty() { first = got }
+                        }
+                    }
+                    first
+                }
+            }
+        }
+        for told in rtc_told(r.desk) {
+            if told.starts_with("open ") { n.held += 1; n.way = .Looking }
+            if told.ends_with(" Close") { n.held -= 1 }
+            if told.contains(" Answer ") { n.way = .Answered }
+            if told.contains(" Bytes ") { n.sent = true }
+        }
+        n.said = if order.starts_with("poll ") { .Asks } else { match order { "" => .Nothing, "open" => .Opens, "reopen" => .Reopens, "read" => .Reads, "close" => .Closes, _ => fail verify.Refused {} } }
+        if a is .Home | .Public | .Whole && n.way is .Looking { n.known = true }
+        match n.said {
+            .Asks => { n.way = .Asked; n.asked += 1 }
+            .Opens | .Reopens => { n.way = .Open; n.ever = true }
+            .Closes => { n.way = .Idle; n.known = false }
+            _ => {}
+        }
+        r.view = n
+    }
+    fn observe(r: Self) -> SnowLine { r.view }
+}
+
+test "one volunteer at a time, asked for once, and whatever ends it leads to the next" {
+    let spec = verify.spec<VolunteerPromise, SnowLine, SnowTurn>(VolunteerPromise {})
+    let space = spec.explore(.{ name: "volunteer", deadlock: false })
+    let desk = std.hot.box_new<RtcDesk>(RtcDesk {})
+    let r = Snowman { desk, slip: .Nothing, v: Volunteer.open(TorNetwork { reach: .Private, broker: "", stun: ["stun:a"], bridge: "pin" }, 7), view: SnowLine {} }
+    spec.try_conform(space, mut r, .{ name: "volunteer" }).assert_proved()
+    for slip in [SnowSlip.KeepsConnection, .HearsOld, .TakesOldAnswer, .WaitsForUnsteady, .IgnoresMisread, .SilentWithoutWebRtc, .ForgetsAddress, .AsksAgain] {
+        r.slip = slip
+        verify.breaks("$slip", spec.try_conform(space, mut r, .{ name: "volunteer" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
     }
 }
