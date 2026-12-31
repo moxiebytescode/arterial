@@ -6,8 +6,9 @@ extern service Screen {
     fn show(kind: u32, words: [u8]) = "host_show";
 }
 
-/// `next` is the number of the next note, and `words` a note that is not saved yet.
-priv struct Notes { db: indexeddb.Database, next: u32 = 1, words: Option<str> = .None }
+/// `next` is the number of the next note, and `words` a note that is not saved yet. `saving` says that it was ordered.
+/// `list` is the ticket of the newest list. What was read for an earlier one is not shown.
+priv struct Notes { db: indexeddb.Database, next: u32 = 1, words: Option<str> = .None, saving: bool = false, list: u64 = 0 }
 
 @export("notes_open")
 pub fn notes_open() -> u64 needs { indexeddb.Page } {
@@ -35,36 +36,42 @@ pub fn notes_heard(notes: u64, db: u64, ticket: u64, what: u32, data: [u8], numb
     let n = std.hot.box_take<Notes>(notes)
     provide { indexeddb.Browser.Real } {
         match n.db.hear(db, ticket, what, data, number) {
-            .Opened => n.list()
-            .Saved(_) => { n.words = .None; Screen.show(3, "saved"); n.list() }
-            .Listed(_, keys) => {
+            .Opened => n.read()
+            .Saved(_) => { n.words = .None; n.saving = false; Screen.show(3, "saved"); n.read() }
+            .Listed(ticket, keys) if ticket == n.list => {
                 Screen.show(1, "")
                 n.next = 1
                 for key in keys {
                     if key is .Number(k) { n.next = k + 1 }
                     ordered(try n.db.get("notes", key))
                 }
-                if n.words is .Some(_) { n.write() }
+                if !n.saving { n.write() }
             }
-            .Found(_, .Some(.Bytes(words))) => Screen.show(2, words)
+            .Found(ticket, .Some(.Bytes(words))) if ticket > n.list => Screen.show(2, words)
             // Another tab took this number. See what is there, and try the next one.
-            .Failed(_, .Taken) => n.list()
-            .Failed(_, why) | .Closed(why) => { n.words = .None; Screen.show(3, "$why") }
+            .Failed(_, .Taken) => { n.saving = false; n.read() }
+            .Failed(_, why) | .Closed(why) => { n.words = .None; n.saving = false; Screen.show(3, "$why") }
             _ => {}
         }
     }
     std.hot.box_put<Notes>(notes, move n)
 }
 
-priv fn Notes.list(mut n: Notes) needs { indexeddb.Browser, Screen } { ordered(try n.db.list("notes", .All, 1_000)) }
+priv fn Notes.read(mut n: Notes) needs { indexeddb.Browser, Screen } {
+    let r = try n.db.list("notes", .All, 1_000)
+    if r is .Ok(ticket) { n.list = ticket }
+    ordered(r)
+}
 
 /// The note and what is known about all of them change together.
 priv fn Notes.write(mut n: Notes) needs { indexeddb.Browser, Screen } {
     let .Some(words) = n.words else { return }
-    ordered(try n.db.save([
+    let r = try n.db.save([
         .Add { store: "notes", key: .Number(n.next), value: .Bytes(std.slice.to_vec(std.bytes.of_str(words))) }
         .Put { store: "about", key: .Text("last"), value: .Bytes(std.slice.to_vec(std.bytes.of_str("${n.next}"))) }
-    ]))
+    ])
+    n.saving = r is .Ok(_)
+    ordered(r)
 }
 
 priv fn ordered(r: Result<u64, indexeddb.Refused>) needs { Screen } { if r is .Err(why) { Screen.show(3, "$why") } }
