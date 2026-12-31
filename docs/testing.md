@@ -323,9 +323,11 @@ blood=.toolchain/blood-0.0.28/blood
   databases, a browser that commits, refuses, ends without a reason, repeats itself or closes, and an order when too much
   waits. The real package follows it. Six broken copies save half, report before the commit, tell twice, take another
   database's news, take orders after the end, or forget who waits. `pkg/indexeddb/example/check` runs an app of its own in two
-  tabs of Chrome and Firefox and `indexeddb.js` alone, and closes tabs and kills the browser in the middle of saves. Six
+  tabs of Chrome and Firefox and `indexeddb.js` alone, and closes tabs and kills the browser in the middle of saves. Eight
   broken copies of the script must be caught. A separate test lists 0 to 3 records with every limit from 0 to 4, and catches one
   that hands a limit of 0 to the browser, which takes it for none.
+- **Limits of the packages** in the tests of each of the four. A small model has an order just below, at and above each limit
+  in the README. The real package follows it, and copies with one limit moved by one, in either direction, do not.
 - **Arterial's records** in `web/storage_tests.blood`. The model has a profile that is created and saved while saves are
   refused, and says what opens again. Four broken copies write over somebody's profile, go on after a refusal, believe a save
   too early, or do not hear a closed database. `web/native/js/storage_test.js` breaks
