@@ -5,9 +5,9 @@ const PROFILES = 0, FILES = 1, RELEASES = 2;
 const shelves = [], storageOrders = new Map();
 let storage = 0n;
 const disk = indexeddb(() => wasm.memory,(db,ticket,what,bytes,number) => {
-  // Blood never came back from a call, so nothing may enter it. The browser still ends what was ordered before.
-  if (inside) return storageEnded(what === 5 ? {Done:{of:ticket || db}} : {Failed:{of:ticket || db,words:"The page stopped."}});
-  if (intoBlood("app_storage_heard",[storage,db,ticket,what,bytes,number]) !== false) storageEnded(JSON.parse(decoded(37)));
+  if (!inside && intoBlood("app_storage_heard",[storage,db,ticket,what,bytes,number]) !== false) return storageEnded(JSON.parse(decoded(37)));
+  // Blood never came back, from this call or an earlier one, so nothing may enter it. Every order ends all the same.
+  storageEnded(what === 5 ? {Done:{of:ticket || db}} : {Failed:{of:ticket || db,words:"The page stopped."}});
 });
 Object.assign(env,disk.imports);
 
