@@ -55,3 +55,93 @@ test "the page hears each step, one end and the words for it" {
         assert k.ask(true, true, "https://a.b", "[]").ticket == 0
     }
 }
+
+// The model: which refusals offer a password. It cannot join a profile that a key opens, so only somebody who makes a new
+// profile reads of it, whatever was asked for before.
+
+@derive(Copy, Eq, Hash, Show)
+priv enum PromptFor { NewProfile, Backup, Saved }
+@derive(Copy, Eq, Hash, Show)
+priv enum PromptWords { Nothing, Refusal, Password }
+@derive(Copy, Eq, Hash, Show)
+priv struct Prompt { wanted: PromptFor = .Saved, open: bool = false, read: PromptWords = .Nothing }
+/// `NoSecret`: the key cannot encrypt a profile. `Left`: nobody touched one.
+@derive(Copy, Eq, Show)
+priv enum PromptAct { Ask(PromptFor), NoSecret, Left }
+
+@derive(Copy)
+priv struct PasswordOffer {}
+impl verify.Named<PromptAct> for PasswordOffer { fn action_name(_m: Self, a: PromptAct) -> str { "$a" } }
+impl verify.Model<Prompt, PromptAct> for PasswordOffer {
+    fn init(_m: Self, mut out: Vec<Prompt>) { out.push(Prompt {}) }
+    fn actions(_m: Self, s: Prompt, mut out: Vec<PromptAct>) {
+        for w in [PromptFor.NewProfile, .Backup, .Saved] { out.push(.Ask(w)) }
+        if s.open { out.push(.NoSecret); out.push(.Left) }
+    }
+    fn step(_m: Self, s: Prompt, a: PromptAct) -> Option<Prompt> {
+        match a {
+            // One prompt at a time. The one that is open stays what it was.
+            .Ask(_) if s.open => .Some(Prompt { wanted: s.wanted, open: true, read: .Refusal })
+            .Ask(wanted) => .Some(Prompt { wanted, open: true, read: .Nothing })
+            _ if !s.open => .None
+            .NoSecret => .Some(Prompt { wanted: s.wanted, open: false, read: if s.wanted is .NewProfile { .Password } else { .Refusal } })
+            .Left => .Some(Prompt { wanted: s.wanted, open: false, read: .Refusal })
+        }
+    }
+    fn check(_m: Self, s: Prompt, mut broken: Vec<verify.FailureId>) {
+        if s.read is .Password && !(s.wanted is .NewProfile) { broken.push(verify.FailureId.invariant("a password for a key profile", .Custom("broken"))) }
+    }
+}
+
+/// `Backup` and `Saved`: such a request is taken for a new profile. `Never`: a new profile is taken for a backup.
+@derive(Copy, Eq, Show)
+priv enum PromptSlip { Nothing, Backup, Saved, Never }
+priv struct PromptRig { desk: u64, slip: PromptSlip, keys: KeyDesk, ticket: u64, view: Prompt }
+
+priv fn read_of(told: KeyTold) -> PromptWords {
+    if told.news is .Refused { words } { return if words.contains("choose a password") { .Password } else { .Refusal } }
+    .Nothing
+}
+
+impl verify.Sut<Prompt, PromptAct> for PromptRig {
+    fn reset(mut r: Self) {
+        std.hot.with_box_mut<KeyDeskTold, ()>(r.desk, { mut d => d.last = 0; d.orders = [] })
+        r.keys = KeyDesk.new()
+        r.ticket = 0
+        r.view = Prompt {}
+    }
+    fn apply(mut r: Self, a: PromptAct) fails { verify.Refused } {
+        let v = r.view
+        provide { passkey.Browser.Written(r.desk) } {
+            match a {
+                .Ask(wanted) => {
+                    let create = !(wanted is .Saved) || r.slip is .Saved
+                    let backup = (wanted is .Backup && !(r.slip is .Backup)) || (wanted is .NewProfile && r.slip is .Never)
+                    let told = r.keys.ask(create, backup, "https://a.b", "[]")
+                    if told.ticket != 0 { r.ticket = told.ticket; v.wanted = wanted; v.open = true }
+                    v.read = read_of(told)
+                }
+                .NoSecret | .Left => {
+                    let name = if a is .Left { "NotAllowedError" } else { "ConstraintError" }
+                    let .Some(told) = r.keys.hear(r.ticket, 5, std.bytes.of_str(name)) else { fail verify.Refused {} }
+                    if told.ticket != r.ticket { fail verify.Refused {} }
+                    v.open = false
+                    v.read = read_of(told)
+                }
+            }
+        }
+        r.view = v
+    }
+    fn observe(r: Self) -> Prompt { r.view }
+}
+
+test "only somebody who makes a new profile is offered a password after a key failed" {
+    let spec = verify.spec<PasswordOffer, Prompt, PromptAct>(PasswordOffer {})
+    let space = spec.explore(.{ name: "password offers", deadlock: false })
+    let r = PromptRig { desk: std.hot.box_new<KeyDeskTold>(KeyDeskTold {}), slip: .Nothing, keys: KeyDesk.new(), ticket: 0, view: Prompt {} }
+    spec.try_conform(space, mut r, .{ name: "password offers" }).assert_proved()
+    for slip in [PromptSlip.Backup, .Saved, .Never] {
+        r.slip = slip
+        verify.breaks("$slip", spec.try_conform(space, mut r, .{ name: "password offers" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
