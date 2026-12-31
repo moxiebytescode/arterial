@@ -7,6 +7,7 @@ const {join} = require("node:path");
 const {pathToFileURL} = require("node:url");
 const assert = require("node:assert/strict");
 const {drive,pause} = require("./js/chrome.js");
+const at = require("./js/releases.cjs");
 const dir = mkdtempSync(join(require("node:os").tmpdir(),"local-update-"));
 const file = name => join(dir,name);
 const read = path => readFileSync(path,"utf8");
@@ -141,7 +142,7 @@ async function check() {
     };
   `;
   writeFileSync(file("page.html"),html.replace(original,() => script).replace(hash(original),hash(script)));
-  for (const version of ["2","3","4","5","6"]) execFileSync("web/release-desktop",[file("page.html"),file("key"),version,file(version)]);
+  for (const version of ["2","3","4","5","6"]) execFileSync("web/release-desktop",[file("page.html"),file("key"),String(at(Number(version))),file(version)]);
   await drive("local desktop",async b => {
     await b.call("Page.setInterceptFileChooserDialog",{enabled:true});
     async function create(name) {
@@ -170,7 +171,7 @@ async function check() {
       const {result:{objectId}} = await b.call("Runtime.evaluate",{expression:"picker"});
       await b.call("DOM.setFileInputFiles",{objectId,files:["desktop.txt","desktop.assets","desktop.wasm"].map(name => file(version + "/" + name))});
     }
-    await result("automatic","empty",1);
+    await result("automatic","empty",at(1));
     await b.press("Your profile");
     await b.press("Settings");
     await pause(400);
@@ -183,19 +184,19 @@ async function check() {
     await b.ask("connectMirror()");
     assert.equal(await b.ask("hasWriter()"),false);
     await b.press("Check for updates");
-    await result("automatic","updated",2);
+    await result("automatic","updated",at(2));
     assert.equal(await b.ask("writerChecks"),0);
     assert.deepEqual(await b.ask("mirrorReads"),["desktop.txt","desktop.wasm","desktop.assets"]);
     await b.ask("stopMirror(); copyWithoutExplorer()");
     await b.press("Update automatically: on");
     await pick(3);
-    await result("import","available",2);
+    await result("import","available",at(2));
     await b.press("Dismiss update notices");
     await b.ask("damage()");
     await b.press("Check for updates");
-    await result("discover","failed",2);
+    await result("discover","failed",at(2));
     await pick(3);
-    await result("import","available",2);
+    await result("import","available",at(2));
     async function deferred() {
       for (let i = 0; i < 120 && await b.ask("writerChecks") < 2; i++) await pause(100);
       assert(await b.ask("writerChecks >= 2"));
@@ -206,27 +207,27 @@ async function check() {
     await b.press("Update desktop");
     await deferred();
     await b.ask("writer(false)");
-    await result("manual","updated",3);
+    await result("manual","updated",at(3));
     await pick(4);
-    await result("import","available",3);
+    await result("import","available",at(3));
     await b.press("Update automatically: off");
     await b.ask("writer(true); advance()");
     await deferred();
     await b.press("Update automatically: on");
-    await result("automatic","cancelled",3);
+    await result("automatic","cancelled",at(3));
     await b.ask("writer(false)");
     await b.press("Update automatically: off");
     await b.ask("advance()");
-    await result("automatic","updated",4);
+    await result("automatic","updated",at(4));
     await pick(3);
-    await result("import","failed",4);
+    await result("import","failed",at(4));
     const signed = readFileSync(file("5/desktop.txt")).toString("base64");
     await b.ask('mirror("' + signed + '")');
     await b.ask("advance()");
-    await result("automatic","connecting",4);
+    await result("automatic","connecting",at(4));
     assert.deepEqual(await b.ask("mirrorReads"),[]);
     await b.ask("connectMirror()");
-    await result("automatic","updated",5);
+    await result("automatic","updated",at(5));
     assert.deepEqual(await b.ask("mirrorReads"),["desktop.txt","desktop.wasm","desktop.assets"]);
     const next = readFileSync(file("6/desktop.txt")).toString("base64");
     await b.ask('mirrorReads.length = 0; setRelease("' + next + '")');
@@ -242,7 +243,7 @@ async function check() {
     assert.deepEqual(await b.ask("desktopLocks()"),[0,0]);
     await b.firstTab();
     await b.press("Check for updates");
-    await result("automatic","updated",6);
+    await result("automatic","updated",at(6));
     assert.deepEqual(await b.ask("mirrorReads"),["desktop.txt","desktop.wasm","desktop.assets"]);
     await other();
     assert.equal(await b.ask("results.length"),1);
@@ -250,7 +251,7 @@ async function check() {
     assert.deepEqual(await b.ask("requests"),[]);
     await b.ask("interrupt()");
     for (let i = 0; i < 100 && await b.ask("results.length") < 2; i++) await pause(100);
-    assert.deepEqual(await b.ask("results[1]"),[true,"automatic","updated",6]);
+    assert.deepEqual(await b.ask("results[1]"),[true,"automatic","updated",at(6)]);
     assert.deepEqual(await b.ask("mirrorReads"),["desktop.txt","desktop.wasm","desktop.wasm","desktop.assets"]);
     assert.deepEqual(await b.ask("requests"),[]);
     await b.firstTab();
@@ -260,7 +261,7 @@ async function check() {
     for (let i = 0; i < 100 && !(await b.ask("desktopLocks()"))[1]; i++) await pause(100);
     assert.deepEqual(await b.ask("desktopLocks()"),[1,1]);
     await b.press("Update automatically: on");
-    await result("automatic","cancelled",6);
+    await result("automatic","cancelled",at(6));
     assert.deepEqual(await b.ask("desktopLocks()"),[1,0]);
     await b.ask("releaseDesktop()");
     assert.deepEqual(await b.ask("mirrorReads"),["desktop.txt","desktop.wasm","desktop.assets"]);

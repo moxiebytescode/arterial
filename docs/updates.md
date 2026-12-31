@@ -212,11 +212,13 @@ web/native/check-handoff desktop.html client.conf public updates "$feed" scene.p
 
 The equivalent bundle command is `web/bundle native updates "$feed" scene.pub.pem desktop desktop.pub.pem public client.conf desktop.html`. For a private test network, use `web/native/preview test` and omit `public` from the handoff check or bundle. When signing the example preview below, substitute `desktop.html` for `build/native.html`.
 
+Before building, set `DESKTOP_BUILTIN` in `web/desktop_release.blood` to the number that you will publish, in a reviewed commit. A page with an older number downloads and installs its own files again on opening, and tells every new visitor so. Sign the update with that same number.
+
 1. Reproduce the reviewed native build on a second machine. Check the page, its embedded public network settings and its hashes. Transfer the reviewed page to the offline signer with a trusted copy of this checkout and the matching `build/embed` executable built from `arterial.embed.main`. No signing key belongs on GitHub or in CI.
-2. On the offline machine run the following command. It creates a new directory. Use a unique number greater than the built-in release and all previous offers. The optional last argument is the host interface, currently 1.
+2. On the offline machine run the following command. It creates a new directory. Use the page’s own `DESKTOP_BUILTIN`, greater than all previous offers. The optional last argument is the host interface, currently 1.
 
 ```sh
-web/release-desktop build/native.html /secure/desktop.pem 2 public-files
+web/release-desktop build/native.html /secure/desktop.pem NUMBER public-files
 ```
 
 3. Transfer only `desktop.txt`, `desktop.wasm` and `desktop.assets` to the publishing machine. Keep signing keys, build directories and private test configurations offline.

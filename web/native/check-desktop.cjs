@@ -7,6 +7,7 @@ const {execFileSync} = require("node:child_process");
 const {gzipSync} = require("node:zlib");
 const {createHash,generateKeyPairSync,sign} = require("node:crypto");
 const assert = require("node:assert/strict");
+const at = require("./js/releases.cjs");
 const dir = mkdtempSync(join(tmpdir(),"desktop-"));
 const file = name => join(dir,name);
 const read = path => readFileSync(path,"utf8");
@@ -28,7 +29,7 @@ async function check() {
     blob("pq","AA==") + blob("evaluator","AQ==") +
     '<script type="application/json" id="desktopAdapter">{"version":1,"features":["circuits"]}</script>' +
     '<script type="module">const releaseSite = {desktopKey:"' + site.desktopKey + '"};\nconst drawsScenes = true;</script>');
-  const body = execFileSync("web/release-desktop",[file("page"),file("key"),"2",file("public")]).toString();
+  const body = execFileSync("web/release-desktop",[file("page"),file("key"),String(at(2)),file("public")]).toString();
   const publicFiles = new Map(["desktop.txt","desktop.wasm","desktop.assets"].map(name => [name,readFileSync(file("public/" + name))]));
   assert.deepEqual(publicFiles.get("desktop.wasm"),bytes);
   const pack = JSON.parse(publicFiles.get("desktop.assets"));
@@ -94,7 +95,7 @@ async function check() {
     return Object.assign(checkDesktopUpdate,{cancel:() => env.host_desktop_fetch(8)});
   `)(line,name => { assert.equal(name,"update-connected"); reconnects++; },{},site,home,{locks},storage,wasm,stage("core"),stage("assets"),() => writer,delay,{now:() => waits*1000});
   let run = page(), reads = [];
-  const ask = async (status,changes = {},intent = "automatic",target = 2) => {
+  const ask = async (status,changes = {},intent = "automatic",target = at(2)) => {
     reads = [];
     const result = await run(async (name,most) => {
       reads.push(name);
@@ -103,7 +104,7 @@ async function check() {
       return new Uint8Array(data);
     },intent);
     assert.equal(result.status,status);
-    if (status === "available") assert.deepEqual([result.release,result.target],[1,target]);
+    if (status === "available") assert.deepEqual([result.release,result.target],[at(1),target]);
     if (status === "failed" && reads.length < 2) assert.equal(result.target,0);
   };
   const signed = (text,key = privateKey) => ({"desktop.txt":Buffer.from("signature " + sign(null,Buffer.from(text),key).toString("base64") + "\n" + text)});
@@ -113,13 +114,13 @@ async function check() {
   home.tor = false;
   await ask("failed",signed(body,scene.privateKey));
   await ask("failed",signed(body.replace("desktop release","scene releases")));
-  await ask("failed",{"desktop.txt":Buffer.from(publicFiles.get("desktop.txt").toString().replace("release 2","release 3"))});
+  await ask("failed",{"desktop.txt":Buffer.from(publicFiles.get("desktop.txt").toString().replace("release " + at(2),"release " + at(3)))});
   assert.equal(history.size,0);
   await ask("available",{},"discover");
   assert.deepEqual(reads,["desktop.txt"]);
   // A mutable folder can serve a different, valid release between check and press.
-  const newer = signed(body.replace("release 2","release 3"));
-  await ask("available",newer,"manual",3);
+  const newer = signed(body.replace("release " + at(2),"release " + at(3)));
+  await ask("available",newer,"manual",at(3));
   assert.deepEqual(reads,["desktop.txt"]);
   assert.equal(stageCount,0);
   await ask("updated",newer,"manual");
@@ -157,7 +158,7 @@ async function check() {
   await ask("updated");
   assert.deepEqual(active,new Set(["core","assets"]));
   await ask("current");
-  await ask("restart-required",signed(body.replace("release 2","release 3").replace("interface 1","interface 2")));
+  await ask("restart-required",signed(body.replace("release " + at(2),"release " + at(3)).replace("interface 1","interface 2")));
   run = page();
   await ask("failed");
   assert.deepEqual(reads,["desktop.txt"]);
@@ -179,7 +180,7 @@ async function check() {
   await ask("cancelled");
   home.tor = false;
   await ask("available",{},"discover");
-  onWait = () => { history.set([...history.keys()][0],body.replace("release 2","release 3")); writer = false; };
+  onWait = () => { history.set([...history.keys()][0],body.replace("release " + at(2),"release " + at(3))); writer = false; };
   await ask("cancelled",{},"manual");
   assert.equal(active.size,0);
   history.clear();
@@ -211,7 +212,7 @@ async function check() {
     assert.equal(other.status,"updated");
     resume();
     assert.equal((await first).status,stopAt === "desktop.txt" ? "failed" : "cancelled");
-    assert.equal([...history.values()][0],body.replace("release 2","release 3"));
+    assert.equal([...history.values()][0],body.replace("release " + at(2),"release " + at(3)));
   }
   // GitHub requests must only use the active Tor client. A disconnect invalidates even the same line object.
   history.clear();
@@ -329,7 +330,7 @@ async function check() {
   await github("automatic","interrupted",[...list,"desktop.wasm","desktop.wasm"]);
   onWait = () => run.cancel();
   await github("automatic","cancelled",[...list,"desktop.wasm"]);
-  onWait = () => history.set([...history.keys()][0],body.replace("release 2","release 4"));
+  onWait = () => history.set([...history.keys()][0],body.replace("release " + at(2),"release " + at(4)));
   await github("automatic","cancelled",[...list,"desktop.wasm"]);
   history.clear();
   onWait = () => {};
@@ -416,9 +417,9 @@ async function automatic(path,site) {
   const copy = html.replace(original,() => script).replace(hash(original),hash(script));
   const page = file("auto.html");
   writeFileSync(page,copy);
-  execFileSync("web/release-desktop",[page,file("key"),"2",file("auto")]);
+  execFileSync("web/release-desktop",[page,file("key"),String(at(2)),file("auto")]);
   // Reuse the same compatible image under independently signed release numbers.
-  for (const version of [3,4,5]) execFileSync("web/release-desktop",[page,file("key"),String(version),file("offer"+version)]);
+  for (const version of [3,4,5]) execFileSync("web/release-desktop",[page,file("key"),String(at(version)),file("offer"+version)]);
   const tags = ["desktop.txt","desktop.wasm","desktop.assets","offer3","offer4","offer5"].map(name => {
     const data = readFileSync(file(name.startsWith("offer") ? name + "/desktop.txt" : "auto/" + name));
     return '<script type="application/octet-stream" id="' + name + '">' + data.toString("base64") + '</script>';
@@ -448,7 +449,7 @@ async function automatic(path,site) {
     await b.fill("Choose a password","synthetic look pass");
     await b.press("Create community");
     await b.place("Your profile");
-    await installed(2);
+    await installed(at(2));
     assert.deepEqual(await b.ask("testCircuits()"),["hop"]);
     async function readNotice(label) {
       await press("Dismiss update notices");
@@ -456,7 +457,7 @@ async function automatic(path,site) {
       await press(label);
       await b.place("Check for updates");
     }
-    await readNotice(/^New: Desktop release 2 installed/);
+    await readNotice(RegExp(`^New: Desktop release ${at(2)} installed`));
     await b.place("Update automatically: on");
     async function scrollToUpdates() {
       await b.call("Input.dispatchMouseEvent",{type:"mouseWheel",x:600,y:550,deltaX:0,deltaY:-1000});
@@ -471,8 +472,8 @@ async function automatic(path,site) {
     await press("Check for updates");
     await b.place("Update desktop");
     assert.equal(await b.ask("testRequests.length"),6);
-    assert.equal(await b.ask("testRelease()"),2);
-    await readNotice(/^New: Desktop release 3 available/);
+    assert.equal(await b.ask("testRelease()"),at(2));
+    await readNotice(RegExp(`^New: Desktop release ${at(3)} available`));
     // An offline discovery drops the reader. Neither Settings nor the drawer may
     // invite installation until a fresh check authenticates an offer again.
     await b.ask("testReconnect(false)");
@@ -482,27 +483,27 @@ async function automatic(path,site) {
     assert(!(await b.ask(buttons)).includes("Update desktop"));
     await press("Notifications");
     await b.place("Close notifications");
-    assert(!(await b.ask(buttons)).some(label => label?.includes("Desktop release 3 available")), "stale desktop offer");
+    assert(!(await b.ask(buttons)).some(label => label?.includes(`Desktop release ${at(3)} available`)), "stale desktop offer");
     await press("Close notifications");
     await b.ask("testReconnect(true)");
     await press("Check for updates");
-    await readNotice(/^New: Desktop release 3 available/);
-    assert.equal(await b.ask("testRelease()"),2);
+    await readNotice(RegExp(`^New: Desktop release ${at(3)} available`));
+    assert.equal(await b.ask("testRelease()"),at(2));
     await press("Update desktop");
-    await installed(3);
-    await readNotice(/^New: Desktop release 3 installed/);
+    await installed(at(3));
+    await readNotice(RegExp(`^New: Desktop release ${at(3)} installed`));
     assert.equal(await b.ask("testRequests.length"),12);
     // Leave release 4 pending. A scheduled check after opting back in must install 5.
     await b.ask("testSixHoursLater(4)");
     await press("Check for updates");
-    await readNotice(/^New: Desktop release 4 available/);
-    assert.equal(await b.ask("testRelease()"),3);
+    await readNotice(RegExp(`^New: Desktop release ${at(4)} available`));
+    assert.equal(await b.ask("testRelease()"),at(3));
     await scrollToUpdates();
     await press("Update automatically: off");
     await b.place("Update automatically: on");
     await b.ask("testSixHoursLater(5)");
-    await installed(5);
-    await readNotice(/^New: Desktop release 5 installed/);
+    await installed(at(5));
+    await readNotice(RegExp(`^New: Desktop release ${at(5)} installed`));
     assert.deepEqual(b.errors,[]);
   },{size:"1200,1400",dense:1});
 }
