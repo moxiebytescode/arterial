@@ -353,6 +353,8 @@ function devices(workspace,receive,standard,at) {
       if (!offer) mine.ondatachannel({channel:mine.createDataChannel(workspace)});
       (async () => {
         if (offer) await mine.setRemoteDescription({type:"offer",sdp:offer});
+        // As in pkg/webrtc/webrtc.js, Chrome needs time for the certificate.
+        await (offer ? mine.createAnswer() : mine.createOffer());
         await mine.setLocalDescription();
       })().catch(hear.Rejected);
       return {accept: sdp => mine.setRemoteDescription({type:"answer",sdp}),close: () => mine.close()};
