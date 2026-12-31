@@ -14,6 +14,7 @@ async function loadProvider() {
 // Numeric arguments reserve output slices. Recreate views after memory growth.
 function pq(name, ...args) {
   const buffers = [];
+  let back = true;
   const view = ([ptr,n]) => new Uint8Array(provider.memory.buffer, ptr, n);
   try {
     for (const arg of args) {
@@ -24,15 +25,16 @@ function pq(name, ...args) {
       buffers.push(buf);
       if (typeof arg !== "number") view(buf).set(arg);
     }
+    back = false;
     const ok = provider[name](...buffers.flat());
+    back = true;
     if (name === "pq_verify") return !!ok;
     if (!ok) throw Error("Invalid key or request.");
     return buffers.filter((_,i) => typeof args[i] === "number").map(buf => view(buf).slice());
   } finally {
-    for (const buf of buffers) {
-      view(buf).fill(0);
-      provider.blood_free(...buf);
-    }
+    // All of them first: after a trap Blood refuses every further call, and the first `blood_free` would end this loop.
+    for (const buf of buffers) view(buf).fill(0);
+    if (back) for (const buf of buffers) provider.blood_free(...buf);
   }
 }
 

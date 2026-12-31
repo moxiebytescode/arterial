@@ -234,7 +234,7 @@ For builds using `github`, attach the individual files to a draft release. Inclu
 After `web/native/check-preview build/native-test.html`, run `CHROME=/path/to/chrome node web/native/check-desktop.cjs build/native.html` for the offline publisher, real signature and Wasm checks, simulated activation failures and a Chrome profile that updates automatically from a simulated GitHub Release. Run `node web/updates_check.mjs` for transport checks. The Blood models cover concurrent downloads, serialized activation, failed transfers, incompatible offers and recovery after reload. The checks reject broken receivers that forget their history, hold the lock during a download or leave a writer open after a failed copy.
 
 ```sh
-.toolchain/blood-0.0.24/blood test --release web view
+.toolchain/blood-0.0.28/blood test --release web view
 CHROME=/path/to/chrome web/check peers
 FIREFOX=/path/to/firefox web/check firefox
 ```

@@ -34,7 +34,7 @@ this page session. No worker memory or Tor keys move between Wasm instances.
 
 ## Checks
 
-Run `.toolchain/blood-0.0.24/blood test arterial.native -k 'desktop assets' --engine vm`.
+Run `.toolchain/blood-0.0.28/blood test arterial.native -k 'desktop assets' --engine vm`.
 The finite safety model covers two generations, one job, one route and one
 pending send. Broken variants leave the wrong provider, overwrite host styles,
 keep an obsolete route or discard delivery. Reconnection and acknowledgement

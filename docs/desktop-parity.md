@@ -278,7 +278,7 @@ Keep the split of [the Wasm exports](../web/wasm/exports.blood): Blood paints du
 Run in this order. Do not run two of these at once: `web/check` uses fixed ports, and the updates site needs 127.0.0.1:17913.
 
 ```sh
-blood=.toolchain/blood-0.0.24/blood
+blood=.toolchain/blood-0.0.28/blood
 export BLOOD_NO_VERDICT_CACHE=1
 ./setup
 $blood check && $blood lint                          # while working

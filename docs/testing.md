@@ -37,7 +37,7 @@ commands isolate the models and exercise additional generated inputs without
 starting Chrome or contacting a network.
 
 ```sh
-blood=.toolchain/blood-0.0.24/blood
+blood=.toolchain/blood-0.0.28/blood
 "$blood" test replay tor
 "$blood" test tor/transport_tests.blood --seeds 8:16
 "$blood" test 'tor.packet boundaries and retransmits preserve the stream' --fuzz 256
@@ -793,7 +793,7 @@ check the executed count. The real browser runs in `./check` are separate.
 
 ```sh
 export BLOOD_NO_VERDICT_CACHE=1
-blood=.toolchain/blood-0.0.24/blood
+blood=.toolchain/blood-0.0.28/blood
 time "$blood" test --release --skip-tag tape --slowest 14
 time "$blood" test --tag tape
 ```
@@ -922,7 +922,7 @@ Use an isolated test network with a local MQTT WebSocket broker on 127.0.0.1:910
 sed 's|wss://broker.emqx.io:8084/mqtt|ws://127.0.0.1:9100/mqtt|' web/bundle >web/local-bundle
 sh web/local-bundle legacy online build/index.html
 rm web/local-bundle
-.toolchain/blood-0.0.24/blood build arterial.e2e.baseline.main -o build/baseline
+.toolchain/blood-0.0.28/blood build arterial.e2e.baseline.main -o build/baseline
 # Serve build/index.html at http://127.0.0.1:8791/ in the lab.
 build/baseline "$CHROME" "$PWD/build/index.html" "$(mktemp -d)" introductions
 ```
