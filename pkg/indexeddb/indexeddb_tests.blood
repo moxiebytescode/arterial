@@ -1,7 +1,7 @@
 namespace indexeddb
 
 @derive(Eq, Show)
-priv struct Step { what: Order, keys: str, data: Vec<u8> }
+priv struct Step { what: Order, keys: str, data: Vec<u8>, number: u64 }
 @derive(Eq, Show)
 priv struct Run { ticket: u64, steps: Vec<Step> }
 
@@ -20,7 +20,7 @@ priv layer Browser.Stand(desk: u64): Browser {
     fn order(db: u64, what: Order, store: str, keys: str, data: [u8], number: u64) {
         std.hot.with_box_mut<Desk, ()>(desk, { mut d =>
             d.orders.push("$db ${"$what".replace("Order.", "")} $store $keys ${data.len} $number")
-            d.noted.push(Step { what, keys: keys.clone(), data: std.slice.to_vec(data) })
+            d.noted.push(Step { what, keys: keys.clone(), data: std.slice.to_vec(data), number })
         })
     }
     fn run(_db: u64) -> u64 {
@@ -130,6 +130,46 @@ test "what is too much is refused before anything is ordered, and an update keep
         let again = bind.Pack.unpack<Database>(kept, mut r)?
         assert again.hear(1, last, 8, "", 3) == .Counted(last, 3)
         assert (try again.save([])).is_ok()
+    }
+}
+
+/// As a browser lists `there` records, 0 to 3 of them: a limit of 0 is none. `raw` hands `most` over as it is.
+priv fn listed(desk: u64, there: u64, most: u32, raw: bool) -> u64 fails { Refused } {
+    provide { Browser.Stand(desk) } {
+        let db = Database.open("notes", 1, ["notes"])
+        let id = db.number()
+        let _ = db.hear(id, 0, 1, "", 0)
+        let ticket = if raw {
+            Browser.order(id, .List, "notes", "[]", "", most.to_u64())
+            let of = Browser.run(id)
+            db.waiting.push(Waiting { ticket: of, asked: .List })
+            of
+        } else { db.list("notes", .All, most)? }
+        let steps = std.hot.with_box<Desk, Vec<Step>>(desk, { d => d.runs[d.runs.len() - 1].steps.clone() })
+        let e = if steps.is_empty() { db.hear(id, ticket, 5, "", 0) } else {
+            let limit = if steps[0].number == 0 { there } else { std.num.min(there, steps[0].number) }
+            db.hear(id, ticket, 8, std.bytes.of_str("[${std.text.join(Vec.filled<str>(limit, "1"), ",")}]"), 0)
+        }
+        match e { .Listed(of, keys) if of == ticket => keys.len(), _ => 99 }
+    }
+}
+
+test "a list never has more keys than were asked for, also when that is none" {
+    let desk = std.hot.box_new<Desk>(Desk {})
+    let wrong = 0u64
+    for there in 0u64..4 {
+        for most in 0u32..5 {
+            assert listed(desk, there, most, false)? == std.num.min(there, most.to_u64())
+            if listed(desk, there, most, true)? > most.to_u64() { wrong += 1 }
+        }
+    }
+    // The broken copy gives everything for none.
+    assert wrong == 3
+    provide { Browser.Stand(desk) } {
+        let db = Database.open("notes", 1, ["notes"])
+        assert (try db.list("notes", .All, 0)) == .Err(Refused.NotOpen)
+        let _ = db.hear(db.number(), 0, 1, "", 0)
+        assert (try db.list("notes", .One(.Text("x".repeat(MOST_KEY))), 0)) == .Err(Refused.TooLarge)
     }
 }
 

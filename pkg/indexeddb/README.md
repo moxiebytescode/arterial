@@ -74,7 +74,7 @@ Keys are texts, numbers up to 32 bits, or lists of them. A value is `Bytes`, or 
 | `Interrupted` | The browser ended the transaction and gave no reason |
 | `Refused` | The browser does not allow it here, or cannot do it |
 
-- **Everything is bounded.** `save` and the reads return `Refused.Busy` if `MOST_WAITING`, 4096, transactions wait, and `Refused.TooLarge` above `MOST_CHANGES`, 1024, `MOST_BYTES`, 64 MiB, or `MOST_KEY`, 4096 bytes. `list` gives at most `MOST_LISTED`, 65536, keys. The package cannot see how large a held value is, so the app limits those.
+- **Everything is bounded.** `save` and the reads return `Refused.Busy` if `MOST_WAITING`, 4096, transactions wait, and `Refused.TooLarge` above `MOST_CHANGES`, 1024, `MOST_BYTES`, 64 MiB, or `MOST_KEY`, 4096 bytes. `list` gives at most as many keys as it is asked for, none for 0, and never more than `MOST_LISTED`, 65536. The package cannot see how large a held value is, so the app limits those.
 - **Events never come during an order.**
 - **A database survives a new Wasm module.** `Database` has `bind.Pack` and holds no browser object. Save it, load it in the new module, and let `memory()` give the new memory. `indexeddb.js` has to stay.
 
