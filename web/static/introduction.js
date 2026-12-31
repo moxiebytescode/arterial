@@ -72,11 +72,15 @@ async function onionLine(derive, side, signal, hear, failed, {again, reach}) {
 
 // Seals what two pages say through the page's introducer. No other one is tried.
 async function signalBox(secret, scope, side, signal, receive, failed, extra = {}) {
-  const material = await crypto.subtle.importKey("raw",secret,"HKDF",false,["deriveBits"]);
-  const derive = async name => new Uint8Array(await crypto.subtle.deriveBits({
-    name:"HKDF",hash:"SHA-256",salt:utf8.encode(scope),info:utf8.encode(name)
-  },material,256));
-  const key = await crypto.subtle.importKey("raw",await derive("messages"),"AES-GCM",false,["encrypt","decrypt"]);
+  const salt = utf8.encode(scope), material = await crypt("secret",{data:secret});
+  const derive = about => crypt("introduction bits",{key:material,salt,about});
+  const key = await crypt("introduction key",{key:material,salt});
+  const end = () => { forgetKey(material); forgetKey(key); };
+  if (signal.aborted) {
+    end();
+    throw Error();
+  }
+  signal.addEventListener("abort",end,{once:true});
   const topic = "arterial/v1/" + (await derive("address")).toHex() + "/";
   const from = topic + side, to = topic + (3-side);
   const line = rendezvous[introduction().by];
@@ -85,7 +89,7 @@ async function signalBox(secret, scope, side, signal, receive, failed, extra = {
   async function read(data) {
     try {
       if (signal.aborted || stopped) return;
-      const plain = await crypto.subtle.decrypt({name:"AES-GCM",iv:data.slice(0,12),additionalData:utf8.encode(to)},key,data.subarray(12));
+      const plain = await crypt("open introduction",{key,data:data.subarray(12),salt:data.slice(0,12),about:to});
       const value = JSON.parse(text.decode(plain));
       if (!signal.aborted && !stopped) await receive(value);
     } catch {} finally { waiting--; }
@@ -97,12 +101,11 @@ async function signalBox(secret, scope, side, signal, receive, failed, extra = {
   },failed,extra);
   return async value => {
     if (signal.aborted || stopped) return;
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const sealed = await crypto.subtle.encrypt({name:"AES-GCM",iv,additionalData:utf8.encode(from)},key,utf8.encode(JSON.stringify(value)));
+    const {iv,data:sealed} = await crypt("seal introduction",{key,data:utf8.encode(JSON.stringify(value)),about:from});
     if (signal.aborted || stopped) return;
     const data = new Uint8Array(12+sealed.byteLength);
     data.set(iv);
-    data.set(new Uint8Array(sealed),12);
+    data.set(sealed,12);
     put(data);
   };
 }

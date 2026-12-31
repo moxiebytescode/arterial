@@ -507,8 +507,7 @@ async function matchingProfiles(password) {
     const snapshot = await transaction(id);
     if (!snapshot) continue;
     try {
-      const key = await storageKey(password,snapshot.salt);
-      const entries = await readSnapshot(id,snapshot,key);
+      const entries = await withKey(storageKey(password,snapshot.salt),key => readSnapshot(id,snapshot,key));
       const label = entries.find(([k]) => k === "profile-label");
       if (label && call("app_may_open",0,1,1,0)) matches.push({id,name:text.decode(asBytes(label[1]))});
     } catch (error) {
@@ -895,7 +894,9 @@ async function startBlood() {
     return false;
   }
   loading("Opening Arterial", "Starting the workspace…");
-  wasm = (await WebAssembly.instantiate(await embeddedModule("binary"), {env})).exports;
+  const module = await embeddedModule("binary");
+  await startCiphers(module);
+  wasm = (await WebAssembly.instantiate(module, {env})).exports;
   wasm.__wasm_call_ctors?.();
   firstView = await startView(await embeddedModule("view"));
   return true;

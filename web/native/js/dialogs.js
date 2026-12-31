@@ -15,6 +15,7 @@
 //   transport(session,tor,seed,remote,factor,open,receive)   `pairTransport` for the member's side. Without Tor it
 //                                            gives the session `shown()` and `direct()`.
 //   box(secret,scope,side,signal,hear,failed,{reach})        `signalBox`.
+//   sealFor(spki,bytes,label)                Promise of the bytes for the owner of this key. Refuses a key of another size.
 //   links                                    `directLinks` below, or null in a Tor community.
 //   listings()                               The saved public listings, as text.
 //   saveListing(key,text), forgetListing(key)
@@ -63,10 +64,7 @@ function dialogOrders(page) {
       async wrap({text,name,tag}) {
         const raw = bytes(tag);
         try {
-          const key = await crypto.subtle.importKey("spki",bytes(text),{name:"RSA-OAEP",hash:"SHA-256"},false,["encrypt"]);
-          if (key.algorithm.modulusLength !== 3072) throw Error();
-          const sealed = await crypto.subtle.encrypt({name:"RSA-OAEP",label:new TextEncoder().encode(name)},key,raw);
-          more("meet-wrapped",{text:new Uint8Array(sealed).toBase64()});
+          more("meet-wrapped",{text:(await page.sealFor(bytes(text),raw,name)).toBase64()});
         } catch { session.fail(); } finally { raw.fill(0); }
       },
       // Blood says when the words or the code are on screen. An agreement before that counts for nothing.

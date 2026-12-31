@@ -60,6 +60,7 @@
       if (talk === self) talk = null;
     }
     signal.addEventListener("abort",() => {
+      if (secret) forgetKey(secret);
       if (!tor || tor.kept) return;
       // Ending the client tells nobody. The other side would go on asking about somebody who left.
       if (line) tor.client.close(line);
@@ -80,13 +81,11 @@
     }
     const acts = {
       MakeKey() {
-        requestKey().then(([key,open]) => { secret = key; step(5,0n,open.toBase64()); }).catch(lost);
+        requestKey().then(([key,open]) => { if (signal.aborted) return forgetKey(key); secret = key; step(5,0n,open.toBase64()); }).catch(lost);
       },
       Unwrap({sealed,label}) {
-        const way = label ? {...rsaLink,label:utf8.encode(label)} : rsaLink;
         // A description that comes right behind the key waits for it.
-        reading = crypto.subtle.decrypt(way,secret,new Uint8Array(sealed)).then(raw => {
-          raw = new Uint8Array(raw);
+        reading = unwrapKey(secret,new Uint8Array(sealed),label).then(raw => {
           step(8,0n,raw);
           raw.fill(0);
         },() => step(9));
@@ -204,7 +203,7 @@
       const snapshot = await transaction(id);
       if (!snapshot) continue;
       try {
-        const entries = await readSnapshot(id,snapshot,await storageKey(password,snapshot.salt));
+        const entries = await withKey(storageKey(password,snapshot.salt),key => readSnapshot(id,snapshot,key));
         const label = entries.find(([key]) => key === "profile-label");
         if (label && call("app_may_open",0,1,1,0)) matches.push({id,name:text.decode(Uint8Array.fromBase64(label[1]))});
       } catch (error) {
@@ -330,7 +329,7 @@
             say(parts.size + " of " + total + " frames scanned");
             if (action === 2) {
               const code = Array.from({length:+total},(_,i) => parts.get(i)).join("");
-              const actual = new Uint8Array(await crypto.subtle.digest("SHA-256",utf8.encode(code))).toHex();
+              const actual = (await sha256(utf8.encode(code))).toHex();
               if (answer.over()) return;
               return actual === digest ? answer({Pasted:{0:code}}) : end("Frames did not match. Scan again.");
             }

@@ -12,7 +12,7 @@ const plain = value => JSON.parse(JSON.stringify(value));
 function page({blood = () => [],kind = "arterial-friend",tor = false,covers = true,...over} = {}) {
   const log = [], on = {}, fields = {23:"7\n",24:JSON.stringify({}),31:"refused"}, encoder = new TextEncoder();
   const g = {log,on,nativeOrders:{},crypto,utf8:encoder,text:new TextDecoder(),torNetwork:"",Uint8Array,performance,console,setTimeout,AbortController,
-    outputs:{24:new Uint8Array(tor ? 96 : 32)},empty:new Uint8Array(),stopped:false,random:n => new Uint8Array(n),rsaLink:{name:"RSA-OAEP",hash:"SHA-256"},
+    outputs:{24:new Uint8Array(tor ? 96 : 32)},empty:new Uint8Array(),stopped:false,random:n => new Uint8Array(n),
     location:{hash:"",href:"http://localhost/"},history:{replaceState() {}},matchMedia:() => ({matches:false}),addEventListener:(name,f) => { on[name] = f; },
     introduction:() => ({by:"onion",stun:[],approve:"You see each other.",places:[]}),handle:BigInt,refusal:() => Error("refused"),durable:Promise.resolve(),
     stop() {},vault:{used:null},saved:new Map(),db:null,decoded:n => fields[n],
@@ -31,7 +31,7 @@ function page({blood = () => [],kind = "arterial-friend",tor = false,covers = tr
     everySecond(f) { g.beat = f; return () => log.push("clock stopped"); },
     introduce(_keys,_label,_offers,control,parts) { g.parts = parts; g.control = control; return {agree:() => log.push("agree"),shown:() => log.push("shown"),say() {},connected() {}}; },
     newTorLine:() => ({changed:new Set(),up:true,client:{pair:() => 3n,close:line => log.push(`line ${line} closed`),end:() => log.push("tor ended"),finishPair:() => true,send:() => true}}),
-    snowflake() {},discardTor() {},takeTor() {},holdTor:() => log.push("held"),requestKey:() => new Promise(() => {}),
+    forgetKey() {},unwrapKey:async () => new Uint8Array(32),withKey:async (key,use) => use(await key),sha256:async () => new Uint8Array(32),snowflake() {},discardTor() {},takeTor() {},holdTor:() => log.push("held"),requestKey:() => new Promise(() => {}),
     openDatabase:async () => {},supportsPasskeys:async () => true,savedKeys:async () => new Uint8Array(1),rememberKey() {},
     askKey:async () => { log.push("askKey"); return {id:new Uint8Array(1)}; },openStore:async () => { log.push("openStore"); },
     nativeOpen:({ats}) => log.push("open " + ats),nativePlace:(_slot,element) => log.push("place " + !!element),nativePasted:text => log.push("pasted " + text),

@@ -16,8 +16,8 @@ one() {
   if DIALOGS="$out/dialogs.js" node --test "$here/dialogs_test.js" >"$out/log" 2>&1; then echo "NOT CAUGHT: $1"; exit; fi
   echo "caught: $1"; touch "$out/caught"
 }
-fault "a short key is good enough" "key.algorithm.modulusLength !== 3072" "false"
-fault "the label is not bound" ",label:new TextEncoder().encode(name)" ""
+fault "a key that was refused goes unnoticed" "catch { session.fail(); } finally { raw.fill(0); }" "catch { } finally { raw.fill(0); }"
+fault "the label is not bound" "raw,name)" "raw,\"\")"
 fault "the clipboard comes after the press" "Promise.resolve(page.copy(order.text))" "Promise.resolve().then(() => page.copy(order.text))"
 fault "a browser that is not told to give up" "keyRequest?.abort();" ""
 fault "nobody hears how far the request is" "answer.more({what:\"key-\" + step.toLowerCase()})" "0"

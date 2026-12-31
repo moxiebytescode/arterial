@@ -23,7 +23,7 @@ function page(core = {}, more = {}) {
     persist: () => log.push("persist"), crash: error => log.push("crash " + error.message), introduction: () => words,
     titleOf() { scope.call("app_title"); return scope.decoded(15); },
     connect(at) { log.push("connect"); return {at,start: () => log.push("start")}; }, showHome: home => log.push("show " + home.at),
-    introduce(...all) { log.push(["introduce",...all]); return {agree() {}}; }, pairTransport: (...all) => log.push(["pair",...all]), signalBox: () => {},
+    introduce(...all) { log.push(["introduce",...all]); return {agree() {}}; }, pairTransport: (...all) => log.push(["pair",...all]), signalBox: () => {}, sealFor: () => {},
     savedKeys: async () => utf8.encode(JSON.stringify([{slot:"p",keys:["AQ=="]},{slot:"q",keys:null}])), rememberedKeys: () => ["Ag=="],
     rememberKey: (id, on) => log.push("remember " + id.toBase64() + " " + on),
     changeKeys: async (open, ids, held) => { log.push(["change",ids,held.map(key => key.id.toBase64())]); },
