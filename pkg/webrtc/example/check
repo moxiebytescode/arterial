@@ -1,0 +1,50 @@
+#!/bin/sh
+# Two pages of the example connect in Chrome and in Firefox, and copies of webrtc.js with one fault each are caught in
+# Chrome. CHROME and FIREFOX name the browsers. Without FIREFOX only Chrome runs, and it says so. Port 17913 has to be free.
+set -eu
+cd "$(dirname "$0")/../../.."
+chrome=${CHROME:-$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || true)}
+[ -x "$chrome" ] || { echo "webrtc example: set CHROME to a Chrome binary" >&2; exit 1; }
+firefox=${FIREFOX:-$(command -v firefox || true)}
+blood=.toolchain/blood-0.0.28/blood
+dir=$(mktemp -d)
+site=
+trap '[ -z "$site" ] || kill "$site" 2>/dev/null || true; rm -rf "$dir"' EXIT
+pkg/webrtc/example/build "$dir/site" >/dev/null
+"$blood" build arterial.e2e.rtc_example.main -o "$dir/drive" >/dev/null
+"$blood" build arterial.e2e.site.main -o "$dir/serve" >/dev/null
+[ -z "$firefox" ] || [ -x build/firefox-pipe ] || "$blood" build arterial.e2e.firefox.main -o build/firefox-pipe >/dev/null
+"$dir/serve" "$dir/site" updates &
+site=$!
+jobs=
+run() { "$dir/drive" "$1" "http://127.0.0.1:17913/updates/$2.html" "$dir/$3" >"$dir/$3.log" 2>&1; }
+fault() { # NAME WHAT-IS-SAID FROM TO
+  python3 - "$dir/site" "$1" "$3" "$4" <<'PY'
+import sys
+site, name, old, new = sys.argv[1:]
+source = open(site + "/webrtc.js").read()
+assert source.count(old) == 1, old
+open(f"{site}/{name}.js", "w").write(source.replace(old, new))
+open(f"{site}/{name}.html", "w").write(open(site + "/index.html").read().replace('"webrtc.js"', f'"{name}.js"').replace('BroadcastChannel("chat")', f'BroadcastChannel("{name}")'))
+PY
+  { if run "$chrome" "$1" "$1" || ! grep -q "$2" "$dir/$1.log"; then echo "NOT CAUGHT: $1"; cat "$dir/$1.log"; false; else echo "caught: $1"; fi; } &
+  jobs="$jobs $!"
+}
+run "$chrome" index chrome & real="$!:chrome"
+if [ -n "$firefox" ]; then run "$firefox" index firefox & real="$real $!:firefox"
+else echo "webrtc example: no Firefox found, so its part did not run" >&2; fi
+fault unsigned "a lent pass is not known\|waited for a connection" "BigInt64Array" "BigUint64Array"
+fault revoked "a revoked pass still hears" "for (const [id,peer] of peers) if (peer.pass === pass) close(id);" ""
+fault during "an event came during an order" "queueMicrotask(refused)" "refused()"
+fault silent "waited for the end" "channel.onclose = channel.onerror = () => peer.tell(number,8);" ""
+fault long "a far too long text was encoded" 'data.length <= most ? utf8.encode(data) : null' "utf8.encode(data)"
+fault characters "a message over the limit came through: 6:10 6:10 7:10 6:12" "bytes.length > most" "data.length > most"
+failed=
+for job in $real; do
+  wait "${job%:*}" || failed=1
+  echo "--- ${job#*:}"
+  cat "$dir/${job#*:}.log"
+done
+for job in $jobs; do wait "$job" || failed=1; done
+[ -z "$failed" ] || { echo "webrtc example: FAIL" >&2; exit 1; }
+echo "webrtc example: PASS"

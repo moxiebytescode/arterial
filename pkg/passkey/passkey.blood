@@ -1,0 +1,257 @@
+/// Passkeys and security keys, to derive a key from. Orders go out through `Browser`, each with a number, and what came of
+/// it comes back later through `Passkeys.hear`. pkg/passkey/passkey.js is the other half. The secret of a passkey stays
+/// there and becomes a key of the `webcrypto` package. This module never sees it.
+namespace passkey
+
+/// What the page can be told to do. The numbers in page.blood are those of `orders` in passkey.js.
+@derive(Copy, Eq, Show)
+pub enum Order {
+    /// Say what this page and this browser are.
+    Check
+    /// Have the person make a key, or show one. `wish` is a `Wish` as JSON.
+    Register
+    Ask
+    /// Report when `about` milliseconds have passed.
+    Clock
+    /// Take back the request with the number `about`. The browser may ignore that.
+    TakeBack
+    /// Make a key of the secret that came for request `about`, whose event this answers. The page clears every other secret.
+    Adopt
+    /// Let go of the key `about`.
+    Forget
+}
+
+/// The browser, as this package sees it. Tests put a stand-in here. The page starts an order at once, so that a request
+/// begins inside the person's press, and never calls back before that call is over. It returns a number that is never
+/// used again.
+pub service Browser {
+    fn order(what: Order, about: u64, wish: [u8]) -> u64
+    fn random(mut out: [u8])
+}
+
+/// How long the browser may ask. Not every browser keeps to it.
+pub const TIMEOUT_MS: u32 = 60_000
+/// After so long without an answer `Event.Slow` comes, once for each prompt.
+pub const SLOW_MS: u64 = 10_000
+/// Bytes in the ID of a key, by the WebAuthn standard.
+pub const MOST_ID: u64 = 1_023
+pub const MOST_KNOWN: u64 = 1_024
+/// Bytes in each other thing that the app gives.
+pub const MOST_TEXT: u64 = 4_096
+priv const SECRET: u8 = 32
+priv const CHALLENGE: u64 = 32
+
+/// The keys of `keys` are those that may not register again, or the only ones that may answer.
+@derive(std.Json)
+priv struct Wish { app: str = "", user: Vec<u8> = [], name: str = "", challenge: Vec<u8>, timeout: u32, salt: Vec<u8>, keys: Vec<Vec<u8>> }
+
+pub struct NewKey {
+    /// What the browser's prompt says: the app, and whose key it is.
+    pub app: str
+    pub name: str
+    /// 1 to 64 bytes that stand for the person. An authenticator keeps one key for each of them, so a new value never
+    /// replaces a key.
+    pub user: Vec<u8>
+    /// What the secret is for. The same key and the same salt always give the same secret.
+    pub salt: Vec<u8>
+    /// IDs of keys that are in use already. An authenticator that has one of them refuses.
+    pub known: Vec<Vec<u8>>
+}
+
+@derive(Copy, Eq, bind.Pack)
+priv enum Step { Register, Confirm, Ask, Adopt }
+
+/// `ticket` is the number of its first order, `now` that of the order it waits for and `clock` that of its clock.
+@derive(bind.Pack)
+priv struct Job { ticket: u64, now: u64, clock: u64, step: Step, id: Vec<u8>, salt: Vec<u8> }
+
+/// It holds no key and no secret, so an app can save it with `bind.Pack` and go on with it in a new copy of its Wasm
+/// module, as long as the page stays.
+@derive(bind.Pack)
+pub struct Passkeys {
+    priv check: u64 = 0
+    priv job: Option<Job> = .None
+    /// The order that makes a key for somebody who left.
+    priv left: u64 = 0
+}
+
+pub fn Passkeys.new() -> Passkeys { Passkeys {} }
+
+@derive(Copy, Eq, Show)
+pub enum Able {
+    Yes
+    /// The browser does not say. The key will.
+    Unsaid
+    No
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    /// Of no concern: repeated, of a request that is over, or of somebody else.
+    Nothing
+    /// The answer to `check`.
+    Support { ticket: u64, able: Able }
+    /// The new key is there, and the browser asks a second time, for its secret. Tell the person.
+    Again { ticket: u64 }
+    /// The browser has said nothing for a while. It may never say anything. Offer `take_back`.
+    Slow { ticket: u64 }
+    /// `key` is a number for `Crypto.derive_key` of the `webcrypto` package. `id` is no secret.
+    Key { ticket: u64, id: Vec<u8>, key: u64 }
+    Over { ticket: u64, why: Why }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Why {
+    /// By `take_back`.
+    TakenBack
+    /// The person canceled, time ran out, no key fits or the browser refused. It does not say which.
+    NotAllowed
+    /// That authenticator has one of the known keys.
+    AlreadyKnown
+    /// This key, or this browser, cannot give a secret.
+    NoSecret
+    /// The key did not check who holds it, such as by a PIN or a fingerprint.
+    NotVerified
+    /// It is not the key that was asked for.
+    OtherKey
+    /// Another fault in the browser.
+    Failed
+}
+
+/// Why nobody was asked at all.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// A browser shows one prompt at a time. Take back the other request first.
+    Busy
+    TooLong
+}
+
+/// Whether this browser can derive a key from a passkey on this page. `Event.Support` answers.
+pub fn Passkeys.check(mut p: Passkeys) -> u64 needs { Browser } fails { Refusal } {
+    if p.check != 0 { fail Refusal.Busy }
+    p.check = Browser.order(.Check, 0, [])
+    p.check
+}
+
+/// Has the person make a new key. Call it inside their press. `Event.Key` or `Event.Over` answers.
+pub fn Passkeys.register(mut p: Passkeys, new: NewKey) -> u64 needs { Browser } fails { Refusal } {
+    let long = [new.app.len, new.name.len, new.user.len(), new.salt.len()].any({ n => n > MOST_TEXT })
+    if long || new.known.len() > MOST_KNOWN || new.known.any({ id => id.len() > MOST_ID }) { fail Refusal.TooLong }
+    let wish = Wish { app: new.app.clone(), user: new.user.clone(), name: new.name.clone(), challenge: p.random(CHALLENGE), timeout: TIMEOUT_MS, salt: new.salt.clone(), keys: new.known.clone() }
+    p.start(.Register, wish)?
+}
+
+/// Asks for a key, the one with this `id` or any that this page made if it is empty. Call it inside the person's press.
+/// `Event.Key` or `Event.Over` answers.
+pub fn Passkeys.ask(mut p: Passkeys, salt: [u8], id: [u8]) -> u64 needs { Browser } fails { Refusal } {
+    if salt.len > MOST_TEXT || id.len > MOST_ID { fail Refusal.TooLong }
+    let wish = p.asking(salt, id)
+    p.start(.Ask, wish)?
+}
+
+priv fn Passkeys.asking(p: Passkeys, salt: [u8], id: [u8]) -> Wish needs { Browser } {
+    let keys: Vec<Vec<u8>> = if id.len == 0 { [] } else { [std.slice.to_vec(id)] }
+    Wish { challenge: p.random(CHALLENGE), timeout: TIMEOUT_MS, salt: std.slice.to_vec(salt), keys }
+}
+
+priv fn Passkeys.start(mut p: Passkeys, step: Step, wish: Wish) -> u64 needs { Browser } fails { Refusal } {
+    if p.job.is_some() || p.left != 0 { fail Refusal.Busy }
+    let ticket = Browser.order(if step is .Register { .Register } else { .Ask }, 0, std.bytes.of_str(std.json.encode(wish)))
+    let clock = Browser.order(.Clock, SLOW_MS, [])
+    let id: Vec<u8> = if step is .Ask && wish.keys.len() == 1 { wish.keys[0].clone() } else { [] }
+    p.job = .Some(Job { ticket, now: ticket, clock, step, id, salt: wish.salt.clone() })
+    ticket
+}
+
+/// Ends a request. It is over at once, although the browser may go on showing its prompt, and nothing that comes later
+/// counts. A key that was being made may be saved by then.
+pub fn Passkeys.take_back(mut p: Passkeys, ticket: u64) -> Event needs { Browser } {
+    let .Some(job) = p.job else { return .Nothing }
+    if job.ticket != ticket { return .Nothing }
+    if job.step is .Adopt { p.left = job.now } else { let _ = Browser.order(.TakeBack, job.now, []) }
+    p.job = .None
+    .Over { ticket, why: .TakenBack }
+}
+
+pub fn Passkeys.random(_p: Passkeys, n: u64) -> Vec<u8> needs { Browser } {
+    let out = Vec.filled<u8>(n, 0)
+    Browser.random(mut out)
+    out
+}
+
+/// Everything that passkey.js reports goes here. That file lists the numbers.
+pub fn Passkeys.hear(mut p: Passkeys, number: u64, what: u32, data: [u8]) -> Event needs { Browser } {
+    if number == 0 { return .Nothing }
+    if number == p.check {
+        p.check = 0
+        return .Support { ticket: number, able: if what == 1 { able(std.text.from_utf8_lossy(data)) } else { .No } }
+    }
+    if number == p.left {
+        p.left = 0
+        if what == 3 && key_number(data) is .Some(key) { let _ = Browser.order(.Forget, key, []) }
+        return .Nothing
+    }
+    let .Some(job) = std.mem.replace(mut p.job, .None) else { return .Nothing }
+    let ticket = job.ticket
+    if number == job.clock {
+        job.clock = 0
+        p.job = .Some(job)
+        return .Slow { ticket }
+    }
+    if number != job.now {
+        p.job = .Some(job)
+        return .Nothing
+    }
+    // From here on the request is over, unless it is put back.
+    if job.step is .Adopt {
+        if what == 3 && key_number(data) is .Some(key) { return .Key { ticket, id: job.id.clone(), key } }
+        return .Over { ticket, why: .Failed }
+    }
+    if what == 5 { return .Over { ticket, why: failure(std.text.from_utf8_lossy(data)) } }
+    if what != 2 || data.len < 4 { return .Over { ticket, why: .Failed } }
+    let (flags, enabled, resident, secret, id) = (data[0], data[1], data[2], data[3], data[4..])
+    // A key that nobody can ask for later is as good as none.
+    if job.step is .Register && (enabled != 1 || resident == 0) { return .Over { ticket, why: .NoSecret } }
+    if job.step is .Register && secret == 0 && id.len > 0 && id.len <= MOST_ID {
+        // Some authenticators give the secret only when they are asked for it.
+        job.id = std.slice.to_vec(id)
+        job.step = .Confirm
+        let wish = p.asking(job.salt, id)
+        job.now = Browser.order(.Ask, 0, std.bytes.of_str(std.json.encode(wish)))
+        job.clock = Browser.order(.Clock, SLOW_MS, [])
+        p.job = .Some(job)
+        return .Again { ticket }
+    }
+    if job.step != .Register && job.id.len() > 0 && job.id.view_of() != id { return .Over { ticket, why: .OtherKey } }
+    if secret != SECRET || id.len == 0 || id.len > MOST_ID { return .Over { ticket, why: .NoSecret } }
+    // The person was there, and the key knows them.
+    if flags & 5 != 5 { return .Over { ticket, why: .NotVerified } }
+    job.id = std.slice.to_vec(id)
+    job.step = .Adopt
+    job.now = Browser.order(.Adopt, number, [])
+    job.clock = 0
+    p.job = .Some(job)
+    .Nothing
+}
+
+priv fn key_number(data: [u8]) -> Option<u64> { (try std.num.parse_u64(std.text.from_utf8_lossy(data))).ok() }
+
+priv fn failure(name: str) -> Why {
+    match name {
+        // Also the end of a prompt that another request replaced.
+        "NotAllowedError" | "AbortError" => .NotAllowed
+        "InvalidStateError" => .AlreadyKnown
+        "NotSupportedError" | "ConstraintError" => .NoSecret
+        _ => .Failed
+    }
+}
+
+/// Lines: a secure page, the functions are there, what the browser says of `prf`, the protocol and the host. A key
+/// belongs to a name, so there is none for an IP address.
+priv fn able(facts: str) -> Able {
+    let f = facts.split("\n").map({ line => line.clone() })
+    if f.len() != 5 || f[0] != "true" || f[1] != "true" || f[2] == "false" { return .No }
+    if f[3] != "https:" && f[4] != "localhost" { return .No }
+    if f[4].starts_with("[") || std.bytes.of_str(f[4]).all({ c => c == '.' || (c >= '0' && c <= '9') }) { return .No }
+    if f[2] == "true" { .Yes } else { .Unsaid }
+}

@@ -325,7 +325,7 @@ The Blood selection model in `web/vault_tests.blood` explores 18 transitions
 and rejects a version that opens the first of several matches. The Chrome
 peer test covers password selection, incorrect passwords and writer locks.
 
-The browser stores one AES-GCM snapshot per profile, using WebCrypto with a fresh 96-bit IV per write and a 128-bit random salt. Passwords use PBKDF2-HMAC-SHA-256 with 600,000 iterations. The vault slot is authenticated. Keys, invitations, private cards, queued jobs, contents, grants, listings and layout are inside the ciphertext. No passphrase or vault key is persisted by the app. A Web Lock serializes writers. Requests and volunteer replies wait for the preceding transaction. A bad password, changed snapshot or failed write cannot silently select plaintext persistence.
+The browser stores one AES-GCM snapshot per profile, using WebCrypto through [`pkg/webcrypto`](../pkg/webcrypto/README.md) with a new 96-bit IV per write and a 128-bit random salt. The IV starts at a random value each time a key is made or opened, and then counts up. Passwords use PBKDF2-HMAC-SHA-256 with 600,000 iterations. The vault slot is authenticated. Keys, invitations, private cards, queued jobs, contents, grants, listings and layout are inside the ciphertext. No passphrase or vault key is persisted by the app. A Web Lock serializes writers. Requests and volunteer replies wait for the preceding transaction. A bad password, changed snapshot or failed write cannot silently select plaintext persistence.
 
 Encrypted downloads use a fresh IV, separate authenticated context and a generic filename. They require the original unlocked vault. Keep an independent original. There is no key recovery. The whole snapshot is rewritten on changes, so stay with small files. Salt, IV, size, timing, storage ID and unlock method are observable. Older records expose the hash of their original vault name. Local files may share browser storage, so other pages may copy, delete or roll back ciphertext. A compromised page or machine can access unlocked data.
 
@@ -521,9 +521,9 @@ profiles and did not measure animation speed on physical phones.
 The [community access model](../web/web_tests.blood) compares the actual
 landing screen and invitation page with 66 transitions over six states.
 It catches a variant that sends a guest to Unlock when other profiles exist.
-The [passkey model](../web/vault_tests.blood) checks 20 transitions over two
-states, including user presence, verification, missing output and invalid
-lengths. It catches a variant accepting an absent PRF result. These are
+The [passkey model](../pkg/passkey/passkey_tests.blood) covers registering, a second
+request, user presence and verification, another key, taking back and late answers. It
+catches nine variants, such as one accepting an unverified key. These are
 exhaustive within their finite input classes. The existing [ticket model](../replay/community_tests.blood)
 covers volunteer and member authority. Help page tests check topic selection
 and the absence of app actions. Neither model verifies the browser or provider.

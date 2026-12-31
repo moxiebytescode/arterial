@@ -1,0 +1,367 @@
+namespace indexeddb
+
+@derive(Eq, Show)
+priv struct Step { what: Order, keys: str, data: Vec<u8>, number: u64 }
+@derive(Eq, Show)
+priv struct Run { ticket: u64, steps: Vec<Step> }
+
+/// What a page would have: each order as text, the steps of the next run, and the transactions that have not ended.
+/// `records` is the disk of the model below, one record for each key.
+priv struct Desk { last: u64 = 0, orders: Vec<str> = [], noted: Vec<Step> = [], runs: Vec<Run> = [], records: Vec<(str, Vec<u8>)> = [] }
+
+priv layer Browser.Stand(desk: u64): Browser {
+    fn open(name: str, version: u32, stores: str) -> u64 {
+        std.hot.with_box_mut<Desk, u64>(desk, { mut d =>
+            d.last += 1
+            d.orders.push("open ${d.last} $name $version ${stores.replace("\n", "+")}")
+            d.last
+        })
+    }
+    fn order(db: u64, what: Order, store: str, keys: str, data: [u8], number: u64) {
+        std.hot.with_box_mut<Desk, ()>(desk, { mut d =>
+            d.orders.push("$db ${"$what".replace("Order.", "")} $store $keys ${data.len} $number")
+            d.noted.push(Step { what, keys: keys.clone(), data: std.slice.to_vec(data), number })
+        })
+    }
+    fn run(_db: u64) -> u64 {
+        std.hot.with_box_mut<Desk, u64>(desk, { mut d =>
+            d.last += 1
+            let steps = d.noted.clone()
+            d.noted = []
+            d.runs.push(Run { ticket: d.last, steps })
+            d.orders.push("run ${d.last}")
+            d.last
+        })
+    }
+    fn close(db: u64) { std.hot.with_box_mut<Desk, ()>(desk, { mut d => d.orders.push("close $db") }) }
+}
+
+priv fn told(desk: u64) -> Vec<str> { std.hot.with_box_mut<Desk, Vec<str>>(desk, { mut d => { let all = d.orders.clone(); d.orders = []; all } }) }
+
+test "changes go out as one transaction, and each answer comes once" {
+    let desk = std.hot.box_new<Desk>(Desk {})
+    provide { Browser.Stand(desk) } {
+        let db = Database.open("notes", 1, ["notes", "marks"])
+        assert told(desk) == ["open 1 notes 1 notes+marks"]
+        assert (try db.get("notes", .Text("a"))) == .Err(Refused.NotOpen)
+        assert db.hear(1, 0, 1, "", 0) == .Opened && db.hear(1, 0, 1, "", 0) == .Nothing && db.is_open()
+        let ticket = db.save([
+            .Put { store: "notes", key: .Text("a\"b"), value: .Bytes([1, 2]) }
+            .Add { store: "marks", key: .List([.Text("a"), .Number(7)]), value: .Held(99) }
+            .Delete { store: "notes", keys: .Under(.List([.Text("a"), .Number(7)])) }
+            .Delete { store: "notes", keys: .Under(.Text("old/")) }
+            .Delete { store: "marks", keys: .All }
+        ])?
+        assert ticket == 2
+        assert told(desk) == [
+            "1 Put notes \"a\\\"b\" 2 0", "1 Add marks [\"a\",7] 0 99", "1 Delete notes [[\"a\",7],[\"a\",7,[]]] 0 0"
+            "1 Delete notes [\"old/\",\"old/\u{FFFF}\"] 0 0", "1 Clear marks [] 0 0", "run 2"
+        ]
+        let read = db.get("notes", .Text("a"))?
+        let list = db.list("notes", .Between(.Number(1), .Text("z")), 10)?
+        let count = db.count("notes", .One(.Number(3)))?
+        assert told(desk) == ["1 Get notes [\"a\",\"a\"] 0 0", "run 3", "1 List notes [1,\"z\"] 0 10", "run 4", "1 Count notes [3,3] 0 0", "run 5"]
+        // In any order, and about this database alone.
+        assert db.hear(1, count, 8, "", 5) == .Counted(count, 5)
+        assert db.hear(9, ticket, 5, "", 0) == .Nothing
+        assert db.hear(1, ticket, 5, "", 0) == .Saved(ticket) && db.hear(1, ticket, 9, "", 0) == .Nothing
+        assert db.hear(1, read, 6, [4], 0) == .Found(read, .Some(.Bytes([4])))
+        assert db.hear(1, list, 8, "[\"x\",[\"y\",2]]", 0) == .Listed(list, [.Text("x"), .List([.Text("y"), .Number(2)])])
+        let gone = db.get("notes", .Text("b"))?
+        assert db.hear(1, gone, 5, "", 0) == .Found(gone, .None)
+        let held = db.get("notes", .Text("c"))?
+        assert db.hear(1, held, 7, "", 44) == .Found(held, .Some(.Held(44)))
+        // Written by somebody else, with a key that is no text, whole number or list.
+        let odd = db.list("notes", .All, 1)?
+        assert db.hear(1, odd, 8, "[1.5]", 0) == .Failed(odd, .Refused)
+    }
+}
+
+test "every way that storage can fail has an answer of its own" {
+    let desk = std.hot.box_new<Desk>(Desk {})
+    provide { Browser.Stand(desk) } {
+        for (name, why) in [("QuotaExceededError", Fault.Full), ("ConstraintError", .Taken), ("InvalidStateError", .Closed), ("", .Interrupted), ("AbortError", .Interrupted), ("UnknownError", .Refused)] {
+            let db = Database.open("notes", 1, ["notes"])
+            let _ = db.hear(db.number(), 0, 1, "", 0)
+            let ticket = db.save([.Put { store: "notes", key: .Text("a"), value: .Bytes([]) }])?
+            assert db.hear(db.number(), ticket, 9, std.bytes.of_str(name), 0) == .Failed(ticket, why)
+        }
+        for (name, why) in [("QuotaExceededError", Fault.Full), ("VersionError", .Newer), ("SecurityError", .Refused), ("InvalidStateError", .Refused), ("", .Refused)] {
+            let db = Database.open("notes", 1, ["notes"])
+            assert db.hear(db.number(), 0, 2, "", 0) == .Blocked
+            assert db.hear(db.number(), 0, 3, std.bytes.of_str(name), 0) == .Closed(why)
+            assert db.hear(db.number(), 0, 1, "", 0) == .Nothing && (try db.count("notes", .All)) == .Err(Refused.NotOpen)
+        }
+        // The browser closes it in the middle of a save. The save has an answer all the same.
+        let db = Database.open("notes", 1, ["notes"])
+        let id = db.number()
+        let _ = db.hear(id, 0, 1, "", 0)
+        let ticket = db.save([.Put { store: "notes", key: .Text("a"), value: .Bytes([]) }])?
+        let _ = told(desk)
+        assert db.hear(id, 0, 4, "", 0) == .Closed(.Closed) && told(desk) == ["close $id"]
+        assert db.hear(id, 0, 4, "", 0) == .Nothing && !db.is_open()
+        assert db.hear(id, ticket, 9, "AbortError", 0) == .Failed(ticket, .Interrupted)
+        db.close()
+        assert told(desk) == []
+    }
+}
+
+test "what is too much is refused before anything is ordered, and an update keeps what waits" {
+    let desk = std.hot.box_new<Desk>(Desk {})
+    provide { Browser.Stand(desk) } {
+        let db = Database.open("notes", 1, ["notes"])
+        let _ = db.hear(1, 0, 1, "", 0)
+        let _ = told(desk)
+        let many: Vec<Change> = []
+        for n in 0..MOST_CHANGES + 1 { many.push(.Delete { store: "notes", keys: .One(.Number(n.to_u32())) }) }
+        assert (try db.save(many)) == .Err(Refused.TooLarge)
+        assert (try db.save([.Delete { store: "notes", keys: .All }, .Put { store: "notes", key: .Text("x".repeat(MOST_KEY)), value: .Bytes([]) }])) == .Err(Refused.TooLarge)
+        let half = Vec.filled<u8>(MOST_BYTES / 2 + 1, 0)
+        assert (try db.save([.Put { store: "notes", key: .Number(1), value: .Bytes(half.clone()) }, .Put { store: "notes", key: .Number(2), value: .Bytes(half.clone()) }])) == .Err(Refused.TooLarge)
+        assert (try db.list("notes", .All, MOST_LISTED + 1)) == .Err(Refused.TooLarge) && (try db.get("notes", .Text("x".repeat(MOST_KEY)))) == .Err(Refused.TooLarge)
+        assert told(desk) == []
+        let last = 0u64
+        for _ in 0..MOST_WAITING { last = db.count("notes", .All)? }
+        assert (try db.count("notes", .All)) == .Err(Refused.Busy) && (try db.save([])) == .Err(Refused.Busy)
+        // What an app saves goes on in the next copy of its module.
+        let kept: Vec<u8> = []
+        db.pack(mut kept.items)
+        let r = bind.reader(kept)?
+        let again = bind.Pack.unpack<Database>(kept, mut r)?
+        assert again.hear(1, last, 8, "", 3) == .Counted(last, 3)
+        assert (try again.save([])).is_ok()
+    }
+}
+
+/// As a browser lists `there` records, 0 to 3 of them: a limit of 0 is none. `raw` hands `most` over as it is.
+priv fn listed(desk: u64, there: u64, most: u32, raw: bool) -> u64 fails { Refused } {
+    provide { Browser.Stand(desk) } {
+        let db = Database.open("notes", 1, ["notes"])
+        let id = db.number()
+        let _ = db.hear(id, 0, 1, "", 0)
+        let ticket = if raw {
+            Browser.order(id, .List, "notes", "[]", "", most.to_u64())
+            let of = Browser.run(id)
+            db.waiting.push(Waiting { ticket: of, asked: .List })
+            of
+        } else { db.list("notes", .All, most)? }
+        let steps = std.hot.with_box<Desk, Vec<Step>>(desk, { d => d.runs[d.runs.len() - 1].steps.clone() })
+        let e = if steps.is_empty() { db.hear(id, ticket, 5, "", 0) } else {
+            let limit = if steps[0].number == 0 { there } else { std.num.min(there, steps[0].number) }
+            db.hear(id, ticket, 8, std.bytes.of_str("[${std.text.join(Vec.filled<str>(limit, "1"), ",")}]"), 0)
+        }
+        match e { .Listed(of, keys) if of == ticket => keys.len(), _ => 99 }
+    }
+}
+
+test "a list never has more keys than were asked for, also when that is none" {
+    let desk = std.hot.box_new<Desk>(Desk {})
+    let wrong = 0u64
+    for there in 0u64..4 {
+        for most in 0u32..5 {
+            assert listed(desk, there, most, false)? == std.num.min(there, most.to_u64())
+            if listed(desk, there, most, true)? > most.to_u64() { wrong += 1 }
+        }
+    }
+    // The broken copy gives everything for none.
+    assert wrong == 3
+    provide { Browser.Stand(desk) } {
+        let db = Database.open("notes", 1, ["notes"])
+        assert (try db.list("notes", .All, 0)) == .Err(Refused.NotOpen)
+        let _ = db.hear(db.number(), 0, 1, "", 0)
+        assert (try db.list("notes", .One(.Text("x".repeat(MOST_KEY))), 0)) == .Err(Refused.TooLarge)
+    }
+}
+
+// The model: what is on the disk, and what an app hears about it. It is written from README.md and knows nothing of tickets.
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Phase { Opening, Open, Over }
+@derive(Copy, Eq, Hash, Show)
+priv enum Heard { Nothing, Ordered, NotOpen, Opened, Blocked, Closed, Saved, Found, Failed }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Shelf {
+    phase: Phase = .Opening
+    /// Every save writes its number to two records.
+    first: u8 = 0
+    second: u8 = 0
+    /// The last number that the app was told is saved.
+    told: u8 = 0
+    saving: bool = false
+    reading: bool = false
+    /// There is an answer that could come again.
+    answered: bool = false
+    heard: Heard = .Nothing
+}
+
+@derive(Copy, Eq, Show)
+priv enum Act {
+    Opens, Blocks, CannotOpen, Shuts, Close, Save, Read, Commits, Aborts, Answers, CannotRead
+    /// The last answer once more, and an answer that belongs to another database.
+    Again, Foreign
+}
+priv const ACTS: [Act; 13] = [.Opens, .Blocks, .CannotOpen, .Shuts, .Close, .Save, .Read, .Commits, .Aborts, .Answers, .CannotRead, .Again, .Foreign]
+
+@derive(Copy)
+priv struct Promise {}
+impl verify.Named<Act> for Promise { fn action_name(_m: Self, a: Act) -> str { "$a" } }
+impl verify.Model<Shelf, Act> for Promise {
+    fn init(_m: Self, mut out: Vec<Shelf>) { out.push(Shelf {}) }
+    fn actions(m: Self, s: Shelf, mut out: Vec<Act>) { for a in ACTS { if m.step(s, a).is_some() { out.push(a) } } }
+    fn step(_m: Self, s: Shelf, a: Act) -> Option<Shelf> {
+        let n = s
+        n.heard = .Nothing
+        match a {
+            .Opens | .Blocks | .CannotOpen => if s.phase is .Opening {
+                n.heard = if a is .Opens { .Opened } else if a is .Blocks { .Blocked } else { .Closed }
+                n.phase = if a is .Opens { .Open } else if a is .Blocks { .Opening } else { .Over }
+            }
+            .Shuts => if s.phase is .Open { n.phase = .Over; n.heard = .Closed }
+            .Close => n.phase = .Over
+            .Save | .Read => {
+                if a is .Save && (s.saving || s.first == 2) || a is .Read && s.reading { return .None }
+                if s.phase is .Open {
+                    n.heard = .Ordered
+                    if a is .Save { n.saving = true } else { n.reading = true }
+                } else { n.heard = .NotOpen }
+            }
+            // What was ordered ends one way or the other, also after the database closed.
+            .Commits | .Aborts => {
+                if !s.saving { return .None }
+                n.saving = false
+                n.answered = true
+                n.heard = if a is .Commits { .Saved } else { .Failed }
+                if a is .Commits { n.first += 1; n.second += 1; n.told = n.first }
+            }
+            .Answers | .CannotRead => {
+                if !s.reading { return .None }
+                n.reading = false
+                n.answered = true
+                n.heard = if a is .Answers { .Found } else { .Failed }
+            }
+            .Again => if !s.answered { return .None }
+            .Foreign => {}
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Shelf, mut broken: Vec<verify.FailureId>) {
+        if s.first != s.second { broken.push(verify.FailureId.invariant("half of a change is on the disk", .Custom("broken"))) }
+        if s.told > s.first { broken.push(verify.FailureId.invariant("the app was told too early", .Custom("broken"))) }
+    }
+}
+
+/// `Half`: an aborted transaction leaves its first change. `Early`: the page reports before the browser committed.
+/// The others take a rule of the package away.
+@derive(Copy, Eq, Show)
+priv enum Slip { Nothing, Half, Early, Repeats, AnyDatabase, OrdersClosed, ForgetsWaiting }
+
+priv struct Rig { desk: u64, slip: Slip, db: Database, view: Shelf, save: u64 = 0, read: u64 = 0, last: u64 = 0 }
+
+priv fn Rig.commit(r: Rig, ticket: u64, some: u64) {
+    std.hot.with_box_mut<Desk, ()>(r.desk, { mut d =>
+        for run in d.runs.clone() {
+            if run.ticket != ticket { continue }
+            for i in 0..std.num.min(some, run.steps.len()) {
+                let step = run.steps[i]
+                d.records = d.records.filter({ r => r.0 != step.keys })
+                d.records.push((step.keys.clone(), step.data.clone()))
+            }
+        }
+        d.runs = d.runs.filter({ run => run.ticket != ticket })
+    })
+}
+
+priv fn Rig.record(r: Rig, key: str) -> u8 {
+    std.hot.with_box<Desk, u8>(r.desk, { d =>
+        let n = 0u8
+        for (at, data) in d.records { if at == key { n = data[0] } }
+        n
+    })
+}
+
+priv fn heard(e: Event) -> Heard {
+    match e {
+        .Nothing => .Nothing, .Opened => .Opened, .Blocked => .Blocked, .Closed(_) => .Closed, .Saved(_) => .Saved, .Found(_, _) => .Found, .Failed(_, _) => .Failed
+        .Listed(_, _) | .Counted(_, _) => .Nothing
+    }
+}
+
+impl verify.Sut<Shelf, Act> for Rig {
+    fn reset(mut r: Self) {
+        std.hot.with_box_mut<Desk, ()>(r.desk, { mut d => d.noted = []; d.runs = []; d.records = []; d.orders = [] })
+        provide { Browser.Stand(r.desk) } { r.db = Database.open("notes", 1, ["notes"]) }
+        r.view = Shelf {}
+        r.last = 0
+    }
+    fn apply(mut r: Self, a: Act) fails { verify.Refused } {
+        let v = r.view
+        let id = r.db.number()
+        provide { Browser.Stand(r.desk) } {
+            v.heard = match a {
+                .Opens => heard(r.db.hear(id, 0, 1, "", 0))
+                .Blocks => heard(r.db.hear(id, 0, 2, "", 0))
+                .CannotOpen => heard(r.db.hear(id, 0, 3, "SecurityError", 0))
+                .Shuts => {
+                    if r.slip is .ForgetsWaiting { r.db.waiting = [] }
+                    heard(r.db.hear(id, 0, 4, "", 0))
+                }
+                .Close => { r.db.close(); .Nothing }
+                .Save => {
+                    let n = v.first + 1
+                    if r.slip is .OrdersClosed { r.db.stage = .Open }
+                    match try r.db.save([.Put { store: "notes", key: .Text("a"), value: .Bytes([n]) }, .Put { store: "notes", key: .Text("b"), value: .Bytes([n]) }]) {
+                        .Ok(ticket) => { r.save = ticket; v.saving = true; if r.slip is .Early { v.told = n }; .Ordered }
+                        .Err(_) => .NotOpen
+                    }
+                }
+                .Read => match try r.db.get("notes", .Text("a")) { .Ok(ticket) => { r.read = ticket; v.reading = true; .Ordered }, .Err(_) => .NotOpen }
+                .Commits | .Aborts => {
+                    let steps: u64 = if a is .Commits { 2 } else if r.slip is .Half { 1 } else { 0 }
+                    r.commit(r.save, steps)
+                    r.last = r.save
+                    v.saving = false
+                    let e = if a is .Commits { r.db.hear(id, r.save, 5, "", 0) } else { r.db.hear(id, r.save, 9, "", 0) }
+                    if e is .Saved(_) { v.told = r.record("\"a\"") }
+                    heard(e)
+                }
+                .Answers => {
+                    r.last = r.read
+                    v.reading = false
+                    let n = r.record("\"a\"")
+                    let e = r.db.hear(id, r.read, 6, [n], 0)
+                    if e is .Found(_, .Some(.Bytes(got))) { if got[0] != n { fail verify.Refused {} } }
+                    heard(e)
+                }
+                .CannotRead => { r.last = r.read; v.reading = false; heard(r.db.hear(id, r.read, 9, "UnknownError", 0)) }
+                .Again => {
+                    if r.slip is .Repeats { r.db.waiting.push(Waiting { ticket: r.last, asked: .Change }) }
+                    heard(r.db.hear(id, r.last, 5, "", 0))
+                }
+                .Foreign => {
+                    let whose = if r.slip is .AnyDatabase { id } else { id + 1_000 }
+                    let first = heard(r.db.hear(whose, 0, 4, "", 0))
+                    if first is .Nothing { heard(r.db.hear(whose, r.save, 5, "", 0)) } else { first }
+                }
+            }
+        }
+        if a is .Commits | .Aborts | .Answers | .CannotRead { v.answered = true }
+        v.first = r.record("\"a\"")
+        v.second = r.record("\"b\"")
+        v.phase = match r.db.stage { .Opening => .Opening, .Open => .Open, .Over => .Over }
+        r.view = v
+    }
+    fn observe(r: Self) -> Shelf { r.view }
+}
+
+test "saved means committed, all or nothing, and every order has one answer" {
+    let spec = verify.spec<Promise, Shelf, Act>(Promise {})
+    let space = spec.explore(.{ name: "shelf", deadlock: false })
+    let desk = std.hot.box_new<Desk>(Desk {})
+    let r = Rig { desk, slip: .Nothing, db: Database { id: 0 }, view: Shelf {} }
+    spec.try_conform(space, mut r, .{ name: "shelf" }).assert_proved()
+    for slip in [Slip.Half, .Early, .Repeats, .AnyDatabase, .OrdersClosed, .ForgetsWaiting] {
+        r.slip = slip
+        verify.breaks("$slip", spec.try_conform(space, mut r, .{ name: "shelf" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

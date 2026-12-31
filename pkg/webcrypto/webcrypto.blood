@@ -1,0 +1,271 @@
+/// The browser's cryptography. Keys stay in the browser under a number. Orders go out through `Browser`, each with a
+/// ticket, and what came of it comes back later through `Crypto.hear`. pkg/webcrypto/webcrypto.js is the other half.
+namespace webcrypto
+
+/// What the page can be told to do. The numbers in page.blood are those of `orders` in webcrypto.js.
+@derive(Copy, Eq, Show, bind.Pack)
+pub enum Order {
+    /// SHA-256.
+    Digest
+    /// AES-GCM. `salt` is the nonce, and `about` what the seal also vouches for.
+    Seal
+    Open
+    /// HKDF with SHA-256, to an AES key of 256 bits, or to `n` bits.
+    Derive
+    Bits
+    /// PBKDF2 with SHA-256 and `n` rounds, to an AES key of 256 bits.
+    Password
+    /// Take the bytes of an AES key, or of a secret for HKDF.
+    Aes
+    Secret
+    /// The bytes of a key that may leave. Of a public key its SPKI.
+    Export
+    /// RSA-OAEP with SHA-256: a new pair with `n` bits, the SPKI of somebody's public key, and both directions. `about` is the label.
+    Pair
+    Public
+    Wrap
+    Unwrap
+    /// Ed25519. `salt` is the public key as SPKI, and `about` the signature.
+    Verify
+    /// Which of all these the browser lacks.
+    Check
+}
+
+/// What an order works on.
+@derive(Copy)
+pub enum Data {
+    /// Bytes of this module. The page clears its copy when the order is over.
+    Bytes([u8])
+    /// Bytes that the page keeps under this number, from `lend` in webcrypto.js or an earlier `Output`. This module never
+    /// sees them. One order uses them up.
+    Held(u64)
+}
+
+priv const NOTHING: [u8; 0] = []
+
+/// Where bytes go that an order makes.
+@derive(Copy, Eq, Show)
+pub enum To {
+    /// Into this module.
+    Blood
+    /// They stay on the page, which gives their number.
+    Page
+}
+
+/// The browser, as this package sees it. Tests put a stand-in here. The page starts an order at once, and never calls
+/// back before that call is over. It returns the ticket, a number that is never used again, also not for a key.
+pub service Browser {
+    /// `flag`: a new key may be exported, or new bytes stay on the page.
+    fn order(what: Order, key: u64, n: u32, flag: bool, data: Data, salt: [u8], about: [u8]) -> u64
+    fn random(mut out: [u8])
+    /// Lets go of a key or of bytes.
+    fn forget(number: u64)
+}
+
+/// Orders whose answer has not come.
+pub const MOST_WAITING: u64 = 256
+/// Bytes of this module in one order. What the page holds has no limit here.
+pub const MOST_BYTES: u64 = 67_108_864
+/// Keys that sealed something and were not forgotten.
+pub const MOST_KEYS: u64 = 1_024
+priv const NONCE: u64 = 12
+
+@derive(bind.Pack)
+priv struct Job { ticket: u64, what: Order, bits: u32, nonce: Vec<u8> }
+
+/// The last nonce of a key, and how many it had. NIST SP 800-38D, 8.2.2 and 8.3.
+@derive(bind.Pack)
+priv struct Nonce { key: u64, last: Vec<u8>, used: u32 }
+
+/// It holds no key, so an app can save it with `bind.Pack` and go on with it in a new copy of its Wasm module, as long as
+/// the page stays. Seal with one key in one `Crypto` only, because that knows which nonces it used.
+@derive(bind.Pack)
+pub struct Crypto { priv jobs: Vec<Job> = [], priv nonces: Vec<Nonce> = [] }
+
+pub fn Crypto.new() -> Crypto { Crypto {} }
+
+@derive(Eq, Show)
+pub enum Output { Bytes(Vec<u8>), Held(u64) }
+
+/// The one answer to an order.
+@derive(Eq, Show)
+pub enum Event {
+    /// Of no concern: repeated, or to an order of somebody else.
+    Nothing
+    Done { ticket: u64, out: Output }
+    Sealed { ticket: u64, nonce: Vec<u8>, out: Output }
+    Key { ticket: u64, key: u64 }
+    Pair { ticket: u64, private: u64, public: u64 }
+    /// The signature is right.
+    Signed { ticket: u64 }
+    /// It is not.
+    Forged { ticket: u64 }
+    /// It was sealed with another key or about something else, or it was changed. More is not known.
+    Unreadable { ticket: u64 }
+    /// By the names that the web uses, such as `Ed25519`. Without a secure page it is all of them.
+    Missing { ticket: u64, algorithms: Vec<str> }
+    Refused { ticket: u64, why: Why }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Why {
+    /// This browser has no such algorithm.
+    NoAlgorithm
+    /// No key of this kind has that number, it may not be exported, or the bytes are none that fit.
+    BadInput
+    /// A public key has another size than was asked for.
+    WrongSize
+}
+
+/// Why an order was not given at all.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    /// `MOST_WAITING` orders wait, or `MOST_KEYS` keys are in use.
+    Full
+    TooLong
+    /// The key sealed as much as it safely can.
+    KeySpent
+}
+
+priv fn Crypto.give(mut c: Crypto, what: Order, key: u64, n: u32, flag: bool, data: Data, salt: [u8], about: [u8]) -> u64 needs { Browser } fails { Refusal } {
+    if c.jobs.len() >= MOST_WAITING { fail Refusal.Full }
+    let own = match data { .Bytes(b) => b.len, .Held(_) => 0 }
+    if own + salt.len + about.len > MOST_BYTES { fail Refusal.TooLong }
+    let ticket = Browser.order(what, key, if what is .Public { 0 } else { n }, flag, data, salt, about)
+    c.jobs.push(Job { ticket, what, bits: n, nonce: if what is .Seal { std.slice.to_vec(salt) } else { [] } })
+    ticket
+}
+
+/// Which algorithms this browser lacks. Ask before a person relies on one. `Event.Missing` answers.
+pub fn Crypto.check(mut c: Crypto) -> u64 needs { Browser } fails { Refusal } { c.give(.Check, 0, 0, false, .Bytes(NOTHING), [], [])? }
+
+pub fn Crypto.sha256(mut c: Crypto, data: Data, to: To) -> u64 needs { Browser } fails { Refusal } { c.give(.Digest, 0, 0, to is .Page, data, [], [])? }
+
+/// Encrypts with an AES key and a nonce that this key did not have before. `Event.Sealed` brings the nonce, which is no
+/// secret and which `open` needs. `about` is not encrypted, and `open` has to name the same.
+pub fn Crypto.seal(mut c: Crypto, key: u64, data: Data, about: [u8], to: To) -> u64 needs { Browser } fails { Refusal } {
+    let nonce = c.next_nonce(key)?
+    c.give(.Seal, key, 0, to is .Page, data, nonce, about)?
+}
+
+/// A random start, then one more each time. So no key has one twice, whatever the browser draws.
+priv fn Crypto.next_nonce(mut c: Crypto, key: u64) -> Vec<u8> needs { Browser } fails { Refusal } {
+    let .Some(at) = c.nonces.find_index({ n => n.key == key }) else {
+        if c.nonces.len() >= MOST_KEYS { fail Refusal.Full }
+        let first = c.random(NONCE)
+        c.nonces.push(Nonce { key, last: first.clone(), used: 1 })
+        return first
+    }
+    if c.nonces[at].used == std.u32.MAX { fail Refusal.KeySpent }
+    c.nonces[at].used += 1
+    let i = NONCE
+    while i > 0 {
+        i -= 1
+        if c.nonces[at].last[i] < 255 { c.nonces[at].last[i] += 1; break }
+        c.nonces[at].last[i] = 0
+    }
+    c.nonces[at].last.clone()
+}
+
+/// `Event.Done`, or `Event.Unreadable` and nothing of the data.
+pub fn Crypto.open(mut c: Crypto, key: u64, nonce: [u8], data: Data, about: [u8], to: To) -> u64 needs { Browser } fails { Refusal } {
+    c.give(.Open, key, 0, to is .Page, data, nonce, about)?
+}
+
+/// An AES key from a secret, see `import_key`. `info` says what it is for.
+pub fn Crypto.derive_key(mut c: Crypto, secret: u64, salt: [u8], info: [u8], exportable: bool) -> u64 needs { Browser } fails { Refusal } {
+    c.give(.Derive, secret, 0, exportable, .Bytes(NOTHING), salt, info)?
+}
+/// `bits` is a multiple of 8.
+pub fn Crypto.derive_bits(mut c: Crypto, secret: u64, salt: [u8], info: [u8], bits: u32, to: To) -> u64 needs { Browser } fails { Refusal } {
+    c.give(.Bits, secret, bits, to is .Page, .Bytes(NOTHING), salt, info)?
+}
+/// An AES key from a password. It cannot be exported.
+pub fn Crypto.password_key(mut c: Crypto, password: Data, salt: [u8], rounds: u32) -> u64 needs { Browser } fails { Refusal } {
+    c.give(.Password, 0, rounds, false, password, salt, [])?
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeyKind {
+    /// For `seal` and `open`: 16 or 32 bytes.
+    Aes
+    /// For `derive_key` and `derive_bits`. It can never be exported.
+    Secret
+}
+
+pub fn Crypto.import_key(mut c: Crypto, kind: KeyKind, raw: Data, exportable: bool) -> u64 needs { Browser } fails { Refusal } {
+    c.give(match kind { .Aes => .Aes, .Secret => .Secret }, 0, 0, exportable && kind is .Aes, raw, [], [])?
+}
+/// The SPKI of a public key, or the bytes of an AES key that was made exportable.
+pub fn Crypto.export_key(mut c: Crypto, key: u64, to: To) -> u64 needs { Browser } fails { Refusal } { c.give(.Export, key, 0, to is .Page, .Bytes(NOTHING), [], [])? }
+
+/// Keys for `wrap` and `unwrap`. The private one cannot be exported.
+pub fn Crypto.make_pair(mut c: Crypto, bits: u32) -> u64 needs { Browser } fails { Refusal } { c.give(.Pair, 0, bits, false, .Bytes(NOTHING), [], [])? }
+/// Somebody's public key for `wrap`, which must have so many bits.
+pub fn Crypto.import_public(mut c: Crypto, spki: Data, bits: u32) -> u64 needs { Browser } fails { Refusal } { c.give(.Public, 0, bits, false, spki, [], [])? }
+/// Encrypts something short, such as a key, for whoever has the private key. `label` is as `about` for `seal`.
+pub fn Crypto.wrap(mut c: Crypto, public: u64, data: Data, label: [u8], to: To) -> u64 needs { Browser } fails { Refusal } { c.give(.Wrap, public, 0, to is .Page, data, [], label)? }
+/// `Event.Done`, or `Event.Unreadable`.
+pub fn Crypto.unwrap(mut c: Crypto, private: u64, data: Data, label: [u8], to: To) -> u64 needs { Browser } fails { Refusal } {
+    c.give(.Unwrap, private, 0, to is .Page, data, [], label)?
+}
+
+/// Whether the owner of the Ed25519 key `spki` signed `data`: `Event.Signed` or `Event.Forged`.
+pub fn Crypto.verify(mut c: Crypto, spki: [u8], signature: [u8], data: Data) -> u64 needs { Browser } fails { Refusal } { c.give(.Verify, 0, 0, false, data, spki, signature)? }
+
+pub fn Crypto.random(_c: Crypto, n: u64) -> Vec<u8> needs { Browser } {
+    let out = Vec.filled<u8>(n, 0)
+    Browser.random(mut out)
+    out
+}
+
+/// Lets go of a key, or of bytes that the page holds, once nothing needs them.
+pub fn Crypto.forget(mut c: Crypto, number: u64) needs { Browser } {
+    c.nonces.retain({ n => n.key != number })
+    Browser.forget(number)
+}
+
+/// Everything that webcrypto.js reports goes here. That file lists the numbers.
+pub fn Crypto.hear(mut c: Crypto, ticket: u64, what: u32, data: [u8]) -> Event needs { Browser } {
+    let .Some(at) = c.jobs.find_index({ j => j.ticket == ticket }) else { return .Nothing }
+    let .Ok(job) = try c.jobs.remove(at) else { return .Nothing }
+    let bad = Event.Refused { ticket, why: .BadInput }
+    if what == 5 {
+        return match std.text.from_utf8_lossy(data) {
+            "NotSupportedError" => .Refused { ticket, why: .NoAlgorithm }
+            "OperationError" if job.what is .Open | .Unwrap => .Unreadable { ticket }
+            _ => bad
+        }
+    }
+    match job.what {
+        .Check if what == 1 => .Missing { ticket, algorithms: std.text.from_utf8_lossy(data).lines().map({ l => l.clone() }) }
+        .Verify if what == 4 => if data == [1u8] { .Signed { ticket } } else { .Forged { ticket } }
+        .Derive | .Password | .Aes | .Secret | .Pair | .Public if what == 3 => {
+            let n = numbers(data)
+            if job.what is .Pair { return if n.len() == 4 { .Pair { ticket, private: n[0], public: n[2] } } else { bad } }
+            if n.len() != 2 { return bad }
+            if job.what is .Public && n[1] != job.bits.to_u64() {
+                Browser.forget(n[0])
+                return .Refused { ticket, why: .WrongSize }
+            }
+            .Key { ticket, key: n[0] }
+        }
+        .Digest | .Seal | .Open | .Bits | .Export | .Wrap | .Unwrap if what == 1 || what == 2 => {
+            let held = numbers(data)
+            if what == 2 && held.len() != 1 { return bad }
+            let out: Output = if what == 1 { .Bytes(std.slice.to_vec(data)) } else { .Held(held[0]) }
+            if job.what is .Seal { .Sealed { ticket, nonce: job.nonce.clone(), out } } else { .Done { ticket, out } }
+        }
+        _ => bad
+    }
+}
+
+/// Numbers with a space between them, or none if one of them is no number.
+priv fn numbers(data: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for word in std.text.from_utf8_lossy(data).split(" ") {
+        let .Some(n) = (try std.num.parse_u64(word)).ok() else { return [] }
+        out.push(n)
+    }
+    out
+}

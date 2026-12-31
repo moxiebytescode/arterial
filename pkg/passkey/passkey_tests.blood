@@ -1,0 +1,370 @@
+namespace passkey
+
+/// What a page would have: each order in turn. It says nothing by itself.
+priv struct Desk { last: u64 = 0, orders: Vec<str> = [] }
+
+priv layer Browser.Stand(desk: u64): Browser {
+    fn order(what: Order, about: u64, wish: [u8]) -> u64 {
+        std.hot.with_box_mut<Desk, u64>(desk, { mut d =>
+            d.last += 1
+            d.orders.push("${d.last} ${"$what".replace("Order.", "")} $about ${std.text.from_utf8_lossy(wish)}".trim().clone())
+            d.last
+        })
+    }
+    fn random(mut out: [u8]) { for i in 0..out.len { out[i] = 7 } }
+}
+
+priv fn told(desk: u64) -> Vec<str> { std.hot.with_box_mut<Desk, Vec<str>>(desk, { mut d => { let all = d.orders.clone(); d.orders = []; all } }) }
+
+priv fn text(words: str) -> Vec<u8> { std.slice.to_vec(std.bytes.of_str(words)) }
+/// An authenticator's answer, as passkey.js reports it.
+priv struct Reply { flags: u8 = 5, enabled: u8 = 1, resident: u8 = 2, secret: u8 = 32, id: Vec<u8> = [1, 2] }
+priv fn Reply.bytes(r: Reply) -> Vec<u8> {
+    let out: Vec<u8> = [r.flags, r.enabled, r.resident, r.secret]
+    out.push_bytes(r.id)
+    out
+}
+priv fn person() -> NewKey { NewKey { app: "Notes", user: [3], name: "Ada", salt: [4], known: [[5, 6]] } }
+priv const SEVENS: str = "[7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7]"
+
+test "a new key gives its secret at once, and Blood gets only the number of a key" {
+    let desk = std.hot.box_new<Desk>(Desk {})
+    provide { Browser.Stand(desk) } {
+        let p = Passkeys.new()
+        let t = p.register(person())?
+        assert told(desk) == ["1 Register 0 {\"app\":\"Notes\",\"user\":[3],\"name\":\"Ada\",\"challenge\":$SEVENS,\"timeout\":60000,\"salt\":[4],\"keys\":[[5,6]]}", "2 Clock 10000"]
+        assert p.hear(1, 2, Reply {}.bytes()) == .Nothing && told(desk) == ["3 Adopt 1"]
+        assert p.hear(3, 3, "44") == .Key { ticket: t, id: [1, 2], key: 44 }
+        assert p.hear(3, 3, "44") == .Nothing && p.hear(1, 2, Reply {}.bytes()) == .Nothing && told(desk).is_empty()
+    }
+}
+
+test "a key that gives its secret only when asked is asked for by its ID, and the app hears of it" {
+    let desk = std.hot.box_new<Desk>(Desk {})
+    provide { Browser.Stand(desk) } {
+        let p = Passkeys.new()
+        let t = p.register(person())?
+        let _ = told(desk)
+        // Whether it verified the person counts when it gives the secret.
+        assert p.hear(1, 2, Reply { secret: 0, flags: 1 }.bytes()) == .Again { ticket: t }
+        assert told(desk) == ["3 Ask 0 {\"app\":\"\",\"user\":[],\"name\":\"\",\"challenge\":$SEVENS,\"timeout\":60000,\"salt\":[4],\"keys\":[[1,2]]}", "4 Clock 10000"]
+        // Ten seconds count from each request, and end nothing.
+        assert p.hear(2, 4, "") == .Nothing && p.hear(4, 4, "") == .Slow { ticket: t } && p.hear(4, 4, "") == .Nothing
+        assert p.hear(3, 2, Reply {}.bytes()) == .Nothing && told(desk) == ["5 Adopt 3"]
+        assert p.hear(5, 3, "44") == .Key { ticket: t, id: [1, 2], key: 44 }
+    }
+}
+
+test "each way to fail has its own name, and nobody claims to know who refused" {
+    let desk = std.hot.box_new<Desk>(Desk {})
+    provide { Browser.Stand(desk) } {
+        for (what, data, why) in [
+            (5u32, text("NotAllowedError"), Why.NotAllowed), (5, text("AbortError"), .NotAllowed)
+            (5, text("InvalidStateError"), .AlreadyKnown)
+            (5, text("NotSupportedError"), .NoSecret), (5, text("ConstraintError"), .NoSecret)
+            (5, text("UnknownError"), .Failed), (3, text("9"), .Failed), (2, [5, 1], .Failed)
+            (2, Reply { enabled: 0 }.bytes(), .NoSecret), (2, Reply { resident: 0 }.bytes(), .NoSecret)
+            (2, Reply { secret: 31 }.bytes(), .NoSecret), (2, Reply { secret: 33 }.bytes(), .NoSecret)
+            (2, Reply { id: [] }.bytes(), .NoSecret), (2, Reply { id: Vec.filled<u8>(1024, 1) }.bytes(), .NoSecret)
+            (2, Reply { flags: 1 }.bytes(), .NotVerified), (2, Reply { flags: 4 }.bytes(), .NotVerified)
+        ] {
+            let p = Passkeys.new()
+            let t = p.register(person())?
+            let _ = told(desk)
+            assert p.hear(t, what, data) == .Over { ticket: t, why }
+            // Its secret stays on the page, which clears it.
+            assert told(desk).is_empty() && p.hear(t, what, data) == .Nothing
+        }
+        for (asked, came, why) in [(Vec.new<u8>(), [1u8, 2], Option<Why>.None), ([1, 2], [1, 2], .None), ([1, 2], [1, 3], .Some(.OtherKey))] {
+            let p = Passkeys.new()
+            let t = p.ask([4], asked)?
+            assert told(desk)[0].ends_with("\"keys\":${if asked.is_empty() { "[]" } else { "[[1,2]]" }}}")
+            // Only a registration says whether a key can do it at all.
+            let heard = p.hear(t, 2, Reply { enabled: 0, id: std.slice.to_vec(came) }.bytes())
+            if why is .Some(w) { assert heard == .Over { ticket: t, why: w } } else { assert heard == .Nothing && told(desk).len() == 1 }
+        }
+        let p = Passkeys.new()
+        let t = p.register(person())?
+        let _ = p.hear(t, 2, Reply { secret: 0 }.bytes())
+        assert p.hear(t + 2, 2, Reply { id: [9] }.bytes()) == .Over { ticket: t, why: .OtherKey }
+        // A secret that no key could be made of.
+        let q = Passkeys.new()
+        let u = q.ask([4], [])?
+        let _ = q.hear(u, 2, Reply {}.bytes())
+        assert q.hear(u + 2, 5, "NotSupportedError") == .Over { ticket: u, why: .Failed }
+    }
+}
+
+test "a request that was taken back is over at once, whatever the browser says later" {
+    let desk = std.hot.box_new<Desk>(Desk {})
+    provide { Browser.Stand(desk) } {
+        let p = Passkeys.new()
+        let t = p.register(person())?
+        assert p.take_back(77) == .Nothing
+        let _ = told(desk)
+        assert p.take_back(t) == .Over { ticket: t, why: .TakenBack } && told(desk) == ["3 TakeBack 1"]
+        assert p.take_back(t) == .Nothing
+        assert p.hear(2, 4, "") == .Nothing && p.hear(1, 2, Reply { secret: 0 }.bytes()) == .Nothing && told(desk).is_empty()
+        // While its key is being made. Nobody will use that one.
+        let u = p.ask([4], [])?
+        let _ = p.hear(u, 2, Reply {}.bytes())
+        let _ = told(desk)
+        assert p.take_back(u) == .Over { ticket: u, why: .TakenBack } && told(desk).is_empty()
+        assert (try p.ask([4], [])) == .Err(Refusal.Busy)
+        assert p.hear(u + 2, 3, "44") == .Nothing && told(desk) == ["7 Forget 44"]
+        assert p.hear(u + 2, 3, "44") == .Nothing && told(desk).is_empty()
+        assert (try p.ask([4], [])).is_ok()
+    }
+}
+
+test "one request at a time, and not too much of it" {
+    let desk = std.hot.box_new<Desk>(Desk {})
+    provide { Browser.Stand(desk) } {
+        let p = Passkeys.new()
+        assert (try p.ask([4], Vec.filled<u8>(MOST_ID + 1, 1))) == .Err(Refusal.TooLong)
+        assert (try p.register(NewKey { known: Vec.filled<Vec<u8>>(MOST_KNOWN + 1, [1]), ..person() })) == .Err(Refusal.TooLong)
+        assert told(desk).is_empty()
+        let _ = p.ask([4], [])?
+        assert (try p.ask([4], [])) == .Err(Refusal.Busy) && (try p.register(person())) == .Err(Refusal.Busy)
+        assert p.random(2) == [7, 7]
+    }
+}
+
+test "whether this browser can do it, before anybody is asked" {
+    let desk = std.hot.box_new<Desk>(Desk {})
+    provide { Browser.Stand(desk) } {
+        for (facts, able) in [
+            ("true\ntrue\ntrue\nhttps:\ngarden.example", Able.Yes), ("true\ntrue\n\nhttps:\ngarden.example", .Unsaid)
+            ("true\ntrue\nfalse\nhttps:\ngarden.example", .No), ("true\nfalse\n\nhttps:\ngarden.example", .No)
+            ("false\ntrue\ntrue\nhttp:\ngarden.example", .No), ("true\ntrue\ntrue\nhttp:\nlocalhost", .Yes)
+            ("true\ntrue\ntrue\nhttps:\n127.0.0.1", .No), ("true\ntrue\ntrue\nhttps:\n[::1]", .No), ("true\ntrue\ntrue\nfile:\n", .No), ("", .No)
+        ] {
+            let p = Passkeys.new()
+            let t = p.check()?
+            assert told(desk).len() == 1 && (try p.check()) == .Err(Refusal.Busy)
+            assert p.hear(t, 1, facts) == .Support { ticket: t, able } && p.hear(t, 1, facts) == .Nothing
+        }
+        let p = Passkeys.new()
+        let t = p.check()?
+        // It does not stand in the way of a request.
+        let _ = p.ask([4], [])?
+        assert p.hear(t, 5, "TypeError") == .Support { ticket: t, able: .No }
+    }
+}
+
+// The model: what a person may be asked and what an app may hear, from the promises in README.md. It knows nothing of
+// numbers, orders and flags.
+
+@derive(Copy, Eq, Hash, Show)
+priv enum At { Idle, First, Second, Making }
+@derive(Copy, Eq, Hash, Show)
+priv enum Told { Nothing, Again, Slow, Key, TakenBack, Refused, NotVerified, OtherKey, NoSecret }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Desired {
+    at: At = .Idle
+    /// The request is for a new key.
+    makes: bool = false
+    slow: bool = false
+    /// The browser may still answer a request that was left, or still make a key for somebody who left.
+    old: bool = false
+    left: bool = false
+    /// A key was made that the app never hears of, and the page keeps it.
+    loose: bool = false
+    /// The app went on in a new copy. Kept, so that everything is also tried after that.
+    updated: bool = false
+    told: Told = .Nothing
+}
+
+@derive(Copy, Eq, Show)
+priv enum Act {
+    Register, Ask, TakeBack
+    /// The authenticator: all is well, no secret yet, the person was not verified, another key, a refusal.
+    Good, Half, Unverified, Other, Refuse
+    Made, Slow
+    /// To a request that was left, and the last report once more.
+    LateYes, LateMade, Repeat
+    /// The app goes on in a new copy of its module.
+    Update
+}
+priv const ACTS: [Act; 14] = [.Register, .Ask, .TakeBack, .Good, .Half, .Unverified, .Other, .Refuse, .Made, .Slow, .LateYes, .LateMade, .Repeat, .Update]
+
+@derive(Copy)
+priv struct Promise {}
+
+impl verify.Named<Act> for Promise { fn action_name(_m: Self, a: Act) -> str { "$a" } }
+impl verify.Model<Desired, Act> for Promise {
+    fn init(_m: Self, mut out: Vec<Desired>) { out.push(Desired {}) }
+    fn actions(_m: Self, _s: Desired, mut out: Vec<Act>) { for a in ACTS { out.push(a) } }
+    fn step(_m: Self, s: Desired, a: Act) -> Option<Desired> {
+        let asks = s.at is .First | .Second
+        let n = s
+        n.told = .Nothing
+        match a {
+            .Register | .Ask => { if s.at != .Idle || s.left { return .None }; n.at = .First; n.makes = a is .Register; n.slow = false }
+            .TakeBack => {
+                if s.at is .Idle { return .None }
+                if asks { n.old = true } else { n.left = true }
+                n.at = .Idle
+                n.told = .TakenBack
+            }
+            .Good => { if !asks { return .None }; n.at = .Making }
+            .Half => {
+                if !asks { return .None }
+                if s.makes && s.at is .First { n.at = .Second; n.slow = false; n.told = .Again } else { n.at = .Idle; n.told = .NoSecret }
+            }
+            .Unverified | .Refuse => { if !asks { return .None }; n.at = .Idle; n.told = if a is .Refuse { .Refused } else { .NotVerified } }
+            // The first answer of a new key says which one it is.
+            .Other => { if !asks || (s.makes && s.at is .First) { return .None }; n.at = .Idle; n.told = .OtherKey }
+            .Made => { if s.at != .Making { return .None }; n.at = .Idle; n.told = .Key }
+            .Slow => { if !asks || s.slow { return .None }; n.slow = true; n.told = .Slow }
+            .LateYes => { if !s.old { return .None }; n.old = false }
+            .LateMade => { if !s.left { return .None }; n.left = false }
+            .Repeat => {}
+            .Update => n.updated = true
+        }
+        if n.at is .Idle | .Making { n.slow = false }
+        if n.at is .Idle { n.makes = false }
+        .Some(n)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Slip { Nothing, TakesLate, KeepsLateKey, BelievesTouch, TakesAnyKey, HearsTwice, SlowEnds, NoSecondRequest, UpdateForgets, LeavesLater }
+
+priv struct Report { number: u64 = 0, what: u32 = 0, data: Vec<u8> = [] }
+
+/// The package with a page that does what it is told. `slip` takes one of the rules away.
+priv struct Rig { desk: u64, slip: Slip = .Nothing, p: Passkeys = Passkeys {}, view: Desired = Desired {}, ticket: u64 = 0, now: u64 = 0, clock: u64 = 0, old: u64 = 0, left: u64 = 0, last: Report = Report {} }
+
+priv fn Rig.orders(mut r: Rig) {
+    for order in told(r.desk) {
+        let words = order.split(" ").map({ w => w.clone() })
+        let n = (try std.num.parse_u64(words[0])).ok() ?? 0
+        match words[1] {
+            "Register" | "Ask" => r.now = n
+            "Adopt" => { r.now = n; r.view.at = .Making }
+            "Clock" => r.clock = n
+            "Forget" => r.view.loose = false
+            _ => {}
+        }
+    }
+}
+
+/// What the page reports, and what the app hears of it.
+priv fn Rig.hears(mut r: Rig, number: u64, what: u32, data: Vec<u8>) needs { Browser } {
+    r.last = Report { number, what, data: data.clone() }
+    let v = r.view
+    let heard = r.p.hear(number, what, data)
+    match heard {
+        .Again { .. } => { v.at = .Second; v.slow = false; v.told = .Again }
+        .Slow { .. } => { v.slow = true; v.told = .Slow }
+        .Key { .. } => { v.at = .Idle; v.told = .Key }
+        .Over { why, .. } => {
+            v.at = .Idle
+            v.told = match why { .NotAllowed => .Refused, .NotVerified => .NotVerified, .OtherKey => .OtherKey, .NoSecret => .NoSecret, _ => .Nothing }
+        }
+        .Nothing => if what == 3 { v.loose = true }
+        .Support { .. } => {}
+    }
+    r.view = v
+}
+
+impl verify.Sut<Desired, Act> for Rig {
+    fn reset(mut r: Self) {
+        let _ = told(r.desk)
+        r.p = Passkeys {}
+        r.view = Desired {}
+        r.now = 0
+        r.old = 0
+        r.left = 0
+        r.last = Report {}
+    }
+    fn apply(mut r: Self, a: Act) fails { verify.Refused } {
+        let s = r.view
+        let asks = s.at is .First | .Second
+        // The person and the authenticator can do this only while the browser asks.
+        let can = match a {
+            .Good | .Half | .Unverified | .Refuse => asks, .Other => asks && !(s.makes && s.at is .First)
+            .Slow => asks && !s.slow, .Made => s.at is .Making, .TakeBack => s.at != .Idle, .LateYes => r.old != 0, .LateMade => r.left != 0, _ => true
+        }
+        if !can { fail verify.Refused {} }
+        r.view.told = .Nothing
+        provide { Browser.Stand(r.desk) } {
+            match a {
+                .Register | .Ask => {
+                    let began = if a is .Register { try r.p.register(person()) } else { try r.p.ask([4], [1, 2]) }
+                    let .Ok(ticket) = began else { r.view = s; fail verify.Refused {} }
+                    r.ticket = ticket
+                    r.view.at = .First
+                    r.view.makes = a is .Register
+                    r.view.slow = false
+                }
+                .TakeBack => {
+                    if s.at is .Making { r.left = r.now; r.view.left = true } else { r.old = r.now; r.view.old = true }
+                    let over = if r.slip is .LeavesLater { Event.Nothing } else { r.p.take_back(r.ticket) }
+                    if over is .Over { why: .TakenBack, .. } { r.view.at = .Idle; r.view.told = .TakenBack }
+                }
+                .Good | .Half | .Unverified | .Other => {
+                    if r.slip is .TakesAnyKey && std.mem.replace(mut r.p.job, .None) is .Some(job) { job.id = [9]; r.p.job = .Some(job) }
+                    let reply = Reply {
+                        secret: if a is .Half { 0 } else { 32 }
+                        flags: if a is .Unverified && r.slip != .BelievesTouch { 1 } else { 5 }
+                        id: if a is .Other || r.slip is .TakesAnyKey { [9] } else { [1, 2] }
+                    }
+                    let now = r.now
+                    r.hears(now, 2, reply.bytes())
+                    if r.slip is .NoSecondRequest && r.view.at is .Second { r.p.job = .None; r.view.at = .Idle }
+                }
+                .Refuse => { let now = r.now; r.hears(now, 5, text("NotAllowedError")) }
+                .Made => {
+                    let now = r.now
+                    r.hears(now, 3, text("44"))
+                }
+                .Slow => { let clock = r.clock; r.hears(clock, 4, []); if r.slip is .SlowEnds { r.p.job = .None } }
+                .LateYes => {
+                    let old = if r.slip is .TakesLate && asks { r.now } else { r.old }
+                    r.old = 0
+                    r.view.old = false
+                    r.hears(old, 2, Reply {}.bytes())
+                }
+                .LateMade => { if r.slip is .KeepsLateKey { r.p.left = 0 }; let left = r.left; r.left = 0; r.view.left = false; r.hears(left, 3, text("44")) }
+                .Repeat => {
+                    // A key that is named twice is still the one that the app has.
+                    let (number, what, data) = (r.last.number, r.last.what, r.last.data.clone())
+                    if r.slip is .HearsTwice && what == 3 && s.at is .Idle { r.p.job = .Some(Job { ticket: r.ticket, now: number, clock: 0, step: .Adopt, id: [], salt: [] }) }
+                    if what != 3 { r.hears(number, what, data) } else if r.p.hear(number, what, data) != .Nothing { r.view.told = .Key }
+                }
+                .Update => {
+                    let kept: Vec<u8> = []
+                    r.p.pack(mut kept.items)
+                    let .Ok(reader) = try bind.reader(kept) else { fail verify.Refused {} }
+                    let .Ok(next) = try bind.Pack.unpack<Passkeys>(kept, mut reader) else { fail verify.Refused {} }
+                    r.p = move next
+                    if r.slip is .UpdateForgets { r.p.job = .None }
+                    r.view.updated = true
+                }
+            }
+        }
+        r.orders()
+        if r.view.at is .Idle | .Making { r.view.slow = false }
+        if r.view.at is .Idle { r.view.makes = false }
+    }
+    fn observe(r: Self) -> Desired { r.view }
+}
+
+test "one answer to each request, only from the verified key that was asked, and nothing after it was taken back" {
+    let spec = verify.spec<Promise, Desired, Act>(Promise {})
+    let space = spec.explore(.{ name: "passkey", deadlock: false })
+    let r = Rig { desk: std.hot.box_new<Desk>(Desk {}) }
+    spec.try_conform(space, mut r, .{ name: "passkey" }).assert_proved()
+    for slip in [Slip.TakesLate, .KeepsLateKey, .BelievesTouch, .TakesAnyKey, .HearsTwice, .NoSecondRequest, .LeavesLater] {
+        r.slip = slip
+        verify.breaks("$slip", spec.try_conform(space, mut r, .{ name: "passkey" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+    // These lose a request that still runs, and then begin a second one beside it.
+    for slip in [Slip.SlowEnds, .UpdateForgets] {
+        r.slip = slip
+        verify.breaks("$slip", spec.try_conform(space, mut r, .{ name: "passkey" }), .{ kind: .Some(.ConformAccepted) }).assert_caught()
+    }
+}

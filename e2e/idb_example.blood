@@ -1,0 +1,250 @@
+/// `arterial.e2e.idb_example BROWSER URL WORK_DIR`: the example of `pkg/indexeddb` in a real browser, and indexeddb.js by
+/// itself with storage that fails. For pkg/indexeddb/example/check.
+namespace arterial.e2e.idb_example
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let a = std.os.args()
+            if a.len() != 3 { fail arterial.e2e.Problem { what: "usage: arterial.e2e.idb_example BROWSER URL WORK_DIR" } }
+            std.sys.Fs.make_dir_all(a[2])?
+            let b = arterial.e2e.Browser.start(a[0], "${a[2]}/profile", "example")?
+            {
+                defer b.quit()
+                app(mut b, a[1])?
+                lab(mut b, a[1])?
+            }
+            stopped(a[0], a[1], "${a[2]}/killed")?
+            0
+        } catch {
+            arterial.e2e.Problem { what } => { std.sys.Stdio.eprintln("FAIL $what"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("FAIL $kind at $path"); 1 }
+        }
+    }
+}
+
+fn is(mut b: arterial.e2e.Browser, what: str, js: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    if !(b.eval(js)?.as_bool() ?? false) { fail arterial.e2e.Problem { what: what.clone() } }
+}
+
+/// Opens the notes again and saves one as soon as the database is open. `early` is set when nothing more was reported for
+/// half a second.
+const EARLY: str = r#"
+{
+    const inner = call;
+    let first = true, quiet;
+    call = (name,...args) => {
+        const result = inner(name,...args);
+        if (name === "notes_heard") {
+            clearTimeout(quiet);
+            quiet = setTimeout(() => { call = inner; window.early = true; },500);
+            if (first) { first = false; inner("notes_add",notes,"one"); }
+        }
+        return result;
+    };
+    notes = inner("notes_open");
+}
+true
+"#
+
+fn app(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.sys.Stdio } fails { arterial.e2e.Problem } {
+    b.visit("about:blank")?
+    let listed = "[...$('log').children].map(l=>l.textContent).join()"
+    let first = b.new_tab()?
+    b.switch_tab(first)
+    b.visit(url)?
+    b.wait_for("the first page", "typeof wasm==='object' && notes")?
+    let second = b.new_tab()?
+    b.switch_tab(second)
+    b.visit(url)?
+    b.wait_for("the second page", "typeof wasm==='object' && notes")?
+    b.switch_tab(first)
+    b.type_into("#words", "one")?
+    b.click("#form button")?
+    b.wait_for("the first note", "$('state').value==='saved' && $listed==='one'")?
+    // This tab still thinks that number 1 is free. Neither note may be lost.
+    b.switch_tab(second)
+    b.type_into("#words", "two")?
+    b.click("#form button")?
+    b.wait_for("both notes", "$('state').value==='saved' && $listed==='one,two'")?
+    b.switch_tab(first)
+    b.visit("$url?again")?
+    b.wait_for("the notes after a reload", "typeof $==='function' && $listed==='one,two'")?
+    b.click("#clear")?
+    b.wait_for("no notes", "$('state').value==='saved' && $listed===''")?
+    // A note that is saved while the first list is still on its way is saved and shown once.
+    b.eval(EARLY)?
+    b.wait_for("the early note", "window.early")?
+    is(mut b, "a note saved during the first list is there twice", "$listed==='one'")?
+    b.click("#clear")?
+    b.wait_for("no early note", "$('state').value==='saved' && $listed===''")?
+    std.sys.Stdio.eprintln("ok   notes stay after a reload, and two tabs that take the same number both keep theirs")
+}
+
+/// indexeddb.js with memory that belongs to nobody. `does` gives what is reported about a transaction, and `spoil` changes
+/// the next call of a method of a store.
+const LAB: str = r#"
+window.newLab = (hear = () => {}) => {
+    const ram = {buffer:new ArrayBuffer(1 << 20)}, waiting = new Map(), early = new Map();
+    let at = 0, busy = false;
+    const self = {early:0,store:null,reports:[]};
+    self.store = indexeddb(() => ram,(id,ticket,what,bytes,number) => {
+        if (busy) self.early++;
+        const news = [what,what === 6 ? [...bytes] : text.decode(bytes),what === 7 ? self.store.take(number) : Number(number)];
+        self.reports.push([Number(id),Number(ticket),what]);
+        hear(id,ticket,what,self);
+        const key = ticket || id;
+        if (waiting.has(key)) waiting.get(key)(news); else early.set(key,news);
+    });
+    const lent = words => {
+        const bytes = typeof words === "string" ? utf8.encode(words) : words;
+        at = at + bytes.length > 1 << 20 ? 0 : at;
+        new Uint8Array(ram.buffer,at,bytes.length).set(bytes);
+        at += bytes.length;
+        return [at - bytes.length,bytes.length];
+    };
+    const during = f => { busy = true; try { return f(); } finally { busy = false; } };
+    self.next = key => new Promise(done => { if (early.has(key)) done(early.get(key)); early.delete(key); waiting.set(key,done); setTimeout(done,3000,["nothing came"]); });
+    self.open = (name,version = 1,stores = "a\nb") => during(() => self.store.imports.host_indexeddb_open(...lent(name),version,...lent(stores)));
+    self.does = (id,...steps) => self.next(during(() => {
+        for (const [what,store,keys,data = "",number = 0n] of steps) self.store.imports.host_indexeddb_order(id,what,...lent(store),...lent(JSON.stringify(keys)),...lent(data),number);
+        return self.store.imports.host_indexeddb_run(id);
+    }));
+    self.close = id => self.store.imports.host_indexeddb_close(id);
+    return self;
+};
+window.spoil = (method,change) => {
+    const all = IDBObjectStore.prototype, real = all[method];
+    all[method] = function(...args) { all[method] = real; return change.call(this,() => real.apply(this,args)); };
+};
+window.same = (a,b) => JSON.stringify(a) === JSON.stringify(b);
+window.trial = async () => {
+    const wrong = [], check = (what,ok) => { if (!ok) wrong.push(what); };
+    const key = k => [k,k], lab = newLab(), db = lab.open("lab");
+    check("it opens",(await lab.next(db))[0] === 1);
+    check("changes are saved",(await lab.does(db,[1,"a","x",Uint8Array.of(1)],[1,"b",["x",2],Uint8Array.of(2)]))[0] === 5);
+    check("bytes come back",same((await lab.does(db,[5,"a",key("x")])).slice(0,2),[6,[1]]));
+    check("a missing record is not found",(await lab.does(db,[5,"a",key("y")]))[0] === 5);
+    // Nothing of a transaction stays if one step fails, at once or later.
+    check("a taken key is told",same((await lab.does(db,[1,"a","y",Uint8Array.of(9)],[2,"a","x",Uint8Array.of(9)])).slice(0,2),[9,"ConstraintError"]));
+    spoil("put",() => { throw new DOMException("","QuotaExceededError"); });
+    check("a full disk is told",same((await lab.does(db,[3,"a",key("x")],[1,"a","y",Uint8Array.of(9)])).slice(0,2),[9,"QuotaExceededError"]));
+    spoil("put",function(real) { const request = real(); this.transaction.abort(); return request; });
+    check("an end without a reason is told",same((await lab.does(db,[1,"a","y",Uint8Array.of(9)])).slice(0,2),[9,""]));
+    spoil("put",function(real) { const request = real(); request.addEventListener("success",() => this.transaction.abort()); return request; });
+    check("written is not committed",(await lab.does(db,[1,"a","y",Uint8Array.of(9)]))[0] === 9);
+    check("nothing was half done",(await lab.does(db,[5,"a",key("y")]))[0] === 5 && same((await lab.does(db,[5,"a",key("x")]))[1],[1]));
+    // What the page holds.
+    const secret = await crypto.subtle.generateKey({name:"AES-GCM",length:256},false,["encrypt","decrypt"]), iv = new Uint8Array(12);
+    const sealed = await crypto.subtle.encrypt({name:"AES-GCM",iv},secret,Uint8Array.of(7));
+    await lab.does(db,[1,"a","key","",lab.store.hold(Promise.resolve(secret))]);
+    const [what,,again] = await lab.does(db,[5,"a",key("key")]);
+    check("a key comes back",what === 7 && !again.extractable && new Uint8Array(await crypto.subtle.decrypt({name:"AES-GCM",iv},again,sealed))[0] === 7);
+    check("a value that never came changes nothing",(await lab.does(db,[3,"a",key("x")],[1,"a","key","",lab.store.hold(Promise.reject(Error()))]))[0] === 9 &&
+        (await lab.does(db,[5,"a",key("key")]))[0] === 7 && (await lab.does(db,[5,"a",key("x")]))[0] === 6);
+    check("a number that nobody holds writes nothing",(await lab.does(db,[1,"a","key","",12345n]))[0] === 9 && (await lab.does(db,[5,"a",key("key")]))[0] === 7);
+    // Ranges as indexeddb.blood makes them.
+    for (const k of [["p",1],["p",2],["p\uFFFE"],["q"],"p/1","p/é","q",3]) await lab.does(db,[1,"b",k,""]);
+    const names = async (range,most = 10n) => JSON.parse((await lab.does(db,[6,"b",range,"",most]))[1]);
+    check("a list prefix",same(await names([["p"],["p",[]]]),[["p",1],["p",2]]));
+    check("a text prefix",same(await names(["p/","p/\uFFFF"]),["p/1","p/é"]));
+    check("all, and not too many",(await names([])).length === 9 && same(await names([],2n),[3,"p/1"]));
+    check("a transaction without steps ends",(await lab.does(db))[0] === 5);
+    check("a count",(await lab.does(db,[7,"b",["p/","p/\uFFFF"]]))[2] === 2 && (await lab.does(db,[7,"b",[]]))[2] === 9);
+    await lab.does(db,[3,"b",[["p"],["p",[]]]]);
+    check("a prefix is deleted",same(await names([["a"],["z"]]),[["p\uFFFE"],["q"],["x",2]]));
+    await lab.does(db,[4,"b",[]]);
+    check("a store is emptied",(await names([])).length === 0);
+
+    // A newer version waits for this tab, which hears of it. What was ordered before still ends.
+    const newer = newLab(), polite = newLab((id,ticket,what,self) => { if (!ticket && what === 4) self.close(id); });
+    const old = polite.open("grows");
+    await polite.next(old);
+    const rude = await new Promise(done => { const r = indexedDB.open("grows"); r.onsuccess = () => done(r.result); });
+    const last = polite.does(old,[1,"a","x",Uint8Array.of(3)]), grown = newer.open("grows",2,"a\nb\nc");
+    check("another tab blocks",(await newer.next(grown))[0] === 2);
+    check("the old one is told",polite.reports.some(([id,ticket,n]) => id === Number(old) && !ticket && n === 4));
+    check("what was ordered ends",(await last)[0] === 5);
+    const opens = newer.next(grown);
+    rude.close();
+    check("it opens in the end",(await opens)[0] === 1);
+    check("records stay and stores are added",(await newer.does(grown,[5,"a",key("x")]))[0] === 6 && (await newer.does(grown,[7,"c",[]]))[2] === 0);
+    check("an older version is refused",same((await lab.next(lab.open("grows",1))).slice(0,2),[3,"VersionError"]));
+    newer.close(grown);
+
+    // The browser closes it by itself.
+    let handle;
+    const real = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function(...args) { handle = this; return real.apply(this,args); };
+    await lab.does(db,[7,"a",[]]);
+    IDBDatabase.prototype.transaction = real;
+    handle.close();
+    handle.dispatchEvent(new Event("close"));
+    check("a sudden end is told",lab.reports.at(-1)[2] === 4);
+    check("nothing is written after it",same((await lab.does(db,[1,"a","z",""])).slice(0,2),[9,"InvalidStateError"]));
+
+    const open = IDBFactory.prototype.open;
+    IDBFactory.prototype.open = () => { throw new DOMException("","SecurityError"); };
+    const denied = lab.open("lab");
+    IDBFactory.prototype.open = open;
+    check("a refusal is told",same((await lab.next(denied)).slice(0,2),[3,"SecurityError"]));
+    check("nothing is told during an order",!lab.early && !newer.early && !polite.early);
+    return wrong.join("; ");
+};
+0"#
+
+fn lab(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.sys.Stdio } fails { arterial.e2e.Problem } {
+    b.visit("$url?lab")?
+    b.wait_for("the page", "typeof wasm==='object'")?
+    let _ = b.eval(LAB)?
+    let _ = b.eval("window.said=undefined; trial().then(w => { said = w || 'nothing'; },e => { said = String(e?.stack ?? e); }); 0")?
+    b.wait_for("the lab", "said!==undefined")?
+    let wrong = b.text("said")?
+    if wrong != "nothing" { fail arterial.e2e.Problem { what: "wrong: $wrong" } }
+    std.sys.Stdio.eprintln("ok   indexeddb.js saves all or nothing, and names every way that storage fails")
+}
+
+/// Two large records that always change together. `reported` is the last number that the page was told is saved.
+const PAIRS: str = r#"
+window.pairs = async () => {
+    window.l = newLab(); window.d = l.open("pairs");
+    await l.next(d);
+    const read = async k => (await l.does(d,[5,"a",[k,k]]))[2]?.n ?? 0;
+    window.found = [await read("x"),await read("y"),Number(localStorage.reported ?? 0)];
+};
+window.writes = async () => {
+    for (let n = Math.max(...found) + 1;;n++) {
+        const big = new Uint8Array(2 << 20).fill(n);
+        const [what] = await l.does(d,[1,"a","x","",l.store.hold({n,big})],[1,"a","y","",l.store.hold({n,big})]);
+        if (what !== 5) throw Error("a save failed");
+        localStorage.reported = n;
+    }
+};
+0"#
+
+/// A tab that closes, and a browser that is killed, in the middle of a save.
+fn stopped(program: str, url: str, dir: str) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Fs }
+    fails { arterial.e2e.Problem, std.sys.IoError } {
+    let most = 0u64
+    for life in 0u64..3 {
+        let b = arterial.e2e.Browser.start(program, dir, "killed")?
+        // Without asking it, as when the computer stops.
+        defer b.kill()
+        for turn in 0u64..6 {
+            b.visit("$url?life=$life&turn=$turn")?
+            b.wait_for("the page", "typeof wasm==='object'")?
+            let _ = b.eval(LAB)?
+            let _ = b.eval(PAIRS)?
+            let _ = b.eval("pairs(); 0")?
+            b.wait_for("the pair", "window.found")?
+            let seen = b.text("found.join()")?
+            is(mut b, "half of a save stayed, or a reported one is gone: $seen", "found[0]===found[1] && found[0]>=found[2]")?
+            most = b.count("found[0]")?
+            let _ = b.eval("writes(); 0")?
+            b.wait_for("a save", "Number(localStorage.reported)>$most")?
+            b.idle(turn * 13)?
+        }
+    }
+    if most < 10 { fail arterial.e2e.Problem { what: "hardly anything was saved: $most" } }
+    std.sys.Stdio.eprintln("ok   a tab that closes and a browser that is killed during a save leave the last whole one, of $most")
+}
