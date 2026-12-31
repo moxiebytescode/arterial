@@ -1,38 +1,3 @@
-// The file store holds only authenticated records. The vault and random place
-// identify a copy, even when several communities use this origin.
-let parts;
-function partStore() {
-  return parts ??= new Promise((resolve,reject) => {
-    const open = indexedDB.open("arterial-files",1);
-    open.onupgradeneeded = () => open.result.createObjectStore("parts");
-    open.onsuccess = () => resolve(open.result);
-    open.onerror = () => reject(open.error);
-  });
-}
-// A browser may end a transaction without giving a reason.
-const aborted = tx => tx.error ?? new DOMException("Storage stopped","AbortError");
-async function recordPart(place, index, bytes) {
-  const db = await partStore();
-  if (stopped) return;
-  return new Promise((resolve,reject) => {
-    const tx = db.transaction("parts",bytes ? "readwrite" : "readonly",{durability:"strict"});
-    const store = tx.objectStore("parts"), key = [vault.id,place,index];
-    const r = bytes ? store.put(bytes,key) : store.get(key);
-    tx.oncomplete = () => resolve(r.result);
-    tx.onabort = () => reject(aborted(tx));
-  });
-}
-
-async function eraseParts(place) {
-  const db = await partStore();
-  return new Promise((resolve,reject) => {
-    const tx = db.transaction("parts","readwrite");
-    tx.objectStore("parts").delete(IDBKeyRange.bound([vault.id,place],[vault.id,place,[]]));
-    tx.oncomplete = resolve;
-    tx.onabort = () => reject(aborted(tx));
-  });
-}
-
 const preparing = new Map();
 function progress(place,label) {
   // A screen reader hears which file it is once. The percentage is for the eye.

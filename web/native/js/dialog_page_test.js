@@ -23,10 +23,12 @@ function page(core = {}, more = {}) {
     persist: () => log.push("persist"), crash: error => log.push("crash " + error.message), introduction: () => words,
     titleOf() { scope.call("app_title"); return scope.decoded(15); },
     connect(at) { log.push("connect"); return {at,start: () => log.push("start")}; }, showHome: home => log.push("show " + home.at),
-    introduce(...all) { log.push(["introduce",...all]); return {agree() {}}; }, pairTransport: (...all) => log.push(["pair",...all]), signalBox: () => {},
+    introduce(...all) { log.push(["introduce",...all]); return {agree() {}}; }, pairTransport: (...all) => log.push(["pair",...all]), signalBox: () => {}, sealFor: () => {},
+    directConnections: (...all) => { log.push(["direct",...all]); return {send() {}, relay() {}, end() {}}; },
     savedKeys: async () => utf8.encode(JSON.stringify([{slot:"p",keys:["AQ=="]},{slot:"q",keys:null}])), rememberedKeys: () => ["Ag=="],
     rememberKey: (id, on) => log.push("remember " + id.toBase64() + " " + on),
     changeKeys: async (open, ids, held) => { log.push(["change",ids,held.map(key => key.id.toBase64())]); },
+    forgetKey: key => log.push("forgot " + key),
     askKey: async (create, backup, exclude, _wait) => { log.push(["ask",create,backup,exclude.map(id => id.toBase64())]); return {id:Uint8Array.of(9),material:"new"}; },
     ...more
   });
@@ -144,7 +146,11 @@ test("a second key excludes every known one, and removing it keeps the one in us
   assert.equal(await native.addKey(new AbortController().signal,step => steps.push(step)),2);
   assert.deepEqual(steps,["Saving"]);
   assert.deepEqual(plain(p.log.filter(Array.isArray)),[["ask",true,true,["Ag==","AQ==","BQ=="]],["change",["BQ==","CQ=="],["BQ==","CQ=="]]]);
+  // The profile holds the key that opened it, and nobody holds the new one.
+  assert.deepEqual(p.log.filter(line => /^forgot/.test(line)),["forgot new"]);
+  assert.ok(p.log.indexOf("forgot new") > p.log.findIndex(line => line[0] === "change"));
   assert.equal(await native.removeKey(),1);
+  assert.equal(p.log.filter(line => /^forgot/.test(line)).length,1);
   assert.deepEqual(asked,[[9,1],[6,0]]);
   assert.deepEqual(p.log.filter(line => /^remember/.test(line)),["remember CQ== true","remember Bg== false"]);
 });
@@ -153,6 +159,7 @@ test("a key that Blood refuses changes nothing, and without a second key there i
   const used = Uint8Array.of(5);
   const p = page({app_change_keys: () => (p.put(31,"Full."),false)},{vault:{id:"peer-pk1/a",used,material:"m",record:{}}});
   await assert.rejects(p.nativeDialogPage(home()).addKey(new AbortController().signal,() => {}),{message:"Full."});
+  assert.deepEqual(p.log.filter(line => /^forgot/.test(line)),["forgot new"]);
   await assert.rejects(p.nativeDialogPage(home()).removeKey(),{message:"There is no other key to remove."});
   assert.ok(!p.log.some(line => line[0] === "change" || /^remember/.test(line)));
 });
@@ -167,6 +174,7 @@ test("whoever left adds no key, and a request hears of it", async () => {
   wait.abort();
   answer({id:Uint8Array.of(9),material:"new"});
   await assert.rejects(adding);
+  assert.deepEqual(p.log.filter(line => /^forgot/.test(line)),["forgot new"]);
   assert.ok(!p.log.some(line => line === "app_change_keys" || line[0] === "change" || /^remember/.test(line)));
 });
 
@@ -203,6 +211,7 @@ test("a Tor community has no direct connections", () => {
   p.devices("w",() => {},true,7n);
   assert.equal(p.nativeDialogPage(home({tor:true})).links,null);
   assert.ok(p.nativeDialogPage(home()).links);
+  assert.deepEqual([...p.log[0]],["direct","w",true]);
 });
 
 test("a member is reached with the key of the two, and a refused one is not", () => {
@@ -212,7 +221,7 @@ test("a member is reached with the key of the two, and a refused one is not", ()
   act({act:"link-reach",run:4,slot:3},e.answer);
   assert.deepEqual(plain(e.heard),[{what:"link-failed",slot:3,run:4}]);
   act({act:"link-reach",run:4,slot:2},e.answer);
-  const [,key,label,first,,{known,left}] = p.log.find(Array.isArray);
+  const [,key,label,first,,{known,left}] = p.log.findLast(Array.isArray);
   assert.deepEqual([[...key],label,first,known],[[1],"w",false,true]);
   assert.ok(left() > 899000 && left() <= 900000);
 });

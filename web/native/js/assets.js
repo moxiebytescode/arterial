@@ -50,8 +50,7 @@ function desktopAssetInterface(bytes,id) {
 
 let desktopRuntimes = new Map();
 async function desktopRuntime(bytes,id) {
-  const digest = await crypto.subtle.digest("SHA-256",bytes);
-  return {...desktopAssetInterface(bytes,id),digest:new Uint8Array(digest).toHex()};
+  return {...desktopAssetInterface(bytes,id),digest:(await sha256(bytes)).toHex()};
 }
 
 // Called only after the dedicated desktop signature and both digests passed.
@@ -71,8 +70,7 @@ async function stageDesktopAssets(bytes) {
         raw !== JSON.stringify({version,script,style,evaluator,tor,pq,network,adapter}) ||
         network !== ($("network")?.textContent ?? "") || (!$("tor") && tor !== "")) return restart;
     const source = document.querySelector('script[type="module"]').textContent;
-    const hash = await crypto.subtle.digest("SHA-256",utf8.encode(source));
-    if (new Uint8Array(hash).toHex() !== script) return restart;
+    if ((await sha256(utf8.encode(source))).toHex() !== script) return restart;
     const trial = new CSSStyleSheet();
     trial.replaceSync(style);
     if (!trial.cssRules.length) return restart;

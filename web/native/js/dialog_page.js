@@ -15,14 +15,13 @@ devices = (workspace, receive, _standard, at) => {
       const role = call("app_introduction",at,slot,1,1);
       return role ? {key:outputs[30].slice(),identity:outputs[31].slice(),first:role === 1,wait:introduction().wait_ms} : null;
     },
-    relayAction: (...facts) => call("app_relay_action",...facts),
+    direct: directConnections(workspace,true),
     remembered() {
       const bytes = saved.get(record);
       return bytes?.length === 33 ? bytes : null;
     },
     remember(bytes) { saved.set(record,bytes); persist(); },
     forget() { if (saved.delete(record)) persist(); },
-    stopped: () => stopped,
   });
   function tell() {
     if (!hear || !wanted) return;
@@ -103,10 +102,12 @@ function nativeDialogPage(home) {
       const listed = JSON.parse(text.decode(await savedKeys())).flatMap(profile => profile.keys ?? []);
       const known = new Set([...rememberedKeys(),...listed,vault.used.toBase64()]);
       const key = await askKey(true,true,[...known].map(asBytes),{signal,tell});
-      // The browser may say yes to somebody who left. After "Saving" nobody can.
-      tell("Saving");
-      signal.throwIfAborted();
-      return change(key.id,true,[own(),key]);
+      try {
+        // The browser may say yes to somebody who left. After "Saving" nobody can.
+        tell("Saving");
+        signal.throwIfAborted();
+        return await change(key.id,true,[own(),key]);
+      } finally { forgetKey(key.material); }
     },
     async removeKey() {
       const id = vault.record.keys?.map(key => key.id).find(key => key.toBase64() !== vault.used.toBase64());
@@ -116,6 +117,7 @@ function nativeDialogPage(home) {
     // This side shows the code, and has nothing to prepare.
     transport: (session,tor,seed,remote,factor,open,receive) => pairTransport(session,tor,seed,remote,factor,true,open,receive),
     box: signalBox,
+    sealFor,
     links: home.tor ? null : nativeLinks.get(at) ?? null,
     listings: () => [...saved].filter(([key]) => key.startsWith(listing())).map(([,token]) => text.decode(token)),
     saveListing(key, token) { saved.set(listing() + key,utf8.encode(token)); persist(); },

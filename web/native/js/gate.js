@@ -2,7 +2,8 @@
 // web/native/gate_host.blood reads invites and codes, and decides what a talk with somebody else says. Each order gets
 // an `answer` of its own, see web/native/README.md.
 {
-  let made, talk = null, linked = null;
+  // `unable`: this browser lacks what it takes to meet anybody.
+  let made, talk = null, linked = null, unable = false;
   const gate = () => made ??= call("app_gate_open");
   const network = () => utf8.encode(torNetwork);
 
@@ -60,6 +61,7 @@
       if (talk === self) talk = null;
     }
     signal.addEventListener("abort",() => {
+      if (secret) forgetKey(secret);
       if (!tor || tor.kept) return;
       // Ending the client tells nobody. The other side would go on asking about somebody who left.
       if (line) tor.client.close(line);
@@ -80,13 +82,11 @@
     }
     const acts = {
       MakeKey() {
-        requestKey().then(([key,open]) => { secret = key; step(5,0n,open.toBase64()); }).catch(lost);
+        requestKey().then(([key,open]) => { if (signal.aborted) return forgetKey(key); secret = key; step(5,0n,open.toBase64()); }).catch(lost);
       },
       Unwrap({sealed,label}) {
-        const way = label ? {...rsaLink,label:utf8.encode(label)} : rsaLink;
         // A description that comes right behind the key waits for it.
-        reading = crypto.subtle.decrypt(way,secret,new Uint8Array(sealed)).then(raw => {
-          raw = new Uint8Array(raw);
+        reading = unwrapKey(secret,new Uint8Array(sealed),label).then(raw => {
           step(8,0n,raw);
           raw.fill(0);
         },() => step(9));
@@ -135,7 +135,9 @@
 
     // The introducer carries what people compare, and the direct connection everything after they agreed.
     function direct() {
-      let channel, isOpen = false;
+      const connections = directConnections(label);
+      let link, isOpen = false;
+      signal.addEventListener("abort",() => connections.end());
       const left = () => call("app_guest_left",gate(),...clock());
       const heard = words => step(7,0n,words);
       // Without a key from the comparison no description leaves or is read.
@@ -153,39 +155,21 @@
         },
         cover:() => ({seal:(kind,words) => covered(false,kind,words),open:(kind,words) => covered(true,kind,words)}),
         met() {
-          send = words => pieces(words,part => isOpen ? channel.send(part) : meeting.say(part));
+          send = words => pieces(words,part => isOpen ? link.say(part) : meeting.say(part));
           step(6);
         },
-        make(gathered) {
-          const pc = new RTCPeerConnection({iceServers:[{urls:introduction().stun}]});
-          signal.addEventListener("abort",() => pc.close());
-          pc.onicecandidate = e => { if (!e.candidate && !over()) gathered(pc.localDescription.toJSON()); };
-          pc.ondatachannel = ({channel:dc}) => {
-            if (channel || over() || dc.label !== label) return dc.close();
-            channel = dc;
-            dc.onclose = dc.onerror = lost;
-            dc.onmessage = event => typeof event.data === "string" ? heard(event.data) : lost();
-            dc.onopen = () => { isOpen = true; meeting.connected(); };
-          };
-          return pc;
-        }});
+        make: (offer,hear) => link = pairLine(connections,offer,hear,{over,opened() { isOpen = true; meeting.connected(); },text:heard,lost})});
     }
+    if (unable) return lost(LACKS);
     run(JSON.parse(decoded(30)));
     step(0);
-  }
-
-  async function profiles(prefix) {
-    return new Promise((resolve,reject) => {
-      const request = db.transaction("vaults").objectStore("vaults").getAllKeys(IDBKeyRange.bound(prefix,prefix+"\uffff"));
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
-    });
   }
 
   async function start(answer) {
     answer.more({Doing:{title:"Opening Arterial",detail:"Checking saved profiles…"}});
     await openDatabase().catch(() => {});
-    const some = prefix => profiles(prefix).then(ids => ids.length > 0,() => false);
+    unable = await lacking("RSA-OAEP","HKDF","AES-GCM").catch(() => false);
+    const some = prefix => profileNames(prefix).then(ids => ids.length > 0,() => false);
     const [passwords,keys,able] = await Promise.all([some("peer-v3/"),some("peer-pk1/"),supportsPasskeys().catch(() => false)]);
     const joining = !!invite;
     if (joining && invite !== "#join") answer.more({Pasted:{0:invite}});
@@ -200,11 +184,11 @@
 
   async function matching(password) {
     const matches = [];
-    for (const id of await profiles("peer-v3/")) {
+    for (const id of await profileNames("peer-v3/")) {
       const snapshot = await transaction(id);
       if (!snapshot) continue;
       try {
-        const entries = await readSnapshot(id,snapshot,await storageKey(password,snapshot.salt));
+        const entries = await withKey(storageKey(password,snapshot.salt),key => readSnapshot(id,snapshot,key));
         const label = entries.find(([key]) => key === "profile-label");
         if (label && call("app_may_open",0,1,1,0)) matches.push({id,name:text.decode(Uint8Array.fromBase64(label[1]))});
       } catch (error) {
@@ -222,8 +206,10 @@
     keyRequest = new AbortController();
     const make = entry.key === "Make", asked = entry.key === "No" ? null : askKey(make,false,[],{signal:keyRequest.signal,tell:step => answer.more({Key:{0:step}})});
     const fail = words => answer({Failed:{0:words}});
+    // A key that no profile has yet.
+    let loose;
     try {
-      const credential = await asked;
+      const credential = loose = await asked;
       // The browser may say yes to somebody who left, and to an attempt before this one.
       if (answer.over()) return;
       await openDatabase();
@@ -244,6 +230,7 @@
         // Whoever left meanwhile gets no profile.
         if (answer.over()) return;
         try {
+          loose = null;
           await openStore(id,credential ?? entry.password,entry.fresh);
           let first = utf8.encode(entry.action === "create" ? entry.community : entry.ticket);
           if (entry.action === "device") {
@@ -264,15 +251,14 @@
           forget();
           nativeOpen({ats,action:entry.action,dial:entry.dial},answer);
         } catch (error) {
-          saved.clear();
-          vault = null;
-          return fail(error.name === "NotSupportedError"
-            ? "This browser lacks a required storage or encryption feature. Try a recent browser over HTTPS or localhost." : error.message);
+          closeStore();
+          return fail(error.name === "NotSupportedError" ? LACKS : error.message);
         }
         // The lock is held for as long as the page lives.
         await new Promise(() => {});
       });
     } catch (error) { fail(error.message); }
+    finally { if (loose) forgetKey(loose.material); }
   }
 
   async function scan(answer) {
@@ -330,7 +316,7 @@
             say(parts.size + " of " + total + " frames scanned");
             if (action === 2) {
               const code = Array.from({length:+total},(_,i) => parts.get(i)).join("");
-              const actual = new Uint8Array(await crypto.subtle.digest("SHA-256",utf8.encode(code))).toHex();
+              const actual = (await sha256(utf8.encode(code))).toHex();
               if (answer.over()) return;
               return actual === digest ? answer({Pasted:{0:code}}) : end("Frames did not match. Scan again.");
             }

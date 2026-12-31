@@ -1,5 +1,5 @@
 #!/bin/sh
-# Each copy of gate.js has one fault, and the tests must fail on it.
+# Each copy of gate.js, or of web/static/direct.js that it uses, has one fault, and the tests must fail on it.
 set -eu
 here=$(dirname "$0"); all=$(mktemp -d); trap 'rm -r "$all"' EXIT
 n=0
@@ -10,8 +10,12 @@ fault() {
 }
 one() {
   out=$all/$1; mkdir "$out"; shift
-  python3 -c 'import sys;s=open(sys.argv[1]).read();assert s.count(sys.argv[3])==1,sys.argv[3];open(sys.argv[2],"w").write(s.replace(sys.argv[3],sys.argv[4]))' "$here/gate.js" "$out/gate.js" "$2" "$3"
-  if GATE="$out/gate.js" node --test "$here/gate_test.js" >"$out/log" 2>&1; then echo "NOT CAUGHT: $1"; exit; fi
+  python3 -c 'import sys
+out,old,new,*files=sys.argv[1:]
+texts=[open(f).read() for f in files]
+assert sum(s.count(old) for s in texts)==1,old
+for f,s in zip(files,texts): open(out+"/"+f.split("/")[-1],"w").write(s.replace(old,new))' "$out" "$2" "$3" "$here/gate.js" "$here/../../static/direct.js"
+  if GATE="$out/gate.js" DIRECT="$out/direct.js" node --test "$here/gate_test.js" >"$out/log" 2>&1; then echo "NOT CAUGHT: $1"; exit; fi
   echo "caught: $1"; touch "$out/caught"
 }
 fault "the page agrees for the person" "      Shown() { if (!told && !answer.over()) meeting.shown(); }," "      Shown() { meeting.shown(); acts.Agree(); },"
@@ -29,6 +33,9 @@ fault "an address without its seal" "if (over() || !call(\"app_guest_cover\"" "i
 fault "the Tor client goes with the talk" "        tor.kept = true;" ""
 fault "a Tor client that nobody ends" "      tor.client.end();" ""
 fault "a guest who leaves without hanging up" "if (line) tor.client.close(line);" ""
+fault "a cancelled meeting stays connected" "signal.addEventListener(\"abort\",() => connections.end());" ""
+fault "a lost connection stays unsaid" "if (news.was || news.why !== \"failed\") lost();" ""
+fault "no way is told as a lost connection" "if (news.was || news.why !== \"failed\") lost();" "lost();"
 fault "a key prompt after the press" "asked = entry.key === \"No\" ? null : askKey(make," "asked = entry.key === \"No\" ? null : ((...all) => Promise.resolve().then(() => askKey(...all)))(make,"
 fault "a profile for whoever left" "        if (answer.over()) return;
         try {" "        try {"
@@ -50,6 +57,12 @@ fault "a new link that counts as dropped with the old" "      nativePasted(found
       nativePasted(found);"
 fault "a link that comes before the gate and is lost" "    if (!started) invite = found;
     else if" "    if"
+fault "a key that nobody forgets" "if (loose) forgetKey(loose.material);" ""
+fault "a key that is forgotten while its profile has it" "          loose = null;
+" ""
+fault "a profile that stays after it failed to open" "          closeStore();" ""
+fault "a meeting that cannot end well begins" "if (unable) return lost(LACKS);" ""
+fault "nobody looks whether a key can be exchanged" 'lacking("RSA-OAEP",' 'lacking('
 fault "the native camera stays on when the page hides" "stopScanOnHide?.(); forget();" "forget();"
 wait
 [ "$(ls "$all"/*/caught | wc -l)" = "$n" ]

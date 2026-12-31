@@ -1,0 +1,95 @@
+/// Two keys for one profile on the current desktop, in real Chrome: a backup is added in Unlock keys, either key opens the
+/// profile, and one that was removed opens nothing. The keys are virtual authenticators, and only the one that is touched
+/// answers. `arterial.e2e.keys` does more of this on the old page.
+namespace arterial.e2e.gate_canvas
+
+const ADD: str = "Add backup key"
+/// How many keys each saved profile lists. A profile that never had a second one lists none.
+fn listed(mut b: arterial.e2e.Browser, keys: str, when: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    let now = b.text("$SHELF.then(all => JSON.parse(all).map(row => row[1]).join())")?
+    must(now == keys, "the profile lists $now keys and not $keys $when")?
+}
+fn unlock_keys(mut b: arterial.e2e.Browser) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    arterial.e2e.native.click(mut b, "Your profile")?
+    arterial.e2e.native.click(mut b, "Unlock keys")?
+}
+/// Reloads, and unlocks with whichever key is touched.
+fn unlocks(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.sys.Fs } fails { arterial.e2e.Problem, std.sys.IoError } {
+    load(mut b, url)?
+    arterial.e2e.native.click(mut b, "Unlock with your key")?
+    let _ = arterial.e2e.native.asked_directly(mut b, "passkey", 0)?
+}
+fn adds(mut b: arterial.e2e.Browser, said: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    arterial.e2e.native.click(mut b, ADD)?
+    arterial.e2e.native.wait_text(mut b, said)?
+}
+
+fn two_keys(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { arterial.e2e.Problem, std.sys.IoError } {
+    b.visit("about:blank")?
+    let _ = b.call("WebAuthn.enable", "{}")?
+    let all = [arterial.e2e.keys.authenticator(mut b, "internal", true)?, arterial.e2e.keys.authenticator(mut b, "usb", true)?, arterial.e2e.keys.authenticator(mut b, "usb", false)?]
+    defer { for id in all.clone() { let _ = (try b.call("WebAuthn.removeVirtualAuthenticator", "{\"authenticatorId\":${arterial.e2e.quote(id)}}")).ok() } }
+    let (first, second, old) = (all[0].clone(), all[1].clone(), all[2].clone())
+    arterial.e2e.keys.touch(mut b, all, first)?
+    load(mut b, url)?
+    names(mut b)?
+    if arterial.e2e.native.control(mut b, "field", "Choose a password")?.is_some() { arterial.e2e.native.click(mut b, "Use a passkey or security key")? }
+    arterial.e2e.native.click(mut b, "Create community")?
+    desktop(mut b)?
+    listed(mut b, "0", "at first")?
+
+    // A key in use, one without a secret and a disk that fills up change nothing.
+    unlock_keys(mut b)?
+    adds(mut b, "already opens a profile")?
+    arterial.e2e.keys.touch(mut b, all, old)?
+    adds(mut b, "hmac-secret")?
+    arterial.e2e.keys.touch(mut b, all, second)?
+    let _ = b.eval("{ const put=IDBObjectStore.prototype.put; IDBObjectStore.prototype.put=function(value,...rest) { if (!value.keys) return put.call(this,value,...rest); IDBObjectStore.prototype.put=put; throw new DOMException('full','QuotaExceededError'); }; } 0")?
+    adds(mut b, "nothing changed")?
+    listed(mut b, "0", "after changes that failed")?
+    // The key keeps what was made for the change that failed, and Chrome would choose that.
+    arterial.e2e.keys.forget(mut b, second)?
+    arterial.e2e.keys.touch(mut b, all, first)?
+    unlocks(mut b, url)?
+    desktop(mut b)?
+    std.sys.Stdio.eprintln("ok   a used key, an old key and a full disk change nothing, and the first key still opens the profile")
+
+    unlock_keys(mut b)?
+    arterial.e2e.keys.touch(mut b, all, second)?
+    adds(mut b, "Either of two keys opens this profile")?
+    listed(mut b, "2", "after a backup was added")?
+    unlocks(mut b, url)?
+    desktop(mut b)?
+    std.sys.Stdio.eprintln("ok   a backup key is added in Unlock keys, and opens the profile")
+
+    unlock_keys(mut b)?
+    arterial.e2e.native.click(mut b, "Remove your other key", "Remove")?
+    arterial.e2e.native.click(mut b, "Remove key")?
+    arterial.e2e.native.wait_text(mut b, "Key removed")?
+    listed(mut b, "1", "after one was removed")?
+    arterial.e2e.keys.touch(mut b, all, first)?
+    unlocks(mut b, url)?
+    arterial.e2e.native.wait_text(mut b, "This key doesn’t open a profile here")?
+    arterial.e2e.keys.touch(mut b, all, second)?
+    unlocks(mut b, url)?
+    desktop(mut b)?
+    std.sys.Stdio.eprintln("ok   a key that was removed opens nothing, and the other one still does")
+}
+
+/// Each copy has to fail at its own step. The site of e2e/gate-check, one folder up, serves them.
+fn two_keys_broken(mut b: arterial.e2e.Browser, source: str, url: str, dir: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { arterial.e2e.Problem, std.sys.IoError } {
+    let open = arterial.e2e.rules.any_script(source)?
+    for (name, rule, without, caught) in [
+        ("twice", "askKey(true,true,[...known].map(asBytes),", "askKey(true,true,[],", "already opens a profile")
+        ("unsaved", "    await changeKeys(open,ids,held);\n    rememberKey(id,add);\n    return ids.length;", "    return ids.length;", "Backup key added. Either key now opens this profile")
+    ] {
+        std.sys.Fs.write("$dir/../site/introduction-keys-$name.html", std.bytes.of_str(arterial.e2e.rules.swap(open, rule, without)?))?
+        // Each copy has storage of its own.
+        b.visit("about:blank")?
+        let _ = b.call("Storage.clearDataForOrigin", "{\"origin\":\"http://localhost:17912\",\"storageTypes\":\"indexeddb,local_storage\"}")?
+        let found = try { two_keys(mut b, url.replace("/live", "/introduction/keys-$name"))?; "" } catch { arterial.e2e.Problem { what } => what, _ => ? }
+        must(found.contains(caught), "the broken copy '$name' was to fail at '$caught' and not at '$found'")?
+        b.errors = []
+    }
+    std.sys.Stdio.eprintln("ok   broken copies of adding a backup key are caught")
+}

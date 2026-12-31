@@ -41,7 +41,7 @@ async function check() {
   execFileSync(join(__dirname,"../release-mirror"),["17","public"],{cwd:dir});
   for (const [name,data] of publicFiles) assert.deepEqual(git("show","arterial-assets-17:" + name),data);
 
-  const source = read("web/static/updates.js") + "\n" + read("web/native/js/desktop_release.js");
+  const source = read("web/native/js/ciphers_stand.js") + read("web/static/updates.js") + "\n" + read("web/native/js/desktop_release.js");
   const lend = /function lend\([^]*?\n}/.exec(read("web/host/host.js"))[0];
   const history = new Map(), home = {tor:false}, active = new Set();
   const storage = {getItem:k => history.get(k),setItem:(k,v) => history.set(k,v)};

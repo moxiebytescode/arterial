@@ -407,8 +407,10 @@ function openProfile(ats, action) {
   $("lock").hidden = false;
   $("clock").before($("links"), $("lock"));
   if (first.tor) {
-    // Nothing else in this tab may open a peer connection either.
-    globalThis.RTCPeerConnection = undefined;
+    // Nothing else in this tab may open a peer connection either. The volunteer connection keeps its pass.
+    endDirect();
+    for (const name of ["RTCPeerConnection","webkitRTCPeerConnection"])
+      Object.defineProperty(globalThis,name,{value:undefined,writable:false,configurable:false});
     $("status").after($("torState"),$("torPanel"));
     $("torState").hidden = false;
     // Time passes and members come and go without a change in the link.
@@ -495,20 +497,12 @@ function showListing(token) {
 // Read one candidate at a time. Nothing from a candidate enters the active
 // workspace until we take its exclusive lock and authenticate it again.
 async function matchingProfiles(password) {
-  await openDatabase();
-  const ids = await new Promise((resolve,reject) => {
-    const request = db.transaction("vaults").objectStore("vaults").getAllKeys();
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
   const matches = [];
-  for (const id of ids) {
-    if (typeof id !== "string" || !id.startsWith("peer-v3/")) continue;
+  for (const id of await profileNames("peer-v3/")) {
     const snapshot = await transaction(id);
     if (!snapshot) continue;
     try {
-      const key = await storageKey(password,snapshot.salt);
-      const entries = await readSnapshot(id,snapshot,key);
+      const entries = await withKey(storageKey(password,snapshot.salt),key => readSnapshot(id,snapshot,key));
       const label = entries.find(([k]) => k === "profile-label");
       if (label && call("app_may_open",0,1,1,0)) matches.push({id,name:text.decode(asBytes(label[1]))});
     } catch (error) {
@@ -742,14 +736,7 @@ function inspectInvite(link = false) {
   if (!deviceTicket && !$("gate").inert) ($("keyInfo").hidden ? $("pass") : hosting ? $("volunteer") : $("accept")).focus();
 }
 
-async function hasSavedProfile(prefix) {
-  if (!db) return false;
-  return new Promise((resolve, reject) => {
-    const request = db.transaction("vaults").objectStore("vaults").count(IDBKeyRange.bound(prefix,prefix+"\uffff"));
-    request.onsuccess = () => resolve(request.result > 0);
-    request.onerror = () => reject(request.error);
-  });
-}
+const hasSavedProfile = async prefix => (await profileNames(prefix)).length > 0;
 
 let generated = false;
 function desktop() {
@@ -895,7 +882,9 @@ async function startBlood() {
     return false;
   }
   loading("Opening Arterial", "Starting the workspace…");
-  wasm = (await WebAssembly.instantiate(await embeddedModule("binary"), {env})).exports;
+  const module = await embeddedModule("binary");
+  await startCiphers(module);
+  wasm = (await WebAssembly.instantiate(module, {env})).exports;
   wasm.__wasm_call_ctors?.();
   firstView = await startView(await embeddedModule("view"));
   return true;

@@ -76,24 +76,13 @@ function pairSession(desktop) {
 function directPair(session,secret,desktop,open,receive) {
   const {control,fail,active,left} = session;
   const label = session.friend ? "arterial-friend" : "arterial-link";
-  let channel, joined, isOpen = false, agreed = false;
-  const direct = new Promise(done => { joined = done; });
+  let link, joined, isOpen = false, agreed = false;
+  const direct = new Promise(done => { joined = done; }), connections = directConnections(label);
+  control.signal.addEventListener("abort",() => connections.end());
   const meeting = introduce(secret,label,desktop,control,{left,fail,note:words => { if (agreed) session.note(words); },heard:receive,cover:() => session.cover,met() {
-    open(chunk => isOpen ? channel.send(chunk) : meeting.say(chunk));
-  },make(gathered) {
-    const pc = new RTCPeerConnection({iceServers:[{urls:introduction().stun}]});
-    control.signal.addEventListener("abort",()=>pc.close());
-    pc.onicecandidate = e => { if (!e.candidate && active()) gathered(pc.localDescription.toJSON()); };
-    pc.ondatachannel = e => {
-      const dc = e.channel;
-      if (channel || !active() || dc.label !== label) return dc.close();
-      channel = dc;
-      dc.onclose = dc.onerror = fail;
-      dc.onmessage = event => receive(event.data);
-      dc.onopen = () => { isOpen = true; meeting.connected(); joined(); };
-    };
-    return pc;
-  }});
+    open(chunk => isOpen ? link.say(chunk) : meeting.say(chunk));
+  },make:(offer,hear) => link = pairLine(connections,offer,hear,{over:() => !active(),
+    opened() { isOpen = true; meeting.connected(); joined(); },text:receive,lost:() => fail()})});
   session.shown = meeting.shown;
   session.direct = () => { agreed = true; meeting.agree(); return direct; };
 }
@@ -102,6 +91,7 @@ function directPair(session,secret,desktop,open,receive) {
 // the browser prepares its key. Only a fully prepared receiver may call.
 async function pairTransport(session,tor,seed,remote,factor,desktop,open,receive,prepare) {
   const {control,active,note,fail} = session;
+  if (await lacking("RSA-OAEP","HKDF","AES-GCM")) return fail(LACKS);
   if (!active()) return;
   if (!tor) {
     if (!desktop) await prepare();
@@ -202,9 +192,12 @@ async function pairTransport(session,tor,seed,remote,factor,desktop,open,receive
 
 const rsaLink = {name:"RSA-OAEP",hash:"SHA-256"};
 async function requestKey() {
-  const keys = await crypto.subtle.generateKey({...rsaLink,modulusLength:3072,publicExponent:new Uint8Array([1,0,1])},false,["decrypt","encrypt"]);
-  return [keys.privateKey,new Uint8Array(await crypto.subtle.exportKey("spki",keys.publicKey))];
+  const [secret,shown] = await crypt("pair");
+  return [secret,await withKey(shown,key => crypt("export",{key}))];
 }
+const unwrapKey = (key, data, about) => crypt("unwrap",{key,data,about});
+// Fails unless `spki` is a key of the size that requestKey makes.
+const sealFor = (spki, data, about) => withKey(crypt("public key",{data:spki}),key => crypt("wrap",{key,data,about}));
 async function digits(bytes) {
   const hash = new Uint8Array(await crypto.subtle.digest("SHA-256",bytes));
   return hash.slice(0,6).toHex().toUpperCase().match(/..../g).join(" ");
@@ -299,13 +292,13 @@ async function pairChannel(session,desktop,tor,seed,remote,factor) {
   // Only the desktop that this phone's code was compared on can have wrapped this key.
   function trust(value) {
     expected = true;
-    return session.cover = crypto.subtle.decrypt(rsaLink,privateKey,Uint8Array.fromBase64(value)).then(raw => linkCover(new Uint8Array(raw)));
+    return session.cover = unwrapKey(privateKey,Uint8Array.fromBase64(value)).then(linkCover);
   }
   async function deliver(value) {
     const parts = value.split(".");
     if (parts.length !== 3 || !keys) throw Error();
     const [wrap,iv,sealed] = parts.map(x=>Uint8Array.fromBase64(x));
-    const raw = await crypto.subtle.decrypt(rsaLink,privateKey,wrap);
+    const raw = await unwrapKey(privateKey,wrap);
     const aes = await crypto.subtle.importKey("raw",raw,"AES-GCM",false,["decrypt"]);
     const ticket = new Uint8Array(await crypto.subtle.decrypt({name:"AES-GCM",iv},aes,sealed));
     if (!active() || !call("app_device_preview",ticket,utf8.encode(torNetwork)) || JSON.parse(decoded(24)).onion !== tor) {

@@ -23,6 +23,10 @@ const page = `
     if (name === "app_finish_file") return whole;
     return true;
   }
+  // web/static/storage.js, with a memory that forgets.
+  const disk = new Map(), soon = () => new Promise(done => setTimeout(done));
+  async function recordPart(place,i,bytes) { await soon(); if (bytes) disk.set(place + "/" + i,bytes); return disk.get(place + "/" + i); }
+  async function eraseParts(place) { await soon(); for (const key of [...disk.keys()]) if (key.startsWith(place + "/")) disk.delete(key); }
   let stageFile = () => { throw Error("the page's own"); };
 `;
 

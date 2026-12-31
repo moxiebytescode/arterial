@@ -15,6 +15,7 @@
 //   transport(session,tor,seed,remote,factor,open,receive)   `pairTransport` for the member's side. Without Tor it
 //                                            gives the session `shown()` and `direct()`.
 //   box(secret,scope,side,signal,hear,failed,{reach})        `signalBox`.
+//   sealFor(spki,bytes,label)                Promise of the bytes for the owner of this key. Refuses a key of another size.
 //   links                                    `directLinks` below, or null in a Tor community.
 //   listings()                               The saved public listings, as text.
 //   saveListing(key,text), forgetListing(key)
@@ -63,10 +64,7 @@ function dialogOrders(page) {
       async wrap({text,name,tag}) {
         const raw = bytes(tag);
         try {
-          const key = await crypto.subtle.importKey("spki",bytes(text),{name:"RSA-OAEP",hash:"SHA-256"},false,["encrypt"]);
-          if (key.algorithm.modulusLength !== 3072) throw Error();
-          const sealed = await crypto.subtle.encrypt({name:"RSA-OAEP",label:new TextEncoder().encode(name)},key,raw);
-          more("meet-wrapped",{text:new Uint8Array(sealed).toBase64()});
+          more("meet-wrapped",{text:(await page.sealFor(bytes(text),raw,name)).toBase64()});
         } catch { session.fail(); } finally { raw.fill(0); }
       },
       // Blood says when the words or the code are on screen. An agreement before that counts for nothing.
@@ -205,130 +203,47 @@ function dialogOrders(page) {
 //   stun()                         The address of the STUN server.
 //   introduction(slot)             {key, identity, first, wait} for `introduce`, or nothing if Blood refuses that member.
 //   introduce                      The function in web/static/introduction.js.
-//   relayAction(mode,links,hop,size,left,frames)
+//   direct                         `directConnections` of web/static/direct.js for this community, with packets.
 //   remembered(), remember(bytes), forget()      33 bytes: the member's number and identity.
-//   stopped()
 function directLinks(page) {
-  const peers = new Set(), links = new Set(), active = new Map(), attempts = new Map();
+  const active = new Map(), attempts = new Map();
   const same = (a, b) => a.length === b.length && a.every((v,i) => v === b[i]);
   // Belongs to the attempt that Blood counts now.
-  let say = () => {}, allowed = false, pendingOffer;
-  let relay = 0, forwarded = 0, windowEnd = 0, left = 0, frames = 0;
-  const report = () => say({what:"link-open",slot:links.size});
+  let say = () => {}, pendingOffer;
   const said = text => say({what:"link-said",text});
 
-  function inbound(packet, source) {
-    const now = performance.now();
-    if (now >= windowEnd) {
-      windowEnd = now + 60000;
-      left = 8*1024*1024;
-      frames = 256;
-    }
-    const action = page.relayAction(relay,links.size,packet.hop,packet.bytes.length,left,frames);
-    if (action === 1) page.receive(packet,reply => { if (!packet.hop || relay === 1) source(reply,packet.hop ? 1 : 0); });
-    else if (action === 2 && links.has(source)) {
-      left -= packet.bytes.length;
-      frames--;
-      for (const target of links) if (target !== source && target(packet,2)) forwarded++;
-      say({what:"link-forwarded",slot:forwarded});
-    }
+  function connection(route, offer, hear) {
+    const report = open => say({what:"link-open",slot:open});
+    return page.direct.connect(route === 2 ? page.stun() : "",offer,{...hear,
+      Open(news) { hear.Open?.(); report(news.open); },
+      Lost(news) { if (news.was) report(news.open); hear.Lost?.(news); },
+      Packet: ({line,hop,id,reply,rev}, bytes) =>
+        page.receive({id,reply,rev:JSON.parse(rev),hop,bytes},answer => page.direct.answer(line,hop,answer)),
+      Forwarded: ({total}) => say({what:"link-forwarded",slot:total}),
+    });
   }
-  function attach(dc, connected, lost) {
-    dc.binaryType = "arraybuffer";
-    let frame, offset;
-    function send({id,reply,bytes,rev},hop = 0) {
-      if (dc.readyState !== "open" || dc.bufferedAmount > 8*1024*1024) return;
-      try {
-        dc.send(JSON.stringify({id,reply:!!reply,length:bytes.length,rev,hop}));
-        for (let i=0;i<bytes.length;i+=16384) dc.send(bytes.subarray(i,i+16384));
-        return true;
-      } catch { dc.close(); }
-    }
-    // Any change to the set of connections ends the relay.
-    dc.onopen = () => {
-      // Chrome can report one channel open twice. The second time the introduction is over, and would close it.
-      if (links.has(send)) return;
-      if (!allowed || page.stopped()) return dc.close();
-      connected?.();
-      links.add(send);
-      relay = 0;
-      report();
+  function byHand(route, offer, text) {
+    const refused = () => said("Cannot pair. Check that both sides opened the same community and pasted the whole code.");
+    const mine = (type, sdp) => {
+      say({what:"link-mine",text:JSON.stringify({workspace:page.workspace,description:{type,sdp}})});
+      if (route === 2 && !sdp.includes(" typ srflx ")) said("No public address found. Try another network or pair on the same Wi-Fi.");
     };
-    dc.onclose = () => {
-      if (links.delete(send)) { relay = 0; report(); }
-      lost?.();
+    const applied = () => say({what:"link-applied"});
+    const lost = ({open,was,why}) => {
+      if (why === "refused") refused();
+      if (why === "failed" && !was && !open) said("Direct connection failed. Disconnect and try again on another network.");
     };
-    dc.onmessage = ({data}) => {
-      if (!allowed || page.stopped()) return dc.close();
-      try {
-        if (!frame) {
-          if (typeof data !== "string" || data.length > 256) return dc.close();
-          const {id,reply,length,rev,hop = 0} = JSON.parse(data);
-          if (![0,1,2].includes(hop) || (hop && length > 262144) || typeof reply !== "boolean" || typeof id !== "string" ||
-              id.length !== 36 || !Number.isInteger(length) || length < 1 || length > 5242880) return dc.close();
-          frame = {id,reply,rev,hop,bytes:new Uint8Array(length)};
-          offset = 0;
-        } else {
-          if (!(data instanceof ArrayBuffer) || !data.byteLength || data.byteLength > 16384) return dc.close();
-          frame.bytes.set(new Uint8Array(data),offset);
-          offset += data.byteLength;
-          if (offset === frame.bytes.length) {
-            const whole = frame;
-            frame = null;
-            inbound(whole,send);
-          }
-        }
-      } catch { dc.close(); }
-    };
-  }
-  function connection(route, gathered, connected, lost) {
-    if (peers.size >= 7) throw Error();
-    const pc = new RTCPeerConnection({iceServers:route === 2 ? [{urls:page.stun()}] : []});
-    peers.add(pc);
-    pc.ondatachannel = ({channel}) => {
-      if (channel.label !== page.workspace || channel.id > 1) return channel.close();
-      attach(channel,connected,lost);
-    };
-    pc.oniceconnectionstatechange = () => {
-      if (peers.has(pc) && pc.iceConnectionState === "failed" && !links.size)
-        said("Direct connection failed. Disconnect and try again on another network.");
-    };
-    pc.onicecandidate = event => {
-      if (event.candidate || !peers.has(pc)) return;
-      const description = pc.localDescription;
-      if (gathered) return gathered(description);
-      say({what:"link-mine",text:JSON.stringify({workspace:page.workspace,description})});
-      if (route === 2 && !description.sdp.includes(" typ srflx "))
-        said("No public address found. Try another network or pair on the same Wi-Fi.");
-    };
-    return pc;
-  }
-  function drop(pc) {
-    peers.delete(pc);
-    pc?.close();
-  }
-  async function byHand(route, offer, text) {
-    const own = say;
     try {
       if (offer) {
-        pendingOffer = connection(route);
-        attach(pendingOffer.createDataChannel(page.workspace));
-        await pendingOffer.setLocalDescription(await pendingOffer.createOffer());
+        pendingOffer = connection(route,"",{Described: ({sdp}) => mine("offer",sdp),Accepted() { pendingOffer = null; applied(); },Rejected:refused,Lost:lost});
         return;
       }
-      const code = JSON.parse(text);
-      if (code.workspace !== page.workspace) throw Error();
-      if (code.description.type === "offer") {
-        const pc = connection(route);
-        await pc.setRemoteDescription(code.description);
-        await pc.setLocalDescription(await pc.createAnswer());
-      } else {
-        if (code.description.type !== "answer") throw Error();
-        await pendingOffer.setRemoteDescription(code.description);
-        pendingOffer = null;
-      }
-      if (say === own) say({what:"link-applied"});
-    } catch { if (say === own) said("Cannot pair. Check that both sides opened the same community and pasted the whole code."); }
+      const {workspace,description:{type,sdp}} = JSON.parse(text);
+      if (workspace !== page.workspace || !sdp) throw Error();
+      if (type === "offer") connection(route,sdp,{Described(news) { applied(); mine("answer",news.sdp); },Lost:lost});
+      else if (type === "answer") pendingOffer.accept(sdp);
+      else throw Error();
+    } catch { refused(); }
   }
   // `again` is a member from before. Their key must still be the saved one.
   function reach(slot, again) {
@@ -341,60 +256,58 @@ function directLinks(page) {
     if (!found || attempts.has(slot)) return say({what:"link-failed",slot});
     const control = new AbortController(), own = say;
     const start = performance.now(), wall = Date.now();
-    let pc, last = "";
+    let link, last = "";
     const finish = () => {
       if (control.signal.aborted) return;
       attempts.delete(slot);
       control.abort();
-      drop(pc);
+      link?.close();
       own({what:"link-failed",slot,text:/^Could not/.test(last) ? last : ""});
     };
-    attempts.set(slot,() => { control.abort(); attempts.delete(slot); drop(pc); });
+    attempts.set(slot,() => { control.abort(); attempts.delete(slot); link?.close(); });
     const meeting = page.introduce(found.key,page.workspace,found.first,control,{
       // Two members have a key that only they know, so there is nothing to compare first.
       known: true,
       left: () => Math.max(0,Math.ceil(found.wait-Math.max(performance.now()-start,Date.now()-wall))),
       fail: finish,
       note(words) { if (words !== last) own({what:"link-said",text:last = words}); },
-      make(ready) {
-        // The other member started over, and the first connection is closed.
-        peers.delete(pc);
-        return pc = connection(2,ready,() => {
-          if (control.signal.aborted) return drop(pc);
-          meeting.connected();
-          attempts.delete(slot);
-          control.abort();
-          active.set(slot,{pc,identity:found.identity});
-          own({what:"link-active",slot,on:true});
-        },() => {
-          if (active.get(slot)?.pc !== pc) return;
-          active.delete(slot);
-          drop(pc);
-          own({what:"link-active",slot});
+      make(offer, hear) {
+        const mine = link = connection(2,offer,{...hear,
+          Open() {
+            meeting.connected();
+            attempts.delete(slot);
+            control.abort();
+            active.set(slot,{link:mine,identity:found.identity});
+            own({what:"link-active",slot,on:true});
+          },
+          Lost(news) {
+            if (active.get(slot)?.link !== mine) return hear.Lost(news);
+            active.delete(slot);
+            own({what:"link-active",slot});
+          },
         });
+        return mine;
       },
     });
     meeting.agree();
   }
   function pause() {
     for (const cancel of [...attempts.values()]) cancel();
-    relay = 0;
+    page.direct.relay(0);
   }
   function end() {
     // First, so that closing says nothing about the next attempt.
     say = () => {};
-    allowed = false;
     pause();
     active.clear();
-    for (const pc of [...peers]) drop(pc);
-    links.clear();
+    page.direct.end();
     pendingOffer = null;
   }
   const acts = {
     "link-reach": ({slot,on}) => reach(slot,on),
     "link-offer": ({slot}) => byHand(slot,true),
     "link-apply": ({slot,text}) => byHand(slot,false,text),
-    "link-relay"({slot}) { relay = links.size === slot ? slot : 0; forwarded = 0; },
+    "link-relay"({slot}) { page.direct.relay(slot); },
     "link-remember"({slot}) {
       const known = active.get(slot);
       if (!known) return;
@@ -407,11 +320,7 @@ function directLinks(page) {
   };
   let line;
   return {
-    // Sends to every device, or only to the helper.
-    send(packet) {
-      if (relay === 1 && packet.bytes.length > 262144) return;
-      for (const send of links) send(packet,relay === 1 ? 1 : 0);
-    },
+    send: page.direct.send,
     end,
     watch(hear) {
       const old = page.remembered();
@@ -422,7 +331,6 @@ function directLinks(page) {
       // The first order after the ticks opens the line for all that follows, until the connections end.
       if (!ends && line !== order.run) {
         line = order.run;
-        allowed = true;
         say = news => { if (!answer.over()) answer.more(news); };
         acts[order.act]?.(order);
         return;
