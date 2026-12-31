@@ -57,7 +57,7 @@ function withModule(id,name) {
 }
 writeFileSync(file("before.html"),withModule("tor","old").replace(/(id="desktopAdapter">)[^<]+/,'$1{"version":1,"features":[]}'));
 writeFileSync(file("signed.html"),withModule("binary","summary"));
-execFileSync("web/release-desktop",[file("signed.html"),file("signing.pem"),"2",file("release")]);
+execFileSync("web/release-desktop",[file("signed.html"),file("signing.pem"),String(require("./releases.cjs")(2)),file("release")]);
 const files = port ? null : Object.fromEntries(["desktop.txt","desktop.wasm","desktop.assets"].map(name =>
   [name,readFileSync(file("release/"+name)).toString("base64")]));
 

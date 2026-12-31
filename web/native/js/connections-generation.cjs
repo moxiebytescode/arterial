@@ -91,7 +91,7 @@ checkDesktopUpdate = async (...args) => {
   }
   pack("before.html",original);
   pack("after.html",fixed);
-  execFileSync(resolve("web/release-desktop"),[path("after.html"),path("test.pem"),"2",path("release")]);
+  execFileSync(resolve("web/release-desktop"),[path("after.html"),path("test.pem"),String(require("./releases.cjs")(2)),path("release")]);
   const files = ["desktop.txt","desktop.wasm","desktop.assets"].map(name => fs.readFileSync(path("release/" + name)));
   const assets = files.map((file,i) => ({
     name:["desktop.txt","desktop.wasm","desktop.assets"][i],id:i+1,state:"uploaded",

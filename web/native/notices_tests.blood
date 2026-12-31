@@ -259,3 +259,76 @@ test "a desktop and a conversation update share the bell across communities and 
     n.releases([desk, scene])
     assert n.unread() == 1 && n.page_words() == [scene.words()].to_vec() && h.hear_page(n.page_words(), []).is_empty()
 }
+
+/// An update came, and the person opens something, closes it, or dismisses the notice.
+@derive(Copy, Eq, Hash, Show)
+priv enum CoverStep { Install, Open, Shut, Dismiss, Save }
+/// `due`: the update is still to be told. `drawn`: it is on screen.
+@derive(Copy, Eq, Hash, Show)
+priv struct CoverState { due: bool = false, drawn: bool = false, bell: bool = false, saved: bool = false, open: bool = false }
+@derive(Copy)
+priv struct CoverRule {}
+impl verify.Named<CoverStep> for CoverRule { fn action_name(_m: Self, a: CoverStep) -> str { "$a" } }
+impl verify.Model<CoverState, CoverStep> for CoverRule {
+    fn init(_m: Self, mut out: Vec<CoverState>) { out.push(CoverState {}) }
+    fn actions(_m: Self, s: CoverState, mut out: Vec<CoverStep>) {
+        if !s.bell { out.push(.Install) }
+        if !s.saved { out.push(.Save) }
+        out.push(if s.open { .Shut } else { .Open })
+        if s.drawn { out.push(.Dismiss) }
+    }
+    fn step(_m: Self, s: CoverState, a: CoverStep) -> Option<CoverState> {
+        let n = s
+        match a {
+            .Install => { n.due = true; n.bell = true }
+            .Save => n.saved = true
+            .Open => n.open = true
+            .Shut => n.open = false
+            .Dismiss => n.due = false
+        }
+        n.drawn = n.due && !n.open
+        .Some(n)
+    }
+}
+
+priv struct CoverPage { p: SidePage, open: bool = false, broken: bool = false }
+impl verify.Sut<CoverState, CoverStep> for CoverPage {
+    fn reset(mut t: Self) { t.p.on.n = Notices.new(); t.open = false; t.p.on.waits = false; t.p.on.s.notice = ""; t.p.look() }
+    fn apply(mut t: Self, a: CoverStep) fails { verify.Refused } {
+        match a {
+            .Install => t.p.on.n.releases([arterial.web.ReleaseReport { part: .Desktop, result: .Installed, target: 2, running: 2 }])
+            .Save => t.p.on.s.notice = "Saved."
+            .Open => { t.open = true; t.p.on.waits = !t.broken }
+            .Shut => { t.open = false; t.p.on.waits = false }
+            .Dismiss => {
+                let .Some((name, arg)) = t.p.press("Dismiss update notices") else { fail verify.Refused {} }
+                t.p.on.n.act(name, arg)
+            }
+        }
+        t.p.look()
+    }
+    fn observe(t: Self) -> CoverState {
+        let all = t.p.controls()
+        CoverState {
+            due: !t.p.on.n.page_words().is_empty(), drawn: all.any({ c => c.name == "Dismiss update notices" }), bell: t.p.on.n.unread() == 1
+            saved: all.any({ c => c.name == "Dismiss" }), open: t.open
+        }
+    }
+}
+
+test "an update waits for a panel to close, says so in the bell, and holds back no other notice" {
+    let spec = verify.spec<CoverRule, CoverState, CoverStep>(CoverRule {})
+    let space = spec.explore(.{ name: "an update under a panel" })
+    let page = CoverPage { p: SidePage.open("notices", 360.0, 600.0)? }
+    spec.try_conform(space, mut page, .{ name: "covered notices" }).assert_proved()
+    page.broken = true
+    verify.breaks("a panel is not noticed", spec.try_conform(space, mut page, .{ name: "covering notices" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+test "a panel, a dialog and a chat editor each make an update wait" {
+    let (d, g, t) = (Desktop {}, Dialogs {}, Talk {})
+    assert !notices_wait(d, g, t)
+    for over in [Over.Menu, .Alerts, .Tor, .Help("Desktop")] { assert notices_wait(Desktop { over: over.clone(), ..Desktop {} }, g, t) }
+    for page in [DialogPage.Invite, .Friend, .Devices, .Keys, .Add, .Links] { assert notices_wait(d, Dialogs { page, ..Dialogs {} }, t) }
+    assert notices_wait(d, g, Talk { editor: .Room(RoomEditor { room: "", hidden: false, names: [], ticks: 0, fixed: 0, mark: "" }), ..Talk {} })
+}
