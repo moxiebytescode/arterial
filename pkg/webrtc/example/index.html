@@ -1,0 +1,55 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Two pages, one connection</title>
+<h1>Two pages, one connection</h1>
+<p>Open this page twice. The pages find each other and then talk directly.</p>
+<p>The connection: <output id="state">waiting</output></p>
+<ol id="log"></ol>
+<form id="form"><input id="words" aria-label="Message"><button>Send</button></form>
+<script src="webrtc.js"></script>
+<script>
+const $ = id => document.getElementById(id), utf8 = new TextEncoder(), text = new TextDecoder();
+let wasm, chat = 0n, called = false;
+const rtc = webrtc(() => wasm.memory);
+
+// Calls the Wasm module, lending it every text and byte array.
+function call(name, ...args) {
+  const lent = [], flat = args.flatMap(arg => {
+    if (typeof arg === "bigint" || typeof arg === "number") return [arg];
+    const bytes = typeof arg === "string" ? utf8.encode(arg) : arg;
+    if (!bytes.length) return [0,0];
+    const at = wasm.blood_alloc(bytes.length,16) >>> 0;
+    new Uint8Array(wasm.memory.buffer,at,bytes.length).set(bytes);
+    lent.push([at,bytes.length]);
+    return [at,bytes.length];
+  });
+  const result = wasm[name](...flat);
+  for (const [at,n] of lent) wasm.blood_free(at,n);
+  return result;
+}
+// Only this page's Wasm module gets the pass, so nothing else here can use the constructor through it.
+const pass = rtc.lend(RTCPeerConnection,(...news) => { if (chat) call("chat_heard",chat,...news); });
+const open = offer => { chat = call("chat_open",pass,offer); };
+
+// How the two descriptions get across is up to the app. Here both pages are in one browser.
+const air = new BroadcastChannel("chat");
+air.onmessage = ({data:{hello,offer,answer}}) => {
+  if (hello && !chat) { called = true; open(""); }
+  if (offer && !chat) open(offer);
+  if (answer && called) call("chat_accept",chat,answer);
+};
+const show = {
+  1: own => air.postMessage(called ? {offer:own} : {answer:own}),
+  2: words => $("log").append(Object.assign(document.createElement("li"),{textContent:words})),
+  3: state => { $("state").value = state; },
+};
+$("form").onsubmit = e => {
+  e.preventDefault();
+  if (chat && call("chat_say",chat,$("words").value)) $("words").value = "";
+};
+fetch("chat.wasm").then(file => file.arrayBuffer()).then(async file => {
+  const env = {...rtc.imports,host_show:(kind,at,n) => show[kind](text.decode(new Uint8Array(wasm.memory.buffer,at >>> 0,n)))};
+  wasm = (await WebAssembly.instantiate(file,{env})).instance.exports;
+  air.postMessage({hello:true});
+});
+</script>

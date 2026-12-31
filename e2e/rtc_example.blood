@@ -1,0 +1,91 @@
+/// `arterial.e2e.rtc_example BROWSER URL WORK_DIR`: the example of `pkg/webrtc` in a real browser. Two pages connect and
+/// talk, and webrtc.js keeps its promises to Blood. For pkg/webrtc/example/check.
+namespace arterial.e2e.rtc_example
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let a = std.os.args()
+            if a.len() != 3 { fail arterial.e2e.Problem { what: "usage: arterial.e2e.rtc_example BROWSER URL WORK_DIR" } }
+            std.sys.Fs.make_dir_all(a[2])?
+            let b = arterial.e2e.Browser.start(a[0], "${a[2]}/profile", "example")?
+            defer b.quit()
+            talk(mut b, a[1])?
+            0
+        } catch {
+            arterial.e2e.Problem { what } => { std.sys.Stdio.eprintln("FAIL $what"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("FAIL $kind at $path"); 1 }
+        }
+    }
+}
+
+/// Orders to webrtc.js without a chat. `early` counts events during an order, `late` those after a pass was revoked.
+const LAB: str = r#"
+window.lab = {early:0, late:0, refused:[], opened:0, unknown:call("chat_open",5n,"")};
+for (let i=0;i<40;i++) {
+    const mine = rtc.lend(RTCPeerConnection,() => lab.late++);
+    if (call("chat_open",mine,"")) lab.opened++;
+    rtc.revoke(mine);
+}
+{
+    let busy = true;
+    lab.pass = rtc.lend(RTCPeerConnection,(_peer,_channel,what,data) => {
+        if (busy) lab.early++;
+        if (what === 9) lab.refused.push(text.decode(data));
+    });
+    lab.chat = call("chat_open",lab.pass,"no offer at all");
+    // The channel is not open, so the browser refuses this at once.
+    const id = rtc.imports.host_rtc_open(lab.pass,0,0);
+    rtc.imports.host_rtc_order(id,0,1,0,0);
+    rtc.imports.host_rtc_order(id,1,5,0,0);
+    busy = false;
+}
+0"#
+
+fn is(mut b: arterial.e2e.Browser, what: str, js: str) needs { std.sys.Clock } fails { arterial.e2e.Problem } {
+    if !(b.eval(js)?.as_bool() ?? false) { fail arterial.e2e.Problem { what: what.clone() } }
+}
+
+fn talk(mut b: arterial.e2e.Browser, url: str) needs { std.sys.Clock, std.sys.Stdio } fails { arterial.e2e.Problem } {
+    b.visit(url)?
+    b.wait_for("the first page", "typeof wasm==='object'")?
+    let first = b.new_tab()?
+    b.visit(url)?
+    b.wait_for("the second page", "typeof wasm==='object'")?
+    let second = b.session.clone()
+    for tab in [second.clone(), first.clone()] {
+        b.switch_tab(tab)
+        b.wait_for("a connection", "$('state').value==='open'")?
+    }
+    // The first page heard the second one come, so it called.
+    is(mut b, "the wrong page called", "called")?
+    b.type_into("#words", "hello from the first")?
+    b.click("#form button")?
+    b.switch_tab(second)
+    b.wait_for("the first text", "[...$('log').children].map(l=>l.textContent).join()==='hello from the first'")?
+    let _ = b.eval("$('words').value='é'.repeat(30000); $('form').requestSubmit(); 0")?
+    b.switch_tab(first)
+    // Longer than one message may be, so it comes as several, whole and in order.
+    b.wait_for("the long text", "[...$('log').children].map(l=>l.textContent).join('')==='é'.repeat(30000)")?
+    is(mut b, "a long text was not split", "$('log').children.length===4")?
+    std.sys.Stdio.eprintln("ok   two pages connect and talk both ways, a long text in pieces")
+
+    let _ = b.eval(LAB)?
+    is(mut b, "a pass that nobody lent opens a connection", "lab.unknown===0n")?
+    is(mut b, "a lent pass is not known", "lab.opened===40 && lab.chat!==0n")?
+    b.wait_for("both refusals", "lab.refused.length>=2")?
+    b.idle(1_000)?
+    is(mut b, "an event came during an order", "lab.early===0")?
+    is(mut b, "a revoked pass still hears", "lab.late===0")?
+    // The browser took no offer, so it also has no answer to give.
+    is(mut b, "the wrong orders were refused", "lab.refused.includes('3') && lab.refused.includes('5')")?
+    is(mut b, "the chat was disturbed", "$('state').value==='open'")?
+    std.sys.Stdio.eprintln("ok   every lent pass works until it is revoked, and a refusal waits until the order is over")
+
+    b.switch_tab(second)
+    let _ = b.eval("call('chat_leave',chat); chat=0n; 0")?
+    b.switch_tab(first)
+    b.wait_for("the end", "$('state').value==='over: End.Left'")?
+    is(mut b, "a text left after the end", "call('chat_say',chat,'late')===0")?
+    std.sys.Stdio.eprintln("ok   a page that leaves ends the connection for the other")
+}

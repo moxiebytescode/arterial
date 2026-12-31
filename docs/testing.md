@@ -381,6 +381,12 @@ blood=.toolchain/blood-0.0.28/blood
 - **One request, one result** in the same file. One request gets junk, refusals, answers and the end of
   its wait in any order, and must have one result. Broken cases: junk counts as an answer, the wait
   never ends, and the page passes the same news on twice.
+- **Peer connections** in `pkg/webrtc/webrtc_tests.blood`. The model has an old and a new connection, late and repeated
+  events, a foreign channel, a refused answer and a full buffer. The real package follows it, calling and answering. Seven
+  broken copies use old numbers, open or end twice, take any channel or never fill.
+- **Volunteer connection** in `web/volunteer_tests.blood`, and **direct connections** in `web/direct_tests.blood`. One model
+  puts packets together from pieces, and one passes them on between three devices. Eight broken copies take text for bytes,
+  too much, or a wrong header, or keep a relay that has to end.
 - **Community link** in `web/link_tests.blood`. It starts from the community's signed transport record
   and checks which way the link opens. Then it follows one small and one large request, with the route
   changing at any time, and checks each deadline to the millisecond, for Standard and for Tor. A request
@@ -814,8 +820,8 @@ so there is no comparable full-suite baseline. Public Tor was outside this run.
 
 **Native preview** builds a desktop with a synthetic network, and the programs that drive it, once. Each piece of
 [`check-pieces`](../web/native/check-pieces) then tests those same files on a runner of its own: scripts and
-desktop releases, three sets of pictures, the shared fields in each browser, alone and at the gate, the gate, Wasm migration and each
-candidate of a signed update. Only the migration and candidate pieces compile, and the others take their programs from [`prebuilt`](../web/native/prebuilt), which refuses a program
+desktop releases, three sets of pictures, the shared fields in each browser, alone and at the gate, the gate, the example of [`pkg/webrtc`](../pkg/webrtc/README.md), Wasm migration and each
+candidate of a signed update. Only the example, migration and candidate pieces compile, and the others take their programs from [`prebuilt`](../web/native/prebuilt), which refuses a program
 or flags that it did not build. Both browser gates require every piece, and require that the pieces tested the same
 page as the [native browser scenarios](native-ui-parity.md), by SHA-256.
 The model in `e2e/native_pieces_tests.blood` runs the real scripts beside stand-ins. It requires every check in
