@@ -56,7 +56,9 @@ function webrtc(memory) {
   // By their number in page.blood.
   const orders = {
     1: ({pc,watch}, _channel, label) => { watch(pc.createDataChannel(text.decode(label))); },
-    2: ({pc,described}) => pc.setLocalDescription().then(() => described(1)),
+    // Right after `open` Chrome may refuse this for good, because its certificate is not in place yet. Making an
+    // offer, or an answer to one, waits for the certificate. Nobody uses what is made here.
+    2: ({pc,described}) => pc.createOffer().catch(() => pc.createAnswer()).catch(() => {}).then(() => pc.setLocalDescription()).then(() => described(1)),
     3: ({pc}, _channel, sdp) => pc.setRemoteDescription({type:"offer",sdp:text.decode(sdp)}),
     4: ({pc,tell}, _channel, sdp) => pc.setRemoteDescription({type:"answer",sdp:text.decode(sdp)}).then(() => tell(0,10)),
     5: (_peer, channel, words) => channel.send(text.decode(words)),
